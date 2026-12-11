@@ -513,6 +513,8 @@ impl Metal {
             crate::texback::log(frames);
             upload_stats::log(frames);
             streaming::log(frames);
+            #[cfg(windows)]
+            crate::exception_stats::log(frames);
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }

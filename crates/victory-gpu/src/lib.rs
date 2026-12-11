@@ -117,6 +117,9 @@ mod native_format_reads;
 #[cfg(any(windows, test))]
 mod native_write_dests;
 pub(crate) mod metal;
+// mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
+#[cfg(windows)]
+mod exception_stats;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
