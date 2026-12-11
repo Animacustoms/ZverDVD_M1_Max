@@ -11,11 +11,12 @@
 //!
 //! - `title`: a thread the title sets below normal runs above normal
 //!   (27 -> 36); `GetThreadPriority` still answers below normal for it.
-//! - `ours`: the DirectStorage workers run below normal (31 -> 27).
-//! - `both`: the two.
+//! - `title_ds`: that, and the DirectStorage workers run above normal too
+//!   (31 -> 36), level with those threads, so the lift takes no core from
+//!   streaming.
 //!
-//! The texture refresh threads and rayon's pool stay at normal: the title's
-//! command-list thread waits for their work inside its submission.
+//! Nothing here runs streaming below where it was: a slower stream shows as
+//! models and buildings loading late, a loss of quality.
 
 #![allow(non_snake_case)]
 
@@ -27,23 +28,22 @@ use std::sync::OnceLock;
 pub struct Mode {
     /// The title's below-normal threads run above normal.
     pub title: bool,
-    /// The DirectStorage workers run below normal.
-    pub ours: bool,
+    /// The DirectStorage workers run above normal.
+    pub streaming: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
 pub(crate) const ABOVE_NORMAL: i32 = 1;
 
-const fn mode_of(title: bool, ours: bool) -> Mode {
-    Mode { title, ours }
+const fn mode_of(title: bool, streaming: bool) -> Mode {
+    Mode { title, streaming }
 }
 
-/// The switch's value: `title`, `ours`, `both`; anything else is off.
+/// The switch's value: `title` or `title_ds`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
-        Some("ours") => mode_of(false, true),
-        Some("both") => mode_of(true, true),
+        Some("title_ds") => mode_of(true, true),
         _ => Mode::default(),
     }
 }
@@ -56,8 +56,9 @@ pub(crate) fn mode() -> Mode {
         if mode != Mode::default() {
             tracing::info!(
                 title = mode.title,
-                ours = mode.ours,
-                "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; ours = dstorage workers at below normal"
+                streaming = mode.streaming,
+                "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
+                 streaming = dstorage workers at above normal"
             );
         }
         mode
@@ -84,11 +85,11 @@ pub extern "system" fn GetThreadPriority(thread: *mut c_void) -> i32 {
     host::get_priority(thread)
 }
 
-/// Lowers the calling thread (a DirectStorage worker) under `ours`.
+/// A DirectStorage worker starting: raised under `title_ds`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn lower_ours() {
-    if mode().ours {
-        host::lower_current();
+pub(crate) fn dstorage_worker() {
+    if mode().streaming {
+        host::raise_current();
     }
 }
 
@@ -151,10 +152,10 @@ mod host {
         }
     }
 
-    pub(super) fn lower_current() {
+    pub(super) fn raise_current() {
         // SAFETY: a plain call on our own thread.
-        if unsafe { set(GetCurrentThread(), BELOW_NORMAL) } == 0 {
-            tracing::warn!("VICTORY_THREAD_PRIORITY: a dstorage worker was not lowered");
+        if unsafe { set(GetCurrentThread(), ABOVE_NORMAL) } == 0 {
+            tracing::warn!("VICTORY_THREAD_PRIORITY: a dstorage worker was not raised");
         }
     }
 }
@@ -174,7 +175,7 @@ mod host {
     }
 
     #[allow(dead_code)]
-    pub(super) fn lower_current() {}
+    pub(super) fn raise_current() {}
 }
 
 #[cfg(test)]
@@ -182,24 +183,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_three_values_turn_it_on() {
+    fn only_the_two_values_turn_it_on() {
         assert_eq!(parse(None), Mode::default());
         assert_eq!(parse(Some("")), Mode::default());
         assert_eq!(parse(Some("1")), Mode::default());
+        assert_eq!(parse(Some("ours")), Mode::default());
         assert_eq!(parse(Some("title")), mode_of(true, false));
-        assert_eq!(parse(Some("ours")), mode_of(false, true));
-        assert_eq!(parse(Some(" both ")), mode_of(true, true));
+        assert_eq!(parse(Some(" title_ds ")), mode_of(true, true));
     }
 
     #[test]
-    fn only_below_normal_is_lifted_and_only_under_title() {
-        let title = parse(Some("title"));
-        let ours = parse(Some("ours"));
-        for p in [-15, -2, 0, 1, 2, 15] {
-            assert_eq!(given(title, p), p);
+    fn only_below_normal_is_lifted() {
+        for mode in [parse(Some("title")), parse(Some("title_ds"))] {
+            for p in [-15, -2, 0, 1, 2, 15] {
+                assert_eq!(given(mode, p), p);
+            }
+            assert_eq!(given(mode, BELOW_NORMAL), ABOVE_NORMAL);
         }
-        assert_eq!(given(title, BELOW_NORMAL), ABOVE_NORMAL);
-        assert_eq!(given(ours, BELOW_NORMAL), BELOW_NORMAL);
         assert_eq!(given(Mode::default(), BELOW_NORMAL), BELOW_NORMAL);
     }
 
@@ -226,6 +226,10 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { real(me) }, BELOW_NORMAL);
             assert_eq!(host::get_priority(me), BELOW_NORMAL);
+            // A raised worker runs above normal.
+            host::raise_current();
+            // SAFETY: as above.
+            assert_eq!(unsafe { real(me) }, ABOVE_NORMAL);
         })
         .join()
         .unwrap();

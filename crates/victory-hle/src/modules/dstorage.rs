@@ -508,7 +508,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
-                        super::priority::lower_ours();
+                        super::priority::dstorage_worker();
                         work(scheduler)
                     })
                     .is_ok()
