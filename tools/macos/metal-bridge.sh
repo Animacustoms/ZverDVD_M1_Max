@@ -3960,6 +3960,13 @@ static struct {
     // that reached GT_MAX, encoders left untimed.
     double gap_ms[ENC_CAUSES + 3];
     u64 gap_n[ENC_CAUSES + 3], gap_none, gap_unsampled, gap_wild, max_n, full_cbs, untimed;
+    // Compute encoders' time by what opened them (ENC_*), and how much of an encoder's time ran beside another
+    // encoder's of the same command buffer, from the same timestamps: a compute encoder beside a render pass's
+    // vertex stage [0] and beside its fragment stage [1], a compute encoder beside another compute encoder [2],
+    // a pass's vertex stage beside another pass's fragment stage [3]. One fence orders every encoder, so
+    // anything here is what VICTORY_METAL_RR_FRAG_WAIT lets through.
+    double cause_ms[ENC_CAUSES], beside_ms[4];
+    u64 cause_n[ENC_CAUSES];
     // The gaps before render passes again: by the encoder before (compute by cause, ENC_CAUSES render,
     // + 1 blit, + 2 after encoders without timestamps); by the pass's loaded attachments x area; and,
     // after a render pass, by that pass's stored and this pass's loaded attachments x area.
@@ -4047,6 +4054,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            if (k == 0) { const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE; gt.cause_ms[cz] += ms; gt.cause_n[cz]++; }
             // A render pass's stages: vertex start `a`, vertex end, fragment start, fragment end `b`.
             double vms = -1, wms = 0, fms = 0;
             if (k == 1 && gt_q == 4) {
@@ -4151,6 +4159,38 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             across = 0;
         }
     }
+    // What ran beside what (`beside_ms`): each timed encoder against the twelve encoded after it. A pass's
+    // vertex stage is [start, vertex end] and its fragment stage [fragment start, end] when all four samples
+    // are there (gt_q == 4), else the whole pass counts as its fragment stage.
+    if (gt.ns_per_tick > 0) {
+        #define GT_OK(x_, y_) ((x_) && (y_) && (x_) != ~0ull && (y_) != ~0ull && (y_) >= (x_))
+        #define GT_BOTH(a0_, a1_, b0_, b1_) (((a1_) < (b1_) ? (a1_) : (b1_)) > ((a0_) > (b0_) ? (a0_) : (b0_)) \
+            ? (double)(((a1_) < (b1_) ? (a1_) : (b1_)) - ((a0_) > (b0_) ? (a0_) : (b0_))) * gt.ns_per_tick / 1e6 : 0.0)
+        for (int i = 0; i < n; i++) {
+            const uint64_t a0 = t[GT_AT(i)], a1 = t[GT_AT(i) + 1];
+            if (!GT_OK(a0, a1) || rec[i].kind == 2) continue;
+            uint64_t av1 = a0, af0 = a0; // a pass: vertex end, fragment start
+            if (rec[i].kind == 1 && gt_q == 4) {
+                const uint64_t ve = t[GT_AT(i) + 2], fs = t[GT_AT(i) + 3];
+                if (GT_OK(a0, ve) && GT_OK(fs, a1)) { av1 = ve; af0 = fs; }
+            }
+            for (int j = i + 1; j < n && j <= i + 12; j++) {
+                const uint64_t b0 = t[GT_AT(j)], b1 = t[GT_AT(j) + 1];
+                if (!GT_OK(b0, b1) || rec[j].kind == 2) continue;
+                uint64_t bv1 = b0, bf0 = b0;
+                if (rec[j].kind == 1 && gt_q == 4) {
+                    const uint64_t ve = t[GT_AT(j) + 2], fs = t[GT_AT(j) + 3];
+                    if (GT_OK(b0, ve) && GT_OK(fs, b1)) { bv1 = ve; bf0 = fs; }
+                }
+                if (rec[i].kind == 0 && rec[j].kind == 0) gt.beside_ms[2] += GT_BOTH(a0, a1, b0, b1);
+                else if (rec[i].kind == 0) { gt.beside_ms[0] += GT_BOTH(a0, a1, b0, bv1); gt.beside_ms[1] += GT_BOTH(a0, a1, bf0, b1); }
+                else if (rec[j].kind == 0) { gt.beside_ms[0] += GT_BOTH(a0, av1, b0, b1); gt.beside_ms[1] += GT_BOTH(af0, a1, b0, b1); }
+                else gt.beside_ms[3] += GT_BOTH(af0, a1, b0, bv1) + GT_BOTH(a0, av1, bf0, b1);
+            }
+        }
+        #undef GT_OK
+        #undef GT_BOTH
+    }
     if ((u64)n > gt.max_n) gt.max_n = (u64)n;
     if (n >= GT_MAX) gt.full_cbs++;
     gt.untimed += (u64)(untimed > 0 ? untimed : 0);
@@ -4193,6 +4233,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 fprintf(stderr, "victory_metal: gpu gaps (5 s) before mesh pull compute %.0f ms/%llu; before render passes after mesh pull "
                         "compute %.0f ms/%llu\n", gt.gap_ms[ENC_MESH_PULL], gt.gap_n[ENC_MESH_PULL], gt.rg_prev_ms[ENC_MESH_PULL],
                         gt.rg_prev_n[ENC_MESH_PULL]);
+            fprintf(stderr, "victory_metal: gpu compute by cause (5 s; ms/encoders): title %.0f/%llu, pass prep %.0f/%llu, indirect split %.0f/%llu, "
+                    "depth sync %.0f/%llu, clear uav %.0f/%llu, mesh pull %.0f/%llu; run beside another encoder of the command buffer: "
+                    "compute beside a vertex stage %.0f ms, beside a fragment stage %.0f ms, compute beside compute %.0f ms, a vertex stage "
+                    "beside another pass's fragment stage %.0f ms\n",
+                    gt.cause_ms[ENC_TITLE], gt.cause_n[ENC_TITLE], gt.cause_ms[ENC_PASS_PREP], gt.cause_n[ENC_PASS_PREP],
+                    gt.cause_ms[ENC_INDIRECT_SPLIT], gt.cause_n[ENC_INDIRECT_SPLIT], gt.cause_ms[ENC_DEPTH_SYNC], gt.cause_n[ENC_DEPTH_SYNC],
+                    gt.cause_ms[ENC_CLEAR_UAV], gt.cause_n[ENC_CLEAR_UAV], gt.cause_ms[ENC_MESH_PULL], gt.cause_n[ENC_MESH_PULL],
+                    gt.beside_ms[0], gt.beside_ms[1], gt.beside_ms[2], gt.beside_ms[3]);
             {
                 // Attachments x pass area in pixels: loaded (load action Load) by this pass; after a render
                 // pass, stored (store action Store) by it, against this pass's loaded, nonzero cells only.
@@ -4401,6 +4449,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
         memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
+        memset(gt.cause_ms, 0, sizeof gt.cause_ms); memset(gt.cause_n, 0, sizeof gt.cause_n); memset(gt.beside_ms, 0, sizeof gt.beside_ms);
         gt.gap_none = 0; gt.gap_unsampled = 0; gt.gap_wild = 0; gt.max_n = 0; gt.full_cbs = 0; gt.untimed = 0;
         memset(gt.rg_prev_ms, 0, sizeof gt.rg_prev_ms); memset(gt.rg_prev_n, 0, sizeof gt.rg_prev_n);
         memset(gt.rg_load_ms, 0, sizeof gt.rg_load_ms); memset(gt.rg_load_n, 0, sizeof gt.rg_load_n);
