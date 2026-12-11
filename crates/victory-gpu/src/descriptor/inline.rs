@@ -49,10 +49,25 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 struct Shapes {
     list: Vec<Shape>,
     index: std::collections::BTreeMap<Shape, u32>,
+    /// mac: the same index as a hash map, looked up with
+    /// `VICTORY_FAST_KEYS=1` (`crate::fast_keys`); both are kept.
+    hashed: ShapeMap,
 }
 
-static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: Vec::new(), index: std::collections::BTreeMap::new() });
+type ShapeMap =
+    std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<crate::fast_keys::WordHash>>;
+
+static SHAPE_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes {
+    list: Vec::new(),
+    index: std::collections::BTreeMap::new(),
+    hashed: ShapeMap::with_hasher(std::hash::BuildHasherDefault::new()),
+});
+
+thread_local! {
+    /// mac (`VICTORY_FAST_KEYS=1`): this thread's last shape and its number.
+    /// A number is never given to another shape, so it cannot go stale.
+    static LAST_SHAPE: std::cell::Cell<Option<(Shape, u32)>> = const { std::cell::Cell::new(None) };
+}
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -107,19 +122,41 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
 /// shapes are full (the view is then a table entry).
 fn shape_number(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
+    shape_number_in(shape, crate::fast_keys::on())
+}
+
+/// [`shape_number`], looked up the quick way (`fast`) or through the tree.
+fn shape_number_in(shape: Shape, fast: bool) -> Option<u32> {
+    if fast {
+        if let Some((last, at)) = LAST_SHAPE.get()
+            && last == shape
+        {
+            return Some(at);
+        }
+        let found = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).hashed.get(&shape).copied();
+        if let Some(at) = found {
+            LAST_SHAPE.set(Some((shape, at)));
+            return Some(at);
+        }
+    } else if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
         return Some(at);
     }
     let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = shapes.index.get(&shape) {
-        return Some(at);
+    let at = match shapes.index.get(&shape) {
+        Some(&at) => at,
+        None if shapes.list.len() >= SHAPES => return None,
+        None => {
+            let at = shapes.list.len() as u32;
+            shapes.list.push(shape);
+            shapes.index.insert(shape, at);
+            shapes.hashed.insert(shape, at);
+            at
+        }
+    };
+    drop(shapes);
+    if fast {
+        LAST_SHAPE.set(Some((shape, at)));
     }
-    if shapes.list.len() >= SHAPES {
-        return None;
-    }
-    let at = shapes.list.len() as u32;
-    shapes.list.push(shape);
-    shapes.index.insert(shape, at);
     Some(at)
 }
 
@@ -233,6 +270,40 @@ mod tests {
         assert_eq!(view_of(i, generation), Some(view(true, desc)));
         (desc[10], desc[11]) = (0, 0x100);
         assert_eq!(words(&view(false, desc), true), None, "past 1 TiB");
+    }
+
+    /// mac (`VICTORY_FAST_KEYS=1`): the quick lookup (the thread's last
+    /// shape, then the hash map) gives every shape the number the tree
+    /// gives, whichever way it was first numbered, from any thread.
+    #[test]
+    fn quick_shape_lookups_agree_with_the_tree() {
+        let shape = |n: u32, unordered| (unordered, std::array::from_fn(|k| 0x5ee3_0000 + n + k as u32), [n; 14]);
+        let mut numbers = Vec::new();
+        for n in 0..300 {
+            // Numbered one way, then looked up the other, twice (the
+            // second quick lookup is the cache's).
+            let fast_first = n % 2 == 0;
+            let at = shape_number_in(shape(n, n % 3 == 0), fast_first).expect("room");
+            for _ in 0..2 {
+                assert_eq!(shape_number_in(shape(n, n % 3 == 0), !fast_first), Some(at));
+                assert_eq!(shape_number_in(shape(n, n % 3 == 0), true), Some(at));
+            }
+            numbers.push(at);
+        }
+        let mut sorted = numbers.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), numbers.len(), "every shape its own number");
+        // Another thread, whose cache holds nothing yet, finds them too.
+        let again = std::thread::spawn(move || {
+            (0..300).map(|n| shape_number_in(shape(n, n % 3 == 0), true).unwrap()).collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(again, numbers);
+        // A shape after a cached one is not taken for it.
+        assert_eq!(shape_number_in(shape(7, false), true), shape_number_in(shape(7, false), false));
+        assert_ne!(shape_number_in(shape(7, false), true), shape_number_in(shape(7, true), true));
     }
 
     /// Other views are never named whole, and a table record's words read

@@ -117,6 +117,8 @@ mod native_format_reads;
 #[cfg(any(windows, test))]
 mod native_write_dests;
 pub(crate) mod metal;
+// mac: quicker keys on the recording path (`VICTORY_FAST_KEYS=1`); plain std.
+mod fast_keys;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
 #[cfg(windows)]
 mod exception_stats;
