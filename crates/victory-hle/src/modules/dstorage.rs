@@ -31,6 +31,8 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PEN
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
+mod stats;
+
 /// The factory interface Grand Theft Auto VI asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -308,7 +310,11 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// Grand Theft Auto VI polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let done = status_result(this, index) != E_PENDING;
+    if !done {
+        stats::pending_poll();
+    }
+    done
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -383,6 +389,8 @@ struct Lanes {
     /// (with [`Lanes::ordered`] these keep their place, else they go
     /// behind the later reads).
     overtaken: [u64; 3],
+    /// mac: `VICTORY_DSTORAGE_STATS=1`, the lag line ([`stats`]).
+    stats: Option<Box<stats::Stats>>,
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
@@ -480,6 +488,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     ordered: order_on(),
                     overtaken: [0; 3],
+                    stats: stats::on().then(Box::default),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -558,10 +567,25 @@ impl Lanes {
         if job.request.options & PAGE_DESTINATION != 0 {
             self.pages += 1;
         }
+        if let Some(stats) = self.stats.as_deref_mut() {
+            let (source, written) = (job.request.source_size, job.request.destination_size);
+            stats.finished(job.seq, started.elapsed(), source, written);
+        }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+            if let Some(stats) = self.stats.as_deref_mut() {
+                let now = stats::Now {
+                    waiting,
+                    running: self.lanes.values().map(|l| l.running.len()).sum(),
+                    held: self.lanes.values().map(|l| l.held.len()).sum(),
+                    staged: self.staged,
+                    staging: self.staging,
+                    staging_waits: self.refused,
+                };
+                tracing::info!("{}", stats.line(elapsed, &now));
+            }
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
                 requests = *requests,
@@ -622,6 +646,9 @@ impl Lanes {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                if let Some(stats) = self.stats.as_deref_mut() {
+                    stats.failed();
+                }
             }
             lane.flush();
         }
@@ -706,6 +733,9 @@ impl Lanes {
                         lane.overtaken = true;
                     }
                     lane.reads.insert(seq, request);
+                    if let Some(stats) = self.stats.as_deref_mut() {
+                        stats.submitted(seq, class, lane.reads.len());
+                    }
                 }
                 Command::Status(status) => {
                     lane.statuses.insert(seq, status);
@@ -801,9 +831,15 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes {
+        lanes: map, stats, ..
+    } = &mut *lanes;
+    let Some(lane) = map.get_mut(&id) else {
         return;
     };
+    if let Some(stats) = stats.as_deref_mut() {
+        stats.dropped(lane.reads.keys().copied());
+    }
     lane.closed = true;
     lane.unsubmitted.clear();
     lane.held.clear();
@@ -1625,6 +1661,7 @@ mod tests {
             since: None,
             ordered: false,
             overtaken: [0; 3],
+            stats: None,
         }
     }
 
@@ -1657,6 +1694,38 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    /// `VICTORY_DSTORAGE_STATS`: a read is open from its Submit to its
+    /// worker's end, and the line sums the window up.
+    #[test]
+    fn the_lag_line_counts_reads_from_submit_to_done() {
+        let mut l = lanes(STAGING);
+        l.stats = Some(Box::default());
+        l.lanes.insert(0, Lane::new(1, 64)); // high
+        read(&mut l, 0, 0, 4096);
+        read(&mut l, 0, 0, 4096);
+        l.submit(0);
+        let job = l.start().unwrap();
+        l.finish(&job, Err(INVALID_DATA));
+        l.count(&job, std::time::Instant::now());
+        let now = stats::Now {
+            waiting: 1,
+            running: 0,
+            held: 0,
+            staged: 0,
+            staging: STAGING,
+            staging_waits: 0,
+        };
+        let line = l
+            .stats
+            .as_deref_mut()
+            .unwrap()
+            .line(std::time::Duration::from_secs(5), &now);
+        assert!(line.contains("reads 1 "), "{line}");
+        assert!(line.contains("(most on one queue 2)"), "{line}");
+        assert!(line.contains("failed 1"), "{line}");
+        assert!(line.contains("| 1 "), "high class: {line}");
     }
 
     #[test]
