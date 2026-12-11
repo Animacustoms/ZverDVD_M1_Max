@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 20;
+pub(crate) const ABI: u64 = 21;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +114,10 @@ pub(crate) struct MachLookArgs {
     pub(crate) got: u64,
     pub(crate) offset: u64,
     pub(crate) held_ns: u64,
+    /// Off the PE stack: the word at the stack pointer (a leaf's return
+    /// address, as a system call's stub), then the return addresses of the
+    /// frame pointers' chain; 0 past what was found.
+    pub(crate) unix_ret: [u64; 8],
 }
 
 /// `mach_name`: the image and symbol `dladdr` gives for an address of the

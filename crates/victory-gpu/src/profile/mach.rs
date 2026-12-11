@@ -353,8 +353,11 @@ impl Totals {
             let mut unix: Vec<(&String, &States)> = g.unix.iter().collect();
             unix.sort_unstable_by(|a, b| b.1.all_us().cmp(&a.1.all_us()).then(a.0.cmp(b.0)));
             if !unix.is_empty() {
-                let _ = writeln!(out, "  unix places ({unit}: runnable, blocked, uninterruptible)");
-                for (place, s) in unix.into_iter().take(15) {
+                let _ = writeln!(
+                    out,
+                    "  unix places, with up to 3 unix callers ({unit}: runnable, blocked, uninterruptible)"
+                );
+                for (place, s) in unix.into_iter().take(25) {
                     let _ = writeln!(
                         out,
                         "  {:8.2} {:8.2} {:8.2}  {place}",

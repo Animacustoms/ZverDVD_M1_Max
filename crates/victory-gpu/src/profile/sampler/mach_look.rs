@@ -271,6 +271,7 @@ impl Sampler {
         // SAFETY: the entry's struct; the copy has room for `room` bytes
         // after 15 of offset, the ranges are ours and outlive the call.
         unsafe { side.bridge.call(Call::MachLook, a) };
+        let unix_ret = a.unix_ret;
         let (ok, found, run_state, raw, raw_rsp, user, got, offset) = (
             a.ok != 0,
             a.found,
@@ -349,6 +350,10 @@ impl Sampler {
         let dispatch = pe[..n_pe].iter().any(|&f| f >= d0 && f < d1);
         let named = if raw_pe.is_none() { self.mach.as_mut()?.resolve(raw).cloned() } else { None };
         let place = mach::classify(found, dispatch, raw_pe, named.as_ref().map_or("", |n| n.0.as_str()));
+        let unix = match named {
+            Some(n) => Some(self.unix_chain(n, &unix_ret)?),
+            None => None,
+        };
         let function = self.function_of(frames[0]);
         let pe_function = if raw_pe.is_some() { function } else { 0 };
         let last = Box::new(Last {
@@ -358,12 +363,44 @@ impl Sampler {
             pe,
             n_pe,
             place,
-            unix: named.map(|n| n.1),
+            unix,
             pe_function,
             io: n_pe > 0 && self.io.iter().any(|&(from, to)| pe[0] >= from && pe[0] < to),
             raw,
         });
         self.finish_mach(i, last, run_state, cpu, waiting, idle)
+    }
+
+    /// A unix place with what called it: `image!symbol`, then up to three
+    /// callers named in unix images, as `<- image!symbol`. The word at the
+    /// stack pointer is taken as a return address only under a system
+    /// call's stub (a leaf, with no frame of its own); the chain stops at
+    /// the first address no unix image has (PE code, or no frame).
+    fn unix_chain(&mut self, named: Named, ret: &[u64; 8]) -> Option<String> {
+        let mut chain = named.1;
+        let leaf = named.0.starts_with("libsystem_kernel");
+        let mut callers = 0;
+        let mut last = String::new();
+        for (k, &at) in ret.iter().enumerate() {
+            if (k == 0 && !leaf) || at == 0 || callers == 3 {
+                continue;
+            }
+            if self.modules.find(at).is_some() {
+                break;
+            }
+            let Some(n) = self.mach.as_mut()?.resolve(at) else {
+                break;
+            };
+            // A leaf's caller is often the frame's own function again.
+            if n.1 == last {
+                continue;
+            }
+            last.clone_from(&n.1);
+            chain.push_str(" <- ");
+            chain.push_str(&n.1);
+            callers += 1;
+        }
+        Some(chain)
     }
 
     /// Every paired thread's run state and CPU time, one call, nothing

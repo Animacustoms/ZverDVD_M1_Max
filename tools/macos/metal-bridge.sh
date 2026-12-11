@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 20
+#define ABI 21
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7069,6 +7069,7 @@ struct mach_look_args {
     u64 found;    // 0: regs are on the PE stack or nothing found; 1: a signal context, 2: Wine's system call frame
     u64 user[18]; // the context to walk: regs, or the PE one found on the stack the thread is on
     u64 got, offset, held_ns;
+    u64 unix_ret[8]; // off the PE stack: [rsp] (a leaf's return address, as a system call's stub), then the rbp chain's
 };
 struct mach_name_args { u64 at, ok, offset; char image[64]; char symbol[128]; };
 
@@ -7243,6 +7244,7 @@ static NTSTATUS mach_look(void *p)
     thread_act_t t = (thread_act_t)a->port;
     const u64 *r = (const u64 *)(uintptr_t)a->ranges;
     a->ok = 0; a->found = 0; a->got = 0; a->offset = 0;
+    memset(a->unix_ret, 0, sizeof a->unix_ret);
     if (!t) {
         // Warm-up, nothing stopped: under Rosetta this library's code is translated when first run, and a thread
         // stopped while it holds the translator's lock would hold up a first look. The profiler runs this before
@@ -7272,6 +7274,15 @@ static NTSTATUS mach_look(void *p)
             if (!a->found && mach_find_uc(a->regs, mach_aux, got, rsp & ~7ull, r, a->nranges, a->low, a->high, a->user))
                 a->found = 1;
             if (!a->found) memcpy(a->user, a->regs, sizeof a->user);
+            // What called the unix code: the return addresses of the frame pointers' chain, in what was read.
+            u64 base = rsp & ~7ull, fp = a->regs[6];
+            a->unix_ret[0] = got ? mach_aux[0] : 0;
+            for (int k = 1; k < 8 && !(fp & 7) && fp >= base && fp + 16 <= base + got * 8; k++) {
+                const u64 *f = &mach_aux[(fp - base) / 8];
+                a->unix_ret[k] = f[1];
+                if (f[0] <= fp) break;
+                fp = f[0];
+            }
         }
         u64 ursp = a->user[7];
         if (ursp >= a->low && ursp < a->high) {
