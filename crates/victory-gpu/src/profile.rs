@@ -53,6 +53,9 @@
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod report;
+// mac: the view through Mach (`VICTORY_PROFILE_MACH=1`).
+#[cfg(any(windows, test))]
+mod mach;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -84,6 +87,10 @@ pub(crate) struct Config {
     /// Threads expected lost a minute, for each thread that starts
     /// exceptions, that the looks may risk: they are spaced to stay under.
     pub(crate) risk: f64,
+    /// mac: threads are stopped through Mach, in the bridge, not by Wine's
+    /// signal (`VICTORY_PROFILE_MACH=1`, off by default): a look meets an
+    /// exception safely, so no thread is left alone after one ([`mach`]).
+    pub(crate) mach: bool,
 }
 
 /// The most addresses a sample keeps.
@@ -114,6 +121,7 @@ impl Config {
             idle_every: number("VICTORY_PROFILE_IDLE", 16.0, 1.0, 1000.0) as u32,
             quiet_ms: number("VICTORY_PROFILE_QUIET_MS", 20.0, 0.0, 10_000.0),
             risk: number("VICTORY_PROFILE_RISK", 0.02, 0.0, 100.0),
+            mach: get("VICTORY_PROFILE_MACH").is_some_and(|v| v.trim() == "1"),
         })
     }
 
@@ -141,7 +149,11 @@ impl Config {
             self.quiet_ms,
             self.write_s,
             self.file
-        )
+        ) + if self.mach {
+            "; threads stopped through Mach where paired (VICTORY_PROFILE_MACH=1): looked at whatever they do"
+        } else {
+            ""
+        }
     }
 }
 
@@ -345,6 +357,7 @@ mod tests {
                 idle_every: 16,
                 quiet_ms: 20.0,
                 risk: 0.02,
+                mach: false,
             }
         );
         assert!(

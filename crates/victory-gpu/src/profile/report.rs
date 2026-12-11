@@ -306,7 +306,7 @@ pub(crate) struct Scale {
 }
 
 impl Scale {
-    fn per(self, us: u64) -> f64 {
+    pub(crate) fn per(self, us: u64) -> f64 {
         if self.frames > 0 {
             us as f64 / 1000.0 / self.frames as f64
         } else {
@@ -314,7 +314,7 @@ impl Scale {
         }
     }
 
-    fn unit(self) -> &'static str {
+    pub(crate) fn unit(self) -> &'static str {
         if self.frames > 0 { "ms/f" } else { "ms/s" }
     }
 }

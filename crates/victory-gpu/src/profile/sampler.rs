@@ -52,6 +52,9 @@ use super::{
     Config, EXCEPTIONS, MAX_DEPTH, ON, PLACES, QUIET_ROUNDS, ROUND, STARTS, Started, marked, place,
 };
 
+// mac: looks through Mach (`VICTORY_PROFILE_MACH=1`).
+mod mach_look;
+
 /// What a look at a thread needs of its handle.
 const ACCESS: u32 = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
 /// `GetExitCodeThread` of a thread still running.
@@ -186,6 +189,13 @@ struct Watched {
     next_us: u64,
     looks: u64,
     totals: Totals,
+    /// mac: its Mach thread's port (0: not paired; looked at the Wine way),
+    /// its Mach base priority, and Mach's CPU time of it (nanoseconds) at
+    /// its first look through Mach and at its last.
+    port: u64,
+    group: u64,
+    cpu_first: Option<u64>,
+    cpu_last: u64,
 }
 
 /// mac: what a sampled thread was doing.
@@ -271,6 +281,8 @@ pub(super) struct Sampler {
     written_at: Instant,
     write_failed: bool,
     done: bool,
+    /// mac: the bridge and the sums of the Mach view (`VICTORY_PROFILE_MACH=1`).
+    mach: Option<Box<mach_look::Side>>,
 }
 
 // SAFETY: the handles and the stack copy belong to the process, not to a
@@ -371,6 +383,18 @@ impl Sampler {
             return Err("no memory for the stack copy".into());
         }
         let period_us = ((config.period_ms * 1000.0) as u64).max(1);
+        let mach = if config.mach {
+            match mach_look::Side::new(copy.cast(), config.stack) {
+                Ok(side) => Some(Box::new(side)),
+                Err(why) => {
+                    // SAFETY: ours, not used.
+                    unsafe { VirtualFree(copy, 0, MEM_RELEASE) };
+                    return Err(format!("VICTORY_PROFILE_MACH=1: {why}"));
+                }
+            }
+        } else {
+            None
+        };
         let quiet_rounds = (config.quiet_ms / config.period_ms).ceil() as u64;
         // SAFETY: reads our own static, so the linker keeps it (and its section).
         unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
@@ -424,6 +448,7 @@ impl Sampler {
             written_at: Instant::now(),
             write_failed: false,
             done: false,
+            mach,
         })
     }
 
@@ -512,6 +537,14 @@ impl Sampler {
             }
             let waiting = t.waits_in_row >= WAITING_AFTER;
             if waiting && idle > 1 && !(self.rounds + i as u64).is_multiple_of(idle) {
+                continue;
+            }
+            if self.mach.is_some() && t.port != 0 {
+                // mac: through Mach: no quiet time, no spacing of looks.
+                if let Some(p) = self.look_mach(i, waiting, idle, depth) {
+                    running += usize::from(p.state == State::Running);
+                    pending.push(p);
+                }
                 continue;
             }
             if self.config.risk > 0.0 {
@@ -805,6 +838,7 @@ impl Sampler {
             self.seen.insert(id);
             self.consider(id);
         }
+        self.pair_mach();
         for i in 0..self.threads.len() {
             if self.threads[i].ended.is_none() && !alive.contains(&self.threads[i].id) {
                 self.check_ended(i, true);
@@ -913,6 +947,10 @@ impl Sampler {
             next_us: now + interval_us(rate, self.config.risk, self.exposure_us()),
             looks: 0,
             totals: Totals::default(),
+            port: 0,
+            group: 0,
+            cpu_first: None,
+            cpu_last: 0,
         });
         self.pending.reserve(self.threads.len());
     }
@@ -1017,6 +1055,9 @@ impl Sampler {
             );
         }
         let Some(m) = self.modules.find(at) else {
+            if let Some(name) = self.mach.as_ref().and_then(|m| m.name(at)) {
+                return name;
+            }
             return format!("{at:#x}");
         };
         let rva = at - m.base;
@@ -1125,9 +1166,13 @@ impl Sampler {
             })
             .collect();
         let marks: Vec<Mark> = self.marks.iter().copied().collect();
-        report::render(&header, &self.modules, &self.all, &views, &marks, &|at| {
+        let mut text = report::render(&header, &self.modules, &self.all, &views, &marks, &|at| {
             self.name(at)
-        })
+        });
+        if self.mach.is_some() {
+            text.push_str(&self.render_mach(&header));
+        }
+        text
     }
 
     /// Exception starts of thread `t` since it was first watched.
@@ -1397,6 +1442,7 @@ mod tests {
             idle_every: 1,
             quiet_ms: 20.0,
             risk: 0.02,
+            mach: false,
         }
     }
 
@@ -2078,6 +2124,101 @@ mod tests {
         let text = s.render(true);
         assert!(!text.contains("not looked at (an exception)"), "{text}");
         assert!(s.all.acc.alone.samples > 0);
+    }
+
+    /// mac: through Mach (`VICTORY_PROFILE_MACH=1`, needs the bridge) a
+    /// thread that faults all the time is looked at as often as the others
+    /// and lives: nothing left out, nothing lost, every thread paired, and
+    /// the faulting one seen in the fault's handling too.
+    #[test]
+    fn mach_looks_see_a_faulting_thread_and_lose_none() {
+        let _test = SamplerTestGuard::enter();
+        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
+        let mut c = config("0", "NUL");
+        c.mach = true;
+        c.period_ms = 0.5;
+        let mut scratch = vec![0u8; 8192];
+        if let Err(why) = mach_look::Side::new(scratch.as_mut_ptr(), 4096) {
+            eprintln!("SKIPPED mach_looks_see_a_faulting_thread_and_lose_none: {why}");
+            return;
+        }
+        let guarded_page = GuardedPage::new();
+        let guarded = guarded_page.page;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, u32)>();
+        // 0 spins, 1 sleeps, 2 faults on a guarded page.
+        let handles: Vec<_> = (0..3)
+            .map(|kind| {
+                let (stop, tx) = (stop.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    // SAFETY: a plain query.
+                    tx.send((kind, unsafe { GetCurrentThreadId() })).unwrap();
+                    let mut n = 0u64;
+                    match kind {
+                        0 => n = calls_spin(&stop),
+                        1 => {
+                            while !stop.load(Relaxed) {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        _ => {
+                            while !stop.load(Relaxed) {
+                                let mut old: PAGE_PROTECTION_FLAGS = 0;
+                                // SAFETY: our page; the handler gives it back.
+                                unsafe {
+                                    VirtualProtect(guarded as *const c_void, 4096, PAGE_READONLY, &mut old);
+                                    (guarded as *mut u64).write_volatile(n);
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
+                    n
+                })
+            })
+            .collect();
+        let mut ids = [0u32; 3];
+        for _ in 0..3 {
+            let (kind, id) = rx.recv().unwrap();
+            ids[kind] = id;
+        }
+        c.threads = super::super::Filter::parse(&ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+        let mut s = Sampler::new(c, Vec::new()).unwrap();
+        let faults_before = FAULTS.load(Relaxed);
+        run_for(&mut s, Duration::from_millis(3000));
+        stop.store(true, Relaxed);
+        let counts: Vec<u64> = handles.into_iter().map(|w| w.join().expect("a worker ended early")).collect();
+        let faults = FAULTS.load(Relaxed) - faults_before;
+        drop(guarded_page);
+        let text = s.render(true);
+        let mach = text.split("== Mach view").nth(1).unwrap_or("").to_string();
+        eprintln!("through Mach: {}; {faults} guard faults; loops {counts:?}\n== Mach view{mach}", stats(&s));
+        for (kind, &id) in ids.iter().enumerate() {
+            let t = s.threads.iter().find(|t| t.id == id).unwrap();
+            eprintln!("  kind {kind}, thread {id}: port {:#x}, looks {}, {:?}", t.port, t.looks, t.totals.acc);
+            assert_ne!(t.port, 0, "kind {kind} not paired");
+            assert!(t.ended.is_none());
+        }
+        assert!(faults > 1000, "{faults} faults");
+        assert!(s.lost.is_empty() && s.skipped == 0, "{}", stats(&s));
+        let side = s.mach.as_ref().unwrap();
+        assert_eq!(side.totals.failed, 0, "{}", stats(&s));
+        let faulting = s.threads.iter().find(|t| t.id == ids[2]).unwrap();
+        let spinning = s.threads.iter().find(|t| t.id == ids[0]).unwrap();
+        assert!(faulting.looks * 2 >= spinning.looks, "{} looks against {}", faulting.looks, spinning.looks);
+        // Somewhere in the fault's handling: a signal handler, the
+        // dispatcher, or Wine's unix side under them.
+        let handled: u64 = side
+            .totals
+            .groups
+            .values()
+            .flat_map(|g| g.by_where.iter())
+            .filter(|(w, _)| !matches!(w, super::super::mach::Where::Runtime | super::super::mach::Where::Title))
+            .map(|(_, s)| s.running.samples + s.waiting.samples + s.uninterruptible.samples + s.other.samples)
+            .sum();
+        assert!(handled > 0, "{mach}");
+        let spinner = spinning.totals.acc;
+        assert!(spinner.running.samples * 10 >= spinner.all.samples * 9, "{spinner:?}");
     }
 
     #[test]

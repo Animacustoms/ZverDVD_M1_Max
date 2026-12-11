@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +44,76 @@ pub(crate) enum Call {
     BufferView = 15,
     NewBuffer = 16,
     Promote = 17,
+    MachMatch = 18,
+    MachLook = 19,
+    MachName = 20,
+}
+
+/// mac: a PE thread the profiler wants paired with its Mach thread
+/// (`mach_match`): its TEB and stack in; its port, Mach priority and how it
+/// was paired out (1: its TSD holds the TEB at 0x30, as gs:0x30; 2: its
+/// stack pointer was inside the PE stack).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MachWant {
+    pub(crate) teb: u64,
+    pub(crate) low: u64,
+    pub(crate) high: u64,
+    pub(crate) port: u64,
+    pub(crate) priority: u64,
+    pub(crate) how: u64,
+}
+
+/// `mach_match`: `wants` points at `count` [`MachWant`]s.
+#[repr(C)]
+#[derive(Default, Debug)]
+pub(crate) struct MachMatchArgs {
+    pub(crate) wants: u64,
+    pub(crate) count: u64,
+    pub(crate) matched: u64,
+    pub(crate) threads: u64,
+    pub(crate) ok: u64,
+}
+
+/// `mach_look`: one look at a thread stopped through Mach. Registers in
+/// macOS order (rax rbx rcx rdx rdi rsi rbp rsp r8-r15 rip rflags); `user`
+/// is the context to walk (the thread's own, or the PE one `found` on the
+/// stack it is on: 1 a signal context, 2 Wine's system call frame), its PE
+/// stack copied to `copy + offset` (`got` bytes).
+#[repr(C)]
+#[derive(Default, Debug)]
+pub(crate) struct MachLookArgs {
+    pub(crate) port: u64,
+    pub(crate) low: u64,
+    pub(crate) high: u64,
+    pub(crate) copy: u64,
+    pub(crate) room: u64,
+    pub(crate) ranges: u64,
+    pub(crate) nranges: u64,
+    pub(crate) ok: u64,
+    pub(crate) kr: u64,
+    pub(crate) run_state: u64,
+    pub(crate) user_ns: u64,
+    pub(crate) system_ns: u64,
+    pub(crate) priority: u64,
+    pub(crate) regs: [u64; 18],
+    pub(crate) found: u64,
+    pub(crate) user: [u64; 18],
+    pub(crate) got: u64,
+    pub(crate) offset: u64,
+    pub(crate) held_ns: u64,
+}
+
+/// `mach_name`: the image and symbol `dladdr` gives for an address of the
+/// unix side.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct MachNameArgs {
+    pub(crate) at: u64,
+    pub(crate) ok: u64,
+    pub(crate) offset: u64,
+    pub(crate) image: [u8; 64],
+    pub(crate) symbol: [u8; 128],
 }
 
 /// A texture promoted to one of the same shape with more usage
@@ -410,6 +480,27 @@ impl Bridge {
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
         // SAFETY: the caller passes the entry's struct.
         unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+    }
+
+    /// mac: the library's ABI, asked without making the device ([`Call::Init`]
+    /// with ABI 0 answers with its own and does nothing else).
+    pub(crate) fn library_abi(&self) -> u64 {
+        let mut init = InitArgs {
+            abi: 0,
+            ok: 0,
+            completion: 0,
+            errors: 0,
+            gpu_ns: 0,
+            max_buffer: 0,
+            working_set: 0,
+            unified: 0,
+            max_samplers: 0,
+            name: [0; 64],
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct; with a wrong ABI it only writes it.
+        unsafe { self.call(Call::Init, &mut init) };
+        init.abi
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.
