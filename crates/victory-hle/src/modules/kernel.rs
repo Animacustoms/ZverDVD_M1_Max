@@ -384,6 +384,37 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
 }
 
 pub(crate) fn module() -> HleModule {
+    let mut exports = vec![
+        hle_export!(GetModuleHandleW),
+        hle_export!(GetModuleHandleA),
+        hle_export!(GetModuleFileNameW),
+        hle_export!(GetModuleFileNameA),
+        hle_export!(LoadLibraryExA),
+        hle_export!(LoadLibraryExW),
+        hle_export!(LoadLibraryA),
+        hle_export!(LoadLibraryW),
+        hle_export!(GetProcAddress),
+        hle_export!(FreeLibrary),
+        hle_export!(DisableThreadLibraryCalls),
+        hle_export!(OutputDebugStringA),
+        hle_export!(OutputDebugStringW),
+        hle_export!(exit),
+        hle_export!(abort),
+        hle_export!(terminate),
+        hle_export!(_invalid_parameter_noinfo_noreturn),
+        hle_export!(TerminateProcess),
+        hle_export!(SetUnhandledExceptionFilter),
+        hle_export!(SuspendThread),
+    ];
+    // `VICTORY_THREAD_PRIORITY=title|both`: the title's thread priorities
+    // pass through us; otherwise they go to the host as before.
+    if super::priority::mode().title {
+        use super::priority::{GetThreadPriority, SetThreadPriority};
+        exports.extend([
+            hle_export!(SetThreadPriority),
+            hle_export!(GetThreadPriority),
+        ]);
+    }
     HleModule {
         name: "kernel",
         dlls: &[
@@ -395,28 +426,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
-        exports: vec![
-            hle_export!(GetModuleHandleW),
-            hle_export!(GetModuleHandleA),
-            hle_export!(GetModuleFileNameW),
-            hle_export!(GetModuleFileNameA),
-            hle_export!(LoadLibraryExA),
-            hle_export!(LoadLibraryExW),
-            hle_export!(LoadLibraryA),
-            hle_export!(LoadLibraryW),
-            hle_export!(GetProcAddress),
-            hle_export!(FreeLibrary),
-            hle_export!(DisableThreadLibraryCalls),
-            hle_export!(OutputDebugStringA),
-            hle_export!(OutputDebugStringW),
-            hle_export!(exit),
-            hle_export!(abort),
-            hle_export!(terminate),
-            hle_export!(_invalid_parameter_noinfo_noreturn),
-            hle_export!(TerminateProcess),
-            hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(SuspendThread),
-        ],
+        exports,
     }
 }
 
