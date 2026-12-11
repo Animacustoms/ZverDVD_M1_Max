@@ -305,6 +305,9 @@ static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
 static _Atomic u64 present_gpu_ns;
+// VICTORY_METAL_GPU_BY_PASS (with its table, further on): presents since its last lines, and a command buffer's note.
+static _Atomic u64 bp_presents;
+static void bp_cb_note(id<MTLCommandBuffer> done);
 // Notes command buffer `done` in the busy and idle sums above (VICTORY_METAL_CPU_TIMES=1).
 static void gap_note(id<MTLCommandBuffer> done)
 {
@@ -1514,6 +1517,7 @@ static NTSTATUS present(void *p)
         bpx_have = 0; bpx_have2 = 0; bpx_between = 0; bpx_open = 0; // the pass census: a frame's passes against its own
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
+        atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
         struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
@@ -1569,6 +1573,7 @@ static NTSTATUS present(void *p)
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
+            bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 note_revoked(done);
                 static _Atomic u64 psaid;
@@ -3901,7 +3906,12 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull; u64 pipe, ipipe, groups, root; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; };
+// `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
+// how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
+// The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
+// the records on the submitting thread [0], and reading and summing them on the completion thread [1].
+static _Atomic u64 gt_own_ns[2], gt_own_buffers;
 // `dcmds`: a render pass's draw commands of every kind (`calls` leaves the indirect ones out; a merged run is one).
 // `root`: the listed pipeline that began the VICTORY_METAL_SPLIT_FNV chain a compute encoder is a place of (several
 // may be listed: each one's chain is summed and printed apart).
@@ -3931,20 +3941,101 @@ static const char *const rg_class_name[RG_CLASSES] = {"0", "<0.5M", "0.5-2M", "2
 #define DC_CLASSES 5
 static int dc_class(uint32_t n) { return n == 0 ? 0 : n == 1 ? 1 : n < 8 ? 2 : n < 32 ? 3 : 4; }
 static const char *const dc_class_name[DC_CLASSES] = {"no draw", "1", "2-7", "8-31", "32+"};
+// VICTORY_METAL_GPU_BY_PASS=1 (it turns the GPU timestamps above on by itself; off by default): every 5 s, every
+// timed encoder's GPU time summed by what it is: its kind (compute, render, blit), why it was opened (compute: ENC_*),
+// its first pipeline (a handle: `victory-gpu` logs each handle's shader hashes, "metal render pipeline" and "metal
+// compute pipeline"), and a render pass's size. One line a row, the costliest BP_TOP and the rest in one line, after a
+// head line with the window's presents and wall time (for ms a frame), the command buffers' GPU time (their union, and
+// the idle time between one's end and the next one's start), what the fully timed command buffers spent outside their
+// encoders (gaps between encoders, before the first and after the last), and the instrument's own CPU time.
+// Log only: a reader sums the rows over windows and divides by the presents for ms a frame.
+static int bp_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_GPU_BY_PASS"); on = v && v[0] && strcmp(v, "0") != 0; }
+    return on;
+}
+static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
+#define BP_MAX 2048
+#define BP_TOP 100
+// Under gt_lock. `split`: render passes with their vertex and fragment stages apart (four samples).
+static struct bp_row { uint32_t kind, cause, w, h; u64 pipe, n, calls, pchg, split; double ms, vms, fms; } bp[BP_MAX];
+static int bp_n;
+static u64 bp_lost, bp_cbs, bp_full_cbs, bp_untimed;
+static double bp_last_end, bp_busy_ms, bp_idle_ms, bp_full_ms, bp_union_ms, bp_gaps_ms, bp_edges_ms;
+// A command buffer's GPU span (a title's or a present's) in the busy and idle sums: they complete in about the
+// order they ran on the one queue, so the idle time is what lies between one's end and the next one's start.
+static void bp_cb_note(id<MTLCommandBuffer> done)
+{
+    if (!bp_on() || done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
+    const double s = done.GPUStartTime, e = done.GPUEndTime;
+    os_unfair_lock_lock(&gt_lock);
+    bp_cbs++;
+    if (bp_last_end > 0 && s > bp_last_end && s - bp_last_end < 1.0) bp_idle_ms += (s - bp_last_end) * 1e3;
+    if (e > bp_last_end) { bp_busy_ms += (e - (s > bp_last_end ? s : bp_last_end)) * 1e3; bp_last_end = e; }
+    os_unfair_lock_unlock(&gt_lock);
+}
+static void bp_add(const struct gt_rec *r, double ms, double vms, double fms)
+{
+    const uint32_t cause = r->kind == 0 ? r->cause : 0, w = r->kind == 1 ? r->w : 0, h = r->kind == 1 ? r->h : 0;
+    int g = -1;
+    for (int j = 0; j < bp_n; j++)
+        if (bp[j].pipe == r->pipe && bp[j].kind == r->kind && bp[j].cause == cause && bp[j].w == w && bp[j].h == h) { g = j; break; }
+    if (g < 0) {
+        if (bp_n == BP_MAX) { bp_lost++; return; }
+        g = bp_n++;
+        memset(&bp[g], 0, sizeof bp[g]);
+        bp[g].kind = r->kind; bp[g].cause = cause; bp[g].w = w; bp[g].h = h; bp[g].pipe = r->pipe;
+    }
+    bp[g].ms += ms; bp[g].n++; bp[g].calls += r->kind == 1 ? r->dcmds : r->calls; bp[g].pchg += r->pchg;
+    if (vms >= 0) { bp[g].vms += vms; bp[g].fms += fms; bp[g].split++; }
+}
+// Under gt_lock, once a window (`wall_ns`, 0 for the first): the lines, then a new window.
+static void bp_say(u64 wall_ns)
+{
+    if (wall_ns) {
+        const u64 own0 = atomic_exchange(&gt_own_ns[0], 0), own1 = atomic_exchange(&gt_own_ns[1], 0), bufs = atomic_exchange(&gt_own_buffers, 0);
+        fprintf(stderr, "victory_metal: gpu by pass (5 s, %llu presents, wall %.1f ms): command buffers %llu, busy %.1f ms, idle between "
+                "command buffers %.1f ms; fully timed command buffers %llu (%.1f ms): encoders %.1f ms (their union), gaps between "
+                "encoders %.1f ms, before the first and after the last %.1f ms; encoders untimed %llu, rows lost %llu; own cost: "
+                "submit thread %.2f ms, completion thread %.2f ms, sample buffers %llu (%.1f MiB)\n",
+                atomic_exchange(&bp_presents, 0), (double)wall_ns / 1e6, bp_cbs, bp_busy_ms, bp_idle_ms, bp_full_cbs, bp_full_ms,
+                bp_union_ms, bp_gaps_ms, bp_edges_ms, bp_untimed, bp_lost, (double)own0 / 1e6, (double)own1 / 1e6, bufs,
+                (double)bufs * 8.0 * 4 * GT_MAX / 1048576.0);
+        static const char kc[3] = {'c', 'r', 'b'};
+        for (int t = 0; t < BP_TOP; t++) {
+            int best = -1;
+            for (int j = 0; j < bp_n; j++) if (bp[j].ms > 0 && (best < 0 || bp[j].ms > bp[best].ms)) best = j;
+            if (best < 0) break;
+            const struct bp_row *b = &bp[best];
+            fprintf(stderr, "victory_metal: gpu pass %c %#llx fnv %016llx cause %u size %ux%u: %.3f ms, %llu encoders, %llu calls, "
+                    "%.2f pipelines an encoder; vertex %.3f ms, fragment %.3f ms in %llu split\n",
+                    kc[b->kind < 3 ? b->kind : 2], b->pipe, b->kind == 0 ? pf_find(b->pipe) : 0ull, b->cause, b->w, b->h, b->ms, b->n,
+                    b->calls, b->n ? (double)b->pchg / (double)b->n : 0.0, b->vms, b->fms, b->split);
+            bp[best].ms = -bp[best].ms - 1.0;
+        }
+        double rest[3] = {0, 0, 0}; u64 rest_n[3] = {0, 0, 0}, rows = 0;
+        for (int j = 0; j < bp_n; j++)
+            if (bp[j].ms > 0) { const int k = bp[j].kind < 3 ? (int)bp[j].kind : 2; rest[k] += bp[j].ms; rest_n[k] += bp[j].n; rows++; }
+        fprintf(stderr, "victory_metal: gpu pass rest: %llu rows; compute %.3f ms in %llu, render %.3f ms in %llu, blit %.3f ms in %llu\n",
+                rows, rest[0], rest_n[0], rest[1], rest_n[1], rest[2], rest_n[2]);
+    }
+    bp_n = 0; bp_lost = 0; bp_cbs = 0; bp_full_cbs = 0; bp_untimed = 0;
+    bp_busy_ms = 0; bp_idle_ms = 0; bp_full_ms = 0; bp_union_ms = 0; bp_gaps_ms = 0; bp_edges_ms = 0;
+}
 static int gt_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
         on = 0;
-        if (getenv("VICTORY_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        if ((getenv("VICTORY_METAL_GPU_TIMES") || bp_on()) && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
         }
-        fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES unset or not supported)");
+        fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES and VICTORY_METAL_GPU_BY_PASS unset, or not supported)");
     }
     return on;
 }
-static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
     // By encoder kind: 0 compute, 1 render, 2 blit.
@@ -3996,14 +4087,15 @@ static struct {
 // VICTORY_METAL_GPU_TIMES=1 also sums compute encoders by their first pipeline (under gt_lock): the 10
 // costliest every 5 s, to find the shaders worth a concurrent encoder (VICTORY_METAL_CONCURRENT_PIPES).
 #define GP_MAX 512
-static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX];
+static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX], gp_pchg[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
 // And render passes by the first render pipeline they set (a pass has many: its time goes to the first, as a
 // compute encoder's does), with the passes' vertex stage and fragment stage times apart (four samples an encoder): the 30
 // costliest every 5 s. `victory-gpu` logs each handle's shaders ("metal render pipeline").
 #define GR_MAX 1024
-static u64 gr_h[GR_MAX], gr_enc[GR_MAX], gr_calls[GR_MAX];
+static u64 gr_h[GR_MAX], gr_enc[GR_MAX], gr_calls[GR_MAX], gr_pchg[GR_MAX];
+static uint32_t gr_w[GR_MAX], gr_h_px[GR_MAX]; // the size of the first pass counted
 static double gr_ms[GR_MAX], gr_vms[GR_MAX], gr_fms[GR_MAX];
 static int gr_n;
 // How many of each the 5 s lines name (the rest are summed in a line of their own).
@@ -4037,8 +4129,9 @@ static struct { uint32_t w, h; u64 passes, sets, distinct, returns; } pp_sz[PPZ]
 static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups, root; double ms; } swt[SWT_MAX];
 static int swt_n;
 static u64 swt_chains;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q)
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms)
 {
+    const u64 own0 = now_ns();
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
     if (!data || data.length < 8 * (NSUInteger)GT_AT(n)) return;
     const uint64_t *t = data.bytes;
@@ -4069,17 +4162,18 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 } else gt.st_none++;
             }
             if (rec[i].pull) pull_gpu_note(k, ms, vms, fms);
+            if (bp_on()) bp_add(&rec[i], ms, k == 1 && gt_q == 4 ? vms : -1, fms);
             if (k == 1 && rec[i].pipe) {
                 int g = -1;
                 for (int j = 0; j < gr_n; j++) if (gr_h[j] == rec[i].pipe) { g = j; break; }
-                if (g < 0 && gr_n < GR_MAX) { g = gr_n++; gr_h[g] = rec[i].pipe; gr_ms[g] = 0; gr_vms[g] = 0; gr_fms[g] = 0; gr_enc[g] = 0; gr_calls[g] = 0; }
-                if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
+                if (g < 0 && gr_n < GR_MAX) { g = gr_n++; gr_h[g] = rec[i].pipe; gr_ms[g] = 0; gr_vms[g] = 0; gr_fms[g] = 0; gr_enc[g] = 0; gr_calls[g] = 0; gr_pchg[g] = 0; gr_w[g] = rec[i].w; gr_h_px[g] = rec[i].h; }
+                if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; gr_pchg[g] += rec[i].pchg; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
             }
             if (k == 0 && rec[i].pipe) {
                 int g = -1;
                 for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
-                if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; }
-                if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; }
+                if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; gp_pchg[g] = 0; }
+                if (g >= 0) { gp_ms[g] += ms; gp_enc[g]++; gp_calls[g] += rec[i].calls; gp_pchg[g] += rec[i].pchg; }
             }
             if (k == 0 && rec[i].chain) {
                 const struct gt_rec *r = &rec[i];
@@ -4157,6 +4251,27 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             last_end = end_cur;
             last_i = i;
             across = 0;
+        }
+        // VICTORY_METAL_GPU_BY_PASS: a command buffer with every encoder timed: its encoders' union, the gaps between
+        // them, and the rest of its GPU time (before the first encoder and after the last).
+        if (bp_on()) {
+            bp_untimed += (u64)(untimed > 0 ? untimed : 0);
+            if (untimed <= 0 && n < GT_MAX && cb_ms > 0) {
+                uint64_t lo = 0, hi = 0; double uni = 0, gaps = 0; int ok = 1;
+                for (int i = 0; i < n && ok; i++) {
+                    const uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
+                    if (!a || !b || a == ~0ull || b == ~0ull || b < a) { ok = 0; break; }
+                    if (!hi) { lo = a; hi = b; uni += (double)(b - a); continue; }
+                    if (a > hi) { gaps += (double)(a - hi); uni += (double)(b - a); hi = b; }
+                    else if (b > hi) { uni += (double)(b - hi); hi = b; }
+                    if (a < lo) lo = a;
+                }
+                if (ok && hi) {
+                    const double u = uni * gt.ns_per_tick / 1e6, g = gaps * gt.ns_per_tick / 1e6;
+                    bp_full_cbs++; bp_full_ms += cb_ms; bp_union_ms += u; bp_gaps_ms += g;
+                    if (cb_ms > u + g) bp_edges_ms += cb_ms - u - g;
+                }
+            }
         }
     }
     // What ran beside what (`beside_ms`): each timed encoder against the twelve encoded after it. A pass's
@@ -4297,6 +4412,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 fprintf(stderr, "%s\n", brk);
             }
         }
+        if (bp_on()) bp_say(gt.last_ns ? now - gt.last_ns : 0);
         if (gt.last_ns && gp_n) {
             // The GP_TOP costliest (with their container's hash, as "compute pipeline ... fnv" gives it), then
             // all the others in one line: every encoder's time is in one of the two.
@@ -4304,9 +4420,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 int best = -1;
                 for (int j = 0; j < gp_n; j++) if (gp_ms[j] > 0 && (best < 0 || gp_ms[j] > gp_ms[best])) best = j;
                 if (best < 0) break;
-                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches, fnv %016llx, %.1f us an encoder\n",
+                fprintf(stderr, "victory_metal: gpu by pipeline (5 s): %#llx %.0f ms in %llu encoders, %llu dispatches, fnv %016llx, %.1f us an encoder, "
+                        "%.1f pipelines set an encoder\n",
                         gp_h[best], gp_ms[best], gp_enc[best], gp_calls[best], pf_find(gp_h[best]),
-                        gp_enc[best] ? gp_ms[best] * 1000.0 / (double)gp_enc[best] : 0.0);
+                        gp_enc[best] ? gp_ms[best] * 1000.0 / (double)gp_enc[best] : 0.0,
+                        gp_enc[best] ? (double)gp_pchg[best] / (double)gp_enc[best] : 0.0);
                 gp_ms[best] = -1;
             }
             double rest_ms = 0; u64 rest_enc = 0, rest_calls = 0, rest_n = 0;
@@ -4322,8 +4440,9 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 for (int j = 0; j < gr_n; j++) if (gr_ms[j] > 0 && (best < 0 || gr_ms[j] > gr_ms[best])) best = j;
                 if (best < 0) break;
                 fprintf(stderr, "victory_metal: gpu by render pipeline (5 s; a pass's first): %#llx %.0f ms in %llu passes, %llu draw commands; "
-                        "vertex stage %.0f ms, fragment stage %.0f ms\n",
-                        gr_h[best], gr_ms[best], gr_enc[best], gr_calls[best], gr_vms[best], gr_fms[best]);
+                        "vertex stage %.0f ms, fragment stage %.0f ms; first pass %ux%u, %.1f pipelines set a pass\n",
+                        gr_h[best], gr_ms[best], gr_enc[best], gr_calls[best], gr_vms[best], gr_fms[best], gr_w[best], gr_h_px[best],
+                        gr_enc[best] ? (double)gr_pchg[best] / (double)gr_enc[best] : 0.0);
                 gr_ms[best] = -1;
             }
             double rest_ms = 0; u64 rest_enc = 0, rest_n = 0;
@@ -4459,6 +4578,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.rg_mf_ms, 0, sizeof gt.rg_mf_ms); memset(gt.rg_mf_n, 0, sizeof gt.rg_mf_n);
     }
     os_unfair_lock_unlock(&gt_lock);
+    atomic_fetch_add(&gt_own_ns[1], now_ns() - own0);
 }
 
 // VICTORY_METAL_MESH_PULL: every 5 s, from a completed handler: what the GPU counted in the ring's header since the
@@ -4537,6 +4657,7 @@ static NTSTATUS submit(void *p)
         int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
+            const u64 own0 = now_ns();
             MTLCounterSampleBufferDescriptor *sd = [MTLCounterSampleBufferDescriptor new];
             sd.counterSet = gt_set;
             sd.storageMode = MTLStorageModeShared;
@@ -4552,6 +4673,8 @@ static NTSTATUS submit(void *p)
                 sd.sampleCount = (NSUInteger)GT_AT(GT_MAX);
                 gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
             }
+            atomic_fetch_add(&gt_own_ns[0], now_ns() - own0);
+            if (gt_sb) atomic_fetch_add(&gt_own_buffers, 1);
         }
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -5019,6 +5142,7 @@ static NTSTATUS submit(void *p)
                     }
                     if (gt_cur && gt_cur->kind == 0) {
                         if (!gt_cur->ipipe) gt_cur->ipipe = o[8];
+                        if (gt_cur->lastp != o[8]) { gt_cur->pchg++; gt_cur->lastp = o[8]; }
                         if (sw_chain && !gt_cur->chain && !gt_cur->calls && !gt_cur->ind) {
                             gt_cur->chain = (uint32_t)sw_chain; gt_cur->how = 1; gt_cur->pipe = o[8];
                             gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
@@ -5184,6 +5308,7 @@ static NTSTATUS submit(void *p)
                 }
                 want_conc = 0;
                 if (gt_cur && gt_cur->kind == 0 && compute) gt_cur->groups += o[5] * o[6] * o[7];
+                if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
@@ -5970,6 +6095,7 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
+                if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
@@ -6459,7 +6585,11 @@ static NTSTATUS submit(void *p)
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
         struct gt_rec *gt_copy = NULL;
-        if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
+        if (gt_sb && gt_n) {
+            const u64 own0 = now_ns();
+            gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy);
+            atomic_fetch_add(&gt_own_ns[0], now_ns() - own0);
+        }
         int gt_count = gt_n, gt_missed = gt_untimed;
         double tl_commit = tl_on() ? tl_now() : 0;
         unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
@@ -6497,8 +6627,10 @@ static NTSTATUS submit(void *p)
             if (mq_on) mq_say();
             if (pull_ring_buf) pull_say();
             mp_say();
+            bp_cb_note(done);
             if (gt_copy) {
-                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q);
+                if (done.status == MTLCommandBufferStatusCompleted)
+                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3);
                 free(gt_copy);
             }
             if (done.status == MTLCommandBufferStatusError && error_word) {
