@@ -740,7 +740,12 @@ pub(crate) fn render(
             "\n== callers of the hottest 64-byte buckets (running samples; up to {CALLERS} return addresses; {} samples had no room)",
             all.chains_dropped
         );
-        for (at, acc) in hot.iter().take(15) {
+        // mac: with `VICTORY_PROFILE_TOP=<n>` the n hottest buckets (15 at least).
+        let hottest = std::env::var("VICTORY_PROFILE_TOP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(15, |n| n.max(15));
+        for (at, acc) in hot.iter().take(hottest) {
             let _ = writeln!(
                 out,
                 "  {:8.2} {} {}",

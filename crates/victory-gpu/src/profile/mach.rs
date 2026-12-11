@@ -219,6 +219,12 @@ pub(crate) struct Totals {
     pub(crate) lost_context: u64,
     pub(crate) held_ns: u64,
     pub(crate) held_max_ns: u64,
+    /// Looks held over 1, 10 and 100 ms.
+    pub(crate) held_over: [u64; 3],
+    /// Rounds polled, and samples taken again without a stop (the thread
+    /// had not run since its last look).
+    pub(crate) polls: u64,
+    pub(crate) repeats: u64,
     /// Threads paired by their TSD (1) or by their stack pointer (2), and
     /// watched threads not paired (yet).
     pub(crate) paired: [u64; 3],
@@ -281,6 +287,12 @@ impl Totals {
             out,
             "paired: {} by the TEB in their TSD, {} by their stack pointer; {} watched threads not paired (looked at the Wine way, as before)",
             self.paired[1], self.paired[2], self.unpaired
+        );
+        let _ = writeln!(
+            out,
+            "looks held over 1 ms: {}, over 10 ms: {}, over 100 ms: {}; {} rounds polled every paired thread's state and CPU time; \
+             {} samples taken again without a stop (not runnable, no CPU time since the thread's last look)",
+            self.held_over[0], self.held_over[1], self.held_over[2], self.polls, self.repeats
         );
         let _ = writeln!(
             out,

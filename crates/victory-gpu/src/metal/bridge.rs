@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 19;
+pub(crate) const ABI: u64 = 20;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,18 @@ pub(crate) enum Call {
     MachMatch = 18,
     MachLook = 19,
     MachName = 20,
+    MachPoll = 21,
+}
+
+/// `mach_poll`: for `count` ports at `ports`, each one's Mach run state and
+/// CPU time (ns) into `out` as pairs, nothing stopped.
+#[repr(C)]
+#[derive(Default, Debug)]
+pub(crate) struct MachPollArgs {
+    pub(crate) ports: u64,
+    pub(crate) count: u64,
+    pub(crate) out: u64,
+    pub(crate) ok: u64,
 }
 
 /// mac: a PE thread the profiler wants paired with its Mach thread

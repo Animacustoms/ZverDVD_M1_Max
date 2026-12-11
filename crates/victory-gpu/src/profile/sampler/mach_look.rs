@@ -24,7 +24,7 @@ use super::super::mach::{self, Look, RUNNING};
 use super::super::report::{Header, Kind, Scale};
 use super::super::walk::{self, Copied};
 use super::{MAX_GAP_US, Pending, Sampler, State, read};
-use crate::metal::bridge::{self, Bridge, Call, MachLookArgs, MachMatchArgs, MachNameArgs, MachWant};
+use crate::metal::bridge::{self, Bridge, Call, MachLookArgs, MachMatchArgs, MachNameArgs, MachPollArgs, MachWant};
 
 /// Unix addresses named at most (each new one costs a `dladdr`).
 const NAMES_MOST: usize = 1 << 16;
@@ -44,6 +44,26 @@ pub(in crate::profile) struct Side {
     dispatcher: (u64, u64),
     names: HashMap<u64, Option<Named>>,
     pub(super) totals: mach::Totals,
+    /// The round's poll: the ports (0: not paired, or ended), and each
+    /// one's run state and CPU time.
+    ports: Vec<u64>,
+    polled: Vec<[u64; 2]>,
+}
+
+/// What a look through Mach found: the sample's frames and function, the
+/// PE frames and function, where the thread was, its unix place, whether
+/// it was in a file read, and its own instruction pointer.
+pub(in crate::profile) struct Last {
+    frames: [u64; MAX_DEPTH],
+    depth: usize,
+    function: u64,
+    pe: [u64; MAX_DEPTH],
+    n_pe: usize,
+    place: mach::Where,
+    unix: Option<String>,
+    pe_function: u64,
+    io: bool,
+    raw: u64,
 }
 
 impl Side {
@@ -66,6 +86,8 @@ impl Side {
             dispatcher: dispatcher(),
             names: HashMap::new(),
             totals: mach::Totals::default(),
+            ports: Vec::new(),
+            polled: Vec::new(),
         };
         // Under Rosetta the bridge's code is translated when first run, and
         // a thread stopped while it holds the translator would hold up that
@@ -204,6 +226,18 @@ impl Sampler {
     /// Looks at paired thread `i` through Mach: its sample, or `None` if
     /// the look failed.
     pub(super) fn look_mach(&mut self, i: usize, waiting: bool, idle: u64, depth: usize) -> Option<Pending> {
+        // Not runnable, and no CPU time since its last look: it has not run
+        // since, and stands where that look found it.
+        if let Some(&[state, cpu]) = self.mach.as_ref()?.polled.get(i)
+            && state != 0
+            && state != RUNNING
+            && self.threads[i].cpu_first.is_some()
+            && cpu == self.threads[i].cpu_last
+            && let Some(last) = self.threads[i].mach_last.take()
+        {
+            self.mach.as_mut()?.totals.repeats += 1;
+            return self.finish_mach(i, last, state, cpu, waiting, idle);
+        }
         let (port, teb) = (self.threads[i].port, self.threads[i].teb as u64);
         let (high, low) = match read(teb + 8, 16) {
             Some(b) => (
@@ -251,6 +285,9 @@ impl Sampler {
         side.totals.looks += 1;
         side.totals.held_ns += a.held_ns;
         side.totals.held_max_ns = side.totals.held_max_ns.max(a.held_ns);
+        for (k, limit) in [1_000_000, 10_000_000, 100_000_000].into_iter().enumerate() {
+            side.totals.held_over[k] += u64::from(a.held_ns > limit);
+        }
         if !ok {
             side.totals.failed += 1;
             self.failed += 1;
@@ -314,19 +351,62 @@ impl Sampler {
         let place = mach::classify(found, dispatch, raw_pe, named.as_ref().map_or("", |n| n.0.as_str()));
         let function = self.function_of(frames[0]);
         let pe_function = if raw_pe.is_some() { function } else { 0 };
+        let last = Box::new(Last {
+            frames,
+            depth: n,
+            function,
+            pe,
+            n_pe,
+            place,
+            unix: named.map(|n| n.1),
+            pe_function,
+            io: n_pe > 0 && self.io.iter().any(|&(from, to)| pe[0] >= from && pe[0] < to),
+            raw,
+        });
+        self.finish_mach(i, last, run_state, cpu, waiting, idle)
+    }
+
+    /// Every paired thread's run state and CPU time, one call, nothing
+    /// stopped (for [`Sampler::look_mach`]).
+    pub(super) fn poll_mach(&mut self) {
+        let Some(side) = self.mach.as_mut() else {
+            return;
+        };
+        side.ports.clear();
+        side.ports.extend(self.threads.iter().map(|t| if t.ended.is_none() { t.port } else { 0 }));
+        side.polled.clear();
+        side.polled.resize(side.ports.len(), [0; 2]);
+        if side.ports.iter().all(|&p| p == 0) {
+            return;
+        }
+        let mut args = MachPollArgs {
+            ports: side.ports.as_ptr() as u64,
+            count: side.ports.len() as u64,
+            out: side.polled.as_mut_ptr() as u64,
+            ok: 0,
+        };
+        // SAFETY: the entry's struct; `count` ports in and two words out
+        // for each, both ours.
+        unsafe { side.bridge.call(Call::MachPoll, &mut args) };
+        side.totals.polls += 1;
+    }
+
+    /// The sample of a look (`last`, what it found), or of a round the
+    /// thread did not run in (its last look's, again), and the thread's
+    /// bookkeeping.
+    fn finish_mach(&mut self, i: usize, last: Box<Last>, run_state: u64, cpu: u64, waiting: bool, idle: u64) -> Option<Pending> {
         let state = if run_state == RUNNING {
             State::Running
-        } else if n_pe > 0 && self.io.iter().any(|&(from, to)| pe[0] >= from && pe[0] < to) {
+        } else if last.io {
             State::Io
         } else {
             State::Waiting
         };
-
         let at = self.us();
         let fallback = self.period_us * if waiting { idle } else { 1 };
         let t = &mut self.threads[i];
-        t.same_rip = if raw == t.last_rip { t.same_rip.saturating_add(1) } else { 0 };
-        t.last_rip = raw;
+        t.same_rip = if last.raw == t.last_rip { t.same_rip.saturating_add(1) } else { 0 };
+        t.last_rip = last.raw;
         t.failures = 0;
         t.unseen_last = false;
         t.looks += 1;
@@ -345,19 +425,21 @@ impl Sampler {
             group,
             state: run_state,
             us,
-            place,
-            unix: named.as_ref().map(|n| n.1.as_str()),
-            function: pe_function,
-            frames: &pe[..n_pe],
+            place: last.place,
+            unix: last.unix.as_deref(),
+            function: last.pe_function,
+            frames: &last.pe[..last.n_pe],
         });
-        Some(Pending {
+        let pending = Pending {
             thread: i,
             us,
             state,
-            function,
-            depth: n,
-            frames,
-        })
+            function: last.function,
+            depth: last.depth,
+            frames: last.frames,
+        };
+        self.threads[i].mach_last = Some(last);
+        Some(pending)
     }
 
     /// The Mach view, for the end of the report.

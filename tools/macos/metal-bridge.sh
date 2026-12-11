@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 19
+#define ABI 20
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7287,6 +7287,29 @@ static NTSTATUS mach_look(void *p)
     return 0;
 }
 
+// One round's states, nothing stopped: for each port its run state and Mach's CPU time (user and system, ns); 0 for
+// both when the thread is gone. A thread whose CPU time has not moved since its last look and that is not runnable
+// has not run since: the profiler takes it as standing where it stood.
+struct mach_poll_args { u64 ports, count, out, ok; };
+static NTSTATUS mach_poll(void *p)
+{
+    struct mach_poll_args *a = p;
+    const u64 *ports = (const u64 *)(uintptr_t)a->ports;
+    u64 *out = (u64 *)(uintptr_t)a->out;
+    for (u64 i = 0; i < a->count; i++) {
+        thread_extended_info_data_t ex; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
+        if (!ports[i] || thread_info((thread_act_t)ports[i], THREAD_EXTENDED_INFO, (thread_info_t)&ex, &c)) {
+            out[2 * i] = out[2 * i + 1] = 0;
+            continue;
+        }
+        // As mach_look reads them.
+        out[2 * i] = (u64)ex.pth_run_state;
+        out[2 * i + 1] = ex.pth_user_time + ex.pth_system_time;
+    }
+    a->ok = 1;
+    return 0;
+}
+
 static NTSTATUS mach_name(void *p)
 {
     struct mach_name_args *a = p;
@@ -7331,6 +7354,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_match,
     mach_look,
     mach_name,
+    mach_poll,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

@@ -196,6 +196,9 @@ struct Watched {
     group: u64,
     cpu_first: Option<u64>,
     cpu_last: u64,
+    /// mac: what its last look through Mach found, taken again while it
+    /// does not run.
+    mach_last: Option<Box<mach_look::Last>>,
 }
 
 /// mac: what a sampled thread was doing.
@@ -333,6 +336,18 @@ fn run() {
     };
     let period = {
         let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.mach.is_some() {
+            // mac: a look holds its thread stopped until this one resumes
+            // it: this thread must not wait for a core meanwhile (in a game
+            // run at normal priority one look was held 663 ms).
+            // SAFETY: a plain call on this thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL,
+                )
+            };
+        }
         Duration::from_micros(s.period_us)
     };
     loop {
@@ -530,21 +545,25 @@ impl Sampler {
         let idle = u64::from(self.config.idle_every.max(1));
         let depth = self.config.depth.clamp(1, MAX_DEPTH);
         let mut running = 0;
+        // mac: every paired thread's state and CPU time, nothing stopped.
+        self.poll_mach();
         for i in 0..self.threads.len() {
             let t = &self.threads[i];
             if t.ended.is_some() {
                 continue;
             }
             let waiting = t.waits_in_row >= WAITING_AFTER;
-            if waiting && idle > 1 && !(self.rounds + i as u64).is_multiple_of(idle) {
-                continue;
-            }
             if self.mach.is_some() && t.port != 0 {
-                // mac: through Mach: no quiet time, no spacing of looks.
+                // mac: through Mach, every round: no quiet time, no spacing
+                // of looks; a thread that has not run since its last look
+                // is not stopped again.
                 if let Some(p) = self.look_mach(i, waiting, idle, depth) {
                     running += usize::from(p.state == State::Running);
                     pending.push(p);
                 }
+                continue;
+            }
+            if waiting && idle > 1 && !(self.rounds + i as u64).is_multiple_of(idle) {
                 continue;
             }
             if self.config.risk > 0.0 {
@@ -951,6 +970,7 @@ impl Sampler {
             group: 0,
             cpu_first: None,
             cpu_last: 0,
+            mach_last: None,
         });
         self.pending.reserve(self.threads.len());
     }
