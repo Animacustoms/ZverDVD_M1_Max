@@ -1302,8 +1302,8 @@ pub(crate) fn bury_memory(at: *mut u8) {
 /// buried set.
 #[derive(Default)]
 struct PinState {
-    counts: std::collections::HashMap<super::Handle, u32>,
-    buried: std::collections::HashSet<super::Handle>,
+    counts: std::collections::HashMap<super::Handle, u32, crate::fast_keys::Keys>,
+    buried: std::collections::HashSet<super::Handle, crate::fast_keys::Keys>,
 }
 
 static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
@@ -1312,7 +1312,7 @@ static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
 /// and spans), each pinned once until dropped.
 #[derive(Default)]
 pub(crate) struct Pins {
-    handles: std::collections::HashSet<super::Handle>,
+    handles: std::collections::HashSet<super::Handle, crate::fast_keys::Keys>,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,

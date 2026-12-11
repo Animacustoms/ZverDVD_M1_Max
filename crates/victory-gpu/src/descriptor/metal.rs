@@ -807,7 +807,7 @@ impl MetalHeap {
         let me = self as *const MetalHeap as usize;
         {
             let mut uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
-            uses.get_or_insert_with(HashMap::new).entry(wrap_id).or_default().insert((me, chunk));
+            uses.get_or_insert_with(UseMap::default).entry(wrap_id).or_default().insert((me, chunk));
         }
         self.chunk_mark_wrap(chunk, wrap_id);
     }
@@ -831,7 +831,7 @@ impl MetalHeap {
             }
             {
                 let mut uses = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
-                let map = uses.get_or_insert_with(HashMap::new);
+                let map = uses.get_or_insert_with(UseMap::default);
                 let mut prev = (0u64, u32::MAX);
                 for &(wrap_id, chunk) in &items[i..j] {
                     if (wrap_id, chunk) == prev {
@@ -903,7 +903,7 @@ pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write()`).
 const USE_SHARDS: usize = 64;
-type UseMap = HashMap<u64, std::collections::HashSet<(usize, u32)>>;
+type UseMap = HashMap<u64, std::collections::HashSet<(usize, u32), crate::fast_keys::Keys>, crate::fast_keys::Keys>;
 static USES: [Mutex<Option<UseMap>>; USE_SHARDS] = [const { Mutex::new(None) }; USE_SHARDS];
 
 #[inline]
@@ -1586,7 +1586,7 @@ fn stand_in(dxgi: u32) -> Option<u64> {
 /// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
 const TYPED_SHARDS: usize = 16;
 type TypedKey = (Handle, u64, u64, u64);
-type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64)>>;
+type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64), crate::fast_keys::Keys>, crate::fast_keys::Keys>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
 
 #[inline]
@@ -1769,7 +1769,7 @@ fn typed_view(
         return Ok(id);
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
-    let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
+    let by_wrap = typed.get_or_insert_with(TypedMap::default).entry(place.wrap_id).or_default();
     if let Some(&(_, id)) = by_wrap.get(&key) {
         return Ok(id);
     }

@@ -260,7 +260,7 @@ impl Drop for MetalTexture {
 /// ([`texture_of`]); with one lock each of them wrote the same lock word.
 static TEXTURES: [RwLock<Option<TextureMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
 const TEXTURE_SHARDS: usize = 64;
-type TextureMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
+type TextureMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>, crate::fast_keys::Keys>;
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
 
@@ -1405,7 +1405,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
     }
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(TextureMap::default);
     let mut more = 0;
     // mac: a lazily made texture a resource needs more of is promoted, its
     // texels kept (it would have had that usage from the start).
@@ -2238,7 +2238,7 @@ fn promote(t: &MetalTexture, need: super::rt_usage::Need) -> Option<Arc<MetalTex
     let lazy = t.lazy.as_ref()?;
     // Its key was made for its memory (`texture_of`): that memory's map.
     let mut guard = texture_shard(t.memory).write().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
+    let map = guard.get_or_insert_with(TextureMap::default);
     match map.get(&lazy.key).filter(|c| std::ptr::eq(Arc::as_ptr(c), t)).cloned() {
         Some(own) => promote_in(map, &own, need),
         None => t.successor.get().cloned(),
