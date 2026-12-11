@@ -229,6 +229,10 @@ pub(crate) struct Totals {
     /// watched threads not paired (yet).
     pub(crate) paired: [u64; 3],
     pub(crate) unpaired: u64,
+    /// Signal contexts found with no `_sigtramp` among the unix callers:
+    /// left on the stack by an earlier signal, not the thread's now
+    /// (counted in `found[1]`, taken as nothing found).
+    pub(crate) stale_signal: u64,
 }
 
 const MOST_UNIX: usize = 4096;
@@ -296,8 +300,13 @@ impl Totals {
         );
         let _ = writeln!(
             out,
-            "looks off the PE stack: {} in a signal handler, {} in a Wine system call, {} with no PE context found",
-            self.found[1], self.found[2], self.lost_context
+            "looks off the PE stack: {} in a signal handler, {} in a Wine system call, {} with no PE context found; \
+             {} more signal contexts had no _sigtramp among the unix callers (an earlier signal's, left on the stack: \
+             taken as no context)",
+            self.found[1] - self.stale_signal,
+            self.found[2],
+            self.lost_context,
+            self.stale_signal
         );
         let _ = writeln!(
             out,

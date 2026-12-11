@@ -313,6 +313,16 @@ impl Sampler {
         (self.low, self.high, self.offset) = (low as usize, high as usize, offset);
 
         let raw_pe = self.modules.find(raw).map(|m| m.kind);
+        // A signal context is the thread's only with `_sigtramp` below it;
+        // otherwise an earlier signal left it on the stack (the first runs
+        // with unix callers found 177 ms a frame of the pool's waits in
+        // NtWaitForSingleObject so taken for a signal handler's).
+        let found = if found == 1 && raw_pe.is_none() && !self.under_sigtramp(raw, &unix_ret)? {
+            self.mach.as_mut()?.totals.stale_signal += 1;
+            0
+        } else {
+            found
+        };
         // The PE context: walked when it is one (found on the stack, or the
         // thread's own in PE code).
         let mut pe = [0u64; MAX_DEPTH];
@@ -369,6 +379,21 @@ impl Sampler {
             raw,
         });
         self.finish_mach(i, last, run_state, cpu, waiting, idle)
+    }
+
+    /// Whether the thread's unix instruction pointer, or a return address
+    /// of its unix callers, is in `_sigtramp` (`None`: no Mach side).
+    fn under_sigtramp(&mut self, raw: u64, ret: &[u64; 8]) -> Option<bool> {
+        let side = self.mach.as_mut()?;
+        for at in std::iter::once(raw).chain(ret.iter().copied()) {
+            if at == 0 || self.modules.find(at).is_some() {
+                continue;
+            }
+            if side.resolve(at).is_some_and(|n| n.1.ends_with("!_sigtramp")) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// A unix place with what called it: `image!symbol`, then up to three
