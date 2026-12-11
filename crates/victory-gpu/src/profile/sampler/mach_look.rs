@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 use super::super::MAX_DEPTH;
 use super::super::mach::{self, Look, RUNNING};
-use super::super::report::{Header, Scale};
+use super::super::report::{Header, Kind, Scale};
 use super::super::walk::{self, Copied};
 use super::{MAX_GAP_US, Pending, Sampler, State, read};
 use crate::metal::bridge::{self, Bridge, Call, MachLookArgs, MachMatchArgs, MachNameArgs, MachWant};
@@ -179,9 +179,16 @@ impl Sampler {
             unsafe { side.bridge.call(Call::MachMatch, &mut args) };
             for (w, &i) in wants.iter().zip(&index) {
                 if w.port != 0 {
+                    // The group: its Mach base priority and where it started.
+                    let started = match self.modules.find(self.threads[i].start).map(|m| m.kind) {
+                        Some(Kind::Title) => mach::STARTED_TITLE,
+                        Some(Kind::Runtime) => mach::STARTED_RUNTIME,
+                        Some(Kind::System) => mach::STARTED_SYSTEM,
+                        None => mach::STARTED_UNKNOWN,
+                    };
                     let t = &mut self.threads[i];
                     t.port = w.port;
-                    t.group = w.priority;
+                    t.group = mach::group(w.priority, started);
                     side.totals.paired[(w.how as usize).min(2)] += 1;
                     tracing::debug!(thread = t.id, name = t.name.as_str(), how = w.how, priority = w.priority, "profile: paired with its Mach thread");
                 }

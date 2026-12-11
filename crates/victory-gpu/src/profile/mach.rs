@@ -27,6 +27,23 @@ pub(crate) const RUNNING: u64 = 1;
 pub(crate) const WAITING: u64 = 3;
 pub(crate) const UNINTERRUPTIBLE: u64 = 4;
 
+/// Where a thread started, in its group.
+pub(crate) const STARTED_TITLE: u64 = 0;
+pub(crate) const STARTED_RUNTIME: u64 = 1;
+pub(crate) const STARTED_SYSTEM: u64 = 2;
+pub(crate) const STARTED_UNKNOWN: u64 = 3;
+
+/// A group: threads of one Mach base priority that started in one kind of
+/// image (the title's workers and ours can share a priority).
+pub(crate) fn group(priority: u64, started: u64) -> u64 {
+    priority << 2 | started & 3
+}
+
+fn group_words(group: u64) -> String {
+    let started = ["the title", "victory.exe", "Windows DLLs", "no image"][(group & 3) as usize];
+    format!("priority {}, started in {started}", group >> 2)
+}
+
 /// Where a look found a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Where {
@@ -281,8 +298,8 @@ impl Totals {
             let all = |g: &Group| g.by_where.values().map(|s| s.running.us).sum::<u64>();
             all(b.1).cmp(&all(a.1)).then(b.0.cmp(a.0))
         });
-        for (priority, g) in order {
-            let cpu_ns = cpu.get(priority).copied().unwrap_or(0);
+        for (group, g) in order {
+            let cpu_ns = cpu.get(group).copied().unwrap_or(0);
             let mut whole = States::default();
             for s in g.by_where.values() {
                 whole.running += s.running;
@@ -292,7 +309,8 @@ impl Totals {
             }
             let _ = writeln!(
                 out,
-                "\n-- priority {priority}: {} threads; runnable {:.2} {unit}, on core {:.2} ({:.2} cores), blocked {:.2}, uninterruptible {:.2}, stopped or other {:.2}",
+                "\n-- {}: {} threads; runnable {:.2} {unit}, on core {:.2} ({:.2} cores), blocked {:.2}, uninterruptible {:.2}, stopped or other {:.2}",
+                group_words(*group),
                 g.threads.len(),
                 scale.per(whole.running.us),
                 scale.per(cpu_ns / 1000),
@@ -414,11 +432,12 @@ mod tests {
             function: 0x900,
             frames: &frames,
         };
-        t.add(&look(4, 38, RUNNING, 1000, Where::Title, None));
-        t.add(&look(8, 38, WAITING, 500, Where::Title, None));
-        t.add(&look(8, 38, WAITING, 300, Where::Kernel, Some("libsystem_kernel.dylib!__psynch_cvwait")));
-        t.add(&look(12, 31, RUNNING, 200, Where::Runtime, None));
-        let pool = &t.groups[&38];
+        let (title_38, ours_31) = (group(38, STARTED_TITLE), group(31, STARTED_RUNTIME));
+        t.add(&look(4, title_38, RUNNING, 1000, Where::Title, None));
+        t.add(&look(8, title_38, WAITING, 500, Where::Title, None));
+        t.add(&look(8, title_38, WAITING, 300, Where::Kernel, Some("libsystem_kernel.dylib!__psynch_cvwait")));
+        t.add(&look(12, ours_31, RUNNING, 200, Where::Runtime, None));
+        let pool = &t.groups[&title_38];
         assert_eq!(pool.threads.len(), 2);
         let title = pool.by_where[&Where::Title];
         assert_eq!(title.running, Count { samples: 1, us: 1000 });
@@ -426,13 +445,16 @@ mod tests {
         assert_eq!(pool.functions[&0x900], Count { samples: 1, us: 1000 });
         assert_eq!(pool.waits[&[0x1000, 0x2000, 0, 0, 0]], Count { samples: 2, us: 800 });
         assert_eq!(pool.unix["libsystem_kernel.dylib!__psynch_cvwait"].waiting.us, 300);
-        assert_eq!(t.groups[&31].by_where[&Where::Runtime].running.us, 200);
-        let cpu = BTreeMap::from([(38, 500_000_000)]);
+        assert_eq!(t.groups[&ours_31].by_where[&Where::Runtime].running.us, 200);
+        let cpu = BTreeMap::from([(title_38, 500_000_000)]);
         let text = t.render(Scale { frames: 1, seconds: 1.0 }, 1.0, &cpu, &|a| format!("{a:#x}"), &|a| format!("{a:#x}"));
         assert!(
-            text.contains("-- priority 38: 2 threads; runnable 1.00 ms/f, on core 500.00 (0.50 cores)"),
+            text.contains(
+                "-- priority 38, started in the title: 2 threads; runnable 1.00 ms/f, on core 500.00 (0.50 cores)"
+            ),
             "{text}"
         );
+        assert!(text.contains("-- priority 31, started in victory.exe: 1 threads"), "{text}");
         assert!(text.contains("0x1000 <- 0x2000"), "{text}");
     }
 }
