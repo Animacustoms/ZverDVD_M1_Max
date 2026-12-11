@@ -685,6 +685,8 @@ fn raise_priority() {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        // The pool's size, for the log (`RAYON_NUM_THREADS` from outside shows here).
+        tracing::info!(threads = rayon::current_num_threads(), "metal: rayon's global pool");
         if priority_level() >= 2 {
             // The global pool detiles viewed textures (`texture::refresh_viewed`) while the title's submission waits.
             rayon::broadcast(|_| raise_priority());
