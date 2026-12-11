@@ -13,6 +13,12 @@ use std::fmt::Write as _;
 
 /// Return addresses kept with a bucket for the callers' table.
 pub(crate) const CALLERS: usize = 3;
+/// mac: return addresses kept of a waiting sample (a wait's caller is
+/// several frames up: the system call, the wait in the standard library or
+/// the title's own, then who asked).
+pub(crate) const WAIT_CALLERS: usize = 6;
+/// mac: wait chains kept for one set of samples at most.
+const MAX_WAITS: usize = 1 << 12;
 
 /// Caller chains kept at most (each 40 bytes and a count).
 const MAX_CHAINS: usize = 1 << 18;
@@ -217,6 +223,10 @@ pub(crate) struct Totals {
     pub(crate) chains: Option<HashMap<[u64; CALLERS + 1], Count>>,
     /// Running samples left out of `chains` for want of room.
     pub(crate) chains_dropped: u64,
+    /// mac: waiting samples by bucket and up to [`WAIT_CALLERS`] return
+    /// addresses: who waits where, for the report's `VICTORY_PROFILE_TOP`
+    /// lines. At most [`MAX_WAITS`] chains a set of samples.
+    pub(crate) waits: HashMap<[u64; WAIT_CALLERS + 1], Count>,
 }
 
 impl Totals {
@@ -243,6 +253,16 @@ impl Totals {
             bucket(rip) | 1
         };
         self.functions.entry(function).or_default().add(s);
+        if !s.running && !s.io && !s.unseen {
+            let mut key = [0; WAIT_CALLERS + 1];
+            key[0] = bucket(rip);
+            for (k, &f) in key[1..].iter_mut().zip(&s.frames[1..]) {
+                *k = f;
+            }
+            if self.waits.len() < MAX_WAITS || self.waits.contains_key(&key) {
+                self.waits.entry(key).or_default().add(s.us);
+            }
+        }
         if s.running
             && let Some(chains) = &mut self.chains
         {
@@ -764,6 +784,15 @@ pub(crate) fn render(
             .then(a.id.cmp(&b.id))
     });
     let _ = writeln!(out, "\n== threads, most running first");
+    // mac (`VICTORY_PROFILE_TOP=<n>`, unset: the report as it was): n functions a
+    // thread in place of 8, and for each thread its running time by kind of code
+    // and the places it waited at most. A wait is told from a loop of short waits
+    // or yields only by its place: `NtYieldExecution` and `NtDelayExecution` are
+    // counted as waits, and a thread that stands in them takes a core all the same.
+    let more: Option<usize> = std::env::var("VICTORY_PROFILE_TOP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
     let mut quiet = Vec::new();
     for t in order {
         let acc = t.totals.acc;
@@ -795,6 +824,56 @@ pub(crate) fn render(
             t.rate,
             unit = scale.unit()
         );
+        if more.is_some() {
+            // Runtime, title, system DLLs, outside every image.
+            let mut kinds = [0u64; 4];
+            for (&at, a) in &t.totals.buckets {
+                let kind = match modules.find(at).map(|m| m.kind) {
+                    Some(Kind::Runtime) => 0,
+                    Some(Kind::Title) => 1,
+                    Some(Kind::System) => 2,
+                    None => 3,
+                };
+                kinds[kind] += a.running.us;
+            }
+            let mut waits: Vec<(&[u64; WAIT_CALLERS + 1], Count)> =
+                t.totals.waits.iter().map(|(k, &c)| (k, c)).collect();
+            let _ = writeln!(
+                out,
+                "  running by kind of code ({}): runtime {:.2}, title {:.2}, system DLLs {:.2}, outside every image {:.2}",
+                scale.unit(),
+                scale.per(kinds[0]),
+                scale.per(kinds[1]),
+                scale.per(kinds[2]),
+                scale.per(kinds[3])
+            );
+            waits.sort_unstable_by(|a, b| b.1.us.cmp(&a.1.us).then(a.0.cmp(b.0)));
+            if !waits.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  waiting at ({}; the place, then up to {WAIT_CALLERS} return addresses)",
+                    scale.unit()
+                );
+                for (key, count) in waits.into_iter().take(8) {
+                    let callers: Vec<String> = key[1..]
+                        .iter()
+                        .take_while(|&&f| f != 0)
+                        .map(|&f| name(f))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "  {:8.2}  {}{}",
+                        scale.per(count.us),
+                        name(key[0]),
+                        if callers.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" <- {}", callers.join(" <- "))
+                        }
+                    );
+                }
+            }
+        }
         let functions: Vec<(u64, Acc)> = t.totals.functions.iter().map(|(&k, &v)| (k, v)).collect();
         table(
             &mut out,
@@ -803,7 +882,7 @@ pub(crate) fn render(
             running,
             acc.running.us,
             scale,
-            8,
+            more.unwrap_or(8),
             &function_name,
         );
         let buckets: Vec<(u64, Acc)> = t.totals.buckets.iter().map(|(&k, &v)| (k, v)).collect();
