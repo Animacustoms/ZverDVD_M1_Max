@@ -515,6 +515,13 @@ impl Metal {
             streaming::log(frames);
             #[cfg(windows)]
             crate::exception_stats::log(frames);
+            // mac: with `VICTORY_MEMORY_KINDS=1`, the costs per kind of
+            // title memory and the guards' counts, which only the D3D12
+            // path's frame line wrote (host.rs).
+            if crate::memory_kinds::on() {
+                crate::memory_kinds::log(frames);
+                tracing::info!("metal guards per frame{}", crate::watch::frame_line(frames));
+            }
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }
