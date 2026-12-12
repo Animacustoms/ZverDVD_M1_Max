@@ -37,7 +37,10 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     # A build product of this checkout, as its target/ holds them.
     helper="$ROOT/target/dxc-d3dmetal"
     mkdir -p "$ROOT/target"
-    if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+    if [ "${FORJAVI_NO_BUILD:-0}" = 1 ]; then
+        # FORJAVI_NO_BUILD=1 (forjavi-play.sh): nothing is built; the helper is used if it is there.
+        [ -x "$helper" ] || { echo "victory.sh: no $helper, and FORJAVI_NO_BUILD=1 builds nothing: running without it" >&2; helper=; }
+    elif [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
         # Not built in a dry run: named as a run would name it once built.
         [ -x "$helper" ] && [ ! tools/macos/dxc-d3dmetal.sh -nt "$helper" ] ||
             echo "victory.sh: dry run: $helper would be built first" >&2
@@ -48,13 +51,16 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         export DXC_LIB VICTORY_HELPER_DXC="$helper"
     fi
 fi
-if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
-    : # nothing is built in a dry run
+# FORJAVI_NO_BUILD=1: forjavi-play.sh runs what was built (it builds only with ZV_REBUILD=1, through
+# FORJAVI_BUILD_ONLY=1 here, which builds as a run would and stops).
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ]; then
+    : # nothing is built in a dry run, nor with FORJAVI_NO_BUILD=1
 elif [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
 else
     cargo build --quiet --release -p victory --target "$TARGET"
 fi
+[ "${FORJAVI_BUILD_ONLY:-0}" != 1 ] || exit 0
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
@@ -94,7 +100,8 @@ export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # the file VICTORY_METAL_BOX names.
 set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
 if [ "${VICTORY_METAL:-0}" = 1 ]; then
-    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
+    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ] ||
+        cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
     export VICTORY_METAL_BOX="$target_dir/metal-box.txt"
     [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libvictory_metal_host.dylib" "$@"
