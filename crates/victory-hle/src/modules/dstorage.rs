@@ -1123,7 +1123,14 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 static SHORT_STREAMS: AtomicU32 = AtomicU32::new(0);
 
 /// `VICTORY_DSTORAGE_INFLATE=miniz|libdeflate` (default `miniz`): the
-/// inflater, read once.
+/// inflater; `VICTORY_DSTORAGE_SKIP_ADLER=1` (off by default): no Adler-32
+/// check of the inflated bytes, with either inflater. Read once.
+///
+/// What the check changes today: a request that fails it has its bytes
+/// written in place anyway (only through a buffer, pages apart, are they
+/// dropped), and the title never looks at a request's result
+/// (`into_destination`). Skipped, a corrupt stream is written and goes
+/// unreported.
 fn inflate_options() -> zlib::Options {
     static OPTIONS: OnceLock<zlib::Options> = OnceLock::new();
     *OPTIONS.get_or_init(|| {
@@ -1138,6 +1145,13 @@ fn inflate_options() -> zlib::Options {
             tracing::info!(
                 "VICTORY_DSTORAGE_INFLATE={}: zlib streams inflated with it",
                 options.inflater.name()
+            );
+        }
+        if std::env::var_os("VICTORY_DSTORAGE_SKIP_ADLER").is_some_and(|v| v == "1") {
+            options.check_adler = false;
+            tracing::info!(
+                inflater = options.inflater.name(),
+                "VICTORY_DSTORAGE_SKIP_ADLER=1: zlib streams' Adler-32 not checked"
             );
         }
         options
