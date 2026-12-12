@@ -163,13 +163,12 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        std::thread::sleep(wait);
-        S_OK
-    };
+    let (hr, sleep) = if wait > limit { (TIMEOUT, limit) } else { (S_OK, wait) };
+    let timed = sleeps::on().then(Instant::now);
+    std::thread::sleep(sleep);
+    if let Some(at) = timed {
+        sleeps::note(kind, sleep, at.elapsed());
+    }
     #[cfg(feature = "diagnostics")]
     {
         WAITS[0].fetch_add(1, Ordering::Relaxed);
@@ -198,6 +197,80 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// mac: `VICTORY_FRAME_SLEEP_TIMES=1` (off by default): the wall time of the
+/// sleeps in [`wait`], by event kind. A sleep of zero (the tick has passed,
+/// or the origin poll's zero time-out) is still `Sleep(0)`, which Wine turns
+/// into `sched_yield`: the title's thread gives up its core before each
+/// present, and on a busy machine may wait for one. A line every 5 s: zero
+/// sleeps' count, sum and longest, and the other sleeps' count, sum and
+/// overshoot (wall time past what was asked). Counts only.
+mod sleeps {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Per kind (origin, vblank, flip and later): zero sleeps' count, ns and
+    /// longest ns; other sleeps' count, asked ns and ns past what was asked.
+    static BY_KIND: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+    static FRAME_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_FRAME_SLEEP_TIMES");
+            if on {
+                tracing::info!(
+                    "VICTORY_FRAME_SLEEP_TIMES=1: the frame waits' sleeps timed by event kind (a sleep of zero is Sleep(0), a yield under Wine), a line every 5 s"
+                );
+            }
+            on
+        })
+    }
+
+    fn ns(d: Duration) -> u64 {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn note(kind: u32, asked: Duration, took: Duration) {
+        let k = &BY_KIND[(kind as usize).min(2)];
+        if asked.is_zero() {
+            k[0].fetch_add(1, Relaxed);
+            k[1].fetch_add(ns(took), Relaxed);
+            k[2].fetch_max(ns(took), Relaxed);
+        } else {
+            k[3].fetch_add(1, Relaxed);
+            k[4].fetch_add(ns(asked), Relaxed);
+            k[5].fetch_add(ns(took.saturating_sub(asked)), Relaxed);
+        }
+        let Ok(mut last) = LAST.try_lock() else { return };
+        let since = *last.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        let frame = super::current();
+        let was = FRAME_AT.swap(frame, Relaxed);
+        let frames = if was == u64::MAX { 0 } else { frame.saturating_sub(was) };
+        let ms = |v: u64| v as f64 / 1e6;
+        let mut parts = Vec::new();
+        for (name, k) in ["origin", "vblank", "flip"].iter().zip(&BY_KIND) {
+            let v: Vec<u64> = k.iter().map(|a| a.swap(0, Relaxed)).collect();
+            parts.push(format!(
+                "{name}: zero {} sum {:.2} ms longest {:.2} ms, other {} asked {:.1} ms over {:.2} ms",
+                v[0],
+                ms(v[1]),
+                ms(v[2]),
+                v[3],
+                ms(v[4]),
+                ms(v[5])
+            ));
+        }
+        tracing::info!("frame sleeps (5 s, {frames} frames): {}", parts.join("; "));
+    }
 }
 
 /// Diagnostics: frame waits, and those that ended at once (their tick had

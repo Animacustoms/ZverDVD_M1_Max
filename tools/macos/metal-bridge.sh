@@ -634,8 +634,8 @@ static double tl_pres[32];
 static unsigned tl_phead;
 static os_unfair_lock tl_lock = OS_UNFAIR_LOCK_INIT;
 static double tl_last_dump;
-static int tl_slow;      // a present came more than 45 ms after the one before: dump at the next completed buffer
-static double tl_slow_at;
+static int tl_slow;      // a present came more than tl_limit ms after the one before: dump at the next completed buffer
+static double tl_slow_at, tl_slow_gap, tl_slow_before[3];
 static double tl_now(void)
 {
     static mach_timebase_info_data_t base;
@@ -647,6 +647,23 @@ static int tl_on(void)
     static int on = -1;
     if (on < 0) on = getenv("VICTORY_METAL_TIMELINE") != NULL;
     return on;
+}
+// VICTORY_METAL_TIMELINE=<ms>[,<s>] (ms 10 or more): a slow frame is a present more than <ms> after the one before
+// (else 45 ms), a dump comes at most once in <s> seconds (else 6), and only for slow frames (no dump every 60 s).
+static double tl_limit_s = 0.045, tl_space_s = 6.0;
+static int tl_slow_only;
+static void tl_setup(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *v = getenv("VICTORY_METAL_TIMELINE");
+    double ms = v ? atof(v) : 0;
+    if (ms < 10) return;
+    tl_limit_s = ms / 1e3; tl_slow_only = 1;
+    const char *c = strchr(v, ',');
+    if (c && atof(c + 1) > 0) tl_space_s = atof(c + 1);
+    fprintf(stderr, "victory_metal: VICTORY_METAL_TIMELINE=%s: the command buffers around a present more than %.0f ms after the one before, at most once in %.1f s\n", v, ms, tl_space_s);
 }
 static void tl_dump(void)
 {
@@ -1488,8 +1505,9 @@ static void fg_submit(struct present_args *a)
 static NTSTATUS present(void *p)
 {
     fast_cores();
-    if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
-        if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
+    if (tl_on()) { os_unfair_lock_lock(&tl_lock); tl_setup(); double nowt = tl_now();
+        if (tl_phead && !tl_slow && nowt - tl_pres[(tl_phead - 1) % 32] > tl_limit_s && nowt - tl_slow_at > tl_space_s && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; tl_slow_gap = nowt - tl_pres[(tl_phead - 1) % 32];
+            for (unsigned k = 0; k < 3; k++) tl_slow_before[k] = tl_phead > k + 1 ? tl_pres[(tl_phead - 1 - k) % 32] - tl_pres[(tl_phead - 2 - k) % 32] : 0; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     @autoreleasepool {
@@ -6678,8 +6696,12 @@ static NTSTATUS submit(void *p)
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
                 tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
-                if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) { fprintf(stderr, "victory_metal: timeline SLOW FRAME (a present more than 45 ms after the one before)\n"); tl_dump(); tl_slow = 0; tl_last_dump = hdl; }
-                else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
+                if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) {
+                    fprintf(stderr, "victory_metal: timeline SLOW FRAME (a present %.1f ms after the one before, limit %.0f ms; presents before it %.1f %.1f %.1f ms apart)\n", tl_slow_gap * 1e3, tl_limit_s * 1e3,
+                            tl_slow_before[2] * 1e3, tl_slow_before[1] * 1e3, tl_slow_before[0] * 1e3);
+                    tl_dump(); tl_slow = 0; tl_last_dump = hdl;
+                }
+                else if (!tl_slow_only && hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done);
