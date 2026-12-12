@@ -62,8 +62,10 @@
 # gap columns are then the kernels' encoder's. And the kernels as an indirect
 # command buffer that a kernel of ours encodes on the GPU from the arguments
 # (a concurrent dispatch a draw, the empty ones reset, or the non-empty ones
-# packed to the front and run by an indirect range). The table:
-# target/mesh-probe/empty.txt.
+# packed to the front and run by an indirect range). And the kernels of a
+# run of 2 to 4 passes in the one encoder before the first of them (each pass
+# its own place), the passes after it with no encoder between: what one prep
+# a run of pulled passes would save. The table: target/mesh-probe/empty.txt.
 #
 # tools/macos/mesh-probe.sh payload [frames]
 # The mesh draws against the kernel and indexed vertex draws with vertices
@@ -224,6 +226,8 @@ struct probe {
     int icb;       // `pull` with `ind_k`: the kernels as an indirect command buffer the GPU encodes (1 empty ones reset,
                    // 2 the non-empty ones packed, by an indirect range); the encoding kernel goes where the arguments'
                    // kernel goes (with `split` in the encoder before), then a memory barrier
+    int run;       // `pull` (a dispatch a draw): the kernels of `run` passes (2 to 4) in the encoder before the first of
+                   // them, each pass its own place; no encoder before the others (0 or 1: each pass its own)
 };
 
 static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -310,6 +314,7 @@ static void run(const struct probe *q, int frames, int header)
     }
     // `pull`: a group slot a (draw, group), reused by every pass (the fence orders them).
     const NSUInteger istride = q->written ? 3 * TRIS : 3 * THREADS, slots = (NSUInteger)draws * (NSUInteger)q->groups;
+    const int runs = q->pull == 1 || q->pull == 3 ? (q->run > 4 ? 4 : q->run > 1 ? q->run : 1) : 1;
     id<MTLComputePipelineState> meshk = nil, icbk = nil, icbenc = nil;
     id<MTLBuffer> pverts = nil, pidx = nil, iargs = nil, pparams = nil, iabuf = nil, ranges = nil;
     id<MTLIndirectCommandBuffer> icb = nil;
@@ -339,12 +344,13 @@ static void run(const struct probe *q, int frames, int header)
     if (q->pull) {
         meshk = [device newComputePipelineStateWithFunction:[L newFunctionWithName:@"mesh_k"] error:&error];
         if (!meshk) { printf("%-44s kernel: %s\n", q->name, error.localizedDescription.UTF8String); return; }
-        pverts = [device newBufferWithLength:slots * THREADS * 16 * stride options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-        pidx = [device newBufferWithLength:slots * istride * 4 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-        iargs = [device newBufferWithLength:20 * MAX_DRAWS options:MTLResourceStorageModeShared];
-        for (int d = 0; d < draws; d++) {
-            uint32_t *a = (uint32_t *)iargs.contents + 5 * d;
-            a[0] = q->empty && d % q->empty == 0 ? 0 : (uint32_t)((NSUInteger)q->groups * istride); a[1] = 1; a[2] = (uint32_t)((NSUInteger)d * (NSUInteger)q->groups * istride); a[3] = 0; a[4] = 0;
+        pverts = [device newBufferWithLength:slots * runs * THREADS * 16 * stride options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        pidx = [device newBufferWithLength:slots * runs * istride * 4 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        iargs = [device newBufferWithLength:20 * MAX_DRAWS * runs options:MTLResourceStorageModeShared];
+        for (int j = 0; j < runs; j++) for (int d = 0; d < draws; d++) {
+            uint32_t *a = (uint32_t *)iargs.contents + 5 * ((NSUInteger)j * MAX_DRAWS + (NSUInteger)d);
+            a[0] = q->empty && d % q->empty == 0 ? 0 : (uint32_t)((NSUInteger)q->groups * istride); a[1] = 1;
+            a[2] = (uint32_t)(((NSUInteger)j * (NSUInteger)draws + (NSUInteger)d) * (NSUInteger)q->groups * istride); a[3] = 0; a[4] = 0;
         }
         for (int p = 0; pparams && p < PASSES; p++) for (int d = 0; d < draws; d++) {
             uint32_t *pp = (uint32_t *)pparams.contents + 8 * ((NSUInteger)p * MAX_DRAWS + (NSUInteger)d);
@@ -377,6 +383,9 @@ static void run(const struct probe *q, int frames, int header)
                 cd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 6 * p;
                 cd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 6 * p + 1;
             }
+            // `run`: the passes after the first of a run have no encoder before them.
+            const int j0 = p % runs;
+            if (!j0) {
             // The tick and, with `gpu_args`, the arguments' kernel; with `split` in an untimed encoder of their own
             // before this one (ordered by the fence), else in it (then a barrier before kernels that fetch them).
             void (^prep)(id<MTLComputeCommandEncoder>) = ^(id<MTLComputeCommandEncoder> e) {
@@ -435,9 +444,10 @@ static void run(const struct probe *q, int frames, int header)
                     uint32_t pp[8] = {(uint32_t)q->written, TRIS, (uint32_t)(p * 64), (uint32_t)q->work, (uint32_t)q->groups, 0, (uint32_t)istride, 0};
                     [c setBytes:pp length:sizeof pp atIndex:2];
                     [c dispatchThreadgroups:MTLSizeMake(slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
-                } else for (int d = 0; d < draws; d++) {
+                } else for (int j = 0; j < runs && p + j < PASSES; j++) for (int d = 0; d < draws; d++) {
                     if (q->skip && q->empty && d % q->empty == 0) continue;
-                    uint32_t pp[8] = {(uint32_t)q->written, TRIS, (uint32_t)(p * 64 + d), (uint32_t)q->work, ~0u, (uint32_t)(d * q->groups), (uint32_t)istride, 0};
+                    uint32_t pp[8] = {(uint32_t)q->written, TRIS, (uint32_t)((p + j) * 64 + d), (uint32_t)q->work, ~0u,
+                                      (uint32_t)((j * draws + d) * q->groups), (uint32_t)istride, 0};
                     [c setBytes:pp length:sizeof pp atIndex:2];
                     if (q->ind_k)
                         [c dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:20 * (NSUInteger)d threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
@@ -447,6 +457,7 @@ static void run(const struct probe *q, int frames, int header)
             }
             [c updateFence:fence];
             [c endEncoding];
+            }
             MTLRenderPassDescriptor *rd = [MTLRenderPassDescriptor renderPassDescriptor];
             for (int i = 0; i < targets; i++) {
                 rd.colorAttachments[i].texture = color[i];
@@ -480,7 +491,7 @@ static void run(const struct probe *q, int frames, int header)
                     if (!d) [r setVertexBuffer:pverts offset:0 atIndex:1];
                     if (q->indirect)
                         [r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 indexBuffer:pidx indexBufferOffset:0
-                                  indirectBuffer:iargs indirectBufferOffset:20 * (NSUInteger)d];
+                                  indirectBuffer:iargs indirectBufferOffset:20 * ((NSUInteger)j0 * MAX_DRAWS + (NSUInteger)d)];
                     else
                         [r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:groups * istride indexType:MTLIndexTypeUInt32
                                      indexBuffer:pidx indexBufferOffset:(NSUInteger)d * groups * istride * 4];
@@ -600,6 +611,11 @@ int main(int argc, char **argv)
                 {"96x16, icb, every 2nd empty, packed, two enc", 0, 1, 0, 96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 1, 0, 2},
                 {"96x16, icb, all empty, packed",               0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 1, 3, 0, 1, 0, 0, 2},
                 {"96x16, icb, work 64, every 2nd empty, packed", 0, 1, 0, 96,  16, 64, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0, 2},
+                {"96x16, runs of 2 passes, one encoder",        0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0, 0, 2},
+                {"96x16, runs of 3 passes, one encoder",        0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0, 0, 3},
+                {"96x16, runs of 2 passes, two encoders",       0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 1, 0, 0, 2},
+                {"96x16, 5 targets, runs of 2, one encoder",    0, 1, 0,  96,  16,  0, 2, 1, 5, 0, 0, 3, 0, 1, 0, 0, 0, 2},
+                {"96x16, every 2nd empty, runs of 2",           0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0, 0, 2},
             };
             for (size_t i = 0; i < sizeof empties / sizeof empties[0]; i++) { run(&empties[i], frames, header); header = 0; }
             return 0;
