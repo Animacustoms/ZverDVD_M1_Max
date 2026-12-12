@@ -526,6 +526,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::debug_delay::report();
     // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`).
     crate::mirror_cover::report();
+    // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
+    crate::put_off::report();
     workers();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.

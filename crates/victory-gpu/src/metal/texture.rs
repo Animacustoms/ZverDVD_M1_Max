@@ -1380,6 +1380,52 @@ pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>>
     texture_of(memory as usize, &desc)
 }
 
+/// mac (`VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`): what [`texture_as`]
+/// gives where it would make nothing: `Some(Some(t))` a texture already
+/// made with all it needs, `Some(None)` no texture (`texture_as` gives
+/// none), `None` where `texture_as` would make or promote one. Like
+/// `texture_as`'s read path, it marks the texture used this frame.
+pub(crate) fn texture_made(resource: This, dxgi: u32) -> Option<Option<Arc<MetalTexture>>> {
+    let Some((memory, mut desc)) = crate::resource::texture_memory(resource) else { return Some(None) };
+    let Some(own) = made_of(memory as usize, &desc)? else { return Some(None) };
+    let wanted = format::pixel(crate::resource::pc_format(dxgi));
+    if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
+        return Some(Some(own));
+    }
+    desc.format = dxgi;
+    made_of(memory as usize, &desc)
+}
+
+/// [`texture_of`]'s read path alone: `None` where it would take its write path.
+fn made_of(memory: usize, desc: &ResourceDesc) -> Option<Option<Arc<MetalTexture>>> {
+    let class = match pixel(desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let Some(key) = crate::resource::memory_key(memory as u64, desc) else { return Some(None) };
+    let key = (key, class);
+    let needed = usage_for(desc);
+    let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
+    let t = map.as_ref()?.get(&key)?;
+    if needed & !t.usage & if t.lazy.is_some() { !0x10 } else { !0 } != 0 {
+        return None;
+    }
+    if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+        t.gpu_written.store(true, Ordering::Relaxed);
+    }
+    let f = crate::frame::current();
+    if t.last_used.load(Ordering::Relaxed) != f {
+        t.last_used.store(f, Ordering::Relaxed);
+    }
+    Some(Some(t.clone()))
+}
+
+/// mac (`crate::put_off`): whether an unordered view of `t` would promote it
+/// ([`note_unordered`]: a lazily made texture not promoted yet).
+pub(crate) fn would_promote(t: &MetalTexture) -> bool {
+    t.lazy.is_some() && t.promoted().is_none()
+}
+
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),

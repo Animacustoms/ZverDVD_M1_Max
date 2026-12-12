@@ -127,6 +127,26 @@ pub(crate) fn read<'a>(lock: &'a RwLock<()>, slots: usize) -> RwLockReadGuard<'a
     }
 }
 
+/// A recording thread's own try of `BUILDING` for `slots` slots under
+/// `VICTORY_MIRROR_PUT_OFF=1` (`crate::put_off`): a take when it got the
+/// lock, else a failed try whose slots were `put_off` (no wait follows) or
+/// taken the blocking way after all (that take is then timed by [`read`]).
+pub(crate) fn tried(got: bool, slots: usize, put_off: bool) {
+    if !on() {
+        return;
+    }
+    let k = Kind::Recording as usize;
+    W_TAKES[k].fetch_add(1, Relaxed);
+    if got {
+        return;
+    }
+    W_FAILS[k].fetch_add(1, Relaxed);
+    if put_off {
+        F_PUT_OFF_BATCHES.fetch_add(1, Relaxed);
+        F_PUT_OFF_SLOTS.fetch_add(slots as u64, Relaxed);
+    }
+}
+
 /// Noted slots by heap (its address): (slot, order noted).
 static NOTED: Mutex<Option<HashMap<usize, Vec<(u32, u64)>>>> = Mutex::new(None);
 static ORDER: AtomicU64 = AtomicU64::new(0);

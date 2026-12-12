@@ -1176,26 +1176,10 @@ impl Recording {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
                             if !dirty_heap.is_empty() {
-                                prev.sync_indices(&mut dirty_heap);
-                                for &(idx, _) in &dirty_heap {
-                                    if let Some(dt) = prev.depth_at(idx) {
-                                        self.pending_twin_uses.push(dt);
-                                    }
-                                    if let Some(res) = prev.texback_at(idx) {
-                                        self.note_texback(res);
-                                    }
-                                }
+                                self.mirror_slots(prev, &mut dirty_heap);
                                 dirty_heap.clear();
                             } else {
-                                prev.sync_indices(&mut dirty_stack[..dirty_len]);
-                                for &(idx, _) in &dirty_stack[..dirty_len] {
-                                    if let Some(dt) = prev.depth_at(idx) {
-                                        self.pending_twin_uses.push(dt);
-                                    }
-                                    if let Some(res) = prev.texback_at(idx) {
-                                        self.note_texback(res);
-                                    }
-                                }
+                                self.mirror_slots(prev, &mut dirty_stack[..dirty_len]);
                             }
                             dirty_len = 0;
                         }
@@ -1222,18 +1206,22 @@ impl Recording {
         }
         if let Some(twin) = dirty_twin {
             if !dirty_heap.is_empty() {
-                twin.sync_indices(&mut dirty_heap);
-                for &(idx, _) in &dirty_heap {
-                    if let Some(dt) = twin.depth_at(idx) {
-                        self.pending_twin_uses.push(dt);
-                    }
-                    if let Some(res) = twin.texback_at(idx) {
-                        self.note_texback(res);
-                    }
-                }
+                self.mirror_slots(twin, &mut dirty_heap);
             } else if dirty_len > 0 {
-                twin.sync_indices(&mut dirty_stack[..dirty_len]);
-                for &(idx, _) in &dirty_stack[..dirty_len] {
+                self.mirror_slots(twin, &mut dirty_stack[..dirty_len]);
+            }
+        }
+        true
+    }
+
+    /// Mirrors changed `slots` of `twin` and notes what the draw needs of
+    /// them at once: the depth twins it reads and the copy-back textures it
+    /// writes (mac: from their view records where `crate::put_off` put the
+    /// slots off to the heap sync).
+    fn mirror_slots(&mut self, twin: &crate::descriptor::metal::MetalHeap, slots: &mut [(u32, u64)]) {
+        match twin.sync_indices(slots) {
+            None => {
+                for &(idx, _) in slots.iter() {
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }
@@ -1242,8 +1230,17 @@ impl Recording {
                     }
                 }
             }
+            Some(uses) => {
+                for (depth, texback) in uses {
+                    if let Some(dt) = depth {
+                        self.pending_twin_uses.push(dt);
+                    }
+                    if let Some(res) = texback {
+                        self.note_texback(res);
+                    }
+                }
+            }
         }
-        true
     }
 
     fn root_view_value(&self, dword: u32, place: Option<crate::metal::memory::Place>) -> Option<u32> {

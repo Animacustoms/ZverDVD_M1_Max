@@ -147,7 +147,16 @@ pub(crate) struct MetalHeap {
     /// Log only, with `VICTORY_METAL_WAVE_DRY_RUN=1` (none otherwise): per
     /// slot, the title resource of the texture it views (`SlotMeta::tex_root`).
     slot_tex_root: Option<Box<[AtomicU64]>>,
+    /// mac (`VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`): changed slots a
+    /// recording thread put off, `(index, record address)`, for the next heap
+    /// sync ([`MetalHeap::sync_put_off`]).
+    put_off: Mutex<Vec<(u32, u64)>>,
 }
+
+/// mac (`crate::put_off`): what a draw needs at once of a slot put off: the
+/// depth texture it views `(texture, unordered)` ([`MetalHeap::depth_at`])
+/// and the copy-back texture it writes ([`MetalHeap::texback_at`]).
+pub(crate) type PutOffUse = (Option<(Arc<crate::metal::texture::MetalTexture>, bool)>, Option<This>);
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
 // retained Metal object.
@@ -219,6 +228,7 @@ impl MetalHeap {
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            put_off: Mutex::new(Vec::new()),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -419,27 +429,146 @@ impl MetalHeap {
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index
     /// so adjacent slots in the same stripe share one stripe lock, one `VIEWS`
     /// read lock, one `WrapCacheGuard`, and one sharded `USES` update.
-    pub(crate) fn sync_indices(&self, slots: &mut [(u32, u64)]) {
+    ///
+    /// mac: with `VICTORY_MIRROR_PUT_OFF=1` (`crate::put_off`), when
+    /// `BUILDING` is busy the batch is put off to the next heap sync instead,
+    /// and what the draw needs of its slots at once is returned, one per
+    /// distinct slot; `None`: the slots were made, so [`Self::depth_at`] and
+    /// [`Self::texback_at`] tell.
+    pub(crate) fn sync_indices(&self, slots: &mut [(u32, u64)]) -> Option<Vec<PutOffUse>> {
+        self.sync_indices_with(slots, crate::put_off::on())
+    }
+
+    /// [`Self::sync_indices`], putting off or not as `put_off` says.
+    fn sync_indices_with(&self, slots: &mut [(u32, u64)], put_off: bool) -> Option<Vec<PutOffUse>> {
         if slots.is_empty() {
-            return;
+            return None;
         }
         // mac: a recording thread's mirroring (`VICTORY_MIRROR_COVER=1`, counts only).
         let _recording = crate::mirror_cover::Recording::enter();
+        let mut w = slots.len();
         if slots.len() > 1 {
             slots.sort_unstable_by_key(|&(idx, _)| idx);
-            let mut w = 1usize;
+            w = 1usize;
             for r in 1..slots.len() {
                 if slots[r].0 != slots[w - 1].0 {
                     slots[w] = slots[r];
                     w += 1;
                 }
             }
-            crate::mirror_cover::found(self as *const Self as usize, &slots[..w]);
-            self.sync_changed(&slots[..w]);
+        }
+        let slots = &slots[..w];
+        crate::mirror_cover::found(self as *const Self as usize, slots);
+        if put_off {
+            crate::put_off::tried();
+            match crate::metal::memory::BUILDING.try_read() {
+                Ok(building) => {
+                    crate::mirror_cover::tried(true, slots.len(), false);
+                    self.sync_changed(slots, Some(building));
+                    return None;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    crate::mirror_cover::tried(true, slots.len(), false);
+                    self.sync_changed(slots, Some(e.into_inner()));
+                    return None;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => match self.put_off_uses(slots) {
+                    Ok(uses) => {
+                        crate::mirror_cover::tried(false, slots.len(), true);
+                        crate::put_off::put(slots.len());
+                        self.put_off.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(slots);
+                        return Some(uses);
+                    }
+                    Err(why) => {
+                        crate::mirror_cover::tried(false, slots.len(), false);
+                        crate::put_off::after(why);
+                    }
+                },
+            }
+        }
+        self.sync_changed(slots, None);
+        None
+    }
+
+    /// mac (`crate::put_off`): what a draw needs at once of `slots` (distinct,
+    /// changed) were they made now, from their view records, without
+    /// `BUILDING` and without making anything; `Err` where that would need a
+    /// texture made or promoted, or a view of placed memory looked at.
+    ///
+    /// As [`entry`] and `texture_entry` set `SlotMeta::depth` and
+    /// `SlotMeta::texback`, but where `texture_entry` then fails to make a
+    /// view (no depth twin plane, a cube without six slices) the slot would be
+    /// null and need neither: here it still has them, which costs a sync or a
+    /// copy-back, nothing wrong.
+    fn put_off_uses(&self, slots: &[(u32, u64)]) -> Result<Vec<PutOffUse>, crate::put_off::After> {
+        use crate::metal::format;
+        use crate::put_off::After;
+        let mut out = Vec::with_capacity(slots.len());
+        for &(_, handle) in slots {
+            // SAFETY: the caller passes mapped descriptor slots in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            // Cleared, or a record no longer current: the slot is made unwritten.
+            let view = if tag != VIEW_TAG || key == 0 { None } else { view_at(i, generation) };
+            let Some(view) = view else {
+                out.push((None, None));
+                continue;
+            };
+            let (resource, desc, unordered) = match &*view {
+                View::Shader(resource, desc) => (*resource as This, desc.as_ref(), false),
+                View::Unordered(resource, _, desc) => (*resource as This, desc.as_ref(), true),
+                View::Placed(..) => return Err(After::Placed),
+                _ => {
+                    out.push((None, None));
+                    continue;
+                }
+            };
+            if crate::resource::buffer_bytes(resource).is_some() {
+                out.push((None, None));
+                continue;
+            }
+            let dxgi = desc.map_or(0, |d| d[0]);
+            let Some(made) = crate::metal::texture::texture_made(resource, dxgi) else { return Err(After::Texture) };
+            let Some(mut t) = made else {
+                out.push((None, None));
+                continue;
+            };
+            if unordered {
+                if crate::metal::texture::would_promote(&t) {
+                    return Err(After::Texture);
+                }
+                if let Some(n) = t.promoted() {
+                    t = n;
+                }
+            }
+            let depth = (format::has_depth(t.format) || format::has_stencil(t.format)).then(|| (t.clone(), unordered));
+            let texback = (unordered && crate::texback::wanted(resource)).then_some(resource);
+            out.push((depth, texback));
+        }
+        Ok(out)
+    }
+
+    /// mac (`crate::put_off`): makes the slots recording threads put off,
+    /// before the submission; in parallel past 4096 of them. A slot made since
+    /// (by a later draw, or by this sync's other work) is passed over as any
+    /// unchanged one.
+    pub(crate) fn sync_put_off(&self) {
+        let mut slots = std::mem::take(&mut *self.put_off.lock().unwrap_or_else(|e| e.into_inner()));
+        if slots.is_empty() {
             return;
         }
-        crate::mirror_cover::found(self as *const Self as usize, slots);
-        self.sync_changed(slots);
+        let making = std::time::Instant::now();
+        crate::put_off::distinct(&mut slots);
+        // mac: they are this sync's (`VICTORY_MIRROR_COVER=1`, counts only).
+        crate::mirror_cover::visited(self as *const Self as usize, &crate::put_off::ranges(&slots));
+        let workers = rayon::current_num_threads().clamp(1, 6);
+        if slots.len() >= 4096 && workers > 1 {
+            use rayon::prelude::*;
+            slots.par_chunks(slots.len().div_ceil(workers)).for_each(|part| self.sync_changed(part, None));
+        } else {
+            self.sync_changed(&slots, None);
+        }
+        crate::put_off::made(slots.len(), making);
     }
 
     /// Mirrors changed slots across mapped slot ranges `ranges` (each `[first, last)`
@@ -476,17 +605,19 @@ impl MetalHeap {
         stats::add(Stat::Cleared, cleared);
         stats::add(Stat::Written, changed.len() as u64 - cleared);
         let writing = std::time::Instant::now();
-        self.sync_changed(&changed);
+        self.sync_changed(&changed, None);
         stats::since(Stat::ChangedNs, writing);
     }
 
-    fn sync_changed(&self, changed: &[(u32, u64)]) {
+    /// Makes `changed` slots (sorted, distinct) under `BUILDING.read()`:
+    /// `held` where the caller took it (mac: `crate::put_off`), else taken here.
+    fn sync_changed(&self, changed: &[(u32, u64)], held: Option<std::sync::RwLockReadGuard<'static, ()>>) {
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
             {
                 // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
-                let _building = crate::mirror_cover::read(&crate::metal::memory::BUILDING, 1);
+                let _building = held.unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, 1));
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +647,7 @@ impl MetalHeap {
         let mut drops = Vec::new();
         {
             // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
-            let _building = crate::mirror_cover::read(&crate::metal::memory::BUILDING, changed.len());
+            let _building = held.unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, changed.len()));
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             let mut noted: Vec<(u64, u32)> = Vec::new();
             let mut stripe_live: Vec<(u32, u64)> = Vec::new();
@@ -2340,6 +2471,41 @@ mod tests {
         assert!(finished, "the GPU did not finish");
         assert_eq!(errors, 0, "a typed view read in another kind faulted the GPU");
         assert!(done.iter().all(|&w| w == 1), "the shader ran to its end: {done:?}");
+    }
+
+    /// mac (`crate::put_off`, P1a): while a writer holds `BUILDING`, a
+    /// recording thread's changed slots are put off, not made and not waited
+    /// for; the heap sync makes them; with the lock free they are made at once.
+    #[test]
+    fn slots_are_put_off_while_building_is_busy_and_made_by_the_heap_sync() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED slots_are_put_off_while_building_is_busy_and_made_by_the_heap_sync: no Metal bridge");
+            return;
+        };
+        // Two cleared records (no view tag) over slots that hold made views (keys 77, 78): both need mirroring.
+        let records = [[0u32; 3]; 2];
+        let at = |n: usize| records[n].as_ptr() as u64;
+        h.keys[3].store(77, Ordering::Release);
+        h.keys[5].store(78, Ordering::Release);
+        assert!(h.needs_mirror(3, at(0)) && h.needs_mirror(5, at(1)));
+        {
+            let _writer = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            let mut slots = [(5, at(1)), (3, at(0)), (5, at(1))];
+            let uses = h.sync_indices_with(&mut slots, true).expect("put off while a writer holds BUILDING");
+            assert_eq!(uses.len(), 2, "one use per distinct slot");
+            assert!(uses.iter().all(|(depth, texback)| depth.is_none() && texback.is_none()), "cleared slots need neither");
+            assert_eq!(h.keys[3].load(Ordering::Acquire), 77, "not made while put off");
+            assert_eq!(*h.put_off.lock().unwrap(), [(3, at(0)), (5, at(1))]);
+        }
+        h.sync_put_off();
+        assert_eq!((h.keys[3].load(Ordering::Acquire), h.keys[5].load(Ordering::Acquire)), (0, 0), "made by the heap sync");
+        assert!(h.put_off.lock().unwrap().is_empty());
+        assert!(!h.needs_mirror(3, at(0)));
+        // With the lock free: made at once, nothing put off.
+        h.keys[3].store(79, Ordering::Release);
+        assert!(h.sync_indices_with(&mut [(3, at(0))], true).is_none());
+        assert_eq!(h.keys[3].load(Ordering::Acquire), 0);
+        assert!(h.put_off.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -534,6 +534,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                 }
                 twin.sync_forgotten(start, step);
+                // mac: the slots recording put off while BUILDING was busy (`VICTORY_MIRROR_PUT_OFF=1`).
+                twin.sync_put_off();
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
                     // mac: a whole scan visits every slot (`VICTORY_MIRROR_COVER=1`).
                     crate::mirror_cover::visited(twin as *const _ as usize, &[(0, heap.desc.count)]);
