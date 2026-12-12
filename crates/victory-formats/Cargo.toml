@@ -10,6 +10,11 @@ publish.workspace = true
 [dependencies]
 miniz_oxide.workspace = true
 libdeflate-sys.workspace = true
+zlib-rs = { workspace = true, optional = true }
+
+[features]
+# zlib-rs in the inflate microtest (benches/inflate), for comparison only.
+zlib-rs = ["dep:zlib-rs"]
 
 [[bench]]
 name = "tex_refresh"
@@ -32,4 +37,8 @@ harness = false
 
 [[bench]]
 name = "title_runs"
+harness = false
+
+[[bench]]
+name = "inflate"
 harness = false
