@@ -281,6 +281,20 @@ static int error_detail(void)
     }
     return on;
 }
+// VICTORY_METAL_LABELS=1 (off by default): names for a GPU trace (Instruments, xctrace), which otherwise shows
+// "main" for every shader and "Compute Command N" for every encoder. A compute pipeline is labelled "c <fnv>" (its
+// container's FNV-1a, as VICTORY_METAL_GPU_TIMES logs it) and a compute encoder "e <fnv>" after the first title
+// pipeline it sets. A string per encoder, so only with the switch.
+static int metal_labels(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_LABELS");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_LABELS=1: compute pipelines labelled \"c <fnv>\", compute encoders \"e <fnv>\" of their first title pipeline\n");
+    }
+    return on;
+}
 // A queue the system has stopped taking submissions from (code 4, "Ignored (for causing prior/excessive GPU
 // errors)": after four address faults in one frame every later buffer came back so until the run ended). A
 // completed handler notes it (`note_revoked`), only for a buffer of the live queue: `queue_raw` is that queue's
@@ -2421,9 +2435,22 @@ static NTSTATUS make_pipeline(void *p)
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
-        if (use_binary_archive()) {
+        // VICTORY_METAL_LABELS=1: the pipeline's label is its container's FNV-1a (as the log line below gives it).
+        NSString *label = nil;
+        if (metal_labels()) {
+            u64 lh = 1469598103934665603ull;
+            for (u64 i = 0; i < a->len; i++) lh = (lh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            label = [NSString stringWithFormat:@"c %016llx", (unsigned long long)lh];
+        }
+        if (label && !use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
+            cd.label = label;
+            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+        } else if (use_binary_archive()) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = function;
+            if (label) cd.label = label;
             cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2448,9 +2475,11 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail()) {
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
+            if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
             if (getenv("VICTORY_METAL_GPU_TIMES"))
                 fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu width %lu group memory %lu\n",
@@ -4642,6 +4671,9 @@ static NTSTATUS submit(void *p)
         // kept for `report_error`; `ed_n` numbers its encoders in the order they are opened.
         const int ed = error_detail();
         unsigned ed_n = 0;
+        // VICTORY_METAL_LABELS=1: whether the open compute encoder has had its label ("e <fnv>", `LAB_POST`).
+        const int labs = metal_labels();
+        int enc_named = 0;
         id<MTLCommandBuffer> commands;
         if (ed) {
             MTLCommandBufferDescriptor *cbd = [MTLCommandBufferDescriptor new];
@@ -4744,6 +4776,8 @@ static NTSTATUS submit(void *p)
 #define ED_POST(enc, what, handle) do { if (ed) { u64 ed_f = pf_find(handle); \
             [(enc) insertDebugSignpost:ed_f ? [NSString stringWithFormat:@"%s %#llx fnv %016llx", (what), (unsigned long long)(handle), (unsigned long long)ed_f] \
                                             : [NSString stringWithFormat:@"%s %#llx", (what), (unsigned long long)(handle)]]; } } while (0)
+#define LAB_POST(handle) do { if (labs && !enc_named && compute) { u64 lab_f = pf_find(handle); \
+            if (lab_f) { compute.label = [NSString stringWithFormat:@"e %016llx", (unsigned long long)lab_f]; enc_named = 1; } } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { last_enc = 1; if (gt_cur && gt_cur->kind == 0 && gt_cur->chain) gt_cur->root = sw_root; \
@@ -4753,7 +4787,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); enc_named = 0; \
             atomic_fetch_add(&enc_cause[compute_cause], 1); \
             if (compute_cause != ENC_PASS_PREP && compute_cause != ENC_MESH_PULL) pull_run_broken = 1; \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -5157,7 +5191,7 @@ static NTSTATUS submit(void *p)
                             if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
                         }
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; ED_POST(compute, "indirect dispatch", o[8]); }
+                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; ED_POST(compute, "indirect dispatch", o[8]); LAB_POST(o[8]); }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -5314,7 +5348,7 @@ static NTSTATUS submit(void *p)
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                     if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; ED_POST(compute, "dispatch", o[0]); }
+                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; ED_POST(compute, "dispatch", o[0]); LAB_POST(o[0]); }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
