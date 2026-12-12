@@ -59,7 +59,10 @@
 # encoded or left out), and what the prep and the kernels cost in two
 # encoders ordered by the fence (the backend's way) against one encoder with
 # a memory barrier between (VICTORY_METAL_PULL_ONE_ENC=1): the compute and
-# gap columns are then the kernels' encoder's. The table:
+# gap columns are then the kernels' encoder's. And the kernels as an indirect
+# command buffer that a kernel of ours encodes on the GPU from the arguments
+# (a concurrent dispatch a draw, the empty ones reset, or the non-empty ones
+# packed to the front and run by an indirect range). The table:
 # target/mesh-probe/empty.txt.
 #
 # tools/macos/mesh-probe.sh payload [frames]
@@ -173,6 +176,22 @@ static NSString *const source = @
 "    }\n"
 "}\n"
 "[[vertex]] V vsp(uint vid [[vertex_id]], const device float4 *verts [[buffer(1)]]) { V v; v.pos = verts[vid]; return v; }\n"
+// `icb`: the kernels' commands, encoded on the GPU a thread a draw from its indirect arguments (`args`, 5 words a
+// draw): a draw of no group resets its command (icb 1), or the draws with groups take the commands from the front
+// and the range's length counts them (icb 2; `range` is the pass's {location, length}, zeroed by the CPU).
+"struct IcbArgs { command_buffer cmds [[id(0)]]; compute_pipeline_state pso [[id(1)]]; };\n"
+"[[kernel]] void icb_enc(device IcbArgs &ia [[buffer(0)]], device const uint *args [[buffer(1)]], device float4 *verts [[buffer(2)]],\n"
+"                        device uint *idx [[buffer(3)]], device const PullParams *pp [[buffer(4)]], device atomic_uint *range [[buffer(5)]],\n"
+"                        constant uint2 &np [[buffer(6)]], uint i [[thread_position_in_grid]]) {\n"
+"    if (i >= np.x) return;\n"
+"    uint g = min(args[5u * i], 65535u), at = i;\n"
+"    if (np.y != 0u) { if (g == 0u) return; at = atomic_fetch_add_explicit(&range[1], 1u, memory_order_relaxed); }\n"
+"    compute_command cmd(ia.cmds, at);\n"
+"    if (g == 0u) { cmd.reset(); return; }\n"
+"    cmd.set_compute_pipeline_state(ia.pso);\n"
+"    cmd.set_kernel_buffer(verts, 0); cmd.set_kernel_buffer(idx, 1); cmd.set_kernel_buffer(pp + i, 2);\n"
+"    cmd.concurrent_dispatch_threadgroups(uint3(g, 1u, 1u), uint3(128u, 1u, 1u));\n"
+"}\n"
 "#if ATTRS > 0\n"
 "[[vertex]] VP vspf(uint vid [[vertex_id]], const device float4 *verts [[buffer(1)]]) {\n"
 "    VP v; uint va = vid * STRIDE; v.pos = verts[va]; A_LOAD(v, verts, va) v.draw = uint(verts[va + ATTRS + 1].x); return v;\n"
@@ -202,6 +221,9 @@ struct probe {
     int split;     // `pull`: the tick and the arguments' kernel in an encoder of their own, the kernels in the next one
                    // (ordered by the fence); else one encoder, with a memory barrier before the kernels under `ind_k`
     int skip;      // `pull`: the kernels of draws with no group are not encoded
+    int icb;       // `pull` with `ind_k`: the kernels as an indirect command buffer the GPU encodes (1 empty ones reset,
+                   // 2 the non-empty ones packed, by an indirect range); the encoding kernel goes where the arguments'
+                   // kernel goes (with `split` in the encoder before), then a memory barrier
 };
 
 static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -288,8 +310,32 @@ static void run(const struct probe *q, int frames, int header)
     }
     // `pull`: a group slot a (draw, group), reused by every pass (the fence orders them).
     const NSUInteger istride = q->written ? 3 * TRIS : 3 * THREADS, slots = (NSUInteger)draws * (NSUInteger)q->groups;
-    id<MTLComputePipelineState> meshk = nil;
-    id<MTLBuffer> pverts = nil, pidx = nil, iargs = nil;
+    id<MTLComputePipelineState> meshk = nil, icbk = nil, icbenc = nil;
+    id<MTLBuffer> pverts = nil, pidx = nil, iargs = nil, pparams = nil, iabuf = nil, ranges = nil;
+    id<MTLIndirectCommandBuffer> icb = nil;
+    if (q->pull && q->icb) {
+        MTLComputePipelineDescriptor *kd = [MTLComputePipelineDescriptor new];
+        kd.computeFunction = [L newFunctionWithName:@"mesh_k"];
+        kd.supportIndirectCommandBuffers = YES;
+        icbk = [device newComputePipelineStateWithDescriptor:kd options:0 reflection:nil error:&error];
+        id<MTLFunction> ef = [L newFunctionWithName:@"icb_enc"];
+        icbenc = ef ? [device newComputePipelineStateWithFunction:ef error:&error] : nil;
+        if (!icbk || !icbenc) { printf("%-44s icb kernels: %s\n", q->name, error.localizedDescription.UTF8String); return; }
+        MTLIndirectCommandBufferDescriptor *id_ = [MTLIndirectCommandBufferDescriptor new];
+        id_.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        id_.inheritPipelineState = NO;
+        id_.inheritBuffers = NO;
+        id_.maxKernelBufferBindCount = 3;
+        icb = [device newIndirectCommandBufferWithDescriptor:id_ maxCommandCount:MAX_DRAWS options:0];
+        id<MTLArgumentEncoder> ae = [ef newArgumentEncoderWithBufferIndex:0];
+        iabuf = [device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+        [ae setArgumentBuffer:iabuf offset:0];
+        [ae setIndirectCommandBuffer:icb atIndex:0];
+        [ae setComputePipelineState:icbk atIndex:1];
+        pparams = [device newBufferWithLength:32 * MAX_DRAWS * PASSES options:MTLResourceStorageModeShared];
+        ranges = [device newBufferWithLength:8 * PASSES options:MTLResourceStorageModeShared];
+        if (!icb || !iabuf) { printf("%-44s no indirect command buffer\n", q->name); return; }
+    }
     if (q->pull) {
         meshk = [device newComputePipelineStateWithFunction:[L newFunctionWithName:@"mesh_k"] error:&error];
         if (!meshk) { printf("%-44s kernel: %s\n", q->name, error.localizedDescription.UTF8String); return; }
@@ -299,6 +345,11 @@ static void run(const struct probe *q, int frames, int header)
         for (int d = 0; d < draws; d++) {
             uint32_t *a = (uint32_t *)iargs.contents + 5 * d;
             a[0] = q->empty && d % q->empty == 0 ? 0 : (uint32_t)((NSUInteger)q->groups * istride); a[1] = 1; a[2] = (uint32_t)((NSUInteger)d * (NSUInteger)q->groups * istride); a[3] = 0; a[4] = 0;
+        }
+        for (int p = 0; pparams && p < PASSES; p++) for (int d = 0; d < draws; d++) {
+            uint32_t *pp = (uint32_t *)pparams.contents + 8 * ((NSUInteger)p * MAX_DRAWS + (NSUInteger)d);
+            pp[0] = (uint32_t)q->written; pp[1] = TRIS; pp[2] = (uint32_t)(p * 64 + d); pp[3] = (uint32_t)q->work;
+            pp[4] = ~0u; pp[5] = (uint32_t)(d * q->groups); pp[6] = (uint32_t)istride; pp[7] = 0;
         }
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -315,6 +366,7 @@ static void run(const struct probe *q, int frames, int header)
             sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
         }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (ranges) memset(ranges.contents, 0, 8 * PASSES);
         for (int p = 0; p < PASSES; p++) {
             // The encoder before the pass: a small dispatch, and with `gpu_args` the kernel that writes the pass's
             // indirect arguments (after a memory barrier where Metal does not track the buffer).
@@ -338,6 +390,20 @@ static void run(const struct probe *q, int frames, int header)
                     [e setBuffer:args offset:0 atIndex:1];
                     [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(draws + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
+                if (icb) {
+                    const uint32_t np[2] = {(uint32_t)draws, q->icb == 2};
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [e useResource:icb usage:MTLResourceUsageWrite];
+                    [e setComputePipelineState:icbenc];
+                    [e setBuffer:iabuf offset:0 atIndex:0];
+                    [e setBuffer:args offset:0 atIndex:1];
+                    [e setBuffer:pverts offset:0 atIndex:2];
+                    [e setBuffer:pidx offset:0 atIndex:3];
+                    [e setBuffer:pparams offset:32 * (NSUInteger)p * MAX_DRAWS atIndex:4];
+                    [e setBuffer:ranges offset:8 * (NSUInteger)p atIndex:5];
+                    [e setBytes:np length:sizeof np atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(draws + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
             };
             const int split = q->split && q->pull;
             if (split) {
@@ -353,7 +419,15 @@ static void run(const struct probe *q, int frames, int header)
                 prep(c);
                 if (q->ind_k && q->gpu_args == 2) [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
-            if (q->pull) {
+            if (icb) {
+                if (!split) [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [c useResource:icb usage:MTLResourceUsageRead];
+                [c useResource:pverts usage:MTLResourceUsageWrite];
+                [c useResource:pidx usage:MTLResourceUsageWrite];
+                [c useResource:pparams usage:MTLResourceUsageRead];
+                if (q->icb == 2) [c executeCommandsInBuffer:icb indirectBuffer:ranges indirectBufferOffset:8 * (NSUInteger)p];
+                else [c executeCommandsInBuffer:icb withRange:NSMakeRange(0, (NSUInteger)draws)];
+            } else if (q->pull) {
                 [c setComputePipelineState:meshk];
                 [c setBuffer:pverts offset:0 atIndex:0];
                 [c setBuffer:pidx offset:0 atIndex:1];
@@ -520,6 +594,12 @@ int main(int argc, char **argv)
                 {"96x16, 5 targets, one encoder",               0, 1, 0,  96,  16,  0, 2, 1, 5, 0, 0, 3, 0, 1, 0, 0},
                 {"96x16, one encoder (again)",                  0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0},
                 {"96x16, two encoders (again)",                 0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 1, 0},
+                {"96x16, icb, none empty",                      0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0, 1},
+                {"96x16, icb, every 2nd empty, reset",          0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0, 1},
+                {"96x16, icb, every 2nd empty, packed",         0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0, 2},
+                {"96x16, icb, every 2nd empty, packed, two enc", 0, 1, 0, 96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 1, 0, 2},
+                {"96x16, icb, all empty, packed",               0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 1, 3, 0, 1, 0, 0, 2},
+                {"96x16, icb, work 64, every 2nd empty, packed", 0, 1, 0, 96,  16, 64, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0, 2},
             };
             for (size_t i = 0; i < sizeof empties / sizeof empties[0]; i++) { run(&empties[i], frames, header); header = 0; }
             return 0;
