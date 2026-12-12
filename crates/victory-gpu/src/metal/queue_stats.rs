@@ -55,6 +55,21 @@ static BY_TYPE: [[AtomicU64; COUNTS]; TYPES] = [const { [const { AtomicU64::new(
 static JOINED: AtomicU64 = AtomicU64::new(0);
 static COMMAND_BUFFERS: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_METAL_QUEUE_TAG=1` (log only, off by default): every command
+/// buffer of the title's work begins with the type of the queue it came from
+/// (`Stream::queue_tag`), and the bridge sums its encoders' GPU time by that
+/// type ("gpu by title queue" with `VICTORY_METAL_GPU_TIMES`).
+pub(crate) fn tag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_QUEUE_TAG").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_METAL_QUEUE_TAG=1: command buffers say which of the title's queues their work came from");
+        }
+        on
+    })
+}
+
 /// Whether the counts are kept and logged.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

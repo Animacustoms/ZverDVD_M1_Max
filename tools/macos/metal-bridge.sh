@@ -2834,6 +2834,8 @@ enum {
                      // variant's, not a mesh pipeline): the compute form's arguments' address, bytes, resource heap,
                      // sampler heap, the byte offsets of the record's and of the scratch ring's address, the compute
                      // pipeline, the bytes of a vertex in the ring, threads x y z
+    K_QUEUE_TAG = 29, // log only (VICTORY_METAL_QUEUE_TAG=1, a command buffer's first command): the type of the title's
+                     // queue its work came from (0 graphics, 2 compute, 3 copy; 4 pieces of several queues)
 };
 
 // Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
@@ -3969,7 +3971,7 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg, qk; u64 pipe, ipipe, groups, root, lastp; };
 // `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
 // how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
 // The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
@@ -4121,6 +4123,10 @@ static struct {
     // anything here is what VICTORY_METAL_RR_FRAG_WAIT lets through.
     double cause_ms[ENC_CAUSES], beside_ms[4];
     u64 cause_n[ENC_CAUSES];
+    // VICTORY_METAL_QUEUE_TAG=1: by the title's queue the command buffer's work came from (`gt_rec.qk`: 0 no tag, 1
+    // graphics, 3 compute, 4 copy, 5 several queues' pieces), compute, render and blit encoders.
+    double q_ms[6][3];
+    u64 q_n[6][3];
     // The gaps before render passes again: by the encoder before (compute by cause, ENC_CAUSES render,
     // + 1 blit, + 2 after encoders without timestamps); by the pass's loaded attachments x area; and,
     // after a render pass, by that pass's stored and this pass's loaded attachments x area.
@@ -4210,6 +4216,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            { const int qq = rec[i].qk < 6 ? (int)rec[i].qk : 0, kk = k < 3 ? k : 2; gt.q_ms[qq][kk] += ms; gt.q_n[qq][kk]++; }
             if (k == 0) { const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE; gt.cause_ms[cz] += ms; gt.cause_n[cz]++; }
             // A render pass's stages: vertex start `a`, vertex end, fragment start, fragment end `b`.
             double vms = -1, wms = 0, fms = 0;
@@ -4419,6 +4426,18 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     gt.cause_ms[ENC_INDIRECT_SPLIT], gt.cause_n[ENC_INDIRECT_SPLIT], gt.cause_ms[ENC_DEPTH_SYNC], gt.cause_n[ENC_DEPTH_SYNC],
                     gt.cause_ms[ENC_CLEAR_UAV], gt.cause_n[ENC_CLEAR_UAV], gt.cause_ms[ENC_MESH_PULL], gt.cause_n[ENC_MESH_PULL],
                     gt.beside_ms[0], gt.beside_ms[1], gt.beside_ms[2], gt.beside_ms[3]);
+            if (gt.q_n[1][0] + gt.q_n[1][1] + gt.q_n[1][2] + gt.q_n[3][0] + gt.q_n[3][1] + gt.q_n[3][2] + gt.q_n[5][0] + gt.q_n[5][1] + gt.q_n[5][2]) {
+                // VICTORY_METAL_QUEUE_TAG=1: what the title's queues' command buffers took of the GPU (sums with overlaps).
+                static const int qorder[5] = {1, 3, 4, 5, 0};
+                static const char *const qname[5] = {"graphics", "compute", "copy", "several queues' pieces", "no tag (ours: uploads, presents)"};
+                char ql[900]; int qn = snprintf(ql, sizeof ql, "victory_metal: gpu by title queue (5 s; VICTORY_METAL_QUEUE_TAG=1; compute, render, blit ms/encoders):");
+                for (int j = 0; j < 5 && qn < (int)sizeof ql - 120; j++) {
+                    const int qq = qorder[j];
+                    qn += snprintf(ql + qn, sizeof ql - qn, " %s %.1f/%llu %.1f/%llu %.1f/%llu%s", qname[j], gt.q_ms[qq][0], gt.q_n[qq][0],
+                                   gt.q_ms[qq][1], gt.q_n[qq][1], gt.q_ms[qq][2], gt.q_n[qq][2], j < 4 ? ";" : "");
+                }
+                fprintf(stderr, "%s\n", ql);
+            }
             {
                 // Attachments x pass area in pixels: loaded (load action Load) by this pass; after a render
                 // pass, stored (store action Store) by it, against this pass's loaded, nonzero cells only.
@@ -4629,6 +4648,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.cont_n, 0, sizeof gt.cont_n); memset(gt.cont_draws, 0, sizeof gt.cont_draws); memset(gt.cont_gap_n, 0, sizeof gt.cont_gap_n);
         memset(gt.sz, 0, sizeof gt.sz);
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
+        memset(gt.q_ms, 0, sizeof gt.q_ms); memset(gt.q_n, 0, sizeof gt.q_n);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
         memset(gt.gap_ms, 0, sizeof gt.gap_ms); memset(gt.gap_n, 0, sizeof gt.gap_n);
         memset(gt.cause_ms, 0, sizeof gt.cause_ms); memset(gt.cause_n, 0, sizeof gt.cause_n); memset(gt.beside_ms, 0, sizeof gt.beside_ms);
@@ -4916,6 +4936,7 @@ static NTSTATUS submit(void *p)
         uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
         u64 pull_n = 0;
         int pull_vb = 0, pargs_pending = 0;
+        uint32_t cbq = 0; // VICTORY_METAL_QUEUE_TAG=1: the title's queue this command buffer's work came from (`gt_rec.qk`)
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on();
         struct mq_job *mq = NULL;
@@ -5030,7 +5051,7 @@ static NTSTATUS submit(void *p)
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
-            if (!bpx_open && kind != K_PASS && kind != K_END_PASS)
+            if (!bpx_open && kind != K_PASS && kind != K_END_PASS && kind != K_QUEUE_TAG)
                 bpx_between |= kind == K_BARRIER ? 1u
                              : kind == K_DISPATCH || kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_CLEAR_UAV
                                || (kind == K_INDIRECT && len == 17 && o[0] == 2) ? 2u
@@ -6249,6 +6270,10 @@ static NTSTATUS submit(void *p)
                 if (len != 12) ok = 0;
                 pargs_pending = 1;
                 break;
+            case K_QUEUE_TAG:
+                if (len != 2) { ok = 0; break; }
+                cbq = o[0] < 4 ? (uint32_t)o[0] + 1 : 5;
+                break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
                 if (o[0] < 4) last_args[o[0]] = o;
@@ -6676,6 +6701,7 @@ static NTSTATUS submit(void *p)
         if (gt_sb && gt_n) {
             const u64 own0 = now_ns();
             gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy);
+            for (int q = 0; q < gt_n; q++) gt_copy[q].qk = cbq;
             atomic_fetch_add(&gt_own_ns[0], now_ns() - own0);
         }
         int gt_count = gt_n, gt_missed = gt_untimed;

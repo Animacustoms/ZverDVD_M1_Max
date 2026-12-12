@@ -69,6 +69,9 @@ pub(crate) enum Kind {
     /// The pull variant's arguments for the mesh draw that follows
     /// (`VICTORY_METAL_MESH_PULL`, [`Stream::pull_args`]).
     PullArgs = 28,
+    /// Log only (`VICTORY_METAL_QUEUE_TAG=1`): the type of the title's queue
+    /// a command buffer's work came from, its first word ([`Stream::queue_tag`]).
+    QueueTag = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -198,6 +201,13 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+
+    /// Log only (`VICTORY_METAL_QUEUE_TAG=1`): the words that begin a command
+    /// buffer of one queue's work: the queue's type (0 graphics, 2 compute,
+    /// 3 copy, as `crate::queue::kind`), or 4 for a piece of several queues'.
+    pub(crate) fn queue_tag(kind: u32) -> [u64; 2] {
+        [Kind::QueueTag as u64 | (2u64 << 16), u64::from(kind)]
+    }
     // Hints in a `Kind::Barrier` header's high half (`VICTORY_METAL_ENHANCED_BARRIERS`,
     // `crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
     // same). A header without them is the barrier it always was: every
@@ -912,6 +922,13 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_tag_is_a_command_of_two_words() {
+        // tools/macos/metal-bridge.sh reads it as K_QUEUE_TAG = 29, of length 2, with the queue's type after it.
+        assert_eq!(Stream::queue_tag(2), [29 | 2 << 16, 2]);
+        assert_eq!(Stream::queue_tag(0), [29 | 2 << 16, 0]);
+    }
 
     #[test]
     fn barriers_one_after_another_keep_the_hints_of_both() {

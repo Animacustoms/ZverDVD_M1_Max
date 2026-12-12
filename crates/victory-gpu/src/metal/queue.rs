@@ -357,7 +357,8 @@ fn pump(s: &mut State) {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    // `tag`: the queue type the work came from (`Stream::queue_tag`), with `VICTORY_METAL_QUEUE_TAG=1` alone.
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, tag: Option<u32>| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -371,6 +372,9 @@ fn pump(s: &mut State) {
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
+            if let Some(kind) = tag.filter(|_| has_commands && !any_commands) {
+                batch_words.extend_from_slice(&super::Stream::queue_tag(kind));
+            }
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(super::Stream::BARRIER_WORD);
             }
@@ -430,7 +434,7 @@ fn pump(s: &mut State) {
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `victory metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_batch = |items: Vec<(Arc<Segment>, bool)>, tag: Option<u32>| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
@@ -443,7 +447,7 @@ fn pump(s: &mut State) {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), tag);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -455,20 +459,22 @@ fn pump(s: &mut State) {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, tag);
         }
     };
     let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
         if super::queue_stats::on() {
             super::queue_stats::piece(Some(crate::queue::kind(queue)));
         }
-        submit_batch(segments.into_iter().map(|s| (s, false)).collect());
+        let tag = super::queue_stats::tag_on().then(|| crate::queue::kind(queue));
+        submit_batch(segments.into_iter().map(|s| (s, false)).collect(), tag);
     };
     let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
         if super::queue_stats::on() {
             super::queue_stats::piece(queue.map(crate::queue::kind));
         }
-        submit_batch(segments);
+        let tag = super::queue_stats::tag_on().then(|| queue.map_or(4, crate::queue::kind));
+        submit_batch(segments, tag);
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -706,6 +712,13 @@ fn workers() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                     let first = q.pop_front().unwrap();
+                    // mac (`VICTORY_METAL_QUEUE_TAG=1`): the queue tag a batch begins with; batches of
+                    // different tags are not merged (one command buffer, one title queue).
+                    let tag_of = |w: &[u64]| match w {
+                        [h, kind, ..] if super::queue_stats::tag_on() && *h == super::Stream::queue_tag(0)[0] => Some(*kind),
+                        _ => None,
+                    };
+                    let mut tag = None;
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.
@@ -716,6 +729,7 @@ fn workers() {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
+                            tag = tag_of(&words);
                             let up = stream.sealed();
                             let mut combined = Vec::with_capacity(up.len() + words.len());
                             combined.extend_from_slice(up);
@@ -723,7 +737,12 @@ fn workers() {
                             owed.staging.extend(staging);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
                         }
-                        other => other,
+                        other => {
+                            if let SubmitJob::Batch { words, .. } = &other {
+                                tag = tag_of(words);
+                            }
+                            other
+                        }
                     };
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
@@ -732,7 +751,7 @@ fn workers() {
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
+                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS && tag_of(next) == tag
                         ) {
                             let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                 q.pop_front()
