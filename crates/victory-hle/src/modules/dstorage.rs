@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_formats::zlib;
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
@@ -1096,11 +1097,51 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
-        .map_err(|status| {
-            tracing::debug!(?status, "dstorage: zlib stream");
-            INVALID_DATA
-        })
+    let options = inflate_options();
+    let n = zlib::inflate(source, out, options).map_err(|error| {
+        tracing::debug!(%error, "dstorage: zlib stream");
+        INVALID_DATA
+    })?;
+    if n < out.len() {
+        // libdeflate may have written past `n` (within `out`), where miniz
+        // leaves the title's bytes: count such streams.
+        let short = SHORT_STREAMS.fetch_add(1, Ordering::Relaxed) + 1;
+        if short.is_power_of_two() {
+            tracing::info!(
+                short,
+                inflated = n,
+                buffer = out.len(),
+                inflater = options.inflater.name(),
+                "dstorage: a zlib stream ended short of its buffer"
+            );
+        }
+    }
+    Ok(n)
+}
+
+/// zlib streams that ended short of their buffer.
+static SHORT_STREAMS: AtomicU32 = AtomicU32::new(0);
+
+/// `VICTORY_DSTORAGE_INFLATE=miniz|libdeflate` (default `miniz`): the
+/// inflater, read once.
+fn inflate_options() -> zlib::Options {
+    static OPTIONS: OnceLock<zlib::Options> = OnceLock::new();
+    *OPTIONS.get_or_init(|| {
+        let mut options = zlib::Options::default();
+        if let Ok(name) = std::env::var("VICTORY_DSTORAGE_INFLATE") {
+            match zlib::Inflater::parse(&name) {
+                Some(inflater) => options.inflater = inflater,
+                None => tracing::warn!("VICTORY_DSTORAGE_INFLATE={name}: unknown, miniz it is"),
+            }
+        }
+        if options.inflater != zlib::Inflater::Miniz {
+            tracing::info!(
+                "VICTORY_DSTORAGE_INFLATE={}: zlib streams inflated with it",
+                options.inflater.name()
+            );
+        }
+        options
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
