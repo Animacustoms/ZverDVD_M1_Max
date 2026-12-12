@@ -26,9 +26,15 @@
 //! made or promoted, or a title resource made at placed memory, the batch is
 //! made the blocking way, as without the switch (counted: "made after all").
 //!
+//! `ExecuteCommandLists` may come from several threads at once: a heap sync
+//! that finds another thread still making the slots put off it took waits
+//! for it (`MetalHeap::sync_put_off`), so no submission goes ahead of slots
+//! its lists read.
+//!
 //! A line every 5 s (`VICTORY_MIRROR_PUT_OFF=1`): batches and slots put off,
 //! made after all by reason, and the slots the heap sync made of them with
-//! its time, per frame.
+//! its time, per frame; submissions begun while another ran, and heap syncs
+//! that waited for another's making.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -69,6 +75,39 @@ static MADE_SLOTS: AtomicU64 = AtomicU64::new(0);
 static MADE_NS: AtomicU64 = AtomicU64::new(0);
 static MADE_WORST_NS: AtomicU64 = AtomicU64::new(0);
 static MADE_WORST_SLOTS: AtomicU64 = AtomicU64::new(0);
+static EXECUTING: AtomicU64 = AtomicU64::new(0);
+static OVERLAPS: AtomicU64 = AtomicU64::new(0);
+static MET_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// An `ExecuteCommandLists` in progress (`metal::queue::execute`), so that
+/// one that begins while another runs is counted.
+pub(crate) struct Executing(bool);
+
+impl Executing {
+    pub(crate) fn enter() -> Self {
+        if !on() {
+            return Self(false);
+        }
+        if EXECUTING.fetch_add(1, Relaxed) > 0 {
+            OVERLAPS.fetch_add(1, Relaxed);
+        }
+        Self(true)
+    }
+}
+
+impl Drop for Executing {
+    fn drop(&mut self) {
+        if self.0 {
+            EXECUTING.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// A heap sync found another thread making the slots put off it took, and
+/// waited for it (`MetalHeap::sync_put_off`).
+pub(crate) fn met_drain() {
+    MET_DRAINS.fetch_add(1, Relaxed);
+}
 
 /// A recording thread tried `BUILDING` for a batch.
 pub(crate) fn tried() {
@@ -123,6 +162,8 @@ struct Window {
     made_ns: u64,
     worst_ns: u64,
     worst_slots: u64,
+    overlaps: u64,
+    met_drains: u64,
 }
 
 fn window() -> Window {
@@ -135,6 +176,8 @@ fn window() -> Window {
         made_ns: MADE_NS.swap(0, Relaxed),
         worst_ns: MADE_WORST_NS.swap(0, Relaxed),
         worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed),
+        overlaps: OVERLAPS.swap(0, Relaxed),
+        met_drains: MET_DRAINS.swap(0, Relaxed),
     }
 }
 
@@ -143,7 +186,8 @@ fn line(frames: u64, w: Window) -> String {
     format!(
         "mirror put off (5 s, {frames} frames; per frame): tries {:.1}, put off {:.1} batches, {:.1} slots; made after all \
          {:.2} batches (a texture to make or promote {:.2}, a placed resource to make {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
-         (the longest {:.3} ms, {} slots)",
+         (the longest {:.3} ms, {} slots); in 5 s: submissions begun while another ran {}, heap syncs that waited for another's \
+         making of slots put off {}",
         per(w.tries),
         per(w.batches),
         per(w.slots),
@@ -154,6 +198,8 @@ fn line(frames: u64, w: Window) -> String {
         w.made_ns as f64 / 1e6 / frames as f64,
         w.worst_ns as f64 / 1e6,
         w.worst_slots,
+        w.overlaps,
+        w.met_drains,
     )
 }
 
@@ -200,10 +246,13 @@ mod tests {
             made_ns: 10_000_000,
             worst_ns: 1_500_000,
             worst_slots: 900,
+            overlaps: 3,
+            met_drains: 1,
         };
         let l = line(100, w);
         assert!(l.starts_with("mirror put off (5 s, 100 frames; per frame): tries 2.0, put off 0.2 batches, 30.0 slots"), "{l}");
         assert!(l.contains("made after all 0.02 batches (a texture to make or promote 0.02, a placed resource to make 0.00)"), "{l}");
         assert!(l.contains("made by the heap sync 30.0 slots in 0.100 ms (the longest 1.500 ms, 900 slots)"), "{l}");
+        assert!(l.ends_with("submissions begun while another ran 3, heap syncs that waited for another's making of slots put off 1"), "{l}");
     }
 }

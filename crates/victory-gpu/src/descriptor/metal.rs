@@ -151,6 +151,11 @@ pub(crate) struct MetalHeap {
     /// recording thread put off, `(index, record address)`, for the next heap
     /// sync ([`MetalHeap::sync_put_off`]).
     put_off: Mutex<Vec<(u32, u64)>>,
+    /// mac (`crate::put_off`): held from taking the slots put off to having
+    /// made them, so that a heap sync never finds the list empty while
+    /// another thread still makes the slots it took (and its submission
+    /// goes ahead of them).
+    draining: Mutex<()>,
 }
 
 /// mac (`crate::put_off`): what a draw needs at once of a slot put off: the
@@ -229,6 +234,7 @@ impl MetalHeap {
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
             put_off: Mutex::new(Vec::new()),
+            draining: Mutex::new(()),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -571,7 +577,21 @@ impl MetalHeap {
     /// before the submission; in parallel past 4096 of them. A slot made since
     /// (by a later draw, or by this sync's other work) is passed over as any
     /// unchanged one.
+    ///
+    /// `ExecuteCommandLists` may come from several threads at once
+    /// (`metal::queue::execute` takes no lock before its heap sync). Here a
+    /// sync that finds another thread making the slots it took waits for it
+    /// to finish (counted), so it never goes on to its submission while
+    /// slots its lists read are still being made.
     pub(crate) fn sync_put_off(&self) {
+        let _draining = match self.draining.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::put_off::met_drain();
+                self.draining.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         let mut slots = std::mem::take(&mut *self.put_off.lock().unwrap_or_else(|e| e.into_inner()));
         if slots.is_empty() {
             return;
@@ -2524,6 +2544,36 @@ mod tests {
         h.keys[3].store(79, Ordering::Release);
         assert!(h.sync_indices_with(&mut [(3, at(0))], true).is_none());
         assert_eq!(h.keys[3].load(Ordering::Acquire), 0);
+        assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    /// mac (`crate::put_off`): a heap sync that finds another thread making
+    /// the slots put off waits for it to finish before it goes on (to its
+    /// submission), and makes what is left after.
+    #[test]
+    fn a_heap_sync_waits_for_another_threads_making_of_slots_put_off() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_heap_sync_waits_for_another_threads_making_of_slots_put_off: no Metal bridge");
+            return;
+        };
+        let record = [0u32; 3];
+        let at = record.as_ptr() as u64;
+        h.keys[2].store(77, Ordering::Release);
+        h.put_off.lock().unwrap().push((2, at));
+        let (held, waited) = (std::sync::Barrier::new(2), std::time::Duration::from_millis(100));
+        let took = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _making = h.draining.lock().unwrap();
+                held.wait();
+                std::thread::sleep(waited);
+            });
+            held.wait();
+            let start = std::time::Instant::now();
+            h.sync_put_off();
+            start.elapsed()
+        });
+        assert!(took >= waited * 8 / 10, "waited for the other making: {took:?}");
+        assert_eq!(h.keys[2].load(Ordering::Acquire), 0, "and made the slot after");
         assert!(h.put_off.lock().unwrap().is_empty());
     }
 

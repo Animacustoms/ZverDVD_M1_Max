@@ -521,6 +521,8 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    // mac: one begun while another runs is counted (`VICTORY_MIRROR_PUT_OFF=1`).
+    let _executing = crate::put_off::Executing::enter();
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
     crate::debug_delay::report();
