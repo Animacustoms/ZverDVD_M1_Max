@@ -2233,29 +2233,6 @@
         }
       }
     },
-    "time.console.locked": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "«As on the console» comes after a fix to the launch script: the loader takes only values over 1/15 s, and today play-main-mac.sh hands an empty value to the game, which refuses it with a WARNING (legacy_cleanup.md, stage B, B7)."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "«Como no console» virá depois de um ajuste no script de execução: o carregador só aceita valores acima de 1/15 s, e hoje o play-main-mac.sh entrega um valor vazio ao jogo, que o recusa com WARNING (legacy_cleanup.md, etapa B, B7)."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "«Как на консоли» появится после правки скрипта запуска: загрузчик принимает только значения больше 1/15 с, а пустое значение play-main-mac.sh сейчас отдаёт игре как есть, и та отвергает его с WARNING (legacy_cleanup.md, этап B, B7)."
-          }
-        }
-      }
-    },
     "time.help.formula": {
       "extractionState": "manual",
       "localizations": {
@@ -2446,42 +2423,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "As on the console (1/15 s)"
+            "value": "As on the console (1/15 s, default)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Como no console (1/15 s)"
+            "value": "Como no console (1/15 s, padrão)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Как на консоли (1/15 с)"
-          }
-        }
-      }
-    },
-    "time.stop.default": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ s (default)"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ s (padrão)"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ с (по умолчанию)"
+            "value": "Как на консоли (1/15 с, по умолчанию)"
           }
         }
       }
@@ -2515,19 +2469,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Game time slows down below %1$@ fps, so it almost always runs with the clock. It is the script's value (VICTORY_TIME_STEP_MAX=%2$@): ZverDVD does not pass it."
+            "value": "Game time slows down below %1$@ fps: the game's own limit, as on the console. ZverDVD passes nothing (VICTORY_TIME_STEP_MAX unset)."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O tempo do jogo desacelera abaixo de %1$@ fps, ou seja, quase sempre anda como o real. É o valor do script (VICTORY_TIME_STEP_MAX=%2$@): o ZverDVD não o passa."
+            "value": "O tempo do jogo desacelera abaixo de %1$@ fps: o limite do próprio jogo, como no console. O ZverDVD não passa nada (VICTORY_TIME_STEP_MAX não definido)."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Игровое время замедляется ниже %1$@ fps, то есть почти всегда идёт как реальное. Это значение скрипта (VICTORY_TIME_STEP_MAX=%2$@): ZverDVD его не передаёт."
+            "value": "Игровое время замедляется ниже %1$@ fps: это штатный предел игры, как на консоли. ZverDVD ничего не передаёт (VICTORY_TIME_STEP_MAX не задан)."
           }
         }
       }

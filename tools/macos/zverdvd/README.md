@@ -124,10 +124,12 @@ speed = min(1, step × fps)
 
 | Position | Slows down below | Passed? |
 |---|---|---|
-| 0.25 s (default) | 4 fps | No, it's the script's own value. The command stays the same as the measured runs. |
-| 0.2 s | 5 fps | `VICTORY_TIME_STEP_MAX=0.2` |
+| As on the console (1/15 s, default) | 15 fps | No: the game's own limit. No launch script sets the switch (until 12 December 2026 they set 0.25). |
 | 0.1 s | 10 fps | `VICTORY_TIME_STEP_MAX=0.1` |
-| As on the console (1/15 s) | 15 fps | Not available yet: it needs a fix in the launch script first. |
+| 0.2 s | 5 fps | `VICTORY_TIME_STEP_MAX=0.2` |
+| 0.25 s | 4 fps | `VICTORY_TIME_STEP_MAX=0.25` |
+
+Settings saved by an older ZverDVD with 0.25 (then the default) load as "as on the console".
 
 - **Smaller steps** give smoother motion in heavy scenes. The catch is that timers, physics and AI fall behind the clock.
 - **The ⓘ button** has a calculator: type your average fps to see the game-time speed at each position.

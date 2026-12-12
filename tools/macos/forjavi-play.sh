@@ -115,6 +115,23 @@ rebuild() {
     sh tools/macos/metal-bridge.sh "target/$B" tools/macos/gnullvm-cc.sh || { echo "forjavi-play: the build of the bridge failed: not started" >&2; exit 1; }
     stamp bridge "$so_stamp" "$head" "$st"
 }
+# The longest step of the title's clamped timers, as victory-loader's time_step.rs takes VICTORY_TIME_STEP_MAX: unset,
+# empty, or 1/15 s or less, the title's own 1/15 s (no default sets it since 12 December 2026; it was 0.25 before);
+# over 1/15 up to 2, the nearest step the title holds (of two as near, the shorter); anything else is refused.
+time_step() {
+    [ -n "${VICTORY_TIME_STEP_MAX+x}" ] || { echo "the title's own 1/15 s (VICTORY_TIME_STEP_MAX unset)"; return 0; }
+    LC_ALL=C awk -v v="$VICTORY_TIME_STEP_MAX" -v own="the title's own 1/15 s" 'BEGIN {
+        s = v; gsub(/^[ \t]+|[ \t]+$/, "", s)
+        if (s == "") { print own " (VICTORY_TIME_STEP_MAX empty)"; exit }
+        if (s !~ /^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$/) { print own " (VICTORY_TIME_STEP_MAX=" v " is refused: not a number)"; exit }
+        x = s + 0
+        if (x <= 0.0666667) { print own " (VICTORY_TIME_STEP_MAX=" v " is not longer than it)"; exit }
+        if (x > 2) { print own " (VICTORY_TIME_STEP_MAX=" v " is refused: over 2 s)"; exit }
+        n = split("0.1 0.125 0.2 0.25 0.3333333 0.5 0.75 1 2", c, " "); b = c[1]
+        for (i = 2; i <= n; i++) if ((c[i] - x) ^ 2 < (b - x) ^ 2) b = c[i]
+        print "up to " (b == 0.3333333 ? "1/3" : b) " s (VICTORY_TIME_STEP_MAX=" v ")"
+    }'
+}
 # Sets `warning` and `header` (the log's first lines) or ends: exit 3 if what would run is stale and ZV_ALLOW_STALE is not 1.
 verdict() {
     judge exe "$exe_built" "$exe_stamp" victory.exe; exe_line=$line
@@ -135,6 +152,7 @@ ${problems}forjavi-play: =======================================================
 forjavi-play: sources of victory.exe: $tree; of the bridge: $btree
 forjavi-play: built $exe_line
 forjavi-play: built victory_metal.dll $(built "$dll_built"), $so_line
+forjavi-play: time step: $(time_step)
 "
 }
 

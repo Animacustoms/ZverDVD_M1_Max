@@ -72,21 +72,35 @@ pub fn wanted(value: Option<&str>) -> Option<f32> {
     value?.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > stock && *s <= 2.0)
 }
 
-/// Why a value the switch was given changes nothing ([`wanted`] refuses
-/// it); `None` for the switch unset or a value it takes. To be said at the
-/// start: a value that is refused is not the default of whoever set it
-/// either (`tools/macos/play-main-mac.sh` sets 0.25 only where the switch
-/// is unset), so the title keeps its own 1/15 s without a word otherwise.
+/// mac: what to say when the title keeps its own limit, 1/15 s: the switch
+/// unset or empty (the launchers' default since 12 December 2026; it was
+/// 0.25 before), or a number of seconds not over 1/15 (the switch can only
+/// make the step longer, so that is the title's own limit too). `None` for
+/// a value [`wanted`] takes or [`refused`] refuses.
+pub fn stock(value: Option<&str>) -> Option<String> {
+    let stock = f32::from_le_bytes(STOCK.1);
+    let why = match value.map(str::trim) {
+        None | Some("") => format!("{SWITCH} unset"),
+        Some(v) => match v.parse::<f32>() {
+            Ok(s) if s.is_finite() && s <= stock => format!("{SWITCH}={v} is not longer than it"),
+            _ => return None,
+        },
+    };
+    Some(format!(
+        "the title's own limit, 1/15 s ({why}): its clamped timers fall behind the clock below 15 frames a second. More than {stock:.4} up to 2 makes the step longer"
+    ))
+}
+
+/// Why a value the switch was given is refused: not a number of seconds,
+/// or over 2. `None` for a value [`wanted`] takes and for the title's own
+/// limit ([`stock`]). Either way the title keeps its own 1/15 s.
 pub fn refused(value: Option<&str>) -> Option<String> {
     let value = value?;
-    if wanted(Some(value)).is_some() {
+    if wanted(Some(value)).is_some() || stock(Some(value)).is_some() {
         return None;
     }
     let stock = f32::from_le_bytes(STOCK.1);
     let why = match value.trim().parse::<f32>() {
-        Ok(s) if s.is_finite() && s <= stock => format!(
-            "{s} s is not longer than the title's own longest step, 1/15 s ({stock:.4}); the switch can only make the step longer"
-        ),
         Ok(s) if s.is_finite() => format!("{s} s is over the longest step it takes, 2 s"),
         _ => "not a number of seconds".to_owned(),
     };
@@ -205,24 +219,41 @@ mod tests {
         }
     }
 
-    /// A value the switch refuses is said, with why; unset or taken, nothing.
+    /// Unset, empty or not over 1/15 s: the title's own limit, said as such
+    /// (not refused).
+    #[test]
+    fn the_titles_own_limit_is_said_as_such() {
+        let unset = stock(None).expect("unset");
+        assert!(unset.starts_with("the title's own limit, 1/15 s (VICTORY_TIME_STEP_MAX unset)"), "{unset}");
+        assert!(stock(Some(" ")).unwrap().contains("unset"));
+        let short = stock(Some("0.033")).expect("0.033");
+        assert!(short.starts_with("the title's own limit, 1/15 s (VICTORY_TIME_STEP_MAX=0.033 is not longer than it)"), "{short}");
+        assert!(short.contains("More than 0.0667 up to 2 makes the step longer"), "{short}");
+        for own in ["0", "-1", "0.05", "0.0666", "0.06666667"] {
+            assert!(stock(Some(own)).is_some(), "{own}");
+            assert_eq!(refused(Some(own)), None, "{own}");
+        }
+        for not in ["0.0667", "0.25", "2.01", "on", "nan"] {
+            assert_eq!(stock(Some(not)), None, "{not}");
+        }
+    }
+
+    /// A value the switch refuses is said, with why; unset, taken or the
+    /// title's own limit, nothing.
     #[test]
     fn a_refused_value_is_said_with_its_reason() {
-        for quiet in [None, Some("0.07"), Some("0.25"), Some(" 2 ")] {
+        for quiet in [None, Some(""), Some("0.033"), Some("0.07"), Some("0.25"), Some(" 2 ")] {
             assert_eq!(refused(quiet), None, "{quiet:?}");
         }
-        let short = refused(Some("0.05")).expect("refused");
-        assert!(short.starts_with("VICTORY_TIME_STEP_MAX=0.05 is refused (0.05 s is not longer than the title's own longest step, 1/15 s (0.0667)"), "{short}");
-        assert!(short.contains("the title keeps its 1/15 s") && short.contains("more than 0.0667 up to 2"), "{short}");
-        assert!(refused(Some("0")).unwrap().contains("not longer than"));
-        assert!(refused(Some("-1")).unwrap().contains("not longer than"));
         assert!(refused(Some("2.01")).unwrap().contains("2.01 s is over the longest step it takes, 2 s"));
-        for junk in ["", "on", "nan", "inf", "-inf"] {
-            assert!(refused(Some(junk)).unwrap().contains("not a number of seconds"), "{junk}");
+        for junk in ["on", "nan", "inf", "-inf"] {
+            let why = refused(Some(junk)).unwrap();
+            assert!(why.contains("not a number of seconds") && why.contains("the title keeps its 1/15 s"), "{junk}");
         }
-        // Every value is either taken or said.
-        for value in ["0.0666", "0.06666667", "0.0667", "1", "3"] {
-            assert_ne!(wanted(Some(value)).is_some(), refused(Some(value)).is_some(), "{value}");
+        // Every value is exactly one of taken, the title's own limit, refused.
+        for value in ["", "0", "0.033", "0.0666", "0.06666667", "0.0667", "1", "3", "on"] {
+            let said = [wanted(Some(value)).is_some(), stock(Some(value)).is_some(), refused(Some(value)).is_some()];
+            assert_eq!(said.iter().filter(|&&b| b).count(), 1, "{value}: {said:?}");
         }
     }
 

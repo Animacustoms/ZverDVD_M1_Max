@@ -309,7 +309,8 @@ pub fn run(
         }
     }
     // macOS port: the longest step the title's clamped timers take in a
-    // frame, made longer (victory_loader::time_step); off unless asked for.
+    // frame, made longer (victory_loader::time_step); off unless asked for,
+    // and then the line says the title's own limit, 1/15 s, applies.
     let time_step = std::env::var(victory_loader::time_step::SWITCH).ok();
     if let Some(seconds) = victory_loader::time_step::wanted(time_step.as_deref()) {
         match victory_loader::time_step::patch(image.base() as u64, seconds) {
@@ -322,6 +323,8 @@ pub fn run(
         // A value that is refused left the title as it is without a word
         // before, the launcher's default with it.
         println!("time step      not applied: WARNING: {why}");
+    } else if let Some(note) = victory_loader::time_step::stock(time_step.as_deref()) {
+        println!("time step      stock: {note}");
     }
     // macOS port: map pieces nobody asks for any more are put out when the
     // title's pool of buildings fills up (victory_loader::map_evict); off

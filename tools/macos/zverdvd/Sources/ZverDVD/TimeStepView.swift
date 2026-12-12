@@ -6,7 +6,7 @@ struct TimeStepBox: View {
     @Bindable var model: LauncherModel
     @State private var help = false
 
-    /// The slider runs over the stops that can be chosen; "as on the console" sits locked to its left.
+    /// The slider runs over the stops that can be chosen, "as on the console" (the default) at its left.
     private var choosable: [TimeStep.Stop] { TimeStep.stops.filter(\.available) }
 
     var body: some View {
@@ -14,10 +14,6 @@ struct TimeStepBox: View {
         let stop = TimeStep.stop(model.settings.timeStep)
         GroupBox {
             VStack(alignment: .leading, spacing: 6) {
-                Label(TimeStepText.name(TimeStep.stops[0], t), systemImage: "lock.fill")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .help(t("time.console.locked"))
                 Slider(
                     value: Binding(
                         get: { Double(choosable.firstIndex { $0.id == stop.id } ?? choosable.count - 1) },
@@ -38,7 +34,6 @@ struct TimeStepBox: View {
                     }
                 }
                 Text(TimeStepText.summary(stop, t)).font(.caption).fixedSize(horizontal: false, vertical: true)
-                Text(t("time.console.locked")).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
@@ -53,12 +48,11 @@ struct TimeStepBox: View {
 }
 
 enum TimeStepText {
-    /// A stop's name: "As on the console (1/15 s)", "0.1 s", "0.25 s (default)" in the interface language.
+    /// A stop's name: "As on the console (1/15 s, default)", "0.1 s", "0.25 s" in the interface language.
     static func name(_ s: TimeStep.Stop, _ t: Loc) -> String {
         switch s.id {
         case "console": return t("time.stop.console")
-        case TimeStep.defaultID: return t("time.stop.default", t.number(s.seconds, fraction: 2))
-        default: return t("time.stop.seconds", t.number(s.seconds, fraction: 1))
+        default: return t("time.stop.seconds", t.number(s.seconds, fraction: (s.seconds * 10).rounded() == s.seconds * 10 ? 1 : 2))
         }
     }
 
@@ -111,7 +105,6 @@ struct TimeStepHelp: View {
             Divider()
             Text(t("time.help.practice.title")).font(.subheadline.bold())
             Text(t("time.help.practice")).fixedSize(horizontal: false, vertical: true)
-            Text(t("time.console.locked")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
         .frame(width: 470)

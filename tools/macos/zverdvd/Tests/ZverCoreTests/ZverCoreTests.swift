@@ -95,16 +95,31 @@ final class TimeStepTests: XCTestCase {
         XCTAssertEqual(TimeStep.slowsBelow(step: 0.2), 5, accuracy: 1e-9)
     }
 
-    /// The loader refuses anything up to 1/15 (time_step.rs): "as on the console" is not passed at all and
-    /// cannot be chosen yet; the scripts' 0.25 is not passed either.
+    /// "As on the console" (1/15 s, the title's own limit) is the default and is not passed; no launcher sets
+    /// the switch any more (play-main-mac.sh set 0.25 until 12 December 2026), so 0.25 is passed when chosen.
     func testWhatIsPassed() {
+        XCTAssertEqual(TimeStep.defaultID, "console")
         XCTAssertNil(TimeStep.envValue("console"))
-        XCTAssertFalse(TimeStep.stop("console").available)
+        XCTAssertTrue(TimeStep.stop("console").available)
         XCTAssertEqual(TimeStep.envValue("0.1"), "0.1")
         XCTAssertEqual(TimeStep.envValue("0.2"), "0.2")
-        XCTAssertNil(TimeStep.envValue("0.25"))
+        XCTAssertEqual(TimeStep.envValue("0.25"), "0.25")
+        XCTAssertEqual(TimeStep.stop("unknown").id, TimeStep.defaultID)
         for s in TimeStep.stops where s.passed { XCTAssertGreaterThan(s.seconds, 1.0 / 15.0) }
         XCTAssertEqual(Settings().timeStep, TimeStep.defaultID)
+    }
+
+    /// Settings saved before version 2 with "0.25" (then the default, not passed) load as the new default;
+    /// a 0.25 chosen in version 2 stays.
+    func testOldDefaultBecomesTheConsole() throws {
+        let old = #"{"repoRoot":"/r","timeStep":"0.25"}"#
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: Data(old.utf8)).timeStep, TimeStep.defaultID)
+        let old01 = #"{"repoRoot":"/r","timeStep":"0.1"}"#
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: Data(old01.utf8)).timeStep, "0.1")
+        var s = Settings()
+        s.timeStep = "0.25"
+        let again = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(again.timeStep, "0.25")
     }
 
     /// Only Series X is passed: Series S is the scripts' default, so the A/B command does not change.
@@ -159,7 +174,8 @@ final class LanguageTests: XCTestCase {
         XCTAssertEqual(Loc(.enGB, resources: res)("run.play"), "Play")
         XCTAssertEqual(Loc(.ru, resources: res)("preset.count", 3), "задано флагов: 3")
         let ru = Loc(.ru, resources: res)
-        XCTAssertEqual(ru("time.stop.default", ru.number(0.25, fraction: 2)), "0,25 с (по умолчанию)")
+        XCTAssertEqual(ru("time.stop.console"), "Как на консоли (1/15 с, по умолчанию)")
+        XCTAssertEqual(ru("time.stop.seconds", ru.number(0.25, fraction: 2)), "0,25 с")
         XCTAssertEqual(ru("mac.cpu", 10, 8, 2), "CPU 10 ядер (8 произв. + 2 энергоэфф.)")
     }
 

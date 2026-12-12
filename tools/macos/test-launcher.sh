@@ -43,6 +43,11 @@ run() {
 head=$(gc rev-parse HEAD)
 built "$head" clean
 run "built from HEAD, clean" 0 "sources of victory.exe: clean; of the bridge: clean" "WARNING"
+# The time step: no default sets it (the title's own 1/15 s); a value given from outside is passed and said.
+run "time step unset: the title's own, not passed" 0 "time step: the title's own 1/15 s (VICTORY_TIME_STEP_MAX unset)" "VICTORY_TIME_STEP_MAX="
+run "time step 0.25 given: passed and said" 0 "time step: up to 0.25 s (VICTORY_TIME_STEP_MAX=0.25)" "the title's own" VICTORY_TIME_STEP_MAX=0.25
+run "time step 0.033 given: the title's own, said" 0 "time step: the title's own 1/15 s (VICTORY_TIME_STEP_MAX=0.033 is not longer than it)" "" VICTORY_TIME_STEP_MAX=0.033
+run "time step 0.3: the nearest the title holds" 0 "time step: up to 1/3 s (VICTORY_TIME_STEP_MAX=0.3)" "" VICTORY_TIME_STEP_MAX=0.3
 mkdir -p "$c/crates/victory-gpu/examples"; : > "$c/crates/victory-gpu/examples/local_tool.rs"
 run "an untracked example is not a source of victory.exe" 0 "sources of victory.exe: clean" "uncommitted"
 echo "// edit" >> "$c/crates/victory-gpu/src/lib.rs"

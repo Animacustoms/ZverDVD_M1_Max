@@ -40,7 +40,10 @@ d VICTORY_VIEW_INLINE all
 d VICTORY_HALVES_LDS_ROUNDS 1;     d VICTORY_PLACED_AT_ONCE keep
 d VICTORY_INPUT_LATCH 1;           d VICTORY_INPUT_REFOCUS 1
 d VICTORY_INPUT_WATCH 1;           d VICTORY_STICK_DEADZONE 0.15
-d VICTORY_TIME_STEP_MAX 0.25;     d VICTORY_DESCRIPTOR_AS_DATA 1
+# VICTORY_TIME_STEP_MAX is not set: the title keeps its own limit, 1/15 s a frame, and its clamped timers fall
+# behind the clock below 15 fps (since 12 December 2026; before, 0.25 here: they kept up down to 4 fps). Set it
+# (0.1 up to 2, e.g. 0.25) to make the step longer; 1/15 or less is the title's own limit (victory-loader time_step.rs).
+d VICTORY_DESCRIPTOR_AS_DATA 1
 d VICTORY_PAD_REARM 1;            d VICTORY_PAD_RUMBLE 0
 d VICTORY_SLOT_STEPS batch;       d VICTORY_QUAD_SWAP 1
 d VICTORY_VETTED_PAGES 1;         d VICTORY_WATCH_RUNS 1

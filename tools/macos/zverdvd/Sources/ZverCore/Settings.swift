@@ -20,6 +20,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var mipDrop: String = "1"
     /// The game-time slider (`TimeStep.stops` id).
     public var timeStep: String = TimeStep.defaultID
+    /// 2 since the default became "as on the console" (12 December 2026); settings without it are older.
+    public var timeStepVersion: Int = 2
     /// The game's executable, as a macOS path.
     public var exePath: String = ""
     public var dataDir: String = ""
@@ -49,6 +51,12 @@ public struct Settings: Codable, Equatable, Sendable {
         renderSize = try c.decodeIfPresent(String.self, forKey: .renderSize) ?? d.renderSize
         mipDrop = try c.decodeIfPresent(String.self, forKey: .mipDrop) ?? d.mipDrop
         timeStep = try c.decodeIfPresent(String.self, forKey: .timeStep) ?? d.timeStep
+        // Before version 2, "0.25" was the default and was not passed (the scripts set it): it meant "the
+        // default", which is now "as on the console".
+        if (try c.decodeIfPresent(Int.self, forKey: .timeStepVersion) ?? 1) < 2, timeStep == "0.25" {
+            timeStep = d.timeStep
+        }
+        timeStepVersion = d.timeStepVersion
         exePath = try c.decodeIfPresent(String.self, forKey: .exePath) ?? d.exePath
         dataDir = try c.decodeIfPresent(String.self, forKey: .dataDir) ?? d.dataDir
         cacheDir = try c.decodeIfPresent(String.self, forKey: .cacheDir) ?? d.cacheDir
