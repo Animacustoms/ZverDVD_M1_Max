@@ -16,6 +16,7 @@ pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod barrier_stats;
 pub(crate) mod clear_stats;
+pub(crate) mod evict_watch;
 pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
 pub(crate) mod stream;

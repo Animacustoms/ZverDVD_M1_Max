@@ -311,6 +311,10 @@ pub(crate) fn evict_unused(frame: u64) {
     const UNUSED_LOW: u64 = 64 << 20;
     const TOTAL_HIGH: u64 = 3 << 30;
     const MIN_AGE: u64 = 30;
+    let watch = super::evict_watch::on();
+    if watch {
+        super::evict_watch::report();
+    }
     let (live_b, unused_b, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
@@ -361,6 +365,9 @@ pub(crate) fn evict_unused(frame: u64) {
                     && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
             });
             if ok && let Some(t) = m.remove(&k) {
+                if watch {
+                    super::evict_watch::evicted(k, t.gpu_written.load(Ordering::Relaxed), t.watch_info(frame));
+                }
                 rem_unused = rem_unused.saturating_sub(sz);
                 by_remove.push((mem, k));
                 evicted.push(t);
@@ -1443,6 +1450,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     }
     let t = Arc::new(make(memory, desc, more, Some(key))?);
     let inserted_new = map.insert(key, t.clone());
+    if inserted_new.is_none() && super::evict_watch::on() {
+        let frame = crate::frame::current();
+        super::evict_watch::made(key, t.handle, frame, t.watch_info(frame));
+    }
     if let Some(old) = inserted_new {
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -2348,6 +2359,19 @@ pub(crate) fn repoint_promoted(m: &super::Metal) {
 }
 
 impl MetalTexture {
+    /// What `super::evict_watch` says of it (`frame`: of an eviction).
+    fn watch_info(&self, frame: u64) -> super::evict_watch::Info {
+        super::evict_watch::Info {
+            bytes: self.est_bytes,
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            depth_or_layers: self.depth_or_layers,
+            mips: self.mips,
+            frame,
+        }
+    }
+
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
     /// with optional channel `swizzle` (0: identity); the texture itself when
@@ -2768,6 +2792,9 @@ impl MetalTexture {
             self.uploading.store(false, Ordering::Release);
             return;
         };
+        if super::evict_watch::on() {
+            super::evict_watch::filling(self.handle);
+        }
         // Counted when it goes, at whichever return.
         let mut reads = Reads::default();
         let (memory, len) = (self.memory, layout.size as usize);
