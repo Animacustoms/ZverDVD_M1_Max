@@ -119,6 +119,8 @@ mod native_write_dests;
 pub(crate) mod metal;
 // mac: quicker keys on the recording path (`VICTORY_FAST_KEYS=1`); plain std.
 mod fast_keys;
+// mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
+mod debug_delay;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
 #[cfg(windows)]
 mod exception_stats;

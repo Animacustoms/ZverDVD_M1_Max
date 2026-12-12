@@ -2300,6 +2300,9 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; read
+        // before the handler was added; one load without it).
+        crate::debug_delay::here(crate::debug_delay::Place::Fault);
         #[cfg(feature = "diagnostics")]
         let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);
         // From 64bitMango e4444060: another thread's fault opened the block
@@ -2369,6 +2372,7 @@ fn install() {
     ONCE.call_once(|| unsafe {
         // mac: read before any fault: the handler must not allocate.
         crate::nmt_pages::mode();
+        crate::debug_delay::setting();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }

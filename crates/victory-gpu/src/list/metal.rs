@@ -1934,6 +1934,8 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
+    crate::debug_delay::here(crate::debug_delay::Place::Close);
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK

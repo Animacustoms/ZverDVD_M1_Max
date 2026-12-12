@@ -521,6 +521,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
+    crate::debug_delay::here(crate::debug_delay::Place::Execute);
+    crate::debug_delay::report();
     workers();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
