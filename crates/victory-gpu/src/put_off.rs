@@ -12,8 +12,8 @@
 //! - got it: the slots are made as before;
 //! - not: the batch goes to its heap's list of slots put off, and the
 //!   recording goes on. The heap sync before the next submission
-//!   (`descriptor::sync`, on the submitting thread, in parallel past 4096
-//!   slots) makes them first among its work, before `upload_viewed`. A slot
+//!   (`descriptor::sync`, on the submitting thread alone) makes them first
+//!   among its work, before `upload_viewed`. A slot
 //!   put off is still "needs mirror", so the next draw that reads it tries
 //!   again.
 //!

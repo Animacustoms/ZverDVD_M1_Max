@@ -609,8 +609,8 @@ impl MetalHeap {
         crate::put_off::made_at_close(slots.len(), making);
     }
 
-    /// mac (`crate::put_off`): makes the slots recording threads put off,
-    /// before the submission; in parallel past 4096 of them. A slot made since
+    /// mac (`crate::put_off`): makes the slots recording threads put off and
+    /// Close left, before the submission, on the submitting thread. A slot made since
     /// (by a later draw, or by this sync's other work) is passed over as any
     /// unchanged one.
     ///
@@ -636,13 +636,9 @@ impl MetalHeap {
         crate::put_off::distinct(&mut slots);
         // mac: they are this sync's (`VICTORY_MIRROR_COVER=1`, counts only).
         crate::mirror_cover::visited(self as *const Self as usize, &crate::put_off::ranges(&slots));
-        let workers = rayon::current_num_threads().clamp(1, 6);
-        if slots.len() >= 4096 && workers > 1 {
-            use rayon::prelude::*;
-            slots.par_chunks(slots.len().div_ceil(workers)).for_each(|part| self.sync_changed(part, None));
-        } else {
-            self.sync_changed(&slots, None);
-        }
+        // On this thread alone: rayon's workers waited for BUILDING here and
+        // took cores from the streaming threads (series pa, 12 Dec).
+        self.sync_changed(&slots, None);
         crate::put_off::made(slots.len(), making);
     }
 
