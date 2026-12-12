@@ -86,6 +86,29 @@ static id<MTLFence> fence;
 // VICTORY_METAL_RR_FRAG_WAIT=3: a second fence that only compute and blit encoders update (never a render pass), so
 // a pass prep encoder after a render pass can wait for the compute and blit work before that pass, not for the pass.
 static id<MTLFence> gfence;
+// VICTORY_METAL_QUEUE_FENCES=ceiling (needs VICTORY_METAL_QUEUE_TAG=1; off by default; a measure only, the picture may
+// be wrong): the command buffers of the title's compute queue (K_QUEUE_TAG 2) order their encoders by this fence, not
+// by `fence`, so they wait for nothing of the other queues' or of ours (uploads, presents) and nothing waits for them:
+// the most two chains in one queue could give, with none of the joins D3D12 orders (the title's waits, our signals).
+static id<MTLFence> cfence;
+static _Atomic u64 cfence_cbs; // command buffers ordered by `cfence`
+static int queue_fences_ceiling(void);
+// Under it, every command buffer's event signal (`serial`) still means all work up to it is done, as the pools,
+// the held objects and the title's frees assume (`release_held_in_pool`, `wait_serial`, `scratch_serial`): before
+// the signal, a blit of 4 bytes into `join_buf` waits for both fences and updates neither (`chain_join`), so the
+// signal waits for the other chain while no encoder of either chain waits for it.
+static id<MTLBuffer> join_buf;
+static _Atomic u64 join_n;
+static void chain_join(id<MTLCommandBuffer> commands)
+{
+    if (!join_buf) return;
+    id<MTLBlitCommandEncoder> j = [commands blitCommandEncoder];
+    [j waitForFence:fence];
+    [j waitForFence:cfence];
+    [j fillBuffer:join_buf range:NSMakeRange(0, 4) value:0];
+    [j endEncoding];
+    atomic_fetch_add(&join_n, 1);
+}
 // VICTORY_METAL_MESH_PULL: a third fence, which a render pass with pulled draws updates after its vertex stage and the
 // next pulled draws' kernels wait for: what they write to the scratch ring may take the place of what that pass's
 // vertex stage read (its fragment stage reads none of it, so that still overlaps). Made with the ring.
@@ -879,6 +902,7 @@ static NTSTATUS init(void *p)
             event = [device newSharedEvent];
             fence = [device newFence];
             gfence = [device newFence];
+            cfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"victory";
             rd.initialCapacity = 4096;
@@ -887,6 +911,10 @@ static NTSTATUS init(void *p)
             if (residency) {
                 [residency requestResidency];
                 [queue addResidencySet:residency];
+            }
+            if (residency && queue_fences_ceiling()) {
+                join_buf = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+                if (join_buf) { [residency addAllocation:join_buf]; [residency commit]; }
             }
             init_cache();
         }
@@ -4436,6 +4464,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     qn += snprintf(ql + qn, sizeof ql - qn, " %s %.1f/%llu %.1f/%llu %.1f/%llu%s", qname[j], gt.q_ms[qq][0], gt.q_n[qq][0],
                                    gt.q_ms[qq][1], gt.q_n[qq][1], gt.q_ms[qq][2], gt.q_n[qq][2], j < 4 ? ";" : "");
                 }
+                if (queue_fences_ceiling() && qn < (int)sizeof ql - 160)
+                    qn += snprintf(ql + qn, sizeof ql - qn, "; ordered by the compute queue's own fence (VICTORY_METAL_QUEUE_FENCES=ceiling) %llu "
+                                   "command buffers since the start, signals joined to both chains %llu",
+                                   (unsigned long long)atomic_load(&cfence_cbs), (unsigned long long)atomic_load(&join_n));
                 fprintf(stderr, "%s\n", ql);
             }
             {
@@ -4713,6 +4745,30 @@ static void pull_say(void)
     fprintf(stderr, "%s\n", line);
 }
 static void release_held(void);
+static int queue_fences_ceiling(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_QUEUE_FENCES");
+        on = v && strcmp(v, "ceiling") == 0;
+        if (on)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_QUEUE_FENCES=ceiling: the title's compute queue's command buffers are ordered "
+                    "by a fence of their own, with no joins (a measure only; needs VICTORY_METAL_QUEUE_TAG=1)\n");
+    }
+    return on;
+}
+
+// The fence a command buffer's encoders wait for and update: `cfence` for one of the title's compute queue's work
+// under VICTORY_METAL_QUEUE_FENCES=ceiling (its stream begins with K_QUEUE_TAG 2), else `fence`.
+static id<MTLFence> chain_fence(const u64 *w, u64 words)
+{
+    if (words >= 2 && (w[0] & 0xffff) == K_QUEUE_TAG && w[1] == 2 && queue_fences_ceiling()) {
+        atomic_fetch_add(&cfence_cbs, 1);
+        return cfence;
+    }
+    return fence;
+}
+
 static NTSTATUS submit(void *p)
 {
     fast_cores();
@@ -4720,6 +4776,9 @@ static NTSTATUS submit(void *p)
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        // VICTORY_METAL_QUEUE_FENCES=ceiling: this command buffer's chain (`chain_fence`; all of `submit` uses it).
+        id<MTLFence> fence = chain_fence(w, a->words);
+        const int on_cfence = fence == cfence;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
@@ -4782,7 +4841,7 @@ static NTSTATUS submit(void *p)
         // encoder opened right after a render pass (it waits and updates `gfence` only), `after_gonly` whether the
         // last encoder ended was one (the pass after it waits for `gfence` before its geometry, `fence` before its
         // fragment stage); `g3` whether compute and blit encoders update `gfence` too.
-        const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3;
+        const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3 && !on_cfence; // the other chain's work feeds no pass prep
         int prep_gonly = 0, after_gonly = 0;
         int pull_pass = 0; // VICTORY_METAL_MESH_PULL: the open render pass has pulled draws (END_RENDER updates `pfence`)
         int pull_slot = 0; // and which of the two fences is that pass's (set with its kernels' encoder)
@@ -6672,6 +6731,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        chain_join(commands); // VICTORY_METAL_QUEUE_FENCES=ceiling: the signal below waits for both chains
         os_unfair_lock_lock(&residency_lock);
         if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
             for (id o in res_pending_remove) [residency removeAllocation:o];
@@ -7098,6 +7158,7 @@ static NTSTATUS promote_texture(void *p)
             remap_map[k] = OBJ(pairs[2 * i + 1]);
         }
         os_unfair_lock_unlock(&remap_lock);
+        chain_join(commands); // VICTORY_METAL_QUEUE_FENCES=ceiling: the signal below waits for both chains
         u64 serial = ++last_serial;
         [commands encodeSignalEvent:event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
