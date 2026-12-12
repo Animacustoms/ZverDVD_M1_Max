@@ -50,6 +50,18 @@
 # dispatch for all the draws of the pass. The
 # compute column holds the kernel's time. The table: target/mesh-probe/pull.txt.
 #
+# tools/macos/mesh-probe.sh empty [frames]
+# The kernels as the backend runs them (VICTORY_METAL_MESH_PULL): a dispatch
+# a draw in a concurrent encoder, each dispatch's groups fetched from
+# indirect arguments that a kernel in the same encoder wrote (untracked,
+# after a memory barrier, as the backend's pull_prep), and indexed indirect
+# draws. What a dispatch of no group costs (every 2nd or every draw empty,
+# encoded or left out), and what the prep and the kernels cost in two
+# encoders ordered by the fence (the backend's way) against one encoder with
+# a memory barrier between (VICTORY_METAL_PULL_ONE_ENC=1): the compute and
+# gap columns are then the kernels' encoder's. The table:
+# target/mesh-probe/empty.txt.
+#
 # tools/macos/mesh-probe.sh payload [frames]
 # The mesh draws against the kernel and indexed vertex draws with vertices
 # of a title's size: a position and 6 or 12 more float4 a vertex (112 and
@@ -62,7 +74,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
-if [ "$1" = cost ] || [ "$1" = gap ] || [ "$1" = pull ] || [ "$1" = payload ]; then
+if [ "$1" = cost ] || [ "$1" = gap ] || [ "$1" = pull ] || [ "$1" = payload ] || [ "$1" = empty ]; then
     OUT="$ROOT/target/mesh-probe"
     mkdir -p "$OUT"
     /usr/bin/clang -O2 -fobjc-arc -Wall -o "$OUT/mesh-cost" -x objective-c - -framework Metal -framework Foundation <<'OBJC'
@@ -186,6 +198,10 @@ struct probe {
     int pull;      // the triangles by a kernel of ours and indexed vertex draws: 1 a dispatch a draw, 2 one dispatch a pass,
                    // 3 a dispatch a draw in a concurrent encoder (the dispatches write apart)
     int attrs;     // float4 a vertex beside the position, and a draw number a primitive (0: the position only)
+    int ind_k;     // `pull`: each kernel's groups from the indirect arguments (`args`, as the draws'), not given directly
+    int split;     // `pull`: the tick and the arguments' kernel in an encoder of their own, the kernels in the next one
+                   // (ordered by the fence); else one encoder, with a memory barrier before the kernels under `ind_k`
+    int skip;      // `pull`: the kernels of draws with no group are not encoded
 };
 
 static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -282,7 +298,7 @@ static void run(const struct probe *q, int frames, int header)
         iargs = [device newBufferWithLength:20 * MAX_DRAWS options:MTLResourceStorageModeShared];
         for (int d = 0; d < draws; d++) {
             uint32_t *a = (uint32_t *)iargs.contents + 5 * d;
-            a[0] = (uint32_t)((NSUInteger)q->groups * istride); a[1] = 1; a[2] = (uint32_t)((NSUInteger)d * (NSUInteger)q->groups * istride); a[3] = 0; a[4] = 0;
+            a[0] = q->empty && d % q->empty == 0 ? 0 : (uint32_t)((NSUInteger)q->groups * istride); a[1] = 1; a[2] = (uint32_t)((NSUInteger)d * (NSUInteger)q->groups * istride); a[3] = 0; a[4] = 0;
         }
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -309,17 +325,33 @@ static void run(const struct probe *q, int frames, int header)
                 cd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 6 * p;
                 cd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 6 * p + 1;
             }
+            // The tick and, with `gpu_args`, the arguments' kernel; with `split` in an untimed encoder of their own
+            // before this one (ordered by the fence), else in it (then a barrier before kernels that fetch them).
+            void (^prep)(id<MTLComputeCommandEncoder>) = ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:tick];
+                [e setBuffer:scratch offset:0 atIndex:0];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (q->gpu_args) {
+                    if (q->gpu_args == 2) [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [e setComputePipelineState:clamp];
+                    [e setBuffer:asked offset:0 atIndex:0];
+                    [e setBuffer:args offset:0 atIndex:1];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(draws + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+            };
+            const int split = q->split && q->pull;
+            if (split) {
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:cd.dispatchType];
+                [e waitForFence:fence];
+                prep(e);
+                [e updateFence:fence];
+                [e endEncoding];
+            }
             id<MTLComputeCommandEncoder> c = [cb computeCommandEncoderWithDescriptor:cd];
             [c waitForFence:fence];
-            [c setComputePipelineState:tick];
-            [c setBuffer:scratch offset:0 atIndex:0];
-            [c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            if (q->gpu_args) {
-                if (q->gpu_args == 2) [c memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [c setComputePipelineState:clamp];
-                [c setBuffer:asked offset:0 atIndex:0];
-                [c setBuffer:args offset:0 atIndex:1];
-                [c dispatchThreadgroups:MTLSizeMake((NSUInteger)(draws + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (!split) {
+                prep(c);
+                if (q->ind_k && q->gpu_args == 2) [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             if (q->pull) {
                 [c setComputePipelineState:meshk];
@@ -330,9 +362,13 @@ static void run(const struct probe *q, int frames, int header)
                     [c setBytes:pp length:sizeof pp atIndex:2];
                     [c dispatchThreadgroups:MTLSizeMake(slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
                 } else for (int d = 0; d < draws; d++) {
+                    if (q->skip && q->empty && d % q->empty == 0) continue;
                     uint32_t pp[8] = {(uint32_t)q->written, TRIS, (uint32_t)(p * 64 + d), (uint32_t)q->work, ~0u, (uint32_t)(d * q->groups), (uint32_t)istride, 0};
                     [c setBytes:pp length:sizeof pp atIndex:2];
-                    [c dispatchThreadgroups:MTLSizeMake((NSUInteger)q->groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+                    if (q->ind_k)
+                        [c dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:20 * (NSUInteger)d threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+                    else
+                        [c dispatchThreadgroups:MTLSizeMake((NSUInteger)q->groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
                 }
             }
             [c updateFence:fence];
@@ -424,6 +460,7 @@ int main(int argc, char **argv)
         const int gap_cases = argc > 1 && !strcmp(argv[1], "gap");
         const int pull_cases = argc > 1 && !strcmp(argv[1], "pull");
         const int payload_cases = argc > 1 && !strcmp(argv[1], "payload");
+        const int empty_cases = argc > 1 && !strcmp(argv[1], "empty");
         int frames = argc > 2 ? atoi(argv[2]) : 120;
         if (frames < 20) frames = 20;
         device = MTLCreateSystemDefaultDevice();
@@ -463,6 +500,28 @@ int main(int argc, char **argv)
                 q.name = names[k]; q.mesh = w == 0; q.pull = w == 1 ? 3 : w == 2 ? 2 : 0; q.attrs = attrs_of[a];
                 run(&q, frames, header); header = 0;
             }
+            return 0;
+        }
+        if (empty_cases) {
+            // The backend's way (concurrent kernels, indirect groups written by a kernel, untracked, indexed indirect
+            // draws), one thing changed at a time (the fields of `pull`'s cases, then attrs, ind_k, split, skip).
+            static const struct probe empties[] = {
+                {"96x16, one encoder",                          0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0},
+                {"96x16, two encoders",                         0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 1, 0},
+                {"96x16, every 2nd empty",                      0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0},
+                {"96x16, every 2nd empty, left out",            0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 0, 1},
+                {"96x16, every 2nd empty, two encoders",        0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 2, 3, 0, 1, 1, 0},
+                {"96x16, all empty",                            0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 1, 3, 0, 1, 0, 0},
+                {"96x16, all empty, left out",                  0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 1, 3, 0, 1, 0, 1},
+                {"96x16, all empty, two encoders",              0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 1, 3, 0, 1, 1, 0},
+                {"96x16, work 64, every 2nd empty",             0, 1, 0,  96,  16, 64, 2, 1, 1, 0, 2, 3, 0, 1, 0, 0},
+                {"96x16, work 64, every 2nd empty, left out",   0, 1, 0,  96,  16, 64, 2, 1, 1, 0, 2, 3, 0, 1, 0, 1},
+                {"96x16, 5 targets, two encoders",              0, 1, 0,  96,  16,  0, 2, 1, 5, 0, 0, 3, 0, 1, 1, 0},
+                {"96x16, 5 targets, one encoder",               0, 1, 0,  96,  16,  0, 2, 1, 5, 0, 0, 3, 0, 1, 0, 0},
+                {"96x16, one encoder (again)",                  0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 0, 0},
+                {"96x16, two encoders (again)",                 0, 1, 0,  96,  16,  0, 2, 1, 1, 0, 0, 3, 0, 1, 1, 0},
+            };
+            for (size_t i = 0; i < sizeof empties / sizeof empties[0]; i++) { run(&empties[i], frames, header); header = 0; }
             return 0;
         }
         if (pull_cases) {
