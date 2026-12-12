@@ -21,9 +21,10 @@
 //! (`pending_twin_uses`) and the copy-back textures it writes
 //! (`note_texback`), comes from each slot's view record, as making it would
 //! give them (`MetalHeap::put_off_uses`), not from the slot's last state.
-//! Where that would need a texture made or promoted, or the view is of
-//! memory the title placed itself, the batch is made the blocking way, as
-//! without the switch (counted: "made after all").
+//! A view of memory the title placed itself is looked up as making it
+//! would (`resource::texture_found_at`). Where that would need a texture
+//! made or promoted, or a title resource made at placed memory, the batch is
+//! made the blocking way, as without the switch (counted: "made after all").
 //!
 //! A line every 5 s (`VICTORY_MIRROR_PUT_OFF=1`): batches and slots put off,
 //! made after all by reason, and the slots the heap sync made of them with
@@ -56,7 +57,7 @@ pub(crate) fn on() -> bool {
 pub(crate) enum After {
     /// A slot's texture is not made yet, lacks a usage, or would be promoted.
     Texture = 0,
-    /// A view of memory the title placed itself.
+    /// A view of memory the title placed itself with no title resource made there yet.
     Placed = 1,
 }
 
@@ -141,7 +142,7 @@ fn line(frames: u64, w: Window) -> String {
     let per = |n: u64| n as f64 / frames as f64;
     format!(
         "mirror put off (5 s, {frames} frames; per frame): tries {:.1}, put off {:.1} batches, {:.1} slots; made after all \
-         {:.2} batches (a texture to make or promote {:.2}, placed memory {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
+         {:.2} batches (a texture to make or promote {:.2}, a placed resource to make {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
          (the longest {:.3} ms, {} slots)",
         per(w.tries),
         per(w.batches),
@@ -202,7 +203,7 @@ mod tests {
         };
         let l = line(100, w);
         assert!(l.starts_with("mirror put off (5 s, 100 frames; per frame): tries 2.0, put off 0.2 batches, 30.0 slots"), "{l}");
-        assert!(l.contains("made after all 0.02 batches (a texture to make or promote 0.02, placed memory 0.00)"), "{l}");
+        assert!(l.contains("made after all 0.02 batches (a texture to make or promote 0.02, a placed resource to make 0.00)"), "{l}");
         assert!(l.contains("made by the heap sync 30.0 slots in 0.100 ms (the longest 1.500 ms, 900 slots)"), "{l}");
     }
 }

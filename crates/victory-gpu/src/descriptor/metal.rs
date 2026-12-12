@@ -493,7 +493,7 @@ impl MetalHeap {
     /// mac (`crate::put_off`): what a draw needs at once of `slots` (distinct,
     /// changed) were they made now, from their view records, without
     /// `BUILDING` and without making anything; `Err` where that would need a
-    /// texture made or promoted, or a view of placed memory looked at.
+    /// texture made or promoted, or a title resource made at placed memory.
     ///
     /// As [`entry`] and `texture_entry` set `SlotMeta::depth` and
     /// `SlotMeta::texback`, but where `texture_entry` then fails to make a
@@ -501,7 +501,6 @@ impl MetalHeap {
     /// null and need neither: here it still has them, which costs a sync or a
     /// copy-back, nothing wrong.
     fn put_off_uses(&self, slots: &[(u32, u64)]) -> Result<Vec<PutOffUse>, crate::put_off::After> {
-        use crate::metal::format;
         use crate::put_off::After;
         let mut out = Vec::with_capacity(slots.len());
         for &(_, handle) in slots {
@@ -514,38 +513,58 @@ impl MetalHeap {
                 out.push((None, None));
                 continue;
             };
-            let (resource, desc, unordered) = match &*view {
-                View::Shader(resource, desc) => (*resource as This, desc.as_ref(), false),
-                View::Unordered(resource, _, desc) => (*resource as This, desc.as_ref(), true),
-                View::Placed(..) => return Err(After::Placed),
+            let (resource, dxgi, unordered) = match &*view {
+                View::Shader(resource, desc) => (*resource as This, desc.map_or(0, |d| d[0]), false),
+                View::Unordered(resource, _, desc) => (*resource as This, desc.map_or(0, |d| d[0]), true),
+                // As `entry`: a buffer's range, a null view, or the view of
+                // the title texture at that memory (`host::placed_texture`).
+                View::Placed(unordered, resource, desc) => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    if resource[0] == 1 || address == 0 {
+                        out.push((None, None));
+                        continue;
+                    }
+                    let Some(found) = crate::resource::texture_found_at(address, resource) else {
+                        return Err(After::Placed);
+                    };
+                    let Some(texture) = found else {
+                        out.push((None, None));
+                        continue;
+                    };
+                    (texture, desc[0], *unordered)
+                }
                 _ => {
                     out.push((None, None));
                     continue;
                 }
             };
-            if crate::resource::buffer_bytes(resource).is_some() {
-                out.push((None, None));
-                continue;
-            }
-            let dxgi = desc.map_or(0, |d| d[0]);
-            let Some(made) = crate::metal::texture::texture_made(resource, dxgi) else { return Err(After::Texture) };
-            let Some(mut t) = made else {
-                out.push((None, None));
-                continue;
-            };
-            if unordered {
-                if crate::metal::texture::would_promote(&t) {
-                    return Err(After::Texture);
-                }
-                if let Some(n) = t.promoted() {
-                    t = n;
-                }
-            }
-            let depth = (format::has_depth(t.format) || format::has_stencil(t.format)).then(|| (t.clone(), unordered));
-            let texback = (unordered && crate::texback::wanted(resource)).then_some(resource);
-            out.push((depth, texback));
+            out.push(Self::texture_uses(resource, dxgi, unordered)?);
         }
         Ok(out)
+    }
+
+    /// [`Self::put_off_uses`] of a view of title resource `resource` in
+    /// format `dxgi`, as `texture_entry` gives them.
+    fn texture_uses(resource: This, dxgi: u32, unordered: bool) -> Result<PutOffUse, crate::put_off::After> {
+        use crate::metal::format;
+        if crate::resource::buffer_bytes(resource).is_some() {
+            return Ok((None, None));
+        }
+        let Some(made) = crate::metal::texture::texture_made(resource, dxgi) else {
+            return Err(crate::put_off::After::Texture);
+        };
+        let Some(mut t) = made else { return Ok((None, None)) };
+        if unordered {
+            if crate::metal::texture::would_promote(&t) {
+                return Err(crate::put_off::After::Texture);
+            }
+            if let Some(n) = t.promoted() {
+                t = n;
+            }
+        }
+        let depth = (format::has_depth(t.format) || format::has_stencil(t.format)).then(|| (t.clone(), unordered));
+        let texback = (unordered && crate::texback::wanted(resource)).then_some(resource);
+        Ok((depth, texback))
     }
 
     /// mac (`crate::put_off`): makes the slots recording threads put off,

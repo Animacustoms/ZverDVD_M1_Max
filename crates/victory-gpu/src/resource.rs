@@ -2908,31 +2908,42 @@ pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
     (d.width, d.height, d.mip_levels, d.format)
 }
 
+/// [`texture_at`]'s read path alone, which makes nothing: `Some(Some(r))`
+/// the title resource it gives, `Some(None)` none (a buffer), `None` where
+/// it would make one (mac: `VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`).
+pub(crate) fn texture_found_at(address: u64, desc: &[u32; 14]) -> Option<Option<This>> {
+    // Words 1 and 13 are padding (stack bytes in the title's records).
+    let mut desc = *desc;
+    (desc[1], desc[13]) = (0, 0);
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension != BUFFER
+        && let Some(twin) = written_twin(address, &d)
+    {
+        return Some(Some(twin));
+    }
+    {
+        let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, desc))
+            && current(r as This)
+        {
+            return Some(Some(r as This));
+        }
+    }
+    if d.dimension == BUFFER { Some(None) } else { None }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if let Some(Some(r)) = texture_found_at(address, desc) {
+        return Some(r);
+    }
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
     let desc = &desc;
-    {
-        // SAFETY: 56 bytes in the description's layout.
-        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-        if d.dimension != BUFFER
-            && let Some(twin) = written_twin(address, &d)
-        {
-            return Some(twin);
-        }
-    }
-    {
-        let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&r) = map.get(&(address, *desc))
-            && current(r as This)
-        {
-            return Some(r as This);
-        }
-    }
     let mut map = placed_shard(address).write().unwrap_or_else(|e| e.into_inner());
     // A resource whose memory's host texture was replaced since (one with
     // more uses) is made again, sharing the new one.
@@ -3407,6 +3418,26 @@ mod tests {
             assert!(made.iter().all(|m| m[k] == made[0][k]), "one resource for memory {k}");
             assert!(made_copy(made[0][k] as This).is_some(), "with a host texture");
         }
+    }
+
+    /// mac (`crate::put_off`): the lookup alone makes nothing: none for
+    /// memory with no placed texture yet, the one `texture_at` made after.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_texture_is_found_only_once_made() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let memory = vec![0u8; 1 << 16];
+        let words: [u32; 14] = [3, 0, 0, 0, 4, 0, 1, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
+        let base = memory.as_ptr() as u64;
+        assert_eq!(texture_found_at(base, &words), None, "would be made");
+        assert_eq!(texture_found_at(base, &words), None, "and the lookup made none");
+        let made = texture_at(base, &words).unwrap();
+        assert_eq!(texture_found_at(base, &words), Some(Some(made)));
+        let mut buffer = words;
+        buffer[0] = BUFFER;
+        assert_eq!(texture_found_at(base, &buffer), Some(None), "no texture for a buffer");
     }
 
     /// Unified: by the architecture, by one budget for both segments, or
