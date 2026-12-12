@@ -26,6 +26,11 @@
 //! made or promoted, or a title resource made at placed memory, the batch is
 //! made the blocking way, as without the switch (counted: "made after all").
 //!
+//! At the Close of a list that put slots off, the recording thread makes
+//! the slots put off itself where nothing holds them up (`BUILDING` free, no
+//! other thread making them), so the heap sync on the submitting thread is
+//! left only what was still held up (`descriptor::sync_put_off_at_close`).
+//!
 //! `ExecuteCommandLists` may come from several threads at once: a heap sync
 //! that finds another thread still making the slots put off it took waits
 //! for it (`MetalHeap::sync_put_off`), so no submission goes ahead of slots
@@ -103,6 +108,32 @@ impl Drop for Executing {
     }
 }
 
+/// Why a Close left the slots put off of a heap to the heap sync.
+#[derive(Clone, Copy)]
+pub(crate) enum Left {
+    /// A writer held or waited for `BUILDING`.
+    Building = 0,
+    /// Another thread was making them.
+    Making = 1,
+}
+
+static CLOSE_SLOTS: AtomicU64 = AtomicU64::new(0);
+static CLOSE_NS: AtomicU64 = AtomicU64::new(0);
+static CLOSE_MADE: AtomicU64 = AtomicU64::new(0);
+static LEFT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A Close made `slots` slots put off, from `since`.
+pub(crate) fn made_at_close(slots: usize, since: Instant) {
+    CLOSE_MADE.fetch_add(1, Relaxed);
+    CLOSE_SLOTS.fetch_add(slots as u64, Relaxed);
+    CLOSE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// A Close left a heap's slots put off to the heap sync, for `why`.
+pub(crate) fn left_at_close(why: Left) {
+    LEFT[why as usize].fetch_add(1, Relaxed);
+}
+
 /// A heap sync found another thread making the slots put off it took, and
 /// waited for it (`MetalHeap::sync_put_off`).
 pub(crate) fn met_drain() {
@@ -164,6 +195,10 @@ struct Window {
     worst_slots: u64,
     overlaps: u64,
     met_drains: u64,
+    close_made: u64,
+    close_slots: u64,
+    close_ns: u64,
+    left: [u64; 2],
 }
 
 fn window() -> Window {
@@ -178,6 +213,10 @@ fn window() -> Window {
         worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed),
         overlaps: OVERLAPS.swap(0, Relaxed),
         met_drains: MET_DRAINS.swap(0, Relaxed),
+        close_made: CLOSE_MADE.swap(0, Relaxed),
+        close_slots: CLOSE_SLOTS.swap(0, Relaxed),
+        close_ns: CLOSE_NS.swap(0, Relaxed),
+        left: [LEFT[0].swap(0, Relaxed), LEFT[1].swap(0, Relaxed)],
     }
 }
 
@@ -185,7 +224,8 @@ fn line(frames: u64, w: Window) -> String {
     let per = |n: u64| n as f64 / frames as f64;
     format!(
         "mirror put off (5 s, {frames} frames; per frame): tries {:.1}, put off {:.1} batches, {:.1} slots; made after all \
-         {:.2} batches (a texture to make or promote {:.2}, a placed resource to make {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
+         {:.2} batches (a texture to make or promote {:.2}, a placed resource to make {:.2}); made at Close {:.1} slots in {:.3} ms \
+         ({:.2} times; left to the heap sync: BUILDING busy {:.2}, another thread making them {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
          (the longest {:.3} ms, {} slots); in 5 s: submissions begun while another ran {}, heap syncs that waited for another's \
          making of slots put off {}",
         per(w.tries),
@@ -194,6 +234,11 @@ fn line(frames: u64, w: Window) -> String {
         per(w.after[0] + w.after[1]),
         per(w.after[0]),
         per(w.after[1]),
+        per(w.close_slots),
+        w.close_ns as f64 / 1e6 / frames as f64,
+        per(w.close_made),
+        per(w.left[0]),
+        per(w.left[1]),
         per(w.made_slots),
         w.made_ns as f64 / 1e6 / frames as f64,
         w.worst_ns as f64 / 1e6,
@@ -248,10 +293,15 @@ mod tests {
             worst_slots: 900,
             overlaps: 3,
             met_drains: 1,
+            close_made: 50,
+            close_slots: 2500,
+            close_ns: 20_000_000,
+            left: [10, 5],
         };
         let l = line(100, w);
         assert!(l.starts_with("mirror put off (5 s, 100 frames; per frame): tries 2.0, put off 0.2 batches, 30.0 slots"), "{l}");
         assert!(l.contains("made after all 0.02 batches (a texture to make or promote 0.02, a placed resource to make 0.00)"), "{l}");
+        assert!(l.contains("made at Close 25.0 slots in 0.200 ms (0.50 times; left to the heap sync: BUILDING busy 0.10, another thread making them 0.05)"), "{l}");
         assert!(l.contains("made by the heap sync 30.0 slots in 0.100 ms (the longest 1.500 ms, 900 slots)"), "{l}");
         assert!(l.ends_with("submissions begun while another ran 3, heap syncs that waited for another's making of slots put off 1"), "{l}");
     }

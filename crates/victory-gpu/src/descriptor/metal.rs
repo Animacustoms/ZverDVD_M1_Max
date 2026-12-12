@@ -573,6 +573,42 @@ impl MetalHeap {
         Ok((depth, texback))
     }
 
+    /// mac (`crate::put_off`): at a list's Close, the recording thread makes
+    /// the slots put off itself when nothing holds them up: `BUILDING` free
+    /// and no other thread making them. Else it leaves them to the heap sync
+    /// before the submission ([`Self::sync_put_off`]). Never waits.
+    pub(crate) fn sync_put_off_now(&self) {
+        if self.put_off.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let _draining = match self.draining.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::put_off::left_at_close(crate::put_off::Left::Making);
+                return;
+            }
+        };
+        let building = match crate::metal::memory::BUILDING.try_read() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::put_off::left_at_close(crate::put_off::Left::Building);
+                return;
+            }
+        };
+        let mut slots = std::mem::take(&mut *self.put_off.lock().unwrap_or_else(|e| e.into_inner()));
+        if slots.is_empty() {
+            return;
+        }
+        let making = std::time::Instant::now();
+        crate::put_off::distinct(&mut slots);
+        // mac: built before the submission, as the heap sync would (`VICTORY_MIRROR_COVER=1`, counts only).
+        crate::mirror_cover::visited(self as *const Self as usize, &crate::put_off::ranges(&slots));
+        self.sync_changed(&slots, Some(building));
+        crate::put_off::made_at_close(slots.len(), making);
+    }
+
     /// mac (`crate::put_off`): makes the slots recording threads put off,
     /// before the submission; in parallel past 4096 of them. A slot made since
     /// (by a later draw, or by this sync's other work) is passed over as any
@@ -2574,6 +2610,38 @@ mod tests {
         });
         assert!(took >= waited * 8 / 10, "waited for the other making: {took:?}");
         assert_eq!(h.keys[2].load(Ordering::Acquire), 0, "and made the slot after");
+        assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    /// mac (`crate::put_off`): at Close, slots put off are made by the
+    /// recording thread when `BUILDING` is free and no other thread makes
+    /// them, and left to the heap sync, without waiting, when not.
+    #[test]
+    fn slots_put_off_are_made_at_close_only_when_nothing_holds_them_up() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED slots_put_off_are_made_at_close_only_when_nothing_holds_them_up: no Metal bridge");
+            return;
+        };
+        let record = [0u32; 3];
+        let at = record.as_ptr() as u64;
+        h.keys[4].store(77, Ordering::Release);
+        h.put_off.lock().unwrap().push((4, at));
+        {
+            let _writer = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            h.sync_put_off_now();
+        }
+        assert_eq!(h.keys[4].load(Ordering::Acquire), 77, "BUILDING held: left");
+        assert_eq!(h.put_off.lock().unwrap().len(), 1);
+        {
+            let _making = h.draining.lock().unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| h.sync_put_off_now());
+            });
+        }
+        assert_eq!(h.keys[4].load(Ordering::Acquire), 77, "another thread making them: left");
+        assert_eq!(h.put_off.lock().unwrap().len(), 1);
+        h.sync_put_off_now();
+        assert_eq!(h.keys[4].load(Ordering::Acquire), 0, "nothing in the way: made at Close");
         assert!(h.put_off.lock().unwrap().is_empty());
     }
 

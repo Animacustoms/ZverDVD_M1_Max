@@ -315,6 +315,9 @@ pub(crate) struct Recording {
     twin_uses: std::collections::HashMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
+    /// mac (`VICTORY_MIRROR_PUT_OFF=1`): slots were put off since the last
+    /// Close, which then tries to make them ([`close`]).
+    put_off_any: bool,
     /// `VICTORY_TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
@@ -1231,6 +1234,7 @@ impl Recording {
                 }
             }
             Some(uses) => {
+                self.put_off_any = true;
                 for (depth, texback) in uses {
                     if let Some(dt) = depth {
                         self.pending_twin_uses.push(dt);
@@ -1934,7 +1938,15 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Close);
     let uploads = list_uploads(this);
-    with_state(this, |r| r.close_with(uploads));
+    let mut put_off = false;
+    with_state(this, |r| {
+        put_off = std::mem::take(&mut r.put_off_any);
+        r.close_with(uploads);
+    });
+    // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`).
+    if put_off {
+        crate::descriptor::sync_put_off_at_close();
+    }
     crate::object::S_OK
 }
 

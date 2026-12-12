@@ -415,6 +415,24 @@ fn slot_shares(ranges: &[(u32, u32)], slots: u64, workers: usize) -> Vec<Vec<(u3
     out
 }
 
+/// mac (`VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`): at the Close of a
+/// list that put slots off, the recording thread makes the slots put off of
+/// every heap where nothing holds them up
+/// ([`metal::MetalHeap::sync_put_off_now`]); the rest are left to the heap
+/// sync before the submission. Never waits (a heap list being changed:
+/// all are left).
+#[cfg(windows)]
+pub(crate) fn sync_put_off_at_close() {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else { return };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(twin) = heap.metal_made() {
+            twin.sync_put_off_now();
+        }
+    }
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
