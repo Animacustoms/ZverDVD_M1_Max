@@ -3575,11 +3575,25 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
+// VICTORY_METAL_PULL_ONE_ENC=1 (off until measured): a pass's kernels go into the encoder of its prep, after a buffer
+// and texture memory barrier, not into a concurrent encoder of their own after it (one encoder boundary less before
+// every pulled pass). The barrier orders the prep's writes before the kernels' indirect fetches, as with
+// VICTORY_METAL_CLAMP_NO_SPLIT=1 for the clamp. The wait for `pfence` is then that encoder's, so the prep (and the
+// title's dispatches the prep's encoder may hold) waits for that earlier pass's vertex stage too. Only where that
+// encoder dispatches concurrently (VICTORY_METAL_SERIAL_COMPUTE=0, or a concurrent run); else as without it.
+// The encoder's time and the gap before it are counted as the kernels' (cause "mesh pull").
+static int pull_one_enc(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_PULL_ONE_ENC"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_WORDS = 16 };
 static id<MTLBuffer> pull_ring_buf, pull_head_buf;
 static _Atomic u64 pull_passes, pull_cmds, pull_encs, pull_unplaced, pull_said_ns, pull_none, pull_waits, pull_psets;
+static _Atomic u64 pull_one; // VICTORY_METAL_PULL_ONE_ENC: passes whose kernels went into their prep's encoder
 // Log only: runs of pulled passes one after another in a command buffer with no compute encoder of the title's
 // (dispatches, depth syncs, clears) and no blit encoder opened between two of them: what one prep and one kernels'
 // encoder could serve. By length (1, 2, 3, 4-7, 8-15, 16 or more): the runs and their passes. A run is counted when
@@ -3772,6 +3786,8 @@ static id<MTLBuffer> pull_ring(void)
                 pull_ahead() ? "wait for the vertex stage of the pulled pass before the last (VICTORY_METAL_MESH_PULL_AHEAD=1)"
                              : "wait for the vertex stage of the last pulled pass",
                 pull_sort() ? "by compute pipeline (VICTORY_METAL_MESH_PULL_SORT=1)" : "in the draws' order");
+        if (pull_one_enc())
+            fprintf(stderr, "victory_metal: mesh pull: VICTORY_METAL_PULL_ONE_ENC=1: a pass's kernels go into its prep's encoder, after a memory barrier\n");
     });
     return pull_ring_buf;
 }
@@ -4659,6 +4675,9 @@ static void pull_say(void)
                      presents ? mib / (double)presents : 0.0, (double)cur[PH_PASS_MOST] / 1048576.0, d[PH_WRAPS],
                      atomic_exchange(&pull_cmds, 0), atomic_exchange(&pull_passes, 0), atomic_exchange(&pull_encs, 0),
                      atomic_exchange(&pull_waits, 0), atomic_exchange(&pull_psets, 0), atomic_exchange(&pull_unplaced, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
+                                      atomic_exchange(&pull_one, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (gt_enabled())
         n += snprintf(line + n, sizeof line - n, "; gpu: kernels %.1f ms in %llu encoders, passes with pull draws %.1f ms in %llu (vertex stage %.1f "
@@ -5941,13 +5960,24 @@ static NTSTATUS submit(void *p)
                 // their own after the prep's (their groups and records are read in fence order). After a prep encoder
                 // that waited for `gfence` alone (level 3), this one does too.
                 if (pull_n > pull_first) {
-                    const int was_gonly = prep_gonly;
-                    END_COMPUTE
-                    if (was_gonly) last_enc = 3;
-                    compute_cause = ENC_MESH_PULL;
-                    want_conc = 1;
-                    COMPUTE
-                    want_conc = 0;
+                    // VICTORY_METAL_PULL_ONE_ENC: into the prep's encoder (open: the prep dispatched in it), when it
+                    // dispatches concurrently; its level 3 wait (`prep_gonly`) stays as it is.
+                    const int one_enc = pull_one_enc() && compute && (!serial_compute || compute_conc);
+                    if (one_enc) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                        RESET_COMPUTE_CACHE();
+                        if (gt_cur && gt_cur->kind == 0) gt_cur->cause = ENC_MESH_PULL;
+                        atomic_fetch_add(&pull_one, 1);
+                    } else {
+                        const int was_gonly = prep_gonly;
+                        END_COMPUTE
+                        if (was_gonly) last_enc = 3;
+                        compute_cause = ENC_MESH_PULL;
+                        want_conc = 1;
+                        COMPUTE
+                        want_conc = 0;
+                    }
                     atomic_fetch_add(&pull_encs, 1);
                     // (Log only: this pass goes on the run of pulled passes, or begins one.)
                     if (pull_run_broken) pull_run_close();
@@ -6017,7 +6047,13 @@ static NTSTATUS submit(void *p)
                     }
                     #undef PULL_KERNEL
                     atomic_fetch_add(&pull_psets, psets);
-                    if (gt_cur && gt_cur->kind == 0) {
+                    if (gt_cur && gt_cur->kind == 0 && one_enc) {
+                        // (VICTORY_METAL_PULL_ONE_ENC: the prep's encoder, which may hold the title's dispatches too:
+                        // their count and first pipeline are kept.)
+                        gt_cur->pull += (uint32_t)(pull_n - pull_first);
+                        gt_cur->calls += (uint32_t)(pull_n - pull_first);
+                        if (!gt_cur->pipe) gt_cur->pipe = pull_draws[pull_first].pa[6];
+                    } else if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
                         gt_cur->pull = (uint32_t)(pull_n - pull_first);
                         gt_cur->calls = gt_cur->pull;
