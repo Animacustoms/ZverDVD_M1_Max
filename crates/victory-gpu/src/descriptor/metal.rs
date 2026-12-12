@@ -423,6 +423,8 @@ impl MetalHeap {
         if slots.is_empty() {
             return;
         }
+        // mac: a recording thread's mirroring (`VICTORY_MIRROR_COVER=1`, counts only).
+        let _recording = crate::mirror_cover::Recording::enter();
         if slots.len() > 1 {
             slots.sort_unstable_by_key(|&(idx, _)| idx);
             let mut w = 1usize;
@@ -432,9 +434,11 @@ impl MetalHeap {
                     w += 1;
                 }
             }
+            crate::mirror_cover::found(self as *const Self as usize, &slots[..w]);
             self.sync_changed(&slots[..w]);
             return;
         }
+        crate::mirror_cover::found(self as *const Self as usize, slots);
         self.sync_changed(slots);
     }
 
@@ -443,6 +447,8 @@ impl MetalHeap {
     /// hoisting `BUILDING.read()`, `WrapCacheGuard`, per-stripe locks, `VIEWS.read()`,
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
+        // mac: what a heap sync visits (`VICTORY_MIRROR_COVER=1`, counts only).
+        crate::mirror_cover::visited(self as *const Self as usize, ranges);
         // mac: the changed slots by what they become, and their writing's time
         // (`crate::metal::upload_stats`, log only).
         use crate::metal::upload_stats::{self as stats, C as Stat};
@@ -479,7 +485,8 @@ impl MetalHeap {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
             {
-                let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
+                let _building = crate::mirror_cover::read(&crate::metal::memory::BUILDING, 1);
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
@@ -508,7 +515,8 @@ impl MetalHeap {
         }
         let mut drops = Vec::new();
         {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
+            let _building = crate::mirror_cover::read(&crate::metal::memory::BUILDING, changed.len());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             let mut noted: Vec<(u64, u32)> = Vec::new();
             let mut stripe_live: Vec<(u32, u64)> = Vec::new();

@@ -424,6 +424,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     let _syncing = slots::Syncing::enter();
     // mac: its time, on either path (`VICTORY_HEAP_SYNC_FAST`'s line).
     let _timed = crate::descriptor::host::sync_fast::Timed::start(ran.is_some());
+    // mac: slots noted while recording up to here are this sync's to cover (`VICTORY_MIRROR_COVER=1`).
+    let cover_begun = crate::mirror_cover::sync_begins();
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -533,8 +535,12 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 }
                 twin.sync_forgotten(start, step);
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
+                    // mac: a whole scan visits every slot (`VICTORY_MIRROR_COVER=1`).
+                    crate::mirror_cover::visited(twin as *const _ as usize, &[(0, heap.desc.count)]);
                     twin.scan(start, step);
                 }
+                // mac: the slots recording mirrored against what this sync visited (`VICTORY_MIRROR_COVER=1`).
+                crate::mirror_cover::sync_done(twin as *const _ as usize, cover_begun);
             }
             continue;
         }

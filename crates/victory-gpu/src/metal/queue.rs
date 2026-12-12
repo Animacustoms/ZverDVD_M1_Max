@@ -524,6 +524,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
     crate::debug_delay::report();
+    // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`).
+    crate::mirror_cover::report();
     workers();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.

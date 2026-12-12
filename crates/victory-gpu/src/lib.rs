@@ -121,6 +121,8 @@ pub(crate) mod metal;
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
 mod debug_delay;
+// mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
+mod mirror_cover;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
 #[cfg(windows)]
 mod exception_stats;
