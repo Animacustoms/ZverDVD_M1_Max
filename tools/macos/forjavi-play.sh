@@ -165,6 +165,7 @@ if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
         verdict
         printf '%s%s' "$warning" "$header"
     fi
+    [ "${VICTORY_CPU_LOAD:-0}" != 1 ] || echo "forjavi-play: dry run: VICTORY_CPU_LOAD=1 would start tools/macos/cpu-load.py beside the game (nice 19)"
     export FORJAVI_NO_BUILD=1
     exec tools/macos/play-main-mac.sh "$exe" --console "$console"
 fi
@@ -202,4 +203,10 @@ latest="$R/runs/$profile.log"
 if [ -e "$latest" ] && [ ! -L "$latest" ]; then mv "$latest" "$R/runs/$profile-before-$stamp.log"; fi
 ln -sfn "$log" "$latest"
 echo "ForjaVI ($profile). Log: $log"
+# VICTORY_CPU_LOAD=1: a line a minute on the Mac's cores (the game, Wine, MTLCompilerService, everything else) into
+# <log without .log>.cpu.txt and a summary at the end of the log, by tools/macos/cpu-load.py at nice 19 beside the game;
+# it ends with the game. Off by default.
+if [ "${VICTORY_CPU_LOAD:-0}" = 1 ]; then
+    nice -n 19 python3 tools/macos/cpu-load.py "$log" $$ < /dev/null > /dev/null 2>> "$log" &
+fi
 exec tools/macos/play-main-mac.sh "$exe" --console "$console" >> "$log" 2>&1
