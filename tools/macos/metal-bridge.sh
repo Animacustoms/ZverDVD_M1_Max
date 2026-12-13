@@ -2199,6 +2199,8 @@ static void fg_submit(struct present_args *a)
     fg_ohas[w] = ov != nil;
     BOOL fresh = l >= 0 && (fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
     int gen = 0;
+    struct shot_item shots[5]; int nshots = 0;
+    id<MTLCommandBuffer> shot_commands = nil;
     if (fg_mvfg()) {
         // The frame's inputs: what its upscaling left since the present before (none: nothing is generated to it).
         id<MTLTexture> td = fg_depth[w], tm = fg_motion[w];
@@ -2230,8 +2232,32 @@ static void fg_submit(struct present_args *a)
         else if (reset) atomic_fetch_add(&fg_n_reset, 1);
         else if (fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
         fg_report();
+        // VICTORY_METAL_SHOT with a generator: at <folder>/go the two frames, the one generated between them and the
+        // newer one's depth and motion vectors are written (the pass census of the plain present is not taken here).
+        if (gen && shot_dir()) {
+            char go[1024]; snprintf(go, sizeof go, "%s/go", shot_dir());
+            if (access(go, F_OK) == 0) {
+                unlink(go);
+                id<MTLTexture> ts[5] = { fg_ring[l], fg_gen[w], fg_ring[w], fg_depth[w], fg_motion[w] };
+                static const char *tn[5] = { "fg-older", "fg-generated", "fg-newer", "fg-depth", "fg-motion" };
+                shot_commands = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> sb = [shot_commands blitCommandEncoder];
+                [sb waitForFence:fence];
+                for (int i = 0; i < 5; i++) { snprintf(shots[nshots].name, 64, "%s", tn[i]); if (shot_copy(sb, ts[i], &shots[nshots])) nshots++; }
+                [sb updateFence:fence];
+                [sb endEncoding];
+                [shot_commands commit];
+            }
+        }
     }
     pthread_mutex_unlock(&submit_lock);
+    if (shot_commands) {
+        [shot_commands waitUntilCompleted];
+        shot_frame = a->frame;
+        for (int i = 0; i < nshots; i++) shot_write(&shots[i], "");
+        for (int i = 0; i < nshots; i++) { shots[i].tex = nil; shots[i].buf = nil; }
+        fprintf(stderr, "victory_metal: shot frame %llu: %d images of the frame generator in %s\n", a->frame, nshots, shot_dir());
+    }
     pthread_mutex_lock(&fg_mu);
     fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen; fg_seq++;
     pthread_cond_signal(&fg_cv);
