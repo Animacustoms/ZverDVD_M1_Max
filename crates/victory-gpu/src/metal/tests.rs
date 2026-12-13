@@ -68,6 +68,88 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// Blit commands with only barriers between them, each reading what the
+/// one before it wrote: buffer fills and copies, then a buffer's rows into
+/// a texture, that texture into another and the other back into the
+/// buffer, twice over the same places with other bytes. With
+/// `VICTORY_METAL_BLIT_KEEP=1` the bridge leaves the blit encoder open
+/// over those barriers, so all of it is one encoder and the order is the
+/// encoder's own (what the switch rests on; it must stay off on a machine
+/// where this fails with it). Without the switch every barrier ends the
+/// encoder and the fence orders them, as before. Many rounds, each with
+/// its own bytes: an order kept by luck, or bytes left by the round before,
+/// would not pass them all.
+#[test]
+fn blit_commands_with_barriers_between_run_in_order() {
+    let Some(m) = bridge("blit_commands_with_barriers_between_run_in_order") else { return };
+    const RGBA8: u64 = 70;
+    const PRIVATE: u64 = 2;
+    // Six places of 64 KiB in the wrap; a 64x64 RGBA8 texture is a quarter of one.
+    const N: u64 = 0x1_0000;
+    const A: u64 = N;
+    const B: u64 = 2 * N;
+    const C: u64 = 3 * N;
+    const D: u64 = 4 * N;
+    const E: u64 = 5 * N;
+    const F: u64 = 6 * N;
+    const TEXELS: u64 = 64 * 64 * 4;
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let texture = || {
+        m.texture(TextureArgs {
+            kind: 2,
+            format: RGBA8,
+            width: 64,
+            height: 64,
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            usage: 1,
+            storage: PRIVATE,
+            ..Default::default()
+        })
+        .expect("texture")
+    };
+    let (t1, t2) = (texture(), texture());
+    for round in 0..16u8 {
+        let (first, second) = (0x10 + round, 0x80 + round);
+        let mut s = Stream::default();
+        // Buffers: A is filled, B takes A, C takes B; B is filled anew, D takes B.
+        s.fill(w.handle, A, N, first);
+        s.barrier();
+        s.copy((w.handle, A), (w.handle, B), N);
+        s.barrier();
+        s.copy((w.handle, B), (w.handle, C), N);
+        s.barrier();
+        s.fill(w.handle, B, N, second);
+        s.barrier();
+        s.copy((w.handle, B), (w.handle, D), N);
+        // Textures: the first takes C's rows, the second the first, E the second; then the same from D into F.
+        for (from, to) in [(C, E), (D, F)] {
+            s.barrier();
+            s.upload(w.handle, from, 64 * 4, TEXELS, t1.handle, 0, 0, [0; 3], [64, 64, 1]);
+            s.barrier();
+            s.copy_texture((t1.handle, 0, 0), [0; 3], [64, 64, 1], (t2.handle, 0, 0), [0; 3]);
+            s.barrier();
+            s.download(t2.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, to, 64 * 4, TEXELS);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let b = memory.bytes();
+        let all = |at: u64, len: u64, value: u8| b[at as usize..(at + len) as usize].iter().all(|&x| x == value);
+        assert!(all(A, N, first), "round {round}: A is not its fill");
+        assert!(all(C, N, first), "round {round}: C is not A's first fill (a copy ran out of order): {:#x}", b[C as usize]);
+        assert!(all(B, N, second), "round {round}: B is not its second fill: {:#x}", b[B as usize]);
+        assert!(all(D, N, second), "round {round}: D is not B's second fill (the copy ran before the fill): {:#x}", b[D as usize]);
+        assert!(all(E, TEXELS, first), "round {round}: E is not C through the textures: {:#x}", b[E as usize]);
+        assert!(all(F, TEXELS, second), "round {round}: F is not D through the textures: {:#x}", b[F as usize]);
+    }
+    for h in [t1.handle, t2.handle, w.handle] {
+        m.release(h);
+    }
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile

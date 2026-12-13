@@ -2996,6 +2996,60 @@ static void mp_say(void)
     mp_text(line, sizeof line, "");
     fprintf(stderr, "victory_metal: VICTORY_METAL_MERGE_PASSES (5 s): %s\n", line);
 }
+// VICTORY_METAL_BLIT_KEEP=1 (off by default): a barrier does not end the open blit encoder when the next command
+// after it (past further barriers and queue tags) is a blit command too. Every barrier ended it: a blit encoder has
+// no memory barrier, and ending it sends the next blit command through the fence in a new encoder. The recording
+// puts barriers around every copy, so two copies one after the other were two encoders, each with its wait for
+// the fence. Kept open, the second copy is encoded after the first in the one encoder; this rests on a blit
+// encoder running its commands in the order encoded, each seeing what the ones before it wrote (the GPU test
+// `blit_commands_with_barriers_between_run_in_order` checks that on the machine; without it this must stay off).
+// A barrier before anything else (a dispatch, a pass, a depth sync, the buffer's end) ends the encoder as before.
+// Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own (`bk_say`).
+static _Atomic u64 bk_kept, bk_said_ns;
+static int blit_keep(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_BLIT_KEEP");
+        on = e && strcmp(e, "1") == 0;
+        if (on)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_BLIT_KEEP=1: a barrier between two blit commands leaves the blit encoder "
+                    "open (the second runs after the first in the one encoder)\n");
+    }
+    return on;
+}
+// Whether the first command at or after word `at` that is neither a barrier nor a queue tag is a blit command of
+// the length `submit` takes (K_COPY, K_FILL, K_UPLOAD, K_COPY_TEXTURE, K_DOWNLOAD: the ones that only open or go on
+// in a blit encoder).
+static int bk_blit_next(const u64 *w, u64 words, u64 at)
+{
+    while (at < words) {
+        const u64 h = w[at], k = h & 0xffff, l = (h >> 16) & 0xffff;
+        if (!l || at + l > words) return 0;
+        if (k == K_BARRIER || (k == K_QUEUE_TAG && l == 2)) { at += l; continue; }
+        return (k == K_COPY && l == 6) || (k == K_FILL && l == 5) || (k == K_UPLOAD && l == 14)
+            || (k == K_COPY_TEXTURE && l == 16) || (k == K_DOWNLOAD && l == 14);
+    }
+    return 0;
+}
+// The counter since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
+static int bk_text(char *line, size_t size, const char *lead)
+{
+    return snprintf(line, size, "%sbarriers that left a blit encoder open %llu", lead, atomic_exchange(&bk_kept, 0));
+}
+// Every 5 s, from a completed handler, without VICTORY_METAL_CPU_TIMES (with it the counter is on its line).
+static void bk_say(void)
+{
+    static int own = -1;
+    if (own < 0) own = blit_keep() && !getenv("VICTORY_METAL_CPU_TIMES");
+    if (!own) return;
+    u64 now = now_ns(), last = atomic_load(&bk_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&bk_said_ns, &last, now)) return;
+    if (!last) return; // the first window starts here
+    char line[160];
+    bk_text(line, sizeof line, "");
+    fprintf(stderr, "victory_metal: VICTORY_METAL_BLIT_KEEP (5 s): %s\n", line);
+}
 // VICTORY_METAL_CB_CARRY=1: the counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
 static int cbc_text(char *line, size_t size, const char *lead)
 {
@@ -5598,6 +5652,8 @@ static NTSTATUS submit(void *p)
                         if (b_scope == 3 && before == ALL_RENDER) render_dirty = 0;
                     }
                 }
+                // VICTORY_METAL_BLIT_KEEP=1: the open blit encoder stays for the blit command that comes next.
+                if (blit && blit_keep() && bk_blit_next(w, a->words, at + len)) { atomic_fetch_add(&bk_kept, 1); break; }
                 END_BLIT
                 break;
             }
@@ -6864,6 +6920,7 @@ static NTSTATUS submit(void *p)
             if (pull_ring_buf) pull_say();
             mp_say();
             cbc_say();
+            bk_say();
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
@@ -7417,6 +7474,7 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&bpx_one, 0), atomic_exchange(&bpx_one_prep, 0), atomic_exchange(&bpx_one_big, 0), atomic_exchange(&bpx_aba, 0));
     if (merge_passes_level()) n += mp_text(line + n, sizeof line - n, " | ");
     if (cb_carry()) n += cbc_text(line + n, sizeof line - n, " | ");
+    if (blit_keep()) n += bk_text(line + n, sizeof line - n, " | ");
     u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
     u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
