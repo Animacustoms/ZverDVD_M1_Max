@@ -1405,6 +1405,37 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
     td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
     return [device newTextureWithDescriptor:td];
 }
+// With a generator: when each picture reached the display (the drawable's presented time), as how far the title's
+// frame stood from the middle between the generated frames before and after it; 0 is an even rhythm, half the pair's
+// length is the two pictures of a pair shown one right after the other. Counted over whole generated -> title's ->
+// generated runs, on the "framegen: shown" line.
+static os_unfair_lock fg_pace_lock = OS_UNFAIR_LOCK_INIT;
+static double fg_at_gen, fg_at_real, fg_off_sum, fg_off_worst, fg_pair_sum;
+static u64 fg_off_n;
+static void fg_presented(int generated, double at)
+{
+    if (at <= 0.0) return; // never shown
+    os_unfair_lock_lock(&fg_pace_lock);
+    if (!generated) fg_at_real = fg_at_gen > 0.0 && fg_at_real == 0.0 ? at : -1.0;
+    else {
+        if (fg_at_gen > 0.0 && fg_at_real > fg_at_gen && at > fg_at_real && at - fg_at_gen < 0.5) {
+            double off = fabs((fg_at_real - fg_at_gen) - (at - fg_at_real)) * 0.5;
+            fg_off_sum += off; fg_pair_sum += at - fg_at_gen; fg_off_n++;
+            if (off > fg_off_worst) fg_off_worst = off;
+        }
+        fg_at_gen = at; fg_at_real = 0.0;
+    }
+    os_unfair_lock_unlock(&fg_pace_lock);
+}
+// VICTORY_FRAMEGEN_PACE=<0.1-1>: with a generator each picture is given to the display to hold for at least that
+// share of half the title's frame time before the next takes its place (presentDrawable:afterMinimumDuration:), so
+// two pictures the GPU finished together are not shown one right after the other. Off without it.
+static double fg_pace(void)
+{
+    static double share = -1.0;
+    if (share < 0.0) { const char *v = getenv("VICTORY_FRAMEGEN_PACE"); double x = v ? atof(v) : 0.0; share = x >= 0.1 && x <= 1.0 ? x : 0.0; }
+    return share;
+}
 // VICTORY_FRAMEGEN=mvfg. The generator is vodka-macos's (mathiash98/vodka-macos e64c6ae, GPL-3.0-or-later,
 // crates/larp-gpu/src/mvfg.hlsl and mvfg.rs; there "adapted from larp-macos c97f36cc", a port of the frame generator
 // written for the PS5 version of the same title, ps5-mvfg fork, native/m3b3/mvfg.comp): its passes 9, 2, 3, 7 and 6/8
@@ -2135,6 +2166,13 @@ static void fg_report(void)
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
             atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
+    os_unfair_lock_lock(&fg_pace_lock);
+    double off = fg_off_n ? fg_off_sum / (double)fg_off_n : 0.0, worst = fg_off_worst, pair = fg_off_n ? fg_pair_sum / (double)fg_off_n : 0.0;
+    u64 pairs = fg_off_n;
+    fg_off_sum = fg_off_worst = fg_pair_sum = 0.0; fg_off_n = 0;
+    os_unfair_lock_unlock(&fg_pace_lock);
+    fprintf(stderr, "victory_metal: framegen: shown (since the line before): %llu pairs of %.1f ms; the title's frame off the middle of its pair by %.1f ms "
+            "on average, %.1f at worst (VICTORY_FRAMEGEN_PACE %.2f)\n", pairs, pair * 1e3, off * 1e3, worst * 1e3, fg_pace());
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
 // `l`, the UI and the pill over it.
@@ -2172,7 +2210,12 @@ static void fg_show(int p, int l)
         }
         [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
-        [commands presentDrawable:drawable];
+        if (fg_mvfg()) {
+            int generated = p == -2;
+            [drawable addPresentedHandler:^(id<MTLDrawable> shown) { fg_presented(generated, shown.presentedTime); }];
+        }
+        if (fg_mvfg() && fg_pace() > 0.0) [commands presentDrawable:drawable afterMinimumDuration:fg_dt * 0.5 * fg_pace()];
+        else [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
     }
