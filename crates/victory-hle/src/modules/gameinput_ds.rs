@@ -23,6 +23,9 @@
 // `VICTORY_DS_TRIGGERS=1`: the title's trigger effects and light bar.
 #[path = "gameinput_ds_effects.rs"]
 pub(super) mod effects;
+// `VICTORY_DS_HAPTICS=1`: the PS5 build's haptic sounds on the pad's actuators.
+#[path = "gameinput_ds_haptics.rs"]
+mod haptics;
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER,
@@ -56,6 +59,26 @@ fn set_open(open: bool) {
     let rumble = open && rumble_wanted();
     victory_loader::ps5_rumble::set_active(rumble);
     victory_loader::vehicle_notch::set_active(rumble && effects::wanted());
+    haptics::set_active(open);
+}
+
+/// With `VICTORY_DS_HAPTICS=1`, hooks the mixer's output step for the
+/// haptic sounds; the line to log. Nothing is copied or played until a
+/// PlayStation pad is open.
+///
+/// # Safety
+/// The title image of `size` bytes at `base` stays mapped and nothing of it
+/// runs yet.
+#[cfg(windows)]
+pub(super) unsafe fn install_haptics(base: usize, size: usize) -> Option<String> {
+    if !haptics::wanted() {
+        return None;
+    }
+    // SAFETY: as this function's contract.
+    Some(match unsafe { haptics::install(base, size) } {
+        Ok(()) => "haptics: the PadHaptics mix group goes to channels 3 and 4 of the pad's USB audio while a PlayStation pad is open (VICTORY_DS_HAPTICS=1)".into(),
+        Err(why) => format!("haptics: not installed: {why}"),
+    })
 }
 
 /// With `VICTORY_DS_RUMBLE=1`, installs the PS5 rumble split and the R2
