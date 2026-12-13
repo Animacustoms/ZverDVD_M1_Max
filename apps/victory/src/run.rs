@@ -211,6 +211,12 @@ pub fn run(
         // `VICTORY_VEHICLE_LOD_BIAS`; each off without it), ported from GTA6-Native.
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // macOS port: a DualSense read over HID (`VICTORY_DUALSENSE=1`) gets
+        // the title's trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`).
+        // SAFETY: as above.
+        if let Some(line) = unsafe { victory_hle::modules::gameinput::dualsense_at_start(image.base(), size) } {
+            println!("dualsense      {line}");
+        }
     }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta (#50).

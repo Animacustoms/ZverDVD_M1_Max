@@ -778,6 +778,25 @@ fn host() -> Box<dyn Source> {
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 
+/// macOS port: with `VICTORY_DUALSENSE=1` and `VICTORY_DS_TRIGGERS=1`, hooks
+/// the title's pad apply for its trigger effects and light bar
+/// (gameinput_ds_effects.rs); the line to log, `None` when not asked for.
+///
+/// # Safety
+/// The title image of `size` bytes at `base` stays mapped and nothing of it
+/// runs yet.
+#[cfg(windows)]
+pub unsafe fn dualsense_at_start(base: usize, size: usize) -> Option<String> {
+    if !ds::wanted() || !ds::effects::wanted() {
+        return None;
+    }
+    // SAFETY: as this function's contract.
+    Some(match unsafe { ds::effects::install(base, size) } {
+        Ok(()) => "trigger effects and light bar: the title's pad apply is hooked (VICTORY_DS_TRIGGERS=1)".into(),
+        Err(why) => format!("trigger effects and light bar: not hooked: {why}"),
+    })
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 
@@ -1201,6 +1220,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
             tracing::info!(device = device.index, left_trigger, right_trigger, "keyboard: the title rumbles the triggers (automatic driving)");
         }
     }
+    // macOS port: the trigger levels for a DualSense read over HID.
+    #[cfg(windows)]
+    ds::effects::set_levels(left_trigger, right_trigger);
     if device.index >= PADS && !one_pad {
         return;
     }

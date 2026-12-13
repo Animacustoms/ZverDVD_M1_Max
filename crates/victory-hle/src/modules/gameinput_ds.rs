@@ -20,6 +20,10 @@
 //! HID pad takes the first empty slot and keeps it while that slot is free.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+// `VICTORY_DS_TRIGGERS=1`: the title's trigger effects and light bar.
+#[path = "gameinput_ds_effects.rs"]
+pub(super) mod effects;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -254,7 +258,7 @@ mod host {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        ReadFile,
+        ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{
         CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
@@ -262,7 +266,12 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::super::{KeyState, PADS, PadState, Source};
+    use super::effects::{self, Triggers};
     use super::{Sony, dongle_empty, in_path, mac, parse, serial_mac, slots};
+
+    /// The longest a reader waits for an output report to go out before it
+    /// gives up on it and reads on.
+    const WRITE_MS: u32 = 100;
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -360,10 +369,12 @@ mod host {
         }
     }
 
-    /// Report buffers sized for the device's top-level collection.
+    /// Report buffers sized for the device's top-level collection; an output
+    /// report is written as long as `output`, 0 when the pad declares none.
     struct Reports {
         input: Vec<u8>,
         feature: Vec<u8>,
+        output: usize,
     }
 
     impl Reports {
@@ -387,8 +398,78 @@ mod host {
             Some(Self {
                 input: vec![0; usize::from(caps.InputReportByteLength)],
                 feature: vec![0; usize::from(caps.FeatureReportByteLength)],
+                output: usize::from(caps.OutputReportByteLength),
             })
         }
+    }
+
+    /// Writes one output report, waiting at most [`WRITE_MS`] for it;
+    /// `false` when it did not go out.
+    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        // SAFETY: plain data; only the event is set.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        let mut put = 0;
+        // SAFETY: the report and `overlapped` outlive the write: every way
+        // out below waits for it to end first.
+        let started = unsafe {
+            WriteFile(handle, report.as_ptr(), report.len() as u32, std::ptr::null_mut(), &mut overlapped)
+        };
+        // SAFETY: plain query.
+        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return false;
+        }
+        // SAFETY: the write started above.
+        if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
+            return true;
+        }
+        // SAFETY: cancel the write and wait for it to end, so nothing reads
+        // the report once we return.
+        unsafe {
+            CancelIoEx(handle, &overlapped);
+            GetOverlappedResult(handle, &overlapped, &mut put, 1);
+        }
+        false
+    }
+
+    /// What the reader sent its pad last.
+    struct Sent {
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        failed: bool,
+    }
+
+    /// Sends the pad what the title wants now when it differs from what was
+    /// sent: the trigger effects and the light bar (`VICTORY_DS_TRIGGERS`).
+    fn send(handle: HANDLE, event: HANDLE, kind: Sony, bluetooth: bool, output: usize, sent: &mut Sent) {
+        if output == 0 || event.is_null() || !effects::wanted() {
+            return;
+        }
+        let motors = (0, 0);
+        let triggers = effects::triggers();
+        let lightbar = effects::lightbar();
+        let new_lightbar = lightbar.is_some() && lightbar != sent.lightbar;
+        if motors == sent.motors && triggers == sent.triggers && !new_lightbar {
+            return;
+        }
+        let outgoing = effects::transition(sent.triggers, triggers);
+        let report = effects::output_report(kind, bluetooth, output, motors, outgoing, lightbar);
+        *sent = Sent { motors, triggers, lightbar, failed: sent.failed };
+        if !write(handle, event, &report) && !sent.failed {
+            sent.failed = true;
+            tracing::info!(pad = kind.name(), bluetooth, "a PlayStation pad output report did not go out");
+        }
+    }
+
+    /// Releases both triggers (the pad keeps the last effect it was sent,
+    /// even from an earlier run) and stops the motors.
+    fn release(handle: HANDLE, event: HANDLE, kind: Sony, bluetooth: bool, output: usize) {
+        if output == 0 || event.is_null() || !effects::wanted() {
+            return;
+        }
+        let off = Triggers { left: effects::effect_off(), right: effects::effect_off() };
+        let _ = write(handle, event, &effects::output_report(kind, bluetooth, output, (0, 0), off, None));
     }
 
     /// Feature report `id` into `buffer`, `false` when the pad did not
@@ -489,6 +570,7 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = pad.name(), bluetooth, "PlayStation pad connected over HID");
+            effects::OPEN.store(true, Ordering::Release);
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
@@ -509,12 +591,23 @@ mod host {
                 pad.state = state;
             }
         };
-        // SAFETY: an unnamed manual-reset event; no security attributes.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // SAFETY: unnamed manual-reset events; no security attributes.
+        let (event, wrote) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+            )
+        };
+        let output = reports.output;
+        // A pad keeps the last trigger effect it was sent, even from a run
+        // that ended with one set: release both first.
+        release(handle, wrote, kind, bluetooth, output);
+        let mut sent = Sent { motors: (0, 0), triggers: Triggers::default(), lightbar: None, failed: false };
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
+            send(handle, wrote, kind, bluetooth, output, &mut sent);
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event;
@@ -569,11 +662,21 @@ mod host {
             }
         };
         tracing::info!(why, pad = kind.name(), bluetooth, "PlayStation pad disconnected");
-        lock().retain(|pad| pad.id != id);
+        release(handle, wrote, kind, bluetooth, output);
+        {
+            let mut pads = lock();
+            pads.retain(|pad| pad.id != id);
+            if pads.is_empty() {
+                effects::OPEN.store(false, Ordering::Release);
+                effects::clear();
+            }
+        }
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
-            if !event.is_null() {
-                CloseHandle(event);
+            for e in [event, wrote] {
+                if !e.is_null() {
+                    CloseHandle(e);
+                }
             }
             CloseHandle(handle);
         }
