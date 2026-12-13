@@ -340,6 +340,10 @@ static void gap_note(id<MTLCommandBuffer> done)
 }
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
+// Log only (the statistics line): barriers met in a compute encoder with writes not yet behind one, by the next
+// command that is no barrier: the buffer's end, a blit, a render pass (each ends the encoder anyway: where
+// macbox-gdk 34b7ff1's fence runs would end it at the barrier and send no memory barrier), or more compute.
+static _Atomic u64 fr_end, fr_blit, fr_pass, fr_compute;
 // And of the barriers with hints (K_BARRIER_*, VICTORY_METAL_ENHANCED_BARRIERS on the PE side): compute barriers of
 // one scope, for resources, left out (none in compute, or nothing unsynced in their scope); render barriers left out.
 static _Atomic u64 bar_narrow, bar_res, bar_no_compute, bar_no_render;
@@ -6458,6 +6462,17 @@ static NTSTATUS submit(void *p)
                 }
                 bar_since_render = 1;
                 if (compute && compute_dirty) {
+                    u64 fr_at = at + len;
+                    while (fr_at < a->words && (w[fr_at] & 0xffff) == K_BARRIER && ((w[fr_at] >> 16) & 0xffff))
+                        fr_at += (w[fr_at] >> 16) & 0xffff;
+                    u64 fr_kind = fr_at < a->words ? (w[fr_at] & 0xffff) : 0;
+                    if (fr_at >= a->words) atomic_fetch_add(&fr_end, 1);
+                    else if (fr_kind == K_UPLOAD || fr_kind == K_DOWNLOAD || fr_kind == K_COPY_TEXTURE || fr_kind == K_COPY
+                             || fr_kind == K_FILL) atomic_fetch_add(&fr_blit, 1);
+                    else if (fr_kind == K_PASS) atomic_fetch_add(&fr_pass, 1);
+                    else atomic_fetch_add(&fr_compute, 1);
+                }
+                if (compute && compute_dirty) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
                     // so VICTORY_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
                     // encoder, for VICTORY_METAL_CONCURRENT_PIPES, keeps it).
@@ -8348,6 +8363,8 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&sync_depth_bytes, 0) >> 20);
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0));
+    n += snprintf(line + n, sizeof line - n, " | barriers in a written compute encoder by what follows: buffer end %llu, blit %llu, pass %llu, compute %llu",
+                  atomic_exchange(&fr_end, 0), atomic_exchange(&fr_blit, 0), atomic_exchange(&fr_pass, 0), atomic_exchange(&fr_compute, 0));
     n += snprintf(line + n, sizeof line - n, " | pass pairs by what lies between (pairs/same targets/same and no clear):");
     for (int b = 0; b < BPB_KINDS; b++)
         n += snprintf(line + n, sizeof line - n, " %s %llu/%llu/%llu%s", bpb_name[b], atomic_exchange(&bpx_pairs[b], 0),
