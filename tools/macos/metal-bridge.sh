@@ -2130,7 +2130,7 @@ static void fg_report(void)
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's not shown "
+            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
             atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
@@ -2197,7 +2197,9 @@ static void *fg_thread(void *unused)
             while (fg_seq == seen && pthread_cond_timedwait(&fg_cv, &fg_mu, &until) == 0) {}
             int newer = fg_seq != seen;
             pthread_mutex_unlock(&fg_mu);
-            if (newer) { if (fg_mvfg()) atomic_fetch_add(&fg_n_skipped, 1); continue; }
+            // The next frame came first. With a generator the title's frame is still shown, at once and late (its
+            // slot is not written before the frame after the next), and only then the frame generated to the next.
+            if (newer) { if (fg_mvfg()) { atomic_fetch_add(&fg_n_skipped, 1); fg_show(-1, l); } continue; }
         }
         fg_show(-1, l);
     }
