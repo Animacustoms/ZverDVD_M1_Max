@@ -9,7 +9,7 @@
 //! `VICTORY_MIRROR_PUT_OFF=1` the told path makes about twice the slots
 //! (series pa/pb, 12 Dec), and streaming's latency p95 went from 64.7 to
 //! 124.4 ms with the worker's own time per read unchanged: the reads waited
-//! for a core. With the switch at `n`, at most `n` workers share the slots;
+//! longer (for a core, by the hypothesis this switch tests). With the switch at `n`, at most `n` workers share the slots;
 //! at 1 the submitting thread makes them alone.
 
 #![cfg_attr(not(windows), allow(dead_code))]
