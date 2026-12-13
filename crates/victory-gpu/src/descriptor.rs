@@ -389,10 +389,54 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
 /// all) as at most `workers` runs of ranges with about as many slots each, a range
 /// cut where a share ends; no share under 1,024 slots. Each slot is in one share,
 /// and the shares and the ranges in them stay ascending.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn slot_shares(ranges: &[(u32, u32)], slots: u64, workers: usize) -> Vec<Vec<(u32, u32)>> {
-    const LEAST: u64 = 1024;
-    let shares = (slots / LEAST).clamp(1, workers.max(1) as u64);
+    slot_shares_of(ranges, slots, workers, 1024)
+}
+
+/// mac (`VICTORY_HEAP_SYNC_PAR_MIN=<slots>`, 256 to 4096; off by default):
+/// the least slots a taking of told slots has for the heap sync to share
+/// them among rayon's workers, and the least a share holds (half of it,
+/// 128 to 1,024). Unset: 4,096 and 1,024, as before.
+///
+/// In the prologue's cut-scenes (run au_ups_head, 13 Dec 2026) a frame's
+/// heap syncs took 44,200 told slots in 22 takings, about 2,000 a taking:
+/// under 4,096, so the 8,800 changed ones were all made on the submitting
+/// thread (6.3 ms a frame by the clock, 6.0 ms summed over the workers).
+/// A lower bound hands those takings to the workers. They also record the
+/// title's lists and wait for `BUILDING` (series pa, 12 Dec), so what it
+/// wins is for a run to say.
+#[cfg(any(windows, test))]
+fn sync_par(value: Option<&str>) -> (u64, u64) {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(least) if (256..=4096).contains(&least) => (least, (least / 2).clamp(128, 1024)),
+        _ => (4096, 1024),
+    }
+}
+
+/// [`sync_par`] of the environment, read once and said once if set.
+#[cfg(windows)]
+fn sync_par_now() -> (u64, u64) {
+    static PAR: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *PAR.get_or_init(|| {
+        let value = std::env::var("VICTORY_HEAP_SYNC_PAR_MIN").ok();
+        let par = sync_par(value.as_deref());
+        if let Some(value) = value {
+            tracing::info!(
+                value,
+                least_slots = par.0,
+                least_share = par.1,
+                "VICTORY_HEAP_SYNC_PAR_MIN: a taking of at least this many told slots is shared among the heap sync's workers (256 to 4096; anything else: 4096, as without it)"
+            );
+        }
+        par
+    })
+}
+
+/// [`slot_shares`] with no share under `least` slots.
+#[cfg(any(windows, test))]
+fn slot_shares_of(ranges: &[(u32, u32)], slots: u64, workers: usize, least: u64) -> Vec<Vec<(u32, u32)>> {
+    let shares = (slots / least.max(1)).clamp(1, workers.max(1) as u64);
     let each = slots.div_ceil(shares).max(1);
     let mut out: Vec<Vec<(u32, u32)>> = Vec::with_capacity(shares as usize);
     let mut cur: Vec<(u32, u32)> = Vec::new();
@@ -413,6 +457,40 @@ fn slot_shares(ranges: &[(u32, u32)], slots: u64, workers: usize) -> Vec<Vec<(u3
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod sync_par_tests {
+    use super::{slot_shares_of, sync_par};
+
+    #[test]
+    fn the_bound_is_4096_unless_set_within_256_and_4096() {
+        for unset in [None, Some(""), Some("0"), Some("255"), Some("4097"), Some("many"), Some("-512")] {
+            assert_eq!(sync_par(unset), (4096, 1024), "{unset:?}");
+        }
+        assert_eq!(sync_par(Some("4096")), (4096, 1024));
+        assert_eq!(sync_par(Some(" 512 ")), (512, 256));
+        assert_eq!(sync_par(Some("256")), (256, 128));
+        assert_eq!(sync_par(Some("3000")), (3000, 1024));
+    }
+
+    /// A taking of 2,000 slots, as a cut-scene frame's are: one share with
+    /// the least of 1,024, several with a lower one; every slot in one share,
+    /// in order.
+    #[test]
+    fn a_lower_least_shares_a_small_taking() {
+        let ranges = [(100u32, 1100u32), (5000, 6000)];
+        assert_eq!(slot_shares_of(&ranges, 2000, 6, 1024).len(), 1);
+        let shares = slot_shares_of(&ranges, 2000, 6, 256);
+        assert_eq!(shares.len(), 6);
+        let flat: Vec<(u32, u32)> = shares.iter().flatten().copied().collect();
+        assert_eq!(flat.iter().map(|&(a, b)| u64::from(b - a)).sum::<u64>(), 2000);
+        assert!(flat.windows(2).all(|w| w[0].1 <= w[1].0), "{flat:?}");
+        assert_eq!((flat[0].0, flat[flat.len() - 1].1), (100, 6000));
+        // No more shares than workers, and none with a least of 0.
+        assert_eq!(slot_shares_of(&ranges, 2000, 2, 256).len(), 2);
+        assert_eq!(slot_shares_of(&ranges, 2000, 6, 0).len(), 6);
+    }
 }
 
 /// mac (`VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`): at the Close of a
@@ -495,7 +573,13 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         // fewer than four ranges, this thread all of them).
                         // mac: at most `VICTORY_MIRROR_SYNC_WORKERS` of them (`crate::sync_workers`).
                         let workers = crate::sync_workers::workers();
-                        let parts = if slots_n >= 4096 && workers > 1 { slot_shares(&ranges, slots_n, workers) } else { Vec::new() };
+                        // mac: from `VICTORY_HEAP_SYNC_PAR_MIN` slots on (4,096 without it).
+                        let (par_min, least) = sync_par_now();
+                        let parts = if slots_n >= par_min && workers > 1 {
+                            slot_shares_of(&ranges, slots_n, workers, least)
+                        } else {
+                            Vec::new()
+                        };
                         if parts.len() > 1 {
                             use rayon::prelude::*;
                             parts.par_iter().for_each(|slice| {
