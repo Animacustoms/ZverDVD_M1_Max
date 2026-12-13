@@ -786,6 +786,195 @@ mod host {
         None
     }
 
+    /// Stand: what a scan for pads costs (wall and this thread's CPU), and
+    /// for each PlayStation pad listed, opening it and 5 s of reading its
+    /// reports as the reader does (nothing is written to the pad). Run with
+    /// `tools/macos/test-wine.sh -p victory-hle --lib -- hid_cost --ignored
+    /// --nocapture` in a prefix without `DisableHidraw`.
+    #[test]
+    #[ignore]
+    fn hid_cost() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let cpu = || {
+            let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            // SAFETY: four writable FILETIMEs.
+            unsafe { GetThreadTimes(GetCurrentThread(), &mut t[0], &mut t[1], &mut t[2], &mut t[3]) };
+            let v = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+            (v(t[2]) + v(t[3])) as f64 / 1e4 // ms
+        };
+        let _ = hid_paths();
+        let n = 50;
+        let (t0, c0) = (std::time::Instant::now(), cpu());
+        let mut listed = 0;
+        let mut sony = 0;
+        for _ in 0..n {
+            let paths = hid_paths();
+            listed = paths.len();
+            sony = paths.iter().filter(|p| in_path(&String::from_utf16_lossy(p)).is_some()).count();
+        }
+        let wall = t0.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+        let own = (cpu() - c0) / f64::from(n);
+        eprintln!("SCAN_COST n={n} hid_devices={listed} sony={sony} wall_ms_per_scan={wall:.3} thread_cpu_ms_per_scan={own:.3} share_of_a_core_at_2s={:.5}", wall / 2000.0);
+        for path in hid_paths() {
+            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+            let Some(kind) = in_path(&lower) else { continue };
+            let (t0, c0) = (std::time::Instant::now(), cpu());
+            let opened = open(&path);
+            let answered = opened.as_ref().map(|(h, r, k, _)| {
+                let mut f = r.feature.clone();
+                let ok = feature(*h, k.full_reports_feature(), &mut f);
+                // SAFETY: just opened here.
+                unsafe { CloseHandle(*h) };
+                (ok, r.input.len(), r.output)
+            });
+            eprintln!(
+                "SONY_OPEN path={lower} kind={kind:?} opened={} answered={answered:?} wall_ms={:.3} thread_cpu_ms={:.3}",
+                opened.is_some(),
+                t0.elapsed().as_secs_f64() * 1e3,
+                cpu() - c0
+            );
+            // Read only, 5 s, as the reader does (no output report is sent).
+            let Some((handle, mut reports, kind, _)) = open(&path) else { continue };
+            let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
+            let mut f = reports.feature.clone();
+            feature(handle, kind.full_reports_feature(), &mut f);
+            // SAFETY: an unnamed manual-reset event.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            let (t0, c0) = (std::time::Instant::now(), cpu());
+            let (mut count, mut parsed, mut last) = (0u32, 0u32, None);
+            while t0.elapsed() < Duration::from_secs(5) {
+                // SAFETY: plain data; only the event is set.
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                ov.hEvent = event;
+                let mut got = 0;
+                // SAFETY: buffer and `ov` outlive the read, waited for below.
+                let started = unsafe { ReadFile(handle, reports.input.as_mut_ptr(), reports.input.len() as u32, std::ptr::null_mut(), &mut ov) };
+                // SAFETY: plain query.
+                if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                    break;
+                }
+                // SAFETY: the read started above.
+                if unsafe { GetOverlappedResultEx(handle, &ov, &mut got, QUIET_MS, 0) } == 0 {
+                    // SAFETY: cancel and wait, as the reader does.
+                    unsafe {
+                        CancelIoEx(handle, &ov);
+                        GetOverlappedResult(handle, &ov, &mut got, 1);
+                    }
+                    break;
+                }
+                count += 1;
+                if let Some(s) = parse(kind, &reports.input[..got as usize], bluetooth) {
+                    parsed += 1;
+                    last = Some(s);
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            let used = cpu() - c0;
+            eprintln!(
+                "SONY_READ bluetooth={bluetooth} reports={count} per_s={:.0} parsed={parsed} thread_cpu_ms={used:.1} share_of_a_core={:.4} last={last:?}",
+                f64::from(count) / secs,
+                used / (secs * 1e3)
+            );
+            // SAFETY: ours.
+            unsafe {
+                CloseHandle(event);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    /// Stand (for the haptics plan): the audio render endpoints WASAPI lists
+    /// under Wine, the DualSense's mix format, and a 1 s stream of silence on
+    /// it in shared mode. Nothing audible is written.
+    #[test]
+    #[ignore]
+    fn wasapi_dualsense_endpoint() {
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient,
+            IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+        };
+        use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+        };
+        use windows::Win32::System::Variant::VT_LPWSTR;
+        use windows::core::GUID;
+        /// `PKEY_Device_FriendlyName`.
+        const FRIENDLY_NAME: PROPERTYKEY =
+            PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+        // SAFETY: COM calls with parameters built here; properties and mix
+        // formats are read, then freed; the render buffer is written only
+        // between GetBuffer and ReleaseBuffer, with zeros.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            let count = list.GetCount().unwrap();
+            eprintln!("WASAPI render endpoints: {count}");
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else { continue };
+                let name = match device.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&FRIENDLY_NAME)) {
+                    Ok(mut value) => {
+                        let inner = &value.Anonymous.Anonymous;
+                        let name = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                            inner.Anonymous.pwszVal.to_string().unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let _ = PropVariantClear(&mut value);
+                        name
+                    }
+                    Err(e) => format!("<no name: {e}>"),
+                };
+                let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("WASAPI endpoint {i} name={name:?} activate failed: {e}");
+                        continue;
+                    }
+                };
+                let format = client.GetMixFormat().unwrap();
+                let f = *format;
+                let sub = (f.wFormatTag == 0xfffe && f.cbSize >= 22)
+                    .then(|| (format as *const u8).add(24).cast::<GUID>().read_unaligned());
+                let (tag, channels, rate, bits) = (f.wFormatTag, f.nChannels, f.nSamplesPerSec, f.wBitsPerSample);
+                eprintln!("WASAPI endpoint {i} name={name:?} mix: tag={tag:#x} channels={channels} rate={rate} bits={bits} subformat={sub:?}");
+                let dualsense = name.contains("DualSense") || name.contains("Wireless Controller");
+                if !dualsense {
+                    CoTaskMemFree(Some(format as *const _));
+                    continue;
+                }
+                let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 400_000, 0, format, None);
+                CoTaskMemFree(Some(format as *const _));
+                if let Err(e) = init {
+                    eprintln!("WASAPI DualSense: Initialize failed: {e}");
+                    continue;
+                }
+                let size = client.GetBufferSize().unwrap();
+                let render: IAudioRenderClient = client.GetService().unwrap();
+                client.Start().unwrap();
+                let t0 = std::time::Instant::now();
+                let mut written = 0u64;
+                while t0.elapsed() < Duration::from_secs(1) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let padding = client.GetCurrentPadding().unwrap();
+                    let free = size - padding;
+                    if free == 0 {
+                        continue;
+                    }
+                    let data = render.GetBuffer(free).unwrap();
+                    std::ptr::write_bytes(data, 0, free as usize * usize::from(channels) * usize::from(bits / 8));
+                    render.ReleaseBuffer(free, 0).unwrap();
+                    written += u64::from(free);
+                }
+                let _ = client.Stop();
+                eprintln!("WASAPI DualSense: 1 s of silence played: buffer={size} frames, written={written} frames ({:.0}/s)", written as f64 / t0.elapsed().as_secs_f64());
+            }
+        }
+    }
+
     /// The device paths of the HID devices present, without terminators.
     fn hid_paths() -> Vec<Vec<u16>> {
         let mut paths = Vec::new();
