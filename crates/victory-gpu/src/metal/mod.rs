@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 pub(crate) mod bridge;
+pub(crate) mod chunk_limits;
 pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;

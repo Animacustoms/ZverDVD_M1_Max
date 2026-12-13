@@ -435,18 +435,15 @@ fn pump(s: &mut State) {
     // smaller so the GPU wakes up in < 0.7 ms while `victory metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
     let submit_batch = |items: Vec<(Arc<Segment>, bool)>, tag: Option<u32>| {
-        const FIRST_MAX_SEGS: usize = 16;
-        const FIRST_MAX_WORDS: usize = 20_000;
-        const NEXT_MAX_SEGS: usize = 48;
-        const NEXT_MAX_WORDS: usize = 56_000;
+        // 16 segments or 20,000 words, then 48 or 56,000, unless `VICTORY_METAL_CHUNK_WORDS` says otherwise.
+        let limits = super::chunk_limits::get();
         let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
-            let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
-            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
+            if limits.splits(first, non_empty, words, w) {
                 submit_chunk(std::mem::take(&mut chunk), tag);
                 non_empty = 0;
                 words = 0;
@@ -747,11 +744,12 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 56_000;
+                        // (56,000 unless `VICTORY_METAL_CHUNK_WORDS` says otherwise.)
+                        let max_merged_words = super::chunk_limits::get().merged_words;
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS && tag_of(next) == tag
+                                if !next.is_empty() && words.len() + next.len() <= max_merged_words && tag_of(next) == tag
                         ) {
                             let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                 q.pop_front()
