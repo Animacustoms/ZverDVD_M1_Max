@@ -493,7 +493,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         // mac: shared out by slots, not by ranges: the title's tables are told as a few
                         // long runs, and a share of ranges gave one worker most of the slots (or, with
                         // fewer than four ranges, this thread all of them).
-                        let workers = rayon::current_num_threads().clamp(1, 6);
+                        // mac: at most `VICTORY_MIRROR_SYNC_WORKERS` of them (`crate::sync_workers`).
+                        let workers = crate::sync_workers::workers();
                         let parts = if slots_n >= 4096 && workers > 1 { slot_shares(&ranges, slots_n, workers) } else { Vec::new() };
                         if parts.len() > 1 {
                             use rayon::prelude::*;
@@ -540,9 +541,11 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    if ranges.len() >= 4 {
+                    // mac: at most `VICTORY_MIRROR_SYNC_WORKERS` workers (`crate::sync_workers`); with
+                    // one, on this thread alone.
+                    let workers = crate::sync_workers::workers();
+                    if ranges.len() >= 4 && workers > 1 {
                         use rayon::prelude::*;
-                        let workers = rayon::current_num_threads().clamp(1, 6);
                         let chunk = ranges.len().div_ceil(workers);
                         ranges.par_chunks(chunk).for_each(|slice| {
                             twin.sync_ranges(slice, start, step);
