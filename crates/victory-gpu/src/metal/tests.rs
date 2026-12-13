@@ -331,6 +331,81 @@ fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
 }
 
+/// Two command buffers one after the other, with no wait between them: the
+/// first ends with a render pass that clears a target and draws one colour
+/// over all of it, the second begins with a pass that loads the target and
+/// adds a colour to it (blend one + one), so its fragment stage reads what
+/// the pass before stored. The sum is there only if the second pass's
+/// fragment stage ran after the first's. With `VICTORY_METAL_CB_CARRY=1`
+/// and `VICTORY_METAL_RR_FRAG_WAIT` 2 or 3 the second pass waits for the
+/// fence before its fragment stage alone, which this checks; without them
+/// it waits before every stage, as it did. Many rounds: an order kept by
+/// luck would not hold in all of them.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_pass_that_begins_a_command_buffer_blends_over_the_pass_that_ended_the_one_before() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_pass_that_begins_a_command_buffer_blends_over_the_pass_that_ended_the_one_before";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    // The first pass's pipeline writes its colour; the second's adds its own to the target's (MTLBlendFactorOne
+    // for source and destination, MTLBlendOperationAdd).
+    let mut pipelines = Vec::new();
+    for add in [false, true] {
+        let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+        targets.colors[0] = RGBA8_UNORM;
+        targets.blend[0] = if add { blend_word(true, [1, 1, 0], [1, 1, 0], 15) } else { blend_word(false, [1, 0, 0], [1, 0, 0], 15) };
+        match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => pipelines.push(p),
+            Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        }
+    }
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    let colours = [[0.25f32, 0.5, 0.75, 1.0], [0.25, 0.25, 0.125, 0.0]];
+    let want = [128u8, 191, 223, 255];
+    for round in 0..32 {
+        let mut last = 0;
+        for (i, colour) in colours.iter().enumerate() {
+            let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+            let mut s = Stream::default();
+            // The first pass clears (load 1), the second loads (0); both store.
+            let attachment = stream::Attachment { texture: target.handle, load: u8::from(i == 0), ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipelines[i].handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            s.draw(3, 0, 3, 1, 0);
+            s.end_pass();
+            last = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        }
+        assert!(m.wait(last, Duration::from_secs(5)) >= last, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+        assert_eq!(wrong, 0, "round {round}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+    }
+    m.release(target.handle);
+    for p in pipelines {
+        m.release(p.handle);
+    }
+}
+
 #[cfg(victory_dxc_metal)]
 const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-dual.dxil"));
 

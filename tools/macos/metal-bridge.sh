@@ -411,6 +411,36 @@ static int rr_frag_level(void)
     }
     return level;
 }
+// VICTORY_METAL_CB_CARRY=1 (off by default): what VICTORY_METAL_RR_FRAG_WAIT reads of the chain of encoders ordered
+// by `fence` is kept from one command buffer to the next. Without it every command buffer begins as if nothing came
+// before (`last_enc` 0 in `submit`), so its first encoder waits for the fence at every stage whatever ended the
+// buffer before it. `cbc_last`: the last encoder that updated `fence` (0 none, 1 compute, 2 blit, 3 render);
+// `cbc_gonly`: that one was a pass prep encoder that updated `gfence` alone (`after_gonly` in `submit`). `submit`
+// keeps them at its commit; every other place that encodes in that chain says what it encoded (`cbc_note`: the
+// presents, the frame generation's copy, a texture's promotion), and a new queue starts with none
+// (`recover_queue_locked`). A command buffer's start counts as a barrier (`bar_since_render` 1), so levels 2 and 3
+// gain and level 1 does not: the first pass of a command buffer whose chain ended with a render pass waits for
+// the fence only before its fragment stage (at level 3 its geometry for `gfence`), and at level 3 a pass prep
+// encoder that begins a command buffer after a render pass waits for `gfence` alone. The fences themselves are
+// waited for and updated across command buffers already, in the order encoded under the submit lock. A command
+// buffer ordered by `cfence` (VICTORY_METAL_QUEUE_FENCES=ceiling) neither reads nor writes this. All of it under
+// the submit lock. Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own (`cbc_say`).
+static int cbc_last, cbc_gonly;
+static _Atomic u64 cbc_cbs, cbc_first_pass, cbc_first_prep, cbc_said_ns;
+static int cb_carry(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_CB_CARRY");
+        on = e && strcmp(e, "1") == 0;
+        if (on)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_CB_CARRY=1: a command buffer's first encoder waits as one after the last "
+                    "encoder of the command buffer before it (with VICTORY_METAL_RR_FRAG_WAIT 2 or 3; nothing changes without)\n");
+    }
+    return on;
+}
+// With the submit lock held: an encoder outside `submit` updated `fence` (2 a blit, 3 a render pass; 0: new fences).
+static inline void cbc_note(int enc) { cbc_last = enc; cbc_gonly = 0; }
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // The same question past what the stream holds between two passes (the census above sees only passes with
@@ -1462,6 +1492,7 @@ static void fg_show(int p, int l)
         }
         [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
+        cbc_note(3);
         [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
@@ -1519,6 +1550,7 @@ static void fg_submit(struct present_args *a)
     [b updateFence:fence];
     if (rr_frag_level() >= 3) [b updateFence:gfence];
     [b endEncoding];
+    cbc_note(2);
     [commands commit];
     pthread_mutex_unlock(&submit_lock);
     pthread_mutex_lock(&fg_mu);
@@ -1628,6 +1660,7 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        cbc_note(3);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
@@ -2963,6 +2996,26 @@ static void mp_say(void)
     mp_text(line, sizeof line, "");
     fprintf(stderr, "victory_metal: VICTORY_METAL_MERGE_PASSES (5 s): %s\n", line);
 }
+// VICTORY_METAL_CB_CARRY=1: the counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
+static int cbc_text(char *line, size_t size, const char *lead)
+{
+    return snprintf(line, size, "%scommand buffers begun with the chain kept %llu (their first pass waiting before fragment only %llu, "
+                    "their first pass prep encoder waiting for gfence alone %llu)", lead,
+                    atomic_exchange(&cbc_cbs, 0), atomic_exchange(&cbc_first_pass, 0), atomic_exchange(&cbc_first_prep, 0));
+}
+// Every 5 s, from a completed handler, without VICTORY_METAL_CPU_TIMES (with it the counters are on its line).
+static void cbc_say(void)
+{
+    static int own = -1;
+    if (own < 0) own = cb_carry() && !getenv("VICTORY_METAL_CPU_TIMES");
+    if (!own) return;
+    u64 now = now_ns(), last = atomic_load(&cbc_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&cbc_said_ns, &last, now)) return;
+    if (!last) return; // the first window starts here
+    char line[320];
+    cbc_text(line, sizeof line, "");
+    fprintf(stderr, "victory_metal: VICTORY_METAL_CB_CARRY (5 s): %s\n", line);
+}
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -3895,6 +3948,7 @@ static void recover_queue_locked(void)
         queue = nq;
         fence = nf;
         gfence = ng;
+        cbc_note(0); // VICTORY_METAL_CB_CARRY: no encoder has updated the new fences but the first buffer's below
         // (The dead queue runs nothing more: no vertex stage of its passes is left to wait for.)
         for (int s = 0; s < 2; s++) {
             if (pfence[s]) { [dead_queues addObject:pfence[s]]; pfence[s] = [device newFence]; }
@@ -4851,6 +4905,11 @@ static NTSTATUS submit(void *p)
         // (Log only: a run of pulled passes ends with its command buffer.)
         pull_run_broken = 1;
         int last_enc = 0, bar_since_render = 1;
+        // VICTORY_METAL_CB_CARRY=1: the chain as the command buffer before left it (`cbc_last`; not for a buffer
+        // on `cfence`); `cbc_first`: no encoder of this command buffer is opened yet (the counters alone read it).
+        const int cbc = cb_carry() && !on_cfence;
+        int cbc_first = cbc;
+        if (cbc) { last_enc = cbc_last; after_gonly = cbc_gonly; atomic_fetch_add(&cbc_cbs, 1); }
         int compute_cause = ENC_TITLE; // why the next COMPUTE would open an encoder (ENC_*)
         int sw_chain = 0; // VICTORY_METAL_SPLIT_FNV: the place of the next compute encoder in a chain, 0 in none
         u64 sw_root = 0;  // and the listed pipeline that began that chain (each place's `gt_rec.root`)
@@ -4920,7 +4979,8 @@ static NTSTATUS submit(void *p)
             } \
             if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
             if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
-            else [compute waitForFence:fence]; } \
+            else [compute waitForFence:fence]; \
+            if (cbc_first) { cbc_first = 0; if (prep_gonly) atomic_fetch_add(&cbc_first_prep, 1); } } \
         compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; pull_run_broken = 1; \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -4935,7 +4995,7 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
             } \
             if (ed) blit.label = [NSString stringWithFormat:@"blit %u", ed_n++]; \
-            [blit waitForFence:fence]; } \
+            [blit waitForFence:fence]; cbc_first = 0; } \
         if (gt_cur && gt_cur->kind == 2) gt_cur->calls++;
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -6243,7 +6303,9 @@ static NTSTATUS submit(void *p)
                     if (g3) [render waitForFence:gfence beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh];
                     [render waitForFence:fence beforeStages:MTLRenderStageFragment];
                     atomic_fetch_add(&rr_frag_waits, 1);
+                    if (cbc_first) atomic_fetch_add(&cbc_first_pass, 1); // (the first encoder: `last_enc` is the kept one)
                 } else [render waitForFence:fence beforeStages:ALL_RENDER];
+                cbc_first = 0;
                 after_gonly = 0;
                 bar_since_render = 0;
                 pass_w = o[48];
@@ -6801,6 +6863,7 @@ static NTSTATUS submit(void *p)
             if (mq_on) mq_say();
             if (pull_ring_buf) pull_say();
             mp_say();
+            cbc_say();
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
@@ -6831,6 +6894,9 @@ static NTSTATUS submit(void *p)
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
+        // VICTORY_METAL_CB_CARRY=1: what the next command buffer's first encoder comes after (a command buffer that
+        // opened no encoder leaves it as it was: `last_enc` began as the kept one).
+        if (cbc) { cbc_last = last_enc; cbc_gonly = after_gonly; }
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
@@ -7150,6 +7216,7 @@ static NTSTATUS promote_texture(void *p)
         [blit updateFence:fence];
         if (rr_frag_level() >= 3) [blit updateFence:gfence];
         [blit endEncoding];
+        cbc_note(2);
         os_unfair_lock_lock(&remap_lock);
         if (!remap_map) remap_map = [NSMutableDictionary new];
         for (u64 i = 0; i < a->count; i++) {
@@ -7349,6 +7416,7 @@ static void ct_note(int i, u64 ns)
                   "targets of the pass before the last %llu",
                   atomic_exchange(&bpx_one, 0), atomic_exchange(&bpx_one_prep, 0), atomic_exchange(&bpx_one_big, 0), atomic_exchange(&bpx_aba, 0));
     if (merge_passes_level()) n += mp_text(line + n, sizeof line - n, " | ");
+    if (cb_carry()) n += cbc_text(line + n, sizeof line - n, " | ");
     u64 idle_ns = atomic_exchange(&gap_idle_ns, 0), commit_ns = atomic_exchange(&res_commit_ns, 0);
     u64 pgpu_ns = atomic_exchange(&present_gpu_ns, 0);
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
