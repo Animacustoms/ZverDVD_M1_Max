@@ -1419,7 +1419,8 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
 // A frame's depth and motion vectors are copied where its upscaling command stands (K_UPSCALE: fg_pdepth, fg_pmotion;
 // the title may write them again before it presents) and go with the frame into its slot of the ring at the present.
 // All of it is touched under submit_lock alone. VICTORY_FRAMEGEN_OFF=<names, comma separated> turns single rules off
-// for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way).
+// for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
+// nogen takes the copies and generates nothing.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
 struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
 static id<MTLTexture> fg_depth[3], fg_motion[3], fg_gen[3], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
@@ -1428,7 +1429,7 @@ static struct fg_inputs fg_in[3], fg_pin;
 static int fg_latest_gen;
 static u64 fg_context = ~0ull;
 static NSMutableArray *fg_retired;
-static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
+static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
 static const char *MVFG_SOURCE =
     "#include <metal_stdlib>\n"
@@ -1880,27 +1881,34 @@ static const char *MVFG_SOURCE =
     "}\n";
 
 static id<MTLComputePipelineState> fg_pipe[6];
+static atomic_int fg_pipe_state; // 0 not asked for, 1 being built, 2 built, 3 not built
+// The passes are built on another thread, asked for at the first present with the generator on (the title is loading
+// then): built where the first frame was generated, they held the presenting thread, and with it every submission of
+// the title's, for seconds. Until they are there nothing is generated.
 static BOOL fg_pipelines(void)
 {
-    static dispatch_once_t once;
-    static BOOL ok;
-    dispatch_once(&once, ^{
-        NSError *e = nil;
-        u64 start = now_ns();
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:nil error:&e];
-        static NSString *names[6] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve"};
-        ok = l != nil;
-        for (int i = 0; i < 6 && ok; i++) {
-            id<MTLFunction> f = [l newFunctionWithName:names[i]];
-            fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!fg_pipe[i]) ok = NO;
-        }
-        if (ok) fprintf(stderr, "victory_metal: framegen: mvfg, 6 passes built in %.0f ms\n", (double)(now_ns() - start) * 1e-6);
-        else fprintf(stderr, "victory_metal: framegen: mvfg, its passes did not build (%s); the title's frames are shown as they are\n",
-                     e.localizedDescription.UTF8String ?: "?");
-    });
-    return ok;
+    int none = 0;
+    if (atomic_compare_exchange_strong(&fg_pipe_state, &none, 1))
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *e = nil;
+            u64 start = now_ns();
+            id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:nil error:&e];
+            static NSString *names[6] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve"};
+            BOOL ok = l != nil;
+            for (int i = 0; i < 6 && ok; i++) {
+                id<MTLFunction> f = [l newFunctionWithName:names[i]];
+                fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+                if (!fg_pipe[i]) ok = NO;
+            }
+            if (ok) fprintf(stderr, "victory_metal: framegen: mvfg, 6 passes built in %.0f ms on another thread\n", (double)(now_ns() - start) * 1e-6);
+            else fprintf(stderr, "victory_metal: framegen: mvfg, its passes did not build (%s); the title's frames are shown as they are\n",
+                         e.localizedDescription.UTF8String ?: "?");
+            atomic_store(&fg_pipe_state, ok ? 2 : 3);
+        });
+    return atomic_load(&fg_pipe_state) == 2;
 }
+// VICTORY_FRAMEGEN_OFF=nogen: the copies are taken and counted, nothing is generated (to tell the two apart).
+static int fg_nogen(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN_OFF"); on = v && strstr(v, "nogen") != NULL; } return on; }
 static uint32_t fg_switches(void)
 {
     static int once; static uint32_t flags;
@@ -2042,7 +2050,7 @@ static BOOL fg_generate(int a, int b)
 // -1) it is given b alone and its picture is not for showing: the call only starts its history anew. NO where it
 // cannot be. The title's vertical field of view is taken as radians where it is under pi.
 static id fg_mfx;
-static u64 fg_mfx_made[6];
+static u64 fg_mfx_made[6], fg_mfx_token;
 static int fg_mfx_last = -1; // the slot of the frame it was last given
 static BOOL fg_interpolate(int a, int b, BOOL reset)
 {
@@ -2055,6 +2063,7 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
             if (!fg_retired) fg_retired = [NSMutableArray new];
             if (fg_mfx) [fg_retired addObject:fg_mfx];
             fg_mfx = nil;
+            u64 token = ++fg_mfx_token;
             if ([MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
                 MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
                 d.colorTextureFormat = pb.pixelFormat;
@@ -2063,14 +2072,22 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
                 d.motionTextureFormat = fg_motion[b].pixelFormat;
                 d.inputWidth = ib->rsz[0]; d.inputHeight = ib->rsz[1];
                 d.outputWidth = pb.width; d.outputHeight = pb.height;
-                u64 start = now_ns();
-                fg_mfx = [d newFrameInterpolatorWithDevice:device];
-                fprintf(stderr, "victory_metal: framegen: metalfx, interpolator %s for a %lux%lu picture of format %lu from %ux%u inputs, %.0f ms\n",
-                        fg_mfx ? "made" : "NOT made", (unsigned long)pb.width, (unsigned long)pb.height, (unsigned long)pb.pixelFormat,
-                        ib->rsz[0], ib->rsz[1], (double)(now_ns() - start) * 1e-6);
+                // Made on another thread (half a second and more), as the passes above are; nothing is generated
+                // until it is there, and its history starts with the first frame it is given.
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    if (@available(macOS 26.0, *)) {
+                        u64 start = now_ns();
+                        id made = [d newFrameInterpolatorWithDevice:device];
+                        fprintf(stderr, "victory_metal: framegen: metalfx, interpolator %s for a %lux%lu picture of format %lu from %lux%lu inputs, %.0f ms on another thread\n",
+                                made ? "made" : "NOT made", (unsigned long)d.outputWidth, (unsigned long)d.outputHeight, (unsigned long)d.colorTextureFormat,
+                                (unsigned long)d.inputWidth, (unsigned long)d.inputHeight, (double)(now_ns() - start) * 1e-6);
+                        pthread_mutex_lock(&submit_lock);
+                        if (token == fg_mfx_token) fg_mfx = made;
+                        pthread_mutex_unlock(&submit_lock);
+                    }
+                });
             } else
                 fprintf(stderr, "victory_metal: framegen: metalfx, frame interpolation is not supported on this device; the title's frames are shown as they are\n");
-            reset = YES; pa = pb;
         }
         id<MTLFXFrameInterpolator> fi = fg_mfx;
         if (!fi) return NO;
@@ -2110,8 +2127,10 @@ static void fg_report(void)
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms; %llu frames of the title's not shown (the next came first); generation %.2f ms of GPU each\n",
-            fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast), atomic_load(&fg_n_skipped),
+            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's not shown "
+            "(the next came first); generation %.2f ms of GPU each\n",
+            fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
+            atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
@@ -2201,6 +2220,7 @@ static void fg_submit(struct present_args *a)
     int gen = 0;
     struct shot_item shots[5]; int nshots = 0;
     id<MTLCommandBuffer> shot_commands = nil;
+    if (fg_mode() == 2) fg_pipelines(); // asked for from the first present on
     if (fg_mvfg()) {
         // The frame's inputs: what its upscaling left since the present before (none: nothing is generated to it).
         id<MTLTexture> td = fg_depth[w], tm = fg_motion[w];
@@ -2223,14 +2243,16 @@ static void fg_submit(struct present_args *a)
         BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
         if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
         else if (fg_dt <= 0.04) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
+        else if (fg_nogen()) { atomic_fetch_add(&fg_n_wait, 1); fg_mfx_last = -1; }
         else if (fg_mode() == 3) {
             // MetalFX keeps a history: a frame it was not given the one before of starts it anew, and is not shown.
             reset = reset || fg_mfx_last != l;
-            if (!fg_interpolate(l, w, reset)) fg_mfx_last = -1;
+            if (!fg_interpolate(l, w, reset)) { fg_mfx_last = -1; atomic_fetch_add(&fg_n_wait, 1); }
             else { fg_mfx_last = w; if (reset) atomic_fetch_add(&fg_n_reset, 1); else { gen = 1; atomic_fetch_add(&fg_n_gen, 1); } }
         }
         else if (reset) atomic_fetch_add(&fg_n_reset, 1);
         else if (fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
+        else atomic_fetch_add(&fg_n_wait, 1);
         fg_report();
         // VICTORY_METAL_SHOT with a generator: at <folder>/go the two frames, the one generated between them and the
         // newer one's depth and motion vectors are written (the pass census of the plain present is not taken here).
