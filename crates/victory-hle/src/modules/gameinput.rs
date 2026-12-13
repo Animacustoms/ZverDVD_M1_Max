@@ -781,7 +781,8 @@ static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 /// macOS port: with `VICTORY_DUALSENSE=1`, hooks the title's pad apply for
 /// its trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`,
 /// gameinput_ds_effects.rs) and its rumble for the PS5 split and R2 notch
-/// (`VICTORY_DS_RUMBLE=1`); the lines to log, none when not asked for.
+/// (`VICTORY_DS_RUMBLE=1`), and its mixer for the haptic sounds
+/// (`VICTORY_DS_HAPTICS=1`); the lines to log, none when not asked for.
 ///
 /// # Safety
 /// The title image of `size` bytes at `base` stays mapped and nothing of it
@@ -802,6 +803,9 @@ pub unsafe fn dualsense_at_start(base: usize, size: usize) -> Vec<String> {
     // macOS port: the PS5 rumble split and R2 notch (`VICTORY_DS_RUMBLE=1`).
     // SAFETY: as this function's contract.
     lines.extend(unsafe { ds::install_rumble(base, size) });
+    // macOS port: haptic sounds on the pad's actuators (`VICTORY_DS_HAPTICS=1`).
+    // SAFETY: as this function's contract.
+    lines.extend(unsafe { ds::install_haptics(base, size) });
     lines
 }
 
