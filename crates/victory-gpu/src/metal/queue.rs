@@ -531,6 +531,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
     crate::put_off::report();
     workers();
+    // mac (`VICTORY_METAL_SEND_REPORT=1`, log only): whether the GPU has
+    // nothing of ours to run while this submission is prepared.
+    let gpu_idle = || token_finished(pending_token());
+    let mut report = super::send_report::begin(gpu_idle);
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
@@ -539,7 +543,13 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
+    if let Some(r) = &mut report {
+        r.synced();
+    }
     upload_viewed();
+    if let Some(r) = &mut report {
+        r.uploaded();
+    }
     complete();
     let segments: Vec<Arc<Segment>> = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).collect();
     // mac (`VICTORY_METAL_QUEUE_STATS=1`): what each queue type executes.
@@ -551,6 +561,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     for segment in segments {
         let waits = segment.waits.clone();
         s.held.push(queue as usize, Item::Segment(segment, waits));
+    }
+    if let Some(r) = report {
+        r.done(gpu_idle);
     }
     pump(&mut s);
 }
