@@ -30,6 +30,7 @@ pub mod map_evict;
 pub mod masked;
 pub mod pool_watch;
 pub mod probe_guard;
+pub mod ps5_rumble;
 pub mod srl_slice;
 pub mod time_step;
 pub mod turn_limit;
@@ -42,6 +43,7 @@ pub mod detail;
 pub mod resolution;
 pub mod resolve;
 pub mod upscaler_patch;
+pub mod vehicle_notch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
