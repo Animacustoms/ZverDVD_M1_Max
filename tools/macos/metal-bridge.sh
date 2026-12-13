@@ -1415,6 +1415,8 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
 // does where one does, and from the same place in both where the motion does not describe what is shown
 // (mvfg_resolve; mvfg_resolve_sdr is the same with the flags fixed at "inverted depth" alone). Motion vectors are in
 // render pixels after the title's scale and point from B to A; depth is kept as 1 at the near plane, 0 at the far one.
+// One rule is ours: where the title drew nothing (the bars of a cutscene) its motion vectors hold -10000 in both, and
+// a vector of 5000 pixels or more is taken as none.
 //
 // A frame's depth and motion vectors are copied where its upscaling command stands (K_UPSCALE: fg_pdepth, fg_pmotion;
 // the title may write them again before it presents) and go with the frame into its slot of the ring at the present.
@@ -1472,7 +1474,8 @@ static const char *MVFG_SOURCE =
     "}\n"
     "static inline float2 mT(const K k, T mv, int2 q, uint2 size, float2 s)\n"
     "{\n"
-    "    const float2 m = mv.read(uint2(clamp(q, int2(0, 0), int2(size) - 1))).xy * s;\n"
+    "    const float2 raw = mv.read(uint2(clamp(q, int2(0, 0), int2(size) - 1))).xy;\n"
+    "    const float2 m = any(abs(raw) >= float2(5000.0f)) ? float2(0.0f) : raw * s;\n"
     "    return (k.flags & F_MVFLIP) != 0u ? -m : m;\n"
     "}\n"
     "#define rzB(q) rzT(k, depthB, (q), k.rsz)\n"
