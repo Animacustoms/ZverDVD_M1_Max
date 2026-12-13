@@ -157,8 +157,8 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus; asked
+    /// after [`Source::keys`] in each poll.
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
@@ -215,7 +215,8 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
 
 /// Applies `scripted` keys to the first connected host pad, so `VICTORY_KEYS`
 /// works even when an XInput or virtual controller disables `FALLBACK`.
-#[cfg(any(test, feature = "diagnostics"))]
+/// macOS port: in every build, so an unattended run gets past the title's
+/// prompts with a pad connected (a DualSense read over HID takes slot 0).
 fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
@@ -526,11 +527,9 @@ impl Hub {
         let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            #[cfg(any(test, feature = "diagnostics"))]
+            let keys = source.keys();
             let scripted = source.scripted_keys();
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted, source.mouse())
+            (pads, keys, scripted, source.mouse())
         };
         let mut state = self.state();
         state.mouse = mouse;
@@ -601,10 +600,7 @@ impl State {
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
         }
-        #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
@@ -1470,6 +1466,8 @@ mod host {
         rearm: super::mac::PadRearm,
         /// macOS port: the mouse on the keyboard's stand-in pad.
         mouse: Mouse,
+        /// macOS port: the script's keys of the last `keys` call.
+        scripted: Vec<u8>,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1520,6 +1518,9 @@ mod host {
             // macOS port: scripted keys also in the normal build, so a test
             // run needs nobody at the keyboard (empty unless VICTORY_KEYS is set).
             let mut down = scripted();
+            // Kept for `scripted_keys` in the same poll: `scripted` steps the
+            // `menu:` entries, once a poll.
+            self.scripted.clone_from(&down);
             let focused = focused();
             let mut held = Vec::new();
             if focused {
@@ -1537,16 +1538,10 @@ mod host {
             down.into_iter().map(key_state).collect()
         }
 
-        #[cfg(any(test, feature = "diagnostics"))]
+        /// macOS port: in every build, the keys `keys` took from the script
+        /// in this poll, for the first connected pad (`merge_scripted`).
         fn scripted_keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
-            {
-                scripted().into_iter().map(key_state).collect()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                Vec::new()
-            }
+            self.scripted.iter().copied().map(key_state).collect()
         }
 
         fn mouse(&mut self) -> PadState {

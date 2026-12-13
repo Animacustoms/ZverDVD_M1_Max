@@ -435,7 +435,6 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             self.inner.keys()
         }
-        #[cfg(any(test, feature = "diagnostics"))]
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.inner.scripted_keys()
         }
