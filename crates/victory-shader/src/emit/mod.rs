@@ -334,6 +334,9 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+// macOS port: screen effects left out before translation (`VICTORY_POSTFX_*`).
+mod postfx;
+pub use postfx::Strips;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 mod sampler;
@@ -1150,6 +1153,12 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// macOS port: the screen effects left out of the title's programs
+    /// before they are translated ([`postfx`]; `VICTORY_POSTFX_VIGNETTE`,
+    /// `VICTORY_POSTFX_DARK_EDGES`, `VICTORY_POSTFX_DOF`,
+    /// `VICTORY_POSTFX_HEAT_HAZE`). None by default, and then every
+    /// translation is the one without it. The shader cache keys on it.
+    pub postfx: Strips,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1302,20 +1311,22 @@ struct Prepared<'a> {
     res: resource::Resources,
 }
 
-fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false)
-}
-
 /// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
 /// on entry the lanes a dispatch counted in threads launches
 /// ([`Options::thread_counts`]).
-fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, ShaderError> {
+/// `postfx`: the screen effects left out of the program first
+/// ([`Options::postfx`]).
+fn prepare_for(
+    container: &[u8],
+    thread_counts: bool,
+    postfx: Strips,
+) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -1327,6 +1338,9 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // macOS port: the screen effects asked to be left out, in the console
+    // code before anything reads it (as vodka-macos's `translate_for_host`).
+    postfx::apply(&mut native, postfx);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1390,7 +1404,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
+    let prep = prepare_for(container, options.thread_counts, options.postfx)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1428,7 +1442,7 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare(mesh)?;
+    let mp = prepare_for(mesh, false, options.postfx)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1455,7 +1469,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare(ps_bytes)?;
+    let pp = prepare_for(ps_bytes, false, options.postfx)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
