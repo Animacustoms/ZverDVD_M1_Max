@@ -1377,9 +1377,10 @@ static void shot_write(const struct shot_item *it, const char *note)
 // Moving things ghost; it adds about half a frame of latency.
 // VICTORY_FRAMEGEN=mvfg: the frame shown between is made from the title's motion vectors and depth instead
 // (fg_generate below); it needs VICTORY_METAL_UPSCALER=metalfx, whose upscaling command brings both.
-static int fg_mode(void) { static int m = -1; if (m < 0) { const char *v = getenv("VICTORY_FRAMEGEN"); m = !v ? 0 : strcmp(v, "1") == 0 ? 1 : strcmp(v, "mvfg") == 0 ? 2 : 0; } return m; }
+// VICTORY_FRAMEGEN=metalfx: the same, the frame made by MetalFX's frame interpolator (fg_interpolate; macOS 26).
+static int fg_mode(void) { static int m = -1; if (m < 0) { const char *v = getenv("VICTORY_FRAMEGEN"); m = !v ? 0 : strcmp(v, "1") == 0 ? 1 : strcmp(v, "mvfg") == 0 ? 2 : strcmp(v, "metalfx") == 0 ? 3 : 0; } return m; }
 static int fg_on(void) { return fg_mode() != 0; }
-static int fg_mvfg(void) { return fg_mode() == 2; }
+static int fg_mvfg(void) { return fg_mode() >= 2; } // a frame made from the title's motion vectors and depth, by either
 // The title's thread only copies its frame (and UI plane) into a ring of three and
 // goes on; a thread of the FG's own shows the mix, waits half a frame, then the frame,
 // so waiting for the display never holds the title up.
@@ -1420,7 +1421,7 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
 // All of it is touched under submit_lock alone. VICTORY_FRAMEGEN_OFF=<names, comma separated> turns single rules off
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way).
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
-struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2]; };
+struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
 static id<MTLTexture> fg_depth[3], fg_motion[3], fg_gen[3], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[3], fg_pin;
@@ -1894,8 +1895,8 @@ static BOOL fg_pipelines(void)
             fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!fg_pipe[i]) ok = NO;
         }
-        if (ok) fprintf(stderr, "victory_metal: framegen mvfg: 6 passes built in %.0f ms\n", (double)(now_ns() - start) * 1e-6);
-        else fprintf(stderr, "victory_metal: framegen mvfg: its passes did not build (%s); the title's frames are shown as they are\n",
+        if (ok) fprintf(stderr, "victory_metal: framegen: mvfg, 6 passes built in %.0f ms\n", (double)(now_ns() - start) * 1e-6);
+        else fprintf(stderr, "victory_metal: framegen: mvfg, its passes did not build (%s); the title's frames are shown as they are\n",
                      e.localizedDescription.UTF8String ?: "?");
     });
     return ok;
@@ -1908,7 +1909,7 @@ static uint32_t fg_switches(void)
         static const struct { const char *name; uint32_t bit; } all[7] = { {"nogap", 8}, {"noedge", 16}, {"noshade", 32}, {"nocore", 64},
                                                                          {"noboth", 128}, {"mvflip", 256}, {"nofringe", 0x80000000u} };
         for (int i = 0; v && i < 7; i++) if (strstr(v, all[i].name)) flags |= all[i].bit;
-        if (flags) fprintf(stderr, "victory_metal: framegen mvfg: rules off by VICTORY_FRAMEGEN_OFF=%s (flags %#x)\n", v, flags);
+        if (flags) fprintf(stderr, "victory_metal: framegen: rules off by VICTORY_FRAMEGEN_OFF=%s (flags %#x)\n", v, flags);
         once = 1;
     }
     return flags;
@@ -1939,7 +1940,7 @@ static BOOL fg_capture_fit(id<MTLTexture> depth, id<MTLTexture> motion, uint32_t
     if (!depth_ok || !motion_ok || !w || !h || w > depth.width || h > depth.height || w > motion.width || h > motion.height) {
         static atomic_int said;
         if (!atomic_exchange(&said, 1))
-            fprintf(stderr, "victory_metal: framegen mvfg: no copies for depth %lux%lu format %lu and motion vectors %lux%lu format %lu at render %ux%u; "
+            fprintf(stderr, "victory_metal: framegen: no copies for depth %lux%lu format %lu and motion vectors %lux%lu format %lu at render %ux%u; "
                     "no frames are generated\n", (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)df,
                     (unsigned long)motion.width, (unsigned long)motion.height, (unsigned long)mf, w, h);
         return NO;
@@ -1956,21 +1957,36 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
     union { uint32_t u; float f; } f[20];
     for (int i = 0; i < 20; i++) f[i].u = c[i];
     struct fg_inputs in = { .valid = 1, .reset = (c[8] & 8) != 0 || fg_context != c[11] || (fg_pin.valid && fg_pin.reset),
-                            .rsz = { c[0], c[1] }, .inverted = (c[8] & 2) != 0, .vscale = { f[6].f, f[7].f }, .planes = { f[16].f, f[17].f } };
+                            .rsz = { c[0], c[1] }, .inverted = (c[8] & 2) != 0, .vscale = { f[6].f, f[7].f }, .planes = { f[16].f, f[17].f },
+                            .jitter = { f[4].f, f[5].f }, .fov = f[18].f };
     fg_context = c[11];
     static u64 last[6]; static int said;
     u64 now[6] = { c[0], c[1], depth.pixelFormat, motion.pixelFormat, ((u64)c[6] << 32) | c[7], c[8] & 2 };
     if (memcmp(now, last, sizeof now) && said < 8) {
         said++; memcpy(last, now, sizeof now);
-        fprintf(stderr, "victory_metal: framegen mvfg: inputs: render %ux%u, depth %lux%lu format %lu%s, motion vectors %lux%lu format %lu scale %g %g, "
-                "planes %g %g, frame %g ms\n", c[0], c[1], (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
+        fprintf(stderr, "victory_metal: framegen: inputs: render %ux%u, depth %lux%lu format %lu%s, motion vectors %lux%lu format %lu scale %g %g, "
+                "planes %g %g, field of view %g, frame %g ms\n", c[0], c[1], (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
                 in.inverted ? " inverted" : "", (unsigned long)motion.width, (unsigned long)motion.height, (unsigned long)motion.pixelFormat,
-                (double)f[6].f, (double)f[7].f, (double)f[16].f, (double)f[17].f, (double)f[19].f);
+                (double)f[6].f, (double)f[7].f, (double)f[16].f, (double)f[17].f, (double)f[18].f, (double)f[19].f);
     }
     fg_pin = in;
 }
-// Records the frame half-way between slots a (the older) and b into fg_gen[b], in a command buffer of its own (its GPU
-// time is the generation's alone); NO where it cannot be.
+// The generation's command buffer is its own, so its GPU time is the generation's alone.
+static void fg_timed(id<MTLCommandBuffer> commands)
+{
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
+            atomic_fetch_add(&fg_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            atomic_fetch_add(&fg_gpu_n, 1);
+        } else if (done.status == MTLCommandBufferStatusError) {
+            static _Atomic u64 said;
+            if (atomic_fetch_add(&said, 1) < 4)
+                fprintf(stderr, "victory_metal: framegen: its command buffer failed: code %ld, %s\n", (long)done.error.code,
+                        done.error.localizedDescription.UTF8String ?: "?");
+        }
+    }];
+}
+// Records the frame half-way between slots a (the older) and b into fg_gen[b]; NO where it cannot be.
 static BOOL fg_generate(int a, int b)
 {
     id<MTLTexture> pa = fg_ring[a], pb = fg_ring[b];
@@ -1981,7 +1997,7 @@ static BOOL fg_generate(int a, int b)
     else if (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGB10A2Unorm) {
         static atomic_int said;
         if (!atomic_exchange(&said, 1))
-            fprintf(stderr, "victory_metal: framegen mvfg: no generation for a picture of format %lu; the title's frames are shown as they are\n", (unsigned long)pf);
+            fprintf(stderr, "victory_metal: framegen: no generation for a picture of format %lu; the title's frames are shown as they are\n", (unsigned long)pf);
         return NO;
     }
     if (!fg_pipelines()) return NO;
@@ -2017,28 +2033,85 @@ static BOOL fg_generate(int a, int b)
     [c updateFence:fence];
     if (rr_frag_level() >= 3) [c updateFence:gfence];
     [c endEncoding];
-    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-            atomic_fetch_add(&fg_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-            atomic_fetch_add(&fg_gpu_n, 1);
-        } else if (done.status == MTLCommandBufferStatusError) {
-            static _Atomic u64 said;
-            if (atomic_fetch_add(&said, 1) < 4)
-                fprintf(stderr, "victory_metal: framegen mvfg: its command buffer failed: code %ld, %s\n", (long)done.error.code,
-                        done.error.localizedDescription.UTF8String ?: "?");
-        }
-    }];
+    fg_timed(commands);
     [commands commit];
     return YES;
+}
+// VICTORY_FRAMEGEN=metalfx: the frame between slots a and b by MetalFX's frame interpolator (MTLFXFrameInterpolator),
+// from the same copies, into fg_gen[b]. With `reset` (a scene cut, a first frame, a frame it was not given: a may be
+// -1) it is given b alone and its picture is not for showing: the call only starts its history anew. NO where it
+// cannot be. The title's vertical field of view is taken as radians where it is under pi.
+static id fg_mfx;
+static u64 fg_mfx_made[6];
+static int fg_mfx_last = -1; // the slot of the frame it was last given
+static BOOL fg_interpolate(int a, int b, BOOL reset)
+{
+    if (@available(macOS 26.0, *)) {
+        id<MTLTexture> pb = fg_ring[b], pa = a >= 0 && !reset ? fg_ring[a] : pb;
+        const struct fg_inputs *ib = &fg_in[b];
+        u64 want[6] = { pb.width, pb.height, pb.pixelFormat, ib->rsz[0], ib->rsz[1], fg_motion[b].pixelFormat };
+        if (!fg_mfx_made[0] || memcmp(want, fg_mfx_made, sizeof want)) {
+            memcpy(fg_mfx_made, want, sizeof want);
+            if (!fg_retired) fg_retired = [NSMutableArray new];
+            if (fg_mfx) [fg_retired addObject:fg_mfx];
+            fg_mfx = nil;
+            if ([MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
+                MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
+                d.colorTextureFormat = pb.pixelFormat;
+                d.outputTextureFormat = pb.pixelFormat;
+                d.depthTextureFormat = MTLPixelFormatR32Float;
+                d.motionTextureFormat = fg_motion[b].pixelFormat;
+                d.inputWidth = ib->rsz[0]; d.inputHeight = ib->rsz[1];
+                d.outputWidth = pb.width; d.outputHeight = pb.height;
+                u64 start = now_ns();
+                fg_mfx = [d newFrameInterpolatorWithDevice:device];
+                fprintf(stderr, "victory_metal: framegen: metalfx, interpolator %s for a %lux%lu picture of format %lu from %ux%u inputs, %.0f ms\n",
+                        fg_mfx ? "made" : "NOT made", (unsigned long)pb.width, (unsigned long)pb.height, (unsigned long)pb.pixelFormat,
+                        ib->rsz[0], ib->rsz[1], (double)(now_ns() - start) * 1e-6);
+            } else
+                fprintf(stderr, "victory_metal: framegen: metalfx, frame interpolation is not supported on this device; the title's frames are shown as they are\n");
+            reset = YES; pa = pb;
+        }
+        id<MTLFXFrameInterpolator> fi = fg_mfx;
+        if (!fi) return NO;
+        fg_gen[b] = fg_tex(fg_gen[b], pb.pixelFormat, pb.width, pb.height, MTLTextureUsageShaderRead | fi.outputTextureUsage);
+        if (!fg_gen[b]) return NO;
+        fi.colorTexture = pb;
+        fi.prevColorTexture = pa;
+        fi.depthTexture = fg_depth[b];
+        fi.motionTexture = fg_motion[b];
+        fi.outputTexture = fg_gen[b];
+        fi.motionVectorScaleX = ib->vscale[0];
+        fi.motionVectorScaleY = ib->vscale[1];
+        fi.deltaTime = (float)fg_dt;
+        fi.nearPlane = fminf(ib->planes[0], ib->planes[1]);
+        fi.farPlane = fmaxf(ib->planes[0], ib->planes[1]);
+        fi.fieldOfView = ib->fov < 3.1416f ? ib->fov * 57.29578f : ib->fov;
+        fi.aspectRatio = (float)pb.width / (float)pb.height;
+        fi.jitterOffsetX = ib->jitter[0];
+        fi.jitterOffsetY = ib->jitter[1];
+        fi.depthReversed = ib->inverted != 0;
+        fi.shouldResetHistory = reset;
+        fi.fence = fence;
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        [fi encodeToCommandBuffer:commands];
+        fg_timed(commands);
+        [commands commit];
+        return YES;
+    }
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1))
+        fprintf(stderr, "victory_metal: framegen: metalfx needs macOS 26; the title's frames are shown as they are\n");
+    return NO;
 }
 // Every 300 frames of the title's: what became of them since the start.
 static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
-    fprintf(stderr, "victory_metal: framegen mvfg: %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
+    fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
             "inputs, %llu shorter than 40 ms; %llu frames of the title's not shown (the next came first); generation %.2f ms of GPU each\n",
-            real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast), atomic_load(&fg_n_skipped),
+            fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
@@ -2145,9 +2218,16 @@ static void fg_submit(struct present_args *a)
     [commands commit];
     if (fg_mvfg()) {
         atomic_fetch_add(&fg_n_real, 1);
-        if (!fg_in[w].valid) atomic_fetch_add(&fg_n_noin, 1);
-        else if (fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid) atomic_fetch_add(&fg_n_reset, 1);
-        else if (fg_dt <= 0.04) atomic_fetch_add(&fg_n_fast, 1);
+        BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
+        if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
+        else if (fg_dt <= 0.04) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
+        else if (fg_mode() == 3) {
+            // MetalFX keeps a history: a frame it was not given the one before of starts it anew, and is not shown.
+            reset = reset || fg_mfx_last != l;
+            if (!fg_interpolate(l, w, reset)) fg_mfx_last = -1;
+            else { fg_mfx_last = w; if (reset) atomic_fetch_add(&fg_n_reset, 1); else { gen = 1; atomic_fetch_add(&fg_n_gen, 1); } }
+        }
+        else if (reset) atomic_fetch_add(&fg_n_reset, 1);
         else if (fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
         fg_report();
     }
@@ -7450,7 +7530,7 @@ static NTSTATUS submit(void *p)
                     if (o[6] < 80) {
                         static atomic_int fg_said;
                         if (!atomic_exchange(&fg_said, 1))
-                            fprintf(stderr, "victory_metal: framegen mvfg: the upscaling command has no camera planes (%llu bytes of constants); no frames are generated\n", o[6]);
+                            fprintf(stderr, "victory_metal: framegen: the upscaling command has no camera planes (%llu bytes of constants); no frames are generated\n", o[6]);
                     } else if (fg_capture_fit(udepth, umotion, uc[0], uc[1], &fg_opt)) {
                         BLIT
                         MTLSize fg_sz = MTLSizeMake(uc[0], uc[1], 1);
