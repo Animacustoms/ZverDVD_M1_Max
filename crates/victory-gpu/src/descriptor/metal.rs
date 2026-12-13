@@ -654,6 +654,10 @@ impl MetalHeap {
         use crate::metal::upload_stats::{self as stats, C as Stat};
         let mut cleared = 0u64;
         let mut changed = Vec::new();
+        // mac (`VICTORY_HEAP_SYNC_REPORT=1`, log only): of the slots made a view,
+        // those whose view record was made into a slot before.
+        let report = stats::report();
+        let mut seen = 0u64;
         for &(first, last) in ranges {
             let end = last.min(self.count);
             for idx in first..end {
@@ -665,12 +669,19 @@ impl MetalHeap {
                 if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
                     continue;
                 }
-                cleared += u64::from(tag != VIEW_TAG || key == 0);
+                let clears = tag != VIEW_TAG || key == 0;
+                cleared += u64::from(clears);
+                if report && !clears {
+                    seen += u64::from(stats::seen_before(key));
+                }
                 changed.push((idx, handle));
             }
         }
         if changed.is_empty() {
             return;
+        }
+        if seen != 0 {
+            stats::add(Stat::SeenBefore, seen);
         }
         stats::add(Stat::Changed, changed.len() as u64);
         stats::add(Stat::Cleared, cleared);
