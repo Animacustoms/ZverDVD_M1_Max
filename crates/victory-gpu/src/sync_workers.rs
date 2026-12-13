@@ -45,7 +45,9 @@ fn limit() -> usize {
 }
 
 /// The workers a heap sync shares its slots among: rayon's, at most the
-/// switch's limit, at least 1 (1: on the calling thread alone).
+/// switch's limit, at least 1 (1: on the calling thread alone). rayon is a
+/// Windows dependency of this crate.
+#[cfg(windows)]
 pub(crate) fn workers() -> usize {
     rayon::current_num_threads().clamp(1, limit())
 }
