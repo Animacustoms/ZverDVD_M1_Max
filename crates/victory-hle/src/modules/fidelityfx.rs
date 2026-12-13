@@ -270,8 +270,10 @@ struct Probe {
 /// scale (0 read as 1), reset and pre-exposure (1 unless finite and above 0:
 /// anything else would blank the picture, as vodka-macos notes for DLSS),
 /// with `sharpen`. The exposure is left to the upscaler when the context
-/// says so or the dispatch names no exposure texture.
-fn metal_constants(probe: &Probe, dispatch: &DispatchUpscale, sharpen: f32, signs: [f32; 2]) -> [u32; 16] {
+/// says so or the dispatch names no exposure texture. The last four are the
+/// dispatch's camera near and far planes, vertical field of view and frame
+/// time (ms) as float bits, untouched: for what follows the upscaler.
+fn metal_constants(probe: &Probe, dispatch: &DispatchUpscale, sharpen: f32, signs: [f32; 2]) -> [u32; 20] {
     let r = &dispatch.rest;
     let float = |i: usize| f32::from_bits(r[i]);
     let scale = |i: usize| if float(i) == 0.0 { 1.0 } else { float(i) };
@@ -299,6 +301,10 @@ fn metal_constants(probe: &Probe, dispatch: &DispatchUpscale, sharpen: f32, sign
         probe.max_render[1],
         probe.max_output[0],
         probe.max_output[1],
+        r[13],
+        r[14],
+        r[15],
+        r[10],
     ]
 }
 
@@ -1107,8 +1113,12 @@ mod tests {
         rest[1] = (-0.125f32).to_bits();
         rest[2] = 1280.0f32.to_bits();
         rest[4..8].copy_from_slice(&[1280, 720, 1920, 1080]);
+        rest[10] = 96.0f32.to_bits();
         rest[11] = f32::NAN.to_bits();
         rest[12] = 1;
+        rest[13] = 10000.0f32.to_bits();
+        rest[14] = 0.15f32.to_bits();
+        rest[15] = 0.66f32.to_bits();
         let mut dispatch = DispatchUpscale {
             header: header(DISPATCH_UPSCALE, null_mut()),
             list: null_mut(),
@@ -1124,7 +1134,9 @@ mod tests {
         assert_eq!(c[8], 1 | 2 | 4 | 8);
         assert_eq!(f32::from_bits(c[9]), 1.0);
         assert_eq!(f32::from_bits(c[10]), 0.2);
-        assert_eq!(c[11..], [3, 1280, 720, 1920, 1080]);
+        assert_eq!(c[11..16], [3, 1280, 720, 1920, 1080]);
+        // The camera's planes, field of view and the frame's time, as given.
+        assert_eq!([c[16], c[17], c[18], c[19]].map(f32::from_bits), [10000.0, 0.15, 0.66, 96.0]);
 
         // Without the context's flag the exposure texture is used, if named.
         let probe = Probe { flags: 0x2, ..probe };

@@ -47,7 +47,7 @@ pub struct MetalUpscale {
     pub motion: *const Object,
     pub exposure: *const Object,
     pub output: *const Object,
-    pub constants: [u32; 16],
+    pub constants: [u32; 20],
 }
 
 /// mac: records `asked` in the title list `list` where it stands, in place

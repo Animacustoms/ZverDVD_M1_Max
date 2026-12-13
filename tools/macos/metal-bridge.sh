@@ -2838,7 +2838,9 @@ enum {
     K_UPSCALE = 29,  // one upscaling by MetalFX (VICTORY_METAL_UPSCALER=metalfx): colour, depth, motion vector,
                      // exposure (0: none) and output textures, const_ptr, const_len (16 dwords: render w h,
                      // output w h, jitter x y, motion-vector scale x y, flags, pre-exposure, sharpening, the
-                     // context's number, largest render w h, largest output w h)
+                     // context's number, largest render w h, largest output w h; then, for what follows the
+                     // upscaler, the camera's near and far planes, vertical field of view and the frame's time
+                     // in ms as float bits: 20 dwords, of which the upscaling reads the first 16)
 };
 
 // Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier

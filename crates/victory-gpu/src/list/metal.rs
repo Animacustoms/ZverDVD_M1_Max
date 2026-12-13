@@ -401,18 +401,21 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
 /// mac (`VICTORY_METAL_UPSCALER=metalfx`): an upscaling the title asks of
 /// its upscaler, to be run by the library's own in its place: the title's
 /// textures (`exposure` null: none) and the constants the library reads
-/// (16 dwords: render width and height, output width and height, jitter x
+/// (20 dwords: render width and height, output width and height, jitter x
 /// and y, motion-vector scale x and y as float bits, flags (1 HDR, 2 depth
 /// inverted, 4 exposure found by the upscaler, 8 reset, 16 motion vectors of
 /// the output's size), pre-exposure and sharpening as float bits, the
-/// context's number, and the largest render and output sizes).
+/// context's number, the largest render and output sizes; then, for what
+/// follows the upscaler, the camera's near and far planes, its vertical
+/// field of view and the frame's time in milliseconds as float bits, as the
+/// title gives them).
 pub(crate) struct Upscale {
     pub(crate) color: This,
     pub(crate) depth: This,
     pub(crate) motion: This,
     pub(crate) exposure: This,
     pub(crate) output: This,
-    pub(crate) constants: [u32; 16],
+    pub(crate) constants: [u32; 20],
 }
 
 /// Records `asked` in list `this` where it stands. Gives each texture's
