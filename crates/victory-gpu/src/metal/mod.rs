@@ -19,6 +19,7 @@ pub(crate) mod clear_stats;
 pub(crate) mod evict_watch;
 pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
+pub(crate) mod send_report;
 pub(crate) mod stream;
 pub(crate) mod streaming;
 pub(crate) mod texture;
