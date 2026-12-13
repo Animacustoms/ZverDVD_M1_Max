@@ -3503,7 +3503,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 }
 
 // VICTORY_METAL_UPSCALER=metalfx (K_UPSCALE): MetalFX's temporal upscaler in place of the title's FidelityFX one, then
-// a sharpening pass from the upscaler's picture into the title's output. The sharpening is AMD's RCAS with the taps
+// a sharpening pass from the upscaler's picture (RGBA16Float) into the title's output. The sharpening is AMD's RCAS with the taps
 // taken through a hue-preserving Reinhard curve for linear HDR, as vodka-macos has it (mathiash98/vodka-macos e64c6ae,
 // crates/larp-gpu/src/sharpen.rs, GPL-3). up_made: what the upscaler was made for (colour size, output size, the four
 // formats, exposure found by itself, input content sizes). Command buffers do not retain what they use, so an
@@ -3538,14 +3538,19 @@ static const char *UPSCALE_SOURCE =
     "    m = min(m, max_linear * 1.25f + 0.25f);\n"
     "    return t * (m / tm);\n"
     "}\n"
-    "kernel void upscale_sharpen(texture2d<float, access::read> src [[texture(0)]],\n"
-    "                            texture2d<float, access::write> dst [[texture(1)]],\n"
-    "                            constant K &k [[buffer(0)]],\n"
-    "                            uint2 tid [[thread_position_in_grid]])\n"
+    "static inline uint pack9995(float3 c) {\n"
+    "    c = clamp(c, 0.0f, 65408.0f);\n"
+    "    float top = max(c.x, max(c.y, c.z));\n"
+    "    int e = clamp(int(floor(log2(max(top, 1e-9f)))) + 16, 0, 31);\n"
+    "    float scale = exp2(float(24 - e));\n"
+    "    if (top * scale >= 511.5f) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }\n"
+    "    uint3 m = min(uint3(c * scale + 0.5f), uint3(511u));\n"
+    "    return m.x | (m.y << 9u) | (m.z << 18u) | (uint(e) << 27u);\n"
+    "}\n"
+    "static float4 sharpened(texture2d<float, access::read> src, K k, uint2 tid)\n"
     "{\n"
-    "    if (tid.x >= k.w || tid.y >= k.h) return;\n"
     "    float4 center = src.read(tid);\n"
-    "    if (!(k.strength > 0.0f)) { dst.write(center, tid); return; }\n"
+    "    if (!(k.strength > 0.0f)) return center;\n"
     "    int2 p = int2(tid), hi = int2(int(k.w) - 1, int(k.h) - 1);\n"
     "    bool hdr = k.hdr != 0u;\n"
     "    float3 bl = sane(src.read(uint2(clamp(p + int2(0, -1), int2(0), hi))).rgb);\n"
@@ -3569,21 +3574,55 @@ static const char *UPSCALE_SOURCE =
     "    float3 lobe3 = max(-hit_min, hit_max);\n"
     "    float lobe = max(-0.1875f, min(max3(lobe3), 0.0f)) * s * nz;\n"
     "    float3 sharp = (lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f);\n"
-    "    dst.write(float4(from_work(sharp, max_lin, hdr), center.a), tid);\n"
+    "    return float4(from_work(sharp, max_lin, hdr), center.a);\n"
+    "}\n"
+    "kernel void upscale_sharpen(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                            texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                            constant K &k [[buffer(0)]],\n"
+    "                            uint2 tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid.x >= k.w || tid.y >= k.h) return;\n"
+    "    dst.write(sharpened(src, k, tid), tid);\n"
+    "}\n"
+    "kernel void upscale_sharpen_packed(texture2d<float, access::read> src [[texture(0)]],\n"
+    "                                   texture2d<uint, access::write> dst [[texture(1)]],\n"
+    "                                   constant K &k [[buffer(0)]],\n"
+    "                                   uint2 tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid.x >= k.w || tid.y >= k.h) return;\n"
+    "    dst.write(uint4(pack9995(sane(sharpened(src, k, tid).rgb)), 0u, 0u, 0u), tid);\n"
     "}\n";
 
-static id<MTLComputePipelineState> upscale_pipeline(void)
+// The sharpening pass for an output of this format: floats written as they are; a 32-bit integer texture holds the
+// picture packed as 9-9-9-5 shared-exponent words (the title's upscaler output: written as R32_UINT, read as RGB9E5),
+// as the ambient light's passes write the title's light. nil, said once, for any other format.
+static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format)
 {
-    static id<MTLComputePipelineState> made;
+    static id<MTLComputePipelineState> made[2];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_SOURCE] options:nil error:&e];
-        id<MTLFunction> f = [l newFunctionWithName:@"upscale_sharpen"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "victory_metal: the upscaler's sharpening pass did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        static NSString *names[2] = {@"upscale_sharpen", @"upscale_sharpen_packed"};
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's sharpening pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
     });
-    return made;
+    switch (format) {
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA32Float: case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGB10A2Unorm:
+            return made[0];
+        case MTLPixelFormatR32Uint:
+            return made[1];
+        default: {
+            static atomic_int said;
+            if (!atomic_exchange(&said, 1))
+                fprintf(stderr, "victory_metal: the upscaler's output is of format %lu, which its sharpening pass does not write; the upscaled picture is not written\n", (unsigned long)format);
+            return nil;
+        }
+    }
 }
 
 // The upscaler for these textures and constants (c: K_UPSCALE's), made anew when a size or a format changes; nil,
@@ -3609,7 +3648,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     d.colorTextureFormat = color.pixelFormat;
     d.depthTextureFormat = depth.pixelFormat;
     d.motionTextureFormat = motion.pixelFormat;
-    d.outputTextureFormat = out.pixelFormat;
+    d.outputTextureFormat = MTLPixelFormatRGBA16Float;
     d.inputWidth = color.width;
     d.inputHeight = color.height;
     d.outputWidth = c[2];
@@ -3628,14 +3667,14 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     }
     id<MTLTexture> scratch = nil;
     if (s) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                       width:c[2] height:c[3] mipmapped:NO];
         td.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         scratch = [device newTextureWithDescriptor:td];
     }
     fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s: colour %lux%lu format %lu, depth format %lu, motion vectors %lux%lu format %lu, "
-                    "output %ux%u format %lu (the title's %lux%lu), render %ux%u, exposure %s, input content sizes %s, "
+                    "its picture %ux%u RGBA16Float for the title's output of format %lu (%lux%lu), render %ux%u, exposure %s, input content sizes %s, "
                     "usages colour %#lx depth %#lx motion %#lx output %#lx (the textures' %#lx %#lx %#lx %#lx)\n",
             s && scratch ? "made" : "NOT made; the upscaled picture is not written",
             (unsigned long)color.width, (unsigned long)color.height, (unsigned long)color.pixelFormat,
@@ -6646,7 +6685,7 @@ static NTSTATUS submit(void *p)
                 id<MTLTexture> ucolor = TOBJ(o[0]), udepth = TOBJ(o[1]), umotion = TOBJ(o[2]), uout = TOBJ(o[4]);
                 id<MTLTexture> uexposure = o[3] ? TOBJ(o[3]) : nil;
                 id<MTLFXTemporalScaler> us = upscale_scaler(ucolor, udepth, umotion, uout, uc);
-                id<MTLComputePipelineState> up = upscale_pipeline();
+                id<MTLComputePipelineState> up = upscale_pipeline(uout.pixelFormat);
                 if (!us || !up || !up_scratch) break;
                 union { uint32_t u; float f; } uf[11];
                 for (int i = 0; i < 11; i++) uf[i].u = uc[i];
