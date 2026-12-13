@@ -31,6 +31,44 @@ pub fn host_texture(
     Some((texture, state))
 }
 
+/// mac: whether the native Metal backend is asked for (`VICTORY_GPU=metal`),
+/// where there is no host list and [`metal_upscale`] records instead.
+pub fn metal_on() -> bool {
+    crate::metal::on()
+}
+
+/// mac: an upscaling for the Metal backend's own upscaler
+/// (`VICTORY_METAL_UPSCALER=metalfx`): the title's textures (`exposure`
+/// null: none) and the constants the Metal library reads
+/// (`crate::list::metal::Upscale`).
+pub struct MetalUpscale {
+    pub color: *const Object,
+    pub depth: *const Object,
+    pub motion: *const Object,
+    pub exposure: *const Object,
+    pub output: *const Object,
+    pub constants: [u32; 16],
+}
+
+/// mac: records `asked` in the title list `list` where it stands, in place
+/// of the title's own upscaling. Gives each texture's Metal pixel format,
+/// width and height (colour, depth, motion vectors, exposure, output), or
+/// why nothing was recorded.
+pub fn metal_upscale(list: *const Object, asked: &MetalUpscale) -> Result<[[u64; 3]; 5], &'static str> {
+    let this = |object: *const Object| object.cast_mut().cast();
+    crate::list::metal::upscale(
+        this(list),
+        &crate::list::metal::Upscale {
+            color: this(asked.color),
+            depth: this(asked.depth),
+            motion: this(asked.motion),
+            exposure: this(asked.exposure),
+            output: this(asked.output),
+            constants: asked.constants,
+        },
+    )
+}
+
 /// Runs `f` with the host list behind the title list `list` (open for
 /// recording); `None` without one. What `f` binds (descriptor heaps, root
 /// signatures, pipeline) is replaced before the list's next draw or

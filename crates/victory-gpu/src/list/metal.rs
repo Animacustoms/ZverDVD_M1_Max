@@ -398,6 +398,86 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
 }
 
+/// mac (`VICTORY_METAL_UPSCALER=metalfx`): an upscaling the title asks of
+/// its upscaler, to be run by the library's own in its place: the title's
+/// textures (`exposure` null: none) and the constants the library reads
+/// (16 dwords: render width and height, output width and height, jitter x
+/// and y, motion-vector scale x and y as float bits, flags (1 HDR, 2 depth
+/// inverted, 4 exposure found by the upscaler, 8 reset, 16 motion vectors of
+/// the output's size), pre-exposure and sharpening as float bits, the
+/// context's number, and the largest render and output sizes).
+pub(crate) struct Upscale {
+    pub(crate) color: This,
+    pub(crate) depth: This,
+    pub(crate) motion: This,
+    pub(crate) exposure: This,
+    pub(crate) output: This,
+    pub(crate) constants: [u32; 16],
+}
+
+/// Records `asked` in list `this` where it stands. Gives each texture's
+/// Metal format, width and height (colour, depth, motion vectors, exposure,
+/// output; zeros for none), or why nothing was recorded.
+pub(crate) fn upscale(this: This, asked: &Upscale) -> Result<[[u64; 3]; 5], &'static str> {
+    if this.is_null() {
+        return Err("the upscaling names no list");
+    }
+    if crate::metal::metal().is_none() {
+        return Err("there is no Metal backend");
+    }
+    let mut done = Err("the list has no recording");
+    with(this, |r| done = r.upscale(asked));
+    done
+}
+
+impl Recording {
+    fn upscale(&mut self, asked: &Upscale) -> Result<[[u64; 3]; 5], &'static str> {
+        use crate::metal::texture::{DEPTH, kind, texture};
+        let given = [asked.color, asked.depth, asked.motion, asked.exposure, asked.output];
+        let missing = [
+            "its colour is no Metal texture",
+            "its depth is no Metal texture",
+            "its motion vectors are no Metal texture",
+            "its exposure is no Metal texture",
+            "its output is no Metal texture",
+        ];
+        let mut textures: [Option<Arc<MetalTexture>>; 5] = Default::default();
+        let mut handles = [0; 5];
+        let mut said = [[0u64; 3]; 5];
+        for (i, &resource) in given.iter().enumerate() {
+            if resource.is_null() {
+                if i == 3 {
+                    continue;
+                }
+                return Err(missing[i]);
+            }
+            let t = texture(resource).ok_or(missing[i])?;
+            if t.kind != kind::TWO && t.kind != kind::TWO_ARRAY {
+                return Err("one of its textures is not a 2D texture");
+            }
+            let view = t
+                .view((t.format, kind::TWO, 0, 1, 0, 1, 0))
+                .ok_or("one of its textures has no 2D view of its first level")?;
+            handles[i] = view.handle;
+            said[i] = [t.format, u64::from(t.width), u64::from(t.height)];
+            textures[i] = Some(t);
+        }
+        self.flush_pending_clears(ClearWhy::Dispatch);
+        self.end_pass();
+        // The depth side of a depth texture is the one read, as a shader
+        // view's is; the output is written.
+        for (i, t) in textures.iter().enumerate() {
+            if let Some(t) = t {
+                self.use_depth_twin(t, DEPTH, i == 4);
+            }
+        }
+        let bytes: Vec<u8> = asked.constants.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.current.stream.upscale(handles, &bytes);
+        self.current.keep.extend(textures.into_iter().flatten());
+        Ok(said)
+    }
+}
+
 impl Recording {
     fn reset_pass_state(&mut self) {
         self.pass_rpipe = None;

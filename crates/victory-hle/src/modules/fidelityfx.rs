@@ -20,10 +20,20 @@
 //! context it makes, its queries and each upscaling it would run (sizes,
 //! flags, the seven resources' descriptions and states). Nothing is upscaled,
 //! so the world's picture is not written; the title's own console DLL does
-//! not run. It is the first step of an upscaler of the Metal backend's own
-//! (MetalFX in place of FidelityFX); the answers to the jitter queries are
-//! the ones vodka-macos gives (`larp-gpu/src/dlss.rs` at e64c6ae, GPL-3, which
-//! follows FSR's own `ffx_fsr3upscaler.cpp`).
+//! not run. The answers to the jitter queries are the ones vodka-macos gives
+//! (`larp-gpu/src/dlss.rs` at e64c6ae, GPL-3, which follows FSR's own
+//! `ffx_fsr3upscaler.cpp`).
+//!
+//! mac: `VICTORY_METAL_UPSCALER=metalfx` (off by default, `VICTORY_GPU=metal`)
+//! answers and logs the same way, and records each upscaling for the Metal
+//! backend's own upscaler in the title's list where the dispatch stands
+//! (`victory_gpu::external::metal_upscale`): MetalFX's temporal upscaler in
+//! place of FidelityFX's, then a sharpening pass into the title's output.
+//! What a FidelityFX context flag or dispatch value means to the upscaler
+//! (HDR, inverted depth, exposure found by the upscaler, motion vectors of
+//! the output's size; a motion-vector scale of 0 read as 1, a pre-exposure
+//! that is not finite and above 0 read as 1) follows vodka-macos's DLSS path
+//! in the same file.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -172,6 +182,9 @@ enum Own {
     Off,
     /// The calls are answered and logged; nothing is upscaled.
     Probe,
+    /// The calls are answered and logged, and each upscaling is run by the
+    /// Metal backend's own upscaler (MetalFX), then sharpened.
+    MetalFx,
 }
 
 /// The switch's meaning; `Err` holds a value it does not know.
@@ -179,34 +192,149 @@ fn own_of(value: Option<&str>) -> Result<Own, String> {
     match value.map(str::trim) {
         None | Some("" | "0" | "off") => Ok(Own::Off),
         Some("probe") => Ok(Own::Probe),
+        Some("metalfx") => Ok(Own::MetalFx),
         Some(other) => Err(other.to_owned()),
     }
 }
 
-/// [`SWITCH`], read once.
+/// [`SWITCH`], read once. `metalfx` needs the Metal backend.
 fn own() -> Own {
     static OWN: OnceLock<Own> = OnceLock::new();
     *OWN.get_or_init(|| {
-        own_of(std::env::var(SWITCH).ok().as_deref()).unwrap_or_else(|other| {
-            tracing::warn!("{SWITCH}={other}: expected probe; the title's own FidelityFX DLLs run");
+        let own = own_of(std::env::var(SWITCH).ok().as_deref()).unwrap_or_else(|other| {
+            tracing::warn!("{SWITCH}={other}: expected probe or metalfx; the title's own FidelityFX DLLs run");
             Own::Off
-        })
+        });
+        if own == Own::MetalFx && !victory_gpu::external::metal_on() {
+            tracing::warn!("{SWITCH}=metalfx needs VICTORY_GPU=metal; the title's own FidelityFX DLLs run");
+            return Own::Off;
+        }
+        own
     })
 }
 
-/// Whether the probe answers: the switch asks for it and no host library
-/// serves.
+/// Whether the calls are answered here without a host library: the switch
+/// asks for it and no host library serves.
 fn probing() -> bool {
-    HOST.get().is_none() && own() == Own::Probe
+    HOST.get().is_none() && own() != Own::Off
 }
 
-/// A context of the probe's: what the title made it with, and how many
-/// upscalings it has asked of it.
+/// `VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`: the strength of the sharpening
+/// after the Metal backend's upscaler (0.2 unset, as vodka-macos has it; 0:
+/// none).
+fn sharpen_of(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|s| s.is_finite())
+        .map_or(0.2, |s| s.clamp(0.0, 1.0))
+}
+
+/// `VICTORY_METAL_UPSCALER_JITTER=<x>,<y>`: what the title's jitter is
+/// multiplied by for the Metal backend's upscaler (1,1 unset; -1,-1 if the
+/// upscaler takes the offset the other way round), to settle by eye.
+fn jitter_signs_of(value: Option<&str>) -> [f32; 2] {
+    value
+        .and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some([x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?])
+        })
+        .filter(|s| s.iter().all(|m| m.is_finite()))
+        .unwrap_or([1.0, 1.0])
+}
+
+/// The sharpening's strength and the jitter's multipliers, read once.
+fn tuning() -> (f32, [f32; 2]) {
+    static TUNING: OnceLock<(f32, [f32; 2])> = OnceLock::new();
+    *TUNING.get_or_init(|| {
+        (
+            sharpen_of(std::env::var("VICTORY_METAL_UPSCALER_SHARPEN").ok().as_deref()),
+            jitter_signs_of(std::env::var("VICTORY_METAL_UPSCALER_JITTER").ok().as_deref()),
+        )
+    })
+}
+
+/// A context of ours: what the title made it with, its number among the
+/// contexts made (a new one starts the upscaler's history anew), and how
+/// many upscalings the title has asked of it.
 struct Probe {
     flags: u32,
     max_render: [u32; 2],
     max_output: [u32; 2],
+    number: u32,
     dispatches: AtomicU64,
+}
+
+/// The constants the Metal library reads for an upscaling
+/// (`victory_gpu::external::MetalUpscale`): the context's flags and largest
+/// sizes, and the dispatch's sizes, jitter (times `signs`), motion-vector
+/// scale (0 read as 1), reset and pre-exposure (1 unless finite and above 0:
+/// anything else would blank the picture, as vodka-macos notes for DLSS),
+/// with `sharpen`. The exposure is left to the upscaler when the context
+/// says so or the dispatch names no exposure texture.
+fn metal_constants(probe: &Probe, dispatch: &DispatchUpscale, sharpen: f32, signs: [f32; 2]) -> [u32; 16] {
+    let r = &dispatch.rest;
+    let float = |i: usize| f32::from_bits(r[i]);
+    let scale = |i: usize| if float(i) == 0.0 { 1.0 } else { float(i) };
+    let pre_exposure = Some(float(11)).filter(|p| p.is_finite() && *p > 0.0).unwrap_or(1.0);
+    let auto_exposure = probe.flags & 0x20 != 0 || dispatch.resources[3].resource.is_null();
+    let flags = u32::from(probe.flags & 1 != 0)
+        | u32::from(probe.flags & 8 != 0) << 1
+        | u32::from(auto_exposure) << 2
+        | u32::from(r[12] & 0xff != 0) << 3
+        | u32::from(probe.flags & 2 != 0) << 4;
+    [
+        r[4],
+        r[5],
+        r[6],
+        r[7],
+        (float(0) * signs[0]).to_bits(),
+        (float(1) * signs[1]).to_bits(),
+        scale(2).to_bits(),
+        scale(3).to_bits(),
+        flags,
+        pre_exposure.to_bits(),
+        sharpen.to_bits(),
+        probe.number,
+        probe.max_render[0],
+        probe.max_render[1],
+        probe.max_output[0],
+        probe.max_output[1],
+    ]
+}
+
+/// `VICTORY_METAL_UPSCALER=metalfx`: the upscaling recorded for the Metal
+/// backend's own upscaler in the title's list, where the dispatch stands.
+fn metal_dispatch(probe: &Probe, dispatch: &DispatchUpscale) -> u32 {
+    let object = |i: usize| dispatch.resources[i].resource.cast::<Object>().cast_const();
+    let (sharpen, signs) = tuning();
+    let asked = victory_gpu::external::MetalUpscale {
+        color: object(0),
+        depth: object(1),
+        motion: object(2),
+        exposure: object(3),
+        output: object(6),
+        constants: metal_constants(probe, dispatch, sharpen, signs),
+    };
+    match victory_gpu::external::metal_upscale(dispatch.list.cast::<Object>().cast_const(), &asked) {
+        Ok(textures) => {
+            once!(
+                info,
+                ?textures,
+                sharpen,
+                jitter_x_times = signs[0],
+                jitter_y_times = signs[1],
+                "FidelityFX: first upscaling recorded for the Metal backend's own upscaler; each texture's Metal format, width and height (colour, depth, motion vectors, exposure, output)"
+            );
+            OK
+        }
+        Err(why) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!("FidelityFX: an upscaling was not recorded for the Metal backend's upscaler: {why}; the picture is not written");
+            }
+            PARAMETER
+        }
+    }
 }
 
 /// The upscaler's query for its jitter sequence's length.
@@ -370,11 +498,24 @@ fn probe_dispatch(probe: &Probe, dispatch: &DispatchUpscale) {
 /// used: it holds this module only when serving.
 pub fn use_host_dir(dir: Option<&Path>) {
     let Some(dir) = dir else {
-        if own() == Own::Probe {
-            tracing::info!(
-                "{SWITCH}=probe: the title's FidelityFX calls are answered here and logged; nothing is upscaled, the title's own FidelityFX DLLs do not run"
-            );
-            return;
+        match own() {
+            Own::Off => {}
+            Own::Probe => {
+                tracing::info!(
+                    "{SWITCH}=probe: the title's FidelityFX calls are answered here and logged; nothing is upscaled, the title's own FidelityFX DLLs do not run"
+                );
+                return;
+            }
+            Own::MetalFx => {
+                let (sharpen, signs) = tuning();
+                tracing::info!(
+                    sharpen,
+                    jitter_x_times = signs[0],
+                    jitter_y_times = signs[1],
+                    "{SWITCH}=metalfx: the title's FidelityFX calls are answered here and each upscaling is run by the Metal backend's own upscaler (MetalFX), then sharpened (VICTORY_METAL_UPSCALER_SHARPEN, VICTORY_METAL_UPSCALER_JITTER); the title's own FidelityFX DLLs do not run"
+                );
+                return;
+            }
         }
         tracing::info!(
             "no FidelityFX folder (VICTORY_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"
@@ -396,7 +537,7 @@ pub fn use_host_dir(dir: Option<&Path>) {
 /// Whether the title's FidelityFX calls are answered here: by the host's
 /// FidelityFX, or by the probe ([`SWITCH`]).
 pub(crate) fn serving() -> bool {
-    HOST.get().is_some() || own() == Own::Probe
+    HOST.get().is_some() || own() != Own::Off
 }
 
 /// The probe's `ffxCreateContext`: a context of its own, and what the title
@@ -431,10 +572,12 @@ fn probe_create(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         chain = ?chain(desc),
         "FidelityFX probe: the title made an upscaler context"
     );
+    static MADE: AtomicU64 = AtomicU64::new(0);
     let probe = Box::new(Probe {
         flags: upscale.flags,
         max_render: upscale.max_render,
         max_output: upscale.max_output,
+        number: MADE.fetch_add(1, Ordering::Relaxed) as u32 + 1,
         dispatches: AtomicU64::new(0),
     });
     // SAFETY: the title's slot for its context.
@@ -561,6 +704,9 @@ fn probe_dispatch_call(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: an upscaling, by its type.
     let dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
     probe_dispatch(probe, &dispatch);
+    if own() == Own::MetalFx {
+        return metal_dispatch(probe, &dispatch);
+    }
     OK
 }
 
@@ -914,8 +1060,81 @@ mod tests {
         }
         assert_eq!(own_of(Some("probe")), Ok(Own::Probe));
         assert_eq!(own_of(Some(" probe\n")), Ok(Own::Probe));
+        assert_eq!(own_of(Some("metalfx")), Ok(Own::MetalFx));
         assert_eq!(own_of(Some("1")), Err("1".into()));
-        assert_eq!(own_of(Some("metalfx")), Err("metalfx".into()));
+        assert_eq!(own_of(Some("dlss")), Err("dlss".into()));
+    }
+
+    #[test]
+    fn the_upscalers_tuning_has_its_defaults_and_bounds() {
+        assert_eq!(sharpen_of(None), 0.2);
+        assert_eq!(sharpen_of(Some("0")), 0.0);
+        assert_eq!(sharpen_of(Some(" 0.5 ")), 0.5);
+        assert_eq!(sharpen_of(Some("3")), 1.0);
+        assert_eq!(sharpen_of(Some("-1")), 0.0);
+        assert_eq!(sharpen_of(Some("nan")), 0.2);
+        assert_eq!(sharpen_of(Some("much")), 0.2);
+        assert_eq!(jitter_signs_of(None), [1.0, 1.0]);
+        assert_eq!(jitter_signs_of(Some("-1,-1")), [-1.0, -1.0]);
+        assert_eq!(jitter_signs_of(Some(" 1 , -1 ")), [1.0, -1.0]);
+        assert_eq!(jitter_signs_of(Some("-1")), [1.0, 1.0]);
+        assert_eq!(jitter_signs_of(Some("inf,1")), [1.0, 1.0]);
+    }
+
+    /// The Metal library's constants: the context's flags as its bits, the
+    /// dispatch's sizes and values, the values no upscaler can use replaced.
+    #[test]
+    fn the_metal_upscalers_constants_come_from_the_context_and_the_dispatch() {
+        let probe = Probe {
+            flags: 0x29,
+            max_render: [1280, 720],
+            max_output: [1920, 1080],
+            number: 3,
+            dispatches: AtomicU64::new(0),
+        };
+        let texture = Resource {
+            resource: 0x1000 as *mut c_void,
+            description: [1, 10, 1280, 720, 1, 1, 0, 0],
+            state: 0x4,
+        };
+        let none = Resource {
+            resource: null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
+        let mut rest = [0u32; 18];
+        rest[0] = 0.25f32.to_bits();
+        rest[1] = (-0.125f32).to_bits();
+        rest[2] = 1280.0f32.to_bits();
+        rest[4..8].copy_from_slice(&[1280, 720, 1920, 1080]);
+        rest[11] = f32::NAN.to_bits();
+        rest[12] = 1;
+        let mut dispatch = DispatchUpscale {
+            header: header(DISPATCH_UPSCALE, null_mut()),
+            list: null_mut(),
+            resources: [texture, texture, texture, texture, none, none, texture],
+            rest,
+        };
+        let c = metal_constants(&probe, &dispatch, 0.2, [1.0, -1.0]);
+        assert_eq!(c[..4], [1280, 720, 1920, 1080]);
+        assert_eq!([c[4], c[5]].map(f32::from_bits), [0.25, 0.125]);
+        // A scale of 0 is 1.
+        assert_eq!([c[6], c[7]].map(f32::from_bits), [1280.0, 1.0]);
+        // HDR, depth inverted, exposure by the upscaler (the context's flag), reset.
+        assert_eq!(c[8], 1 | 2 | 4 | 8);
+        assert_eq!(f32::from_bits(c[9]), 1.0);
+        assert_eq!(f32::from_bits(c[10]), 0.2);
+        assert_eq!(c[11..], [3, 1280, 720, 1920, 1080]);
+
+        // Without the context's flag the exposure texture is used, if named.
+        let probe = Probe { flags: 0x2, ..probe };
+        dispatch.rest[11] = 0.5f32.to_bits();
+        dispatch.rest[12] = 0;
+        let c = metal_constants(&probe, &dispatch, 0.0, [1.0, 1.0]);
+        assert_eq!(c[8], 16);
+        assert_eq!(f32::from_bits(c[9]), 0.5);
+        dispatch.resources[3] = none;
+        assert_eq!(metal_constants(&probe, &dispatch, 0.0, [1.0, 1.0])[8], 4 | 16);
     }
 
     /// 1280x720 into 1920x1080 (the Series S profile): 8 * 1.5^2 phases,

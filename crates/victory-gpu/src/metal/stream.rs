@@ -69,6 +69,9 @@ pub(crate) enum Kind {
     /// The pull variant's arguments for the mesh draw that follows
     /// (`VICTORY_METAL_MESH_PULL`, [`Stream::pull_args`]).
     PullArgs = 28,
+    /// One upscaling by the library's own upscaler
+    /// (`VICTORY_METAL_UPSCALER=metalfx`, [`Stream::upscale`]).
+    Upscale = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -679,6 +682,19 @@ impl Stream {
                 constants.len() as u64,
             ],
         );
+    }
+
+    /// One upscaling by the library's own upscaler
+    /// (`VICTORY_METAL_UPSCALER=metalfx`): colour, depth, motion vectors,
+    /// exposure (0: none) and output textures, and the constants
+    /// (`crate::list::metal::Upscale::constants`), copied into the stream.
+    /// The library ends the open encoders around it.
+    pub(crate) fn upscale(&mut self, textures: [Handle; 5], constants: &[u8]) {
+        let at = self.keep(constants);
+        // Header + five textures (1-5) + const_ptr (6) + const_len (7).
+        self.patches.push((self.words.len() + 6, at));
+        let [color, depth, motion, exposure, output] = textures;
+        self.push(Kind::Upscale, &[color, depth, motion, exposure, output, 0, constants.len() as u64]);
     }
 
     /// Clears a UAV buffer (`mode == 0`) or writable texture view (`mode 1..=9`).
