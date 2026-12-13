@@ -319,6 +319,11 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// mac (`VICTORY_METAL_DISCARD=1`, `crate::metal::discard_care`; both
+    /// empty without it): the title's discards since the last pass began,
+    /// and the pass last begun by [`Recording::pass`].
+    discards: crate::metal::discard_care::Marks,
+    last_pass: Option<crate::metal::discard_care::LastPass>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -468,9 +473,52 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
+            // mac (`VICTORY_METAL_DISCARD=1`; no pass is kept without it):
+            // a target discarded while this pass was open, with no draw
+            // recorded in it since, is not stored.
+            let segment = self.done.len();
+            if let Some(lp) = self.last_pass.as_mut().filter(|lp| lp.segment == segment) {
+                for (operand, at) in lp.pending.drain(..) {
+                    if self.current.stream.only_barriers_from(at) && self.current.stream.pass_store_dont_care(lp.at, operand) {
+                        crate::metal::discard_care::count(crate::metal::discard_care::Counter::Stores);
+                    }
+                }
+            }
             self.current.stream.end_pass();
             self.reset_pass_state();
+            if let Some(lp) = self.last_pass.as_mut().filter(|lp| lp.segment == segment) {
+                lp.end = Some(self.current.stream.words().len());
+            }
         }
+    }
+
+    /// mac (`VICTORY_METAL_DISCARD=1`, `crate::metal::discard_care`): the
+    /// title discarded subresources `[first, first + count)` of `resource`.
+    /// The pass that last had them as targets, in this segment, does not
+    /// store them if nothing but barriers was recorded since its last draw:
+    /// now if it has ended, when it ends if it is open. The discard is kept
+    /// for the next pass to begin ([`Recording::pass`] loads them as don't
+    /// care if only barriers lie between).
+    fn discard(&mut self, resource: This, first: u32, count: u32) {
+        use crate::metal::discard_care as dc;
+        let (key, segment) = (resource as usize, self.done.len());
+        let at = self.current.stream.words().len();
+        let open = self.pass.is_some();
+        if let Some(lp) = self.last_pass.as_mut().filter(|lp| lp.segment == segment) {
+            let operands: Vec<usize> = lp.covered(key, first, count).collect();
+            match lp.end {
+                None if open => lp.pending.extend(operands.into_iter().map(|operand| (operand, at))),
+                Some(end) if self.current.stream.only_barriers_from(end) => {
+                    for operand in operands {
+                        if self.current.stream.pass_store_dont_care(lp.at, operand) {
+                            dc::count(dc::Counter::Stores);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.discards.add(key, first, count, segment, at);
     }
 
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only, `crate::metal::barrier_stats`;
@@ -844,6 +892,9 @@ impl Recording {
         self.wrap_cache = [None; 8];
         self.root_cache = [None; 16];
         self.cache_epoch = 0;
+        // mac (`VICTORY_METAL_DISCARD=1`): discards and the last pass are a segment's own.
+        self.discards.clear();
+        self.last_pass = None;
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -1323,6 +1374,24 @@ impl Recording {
             return true;
         }
         self.end_pass();
+        // mac (`VICTORY_METAL_DISCARD=1`, `crate::metal::discard_care`): the
+        // title's discards that still hold for this pass (of this segment,
+        // with only barriers recorded since), looked at before anything
+        // below records; the resources with a clear waiting, whose targets
+        // are loaded as before (a clear that does not go into this pass runs
+        // before it); and this pass's attachments, for a discard after it.
+        use crate::metal::discard_care as dc;
+        let discard_on = dc::on();
+        let mut held = std::mem::take(&mut self.discards);
+        let mut cleared: Vec<usize> = Vec::new();
+        let mut pass_targets: Vec<dc::Target> = Vec::new();
+        if !held.is_empty() {
+            let stream = &self.current.stream;
+            for _ in 0..held.keep_fresh(self.done.len(), |at| stream.only_barriers_from(at)) {
+                dc::count(dc::Counter::Stale);
+            }
+            cleared.extend(self.pending_clears.iter().map(|c| c.resource as usize));
+        }
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
@@ -1358,6 +1427,8 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
+        let depth_writes = depth.as_ref().is_some_and(|d| d.6);
+        let depth_resource = self.depth.map_or(0, |r| r.resource as usize);
         // mac (VICTORY_METAL_MESH_PULL with position invariance): every
         // pass's use of its depth target is noted (`Recording::pull_variant`).
         if crate::pipeline::mesh_pull()
@@ -1376,7 +1447,7 @@ impl Recording {
             layers = 1;
         }
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        for (i, entry) in color_meta.into_iter().enumerate() {
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -1394,6 +1465,20 @@ impl Recording {
                         crate::metal::clear_stats::taken();
                         a.load = 1;
                         cval = c.color;
+                    }
+                    // mac (`VICTORY_METAL_DISCARD=1`): a discarded target is loaded as don't care.
+                    if discard_on && i < 8 {
+                        let resource = self.colors.get(i).copied().flatten().map_or(0, |r| r.resource as usize);
+                        let (lo, hi) = if t.kind == crate::metal::texture::kind::THREE {
+                            dc::subresources(u32::from(a.level), 0, 1, t.mips, 0)
+                        } else {
+                            dc::subresources(u32::from(a.level), u32::from(orig_slice), slice_count, t.mips, 0)
+                        };
+                        if a.load == 0 && !cleared.contains(&resource) && held.covers(resource, lo, hi) {
+                            a.load = 2;
+                            dc::count(dc::Counter::Loads);
+                        }
+                        pass_targets.push(dc::Target { operand: 5 * i + 2, resource, lo, hi });
                     }
                     if layers > 1 && a.slice > 0 {
                         if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
@@ -1435,6 +1520,40 @@ impl Recording {
                     sval = c.sval;
                 }
             }
+            // mac (`VICTORY_METAL_DISCARD=1`): a discarded depth texture's
+            // planes are loaded as don't care, unless it has a compute twin
+            // (the two are synced by copies of the whole) or the view is
+            // read-only; with a twin it is not noted for a discard after
+            // the pass either.
+            if discard_on {
+                let (lo, hi) = dc::subresources(u32::from(a.level), u32::from(orig_slice), layers, t.mips, 0);
+                let plane = t.mips.max(1) * t.depth_or_layers.max(1);
+                let covered = [
+                    held.covers(depth_resource, lo, hi),
+                    stencil && held.covers(depth_resource, lo + plane, hi + plane),
+                ];
+                let twin = t.twin_newer().is_some();
+                if twin || !depth_writes {
+                    if covered[0] || covered[1] {
+                        dc::count(dc::Counter::Depth);
+                    }
+                } else if !cleared.contains(&depth_resource) {
+                    if covered[0] && d_load == 0 {
+                        d_load = 2;
+                        dc::count(dc::Counter::Loads);
+                    }
+                    if covered[1] && s_load == 0 {
+                        s_load = 2;
+                        dc::count(dc::Counter::Loads);
+                    }
+                }
+                if !twin {
+                    pass_targets.push(dc::Target { operand: 42, resource: depth_resource, lo, hi });
+                    if stencil {
+                        pass_targets.push(dc::Target { operand: 46, resource: depth_resource, lo: lo + plane, hi: hi + plane });
+                    }
+                }
+            }
             if layers > 1 && a.slice > 0 {
                 if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
                     a.texture = v.handle;
@@ -1469,6 +1588,17 @@ impl Recording {
             1,
             layers,
         );
+        // mac (`VICTORY_METAL_DISCARD=1`): this pass and its attachments, for
+        // a discard recorded while it is open or right after it.
+        if discard_on {
+            self.last_pass = Some(dc::LastPass {
+                segment: self.done.len(),
+                at: self.current.stream.last_op(),
+                end: None,
+                targets: pass_targets,
+                pending: Vec::new(),
+            });
+        }
         // mac (VICTORY_METAL_MERGE_PASSES, read by the bridge): a depth view
         // with D3D12_DSV_FLAG_READ_ONLY_DEPTH, whose pass may sample the
         // depth it is bound to.
@@ -2892,6 +3022,47 @@ mod enhanced_barrier_tests {
         // Unordered access from a pixel shader, then compute: compute by the access.
         assert_eq!(enhanced_needs(PIXEL, COMPUTE, UNORDERED, SHADER), Some((true, false, false)));
     }
+}
+
+/// mac (`VICTORY_METAL_DISCARD=1`, off by default; `crate::metal::discard_care`
+/// says what it does and risks): the title's `DiscardResource(resource,
+/// region)` on list `this`, called by `super::discard_resource` when the
+/// switch is on. Only a texture made to be a render or depth target, named
+/// whole or by subresources without rectangles, and not one copied back to
+/// title memory; the rest is ignored as before.
+pub(super) fn discard(this: This, resource: This, region: *const u32) {
+    use crate::metal::discard_care as dc;
+    const BUFFER: u32 = 1;
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.
+    const TARGET_FLAGS: u32 = 3;
+    dc::count(dc::Counter::Calls);
+    let target = crate::resource::is_resource(resource) && {
+        let (dimension, _, _, _, flags) = crate::resource::brief(resource);
+        dimension != BUFFER && flags & TARGET_FLAGS != 0
+    };
+    if !target {
+        dc::count(dc::Counter::NotTarget);
+        return;
+    }
+    // D3D12_DISCARD_REGION: NumRects, pRects, FirstSubresource, NumSubresources
+    // (as `crate::depth_touch::discard` reads it).
+    let region = (!region.is_null()).then(|| {
+        // SAFETY: the title passes a whole region when it passes one.
+        unsafe {
+            let rects = region.read_unaligned();
+            let [first, count] = region.cast::<u8>().add(16).cast::<[u32; 2]>().read_unaligned();
+            (rects, first, count)
+        }
+    });
+    let Some((first, count)) = dc::range(region) else {
+        dc::count(dc::Counter::Rects);
+        return;
+    };
+    if crate::texback::wanted(resource) {
+        dc::count(dc::Counter::Texback);
+        return;
+    }
+    with_state(this, |r| r.discard(resource, first, count));
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {

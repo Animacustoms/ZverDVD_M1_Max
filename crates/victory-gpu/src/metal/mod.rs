@@ -9,6 +9,7 @@
 
 pub(crate) mod bridge;
 pub(crate) mod chunk_limits;
+pub(crate) mod discard_care;
 pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
@@ -526,6 +527,9 @@ impl Metal {
             }
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
+            }
+            if discard_care::on() {
+                tracing::info!("metal discards taken (VICTORY_METAL_DISCARD): {}", discard_care::line(frames));
             }
             if rt_usage::on() {
                 tracing::info!(

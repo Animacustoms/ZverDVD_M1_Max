@@ -1697,7 +1697,10 @@ extern "system" fn ignored_state(_: This) {}
 /// `DiscardResource(resource, region)`: ignored, as the host keeps the
 /// contents anyway. mac: logged with `VICTORY_DEPTH_TOUCH_LOG=1`
 /// (`crate::depth_touch`), and counted per frame on the Metal backend with
-/// `VICTORY_METAL_GPU_TIMES` (`crate::metal::discards`); never more.
+/// `VICTORY_METAL_GPU_TIMES` (`crate::metal::discards`); never more, unless
+/// `VICTORY_METAL_DISCARD=1` on the Metal backend (off by default): then a
+/// render pass may skip a discarded target's load or store
+/// (`crate::metal::discard_care`, `metal::discard`).
 #[inline(never)]
 extern "system" fn discard_resource(this: This, resource: This, region: *const u32) {
     if crate::depth_touch::on() {
@@ -1706,6 +1709,10 @@ extern "system" fn discard_resource(this: This, resource: This, region: *const u
     #[cfg(windows)]
     if crate::metal::discards::on() {
         crate::metal::discards::note_call(resource, region);
+    }
+    #[cfg(windows)]
+    if crate::metal::discard_care::on() {
+        metal::discard(this, resource, region);
     }
 }
 

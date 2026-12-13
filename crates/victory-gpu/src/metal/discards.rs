@@ -5,6 +5,8 @@
 //! stores every render pass attachment (store is never DontCare, and the
 //! discard itself is ignored, `crate::list::discard_resource`): this says
 //! how many passes' loads or stores a discard could spare. Log only.
+//! (`VICTORY_METAL_DISCARD=1`, off by default, does take them:
+//! `super::discard_care`.)
 
 use std::collections::HashMap;
 use std::sync::Mutex;

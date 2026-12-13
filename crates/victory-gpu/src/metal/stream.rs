@@ -485,6 +485,34 @@ impl Stream {
         self.words[self.last_op + 42] |= Self::PASS_DEPTH_READ_ONLY_BIT;
     }
 
+    /// mac (`VICTORY_METAL_DISCARD=1`, `super::discard_care`): the first
+    /// operand's word of the last command recorded (after [`Stream::pass`],
+    /// the pass's).
+    pub(crate) fn last_op(&self) -> usize {
+        self.last_op
+    }
+
+    /// mac (`VICTORY_METAL_DISCARD=1`): whether only barriers and pass ends
+    /// were recorded from word `at` on (`at`: [`Stream::words`]' length at
+    /// some earlier time).
+    pub(crate) fn only_barriers_from(&self, at: usize) -> bool {
+        super::discard_care::only_barriers(&self.words, at, Kind::Barrier as u64, Kind::EndPass as u64)
+    }
+
+    /// mac (`VICTORY_METAL_DISCARD=1`): the pass whose first operand is word
+    /// `pass` ([`Stream::last_op`] when it was recorded) stores the
+    /// attachment whose actions are its operand `operand` (2 + 5 * i for
+    /// colour i, 42 depth, 46 stencil) as don't care. The bridge reads the
+    /// store action from bits 8 to 15 of the actions word.
+    /// Whether it stored it before.
+    pub(crate) fn pass_store_dont_care(&mut self, pass: usize, operand: usize) -> bool {
+        debug_assert_eq!(self.words[pass - 1] & 0xffff, Kind::Pass as u64);
+        debug_assert!(operand < 48);
+        let stored = self.words[pass + operand] & super::discard_care::STORE_DONT_CARE == 0;
+        self.words[pass + operand] |= super::discard_care::STORE_DONT_CARE;
+        stored
+    }
+
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
     }
@@ -922,6 +950,38 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorded_pass_takes_a_store_of_dont_care_and_barriers_after_it_are_quiet() {
+        let colour = Attachment { texture: 0x10, ..Default::default() };
+        let depth = Attachment { texture: 0x20, load: 1, ..Default::default() };
+        let mut s = Stream::default();
+        s.fill(0x30, 0, 16, 0);
+        s.pass(&[(colour, [0.0; 4]), (colour, [0.0; 4])], Some((depth, 1.0)), Some((depth, 0)), (64, 64), 1, 1);
+        let pass = s.last_op();
+        assert_eq!(s.words()[pass - 1], Kind::Pass as u64 | 53 << 16);
+        s.draw(3, 0, 3, 1, 0);
+        let drawn = s.words().len();
+        s.end_pass();
+        let ended = s.words().len();
+        s.barrier();
+        assert!(!s.only_barriers_from(pass - 1));
+        assert!(s.only_barriers_from(drawn));
+        assert!(s.only_barriers_from(ended));
+        // The second colour, the depth and the stencil: their loads stay, their stores turn.
+        for operand in [7, 42, 46] {
+            assert!(s.pass_store_dont_care(pass, operand));
+        }
+        assert!(!s.pass_store_dont_care(pass, 42));
+        let w = s.words();
+        assert_eq!((w[pass + 2], w[pass + 7]), (0, 1 << 8));
+        assert_eq!((w[pass + 42], w[pass + 46]), (1 | 1 << 8, 1 | 1 << 8));
+        // tools/macos/metal-bridge.sh reads the load as `actions & 0xff` (2: don't care) and the store as
+        // `actions >> 8 & 0xff` (1: don't care).
+        assert_eq!(Attachment { load: 2, store: 1, ..Default::default() }.actions(), 2 | 1 << 8);
+        s.copy((0x30, 0), (0x30, 16), 16);
+        assert!(!s.only_barriers_from(ended));
+    }
 
     #[test]
     fn a_queue_tag_is_a_command_of_two_words() {
