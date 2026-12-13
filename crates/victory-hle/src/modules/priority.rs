@@ -14,6 +14,12 @@
 //! - `title_ds`: that, and the DirectStorage workers run above normal too
 //!   (31 -> 36), level with those threads, so the lift takes no core from
 //!   streaming.
+//! - mac: `ds`: the DirectStorage workers alone run above normal (31 -> 36);
+//!   the title's threads stay where it set them. Above the title's recording
+//!   threads (27) and our own (31, rayon's among them), which under
+//!   `VICTORY_MIRROR_PUT_OFF=1` make slots instead of sleeping on BUILDING
+//!   (series pb, 12 Dec: streaming p95 64.7 -> 124.4 ms with the worker's own
+//!   time unchanged).
 //!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
@@ -39,11 +45,12 @@ const fn mode_of(title: bool, streaming: bool) -> Mode {
     Mode { title, streaming }
 }
 
-/// The switch's value: `title` or `title_ds`; anything else is off.
+/// The switch's value: `title`, `title_ds` or `ds`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
         Some("title_ds") => mode_of(true, true),
+        Some("ds") => mode_of(false, true),
         _ => Mode::default(),
     }
 }
@@ -183,13 +190,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_two_values_turn_it_on() {
+    fn only_the_three_values_turn_it_on() {
         assert_eq!(parse(None), Mode::default());
         assert_eq!(parse(Some("")), Mode::default());
         assert_eq!(parse(Some("1")), Mode::default());
         assert_eq!(parse(Some("ours")), Mode::default());
         assert_eq!(parse(Some("title")), mode_of(true, false));
         assert_eq!(parse(Some(" title_ds ")), mode_of(true, true));
+        assert_eq!(parse(Some("ds")), mode_of(false, true));
+        assert_eq!(parse(Some("DS")), Mode::default());
+    }
+
+    /// Under `ds` the title's threads keep what it asks for: the workers
+    /// alone are raised.
+    #[test]
+    fn ds_lifts_no_title_thread() {
+        let ds = parse(Some("ds"));
+        assert!(ds.streaming && !ds.title);
+        for p in [-15, -2, BELOW_NORMAL, 0, ABOVE_NORMAL, 2, 15] {
+            assert_eq!(given(ds, p), p);
+        }
     }
 
     #[test]
