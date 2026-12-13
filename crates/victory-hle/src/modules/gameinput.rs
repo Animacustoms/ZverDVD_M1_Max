@@ -778,23 +778,31 @@ fn host() -> Box<dyn Source> {
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 
-/// macOS port: with `VICTORY_DUALSENSE=1` and `VICTORY_DS_TRIGGERS=1`, hooks
-/// the title's pad apply for its trigger effects and light bar
-/// (gameinput_ds_effects.rs); the line to log, `None` when not asked for.
+/// macOS port: with `VICTORY_DUALSENSE=1`, hooks the title's pad apply for
+/// its trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`,
+/// gameinput_ds_effects.rs) and its rumble for the PS5 split and R2 notch
+/// (`VICTORY_DS_RUMBLE=1`); the lines to log, none when not asked for.
 ///
 /// # Safety
 /// The title image of `size` bytes at `base` stays mapped and nothing of it
 /// runs yet.
 #[cfg(windows)]
-pub unsafe fn dualsense_at_start(base: usize, size: usize) -> Option<String> {
-    if !ds::wanted() || !ds::effects::wanted() {
-        return None;
+pub unsafe fn dualsense_at_start(base: usize, size: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !ds::wanted() {
+        return lines;
     }
+    if ds::effects::wanted() {
+        // SAFETY: as this function's contract.
+        lines.push(match unsafe { ds::effects::install(base, size) } {
+            Ok(()) => "trigger effects and light bar: the title's pad apply is hooked (VICTORY_DS_TRIGGERS=1)".into(),
+            Err(why) => format!("trigger effects and light bar: not hooked: {why}"),
+        });
+    }
+    // macOS port: the PS5 rumble split and R2 notch (`VICTORY_DS_RUMBLE=1`).
     // SAFETY: as this function's contract.
-    Some(match unsafe { ds::effects::install(base, size) } {
-        Ok(()) => "trigger effects and light bar: the title's pad apply is hooked (VICTORY_DS_TRIGGERS=1)".into(),
-        Err(why) => format!("trigger effects and light bar: not hooked: {why}"),
-    })
+    lines.extend(unsafe { ds::install_rumble(base, size) });
+    lines
 }
 
 type This = *const Object;

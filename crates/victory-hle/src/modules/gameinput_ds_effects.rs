@@ -405,6 +405,8 @@ pub(in super::super) unsafe fn install(base: usize, size: usize) -> Result<(), &
 
 #[cfg(windows)]
 unsafe extern "system" fn apply(pad: *mut std::ffi::c_void, list: *const std::ffi::c_void) -> u8 {
+    // The R2 notch (`VICTORY_DS_RUMBLE`) reads the pad's right trigger.
+    victory_loader::vehicle_notch::set_pad(pad as usize);
     let base = IMAGE.load(Ordering::Acquire);
     // SAFETY: the slot held this function until `install` replaced it.
     let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =

@@ -39,6 +39,53 @@ pub(super) fn wanted() -> bool {
     std::env::var("VICTORY_DUALSENSE").is_ok_and(|v| v.trim() == "1")
 }
 
+/// `VICTORY_DS_RUMBLE=1`: the title's rumble goes to a pad read over HID,
+/// split as the PS5 build splits it, with the PS5's R2 notch in vehicles.
+pub(super) fn rumble_wanted() -> bool {
+    std::env::var("VICTORY_DS_RUMBLE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The PS5 hooks follow whether a PlayStation pad is open.
+#[cfg(windows)]
+fn set_open(open: bool) {
+    use std::sync::atomic::Ordering;
+    effects::OPEN.store(open, Ordering::Release);
+    if !open {
+        effects::clear();
+    }
+    let rumble = open && rumble_wanted();
+    victory_loader::ps5_rumble::set_active(rumble);
+    victory_loader::vehicle_notch::set_active(rumble && effects::wanted());
+}
+
+/// With `VICTORY_DS_RUMBLE=1`, installs the PS5 rumble split and the R2
+/// notch (the notch needs `VICTORY_DS_TRIGGERS=1` too: it acts through the
+/// title's trigger effects); the lines to log.
+///
+/// # Safety
+/// The title image of `size` bytes at `base` stays mapped and nothing of it
+/// runs yet.
+#[cfg(windows)]
+pub(super) unsafe fn install_rumble(base: usize, size: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !rumble_wanted() {
+        return lines;
+    }
+    // SAFETY: as this function's contract.
+    lines.push(match unsafe { victory_loader::ps5_rumble::install(base, size) } {
+        Ok(()) => "rumble: the title's single-strength rumble is split as on the PS5 while a PlayStation pad is open (VICTORY_DS_RUMBLE=1)".into(),
+        Err(why) => format!("rumble: PS5 split not installed: {why}"),
+    });
+    if effects::wanted() {
+        // SAFETY: as this function's contract.
+        lines.push(match unsafe { victory_loader::vehicle_notch::install(base, size) } {
+            Ok(()) => "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer".into(),
+            Err(why) => format!("R2 notch: not installed: {why}"),
+        });
+    }
+    lines
+}
+
 /// The pads we read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sony {
@@ -291,6 +338,16 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// The motor speeds (low, high) the title asked for last
+        /// (`VICTORY_DS_RUMBLE`); the reader sends them when they change.
+        motors: (u16, u16),
+    }
+
+    /// Asks pad `id` to run its motors at these speeds.
+    fn rumble(id: u64, motors: (u16, u16)) {
+        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+            pad.motors = motors;
+        }
     }
 
     /// The open pads, in the order they were found.
@@ -360,8 +417,10 @@ mod host {
             self.inner.scripted_keys()
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if self.assigned.get(slot).copied().flatten().is_none() {
-                self.inner.rumble(slot, low, high);
+            match self.assigned.get(slot).copied().flatten() {
+                None => self.inner.rumble(slot, low, high),
+                Some(id) if super::rumble_wanted() => rumble(id, (low, high)),
+                Some(_) => {}
             }
         }
         fn mouse(&mut self) -> PadState {
@@ -441,14 +500,19 @@ mod host {
     }
 
     /// Sends the pad what the title wants now when it differs from what was
-    /// sent: the trigger effects and the light bar (`VICTORY_DS_TRIGGERS`).
-    fn send(handle: HANDLE, event: HANDLE, kind: Sony, bluetooth: bool, output: usize, sent: &mut Sent) {
-        if output == 0 || event.is_null() || !effects::wanted() {
+    /// sent: the motors (`VICTORY_DS_RUMBLE`), the trigger effects and the
+    /// light bar (`VICTORY_DS_TRIGGERS`).
+    fn send(handle: HANDLE, event: HANDLE, kind: Sony, bluetooth: bool, output: usize, motors: (u16, u16), sent: &mut Sent) {
+        let (effects_on, rumble_on) = (effects::wanted(), super::rumble_wanted());
+        if output == 0 || event.is_null() || !(effects_on || rumble_on) {
             return;
         }
-        let motors = (0, 0);
-        let triggers = effects::triggers();
-        let lightbar = effects::lightbar();
+        let motors = if rumble_on { motors } else { (0, 0) };
+        let (triggers, lightbar) = if effects_on {
+            (effects::triggers(), effects::lightbar())
+        } else {
+            (Triggers::default(), None)
+        };
         let new_lightbar = lightbar.is_some() && lightbar != sent.lightbar;
         if motors == sent.motors && triggers == sent.triggers && !new_lightbar {
             return;
@@ -465,7 +529,7 @@ mod host {
     /// Releases both triggers (the pad keeps the last effect it was sent,
     /// even from an earlier run) and stops the motors.
     fn release(handle: HANDLE, event: HANDLE, kind: Sony, bluetooth: bool, output: usize) {
-        if output == 0 || event.is_null() || !effects::wanted() {
+        if output == 0 || event.is_null() || !(effects::wanted() || super::rumble_wanted()) {
             return;
         }
         let off = Triggers { left: effects::effect_off(), right: effects::effect_off() };
@@ -553,6 +617,7 @@ mod host {
                         path: path.clone(),
                         mac,
                         state: None,
+                        motors: (0, 0),
                     });
                     id
                 })
@@ -570,7 +635,7 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = pad.name(), bluetooth, "PlayStation pad connected over HID");
-            effects::OPEN.store(true, Ordering::Release);
+            super::set_open(true);
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
@@ -607,7 +672,8 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            send(handle, wrote, kind, bluetooth, output, &mut sent);
+            let motors = lock().iter().find(|pad| pad.id == id).map_or((0, 0), |pad| pad.motors);
+            send(handle, wrote, kind, bluetooth, output, motors, &mut sent);
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event;
@@ -667,8 +733,7 @@ mod host {
             let mut pads = lock();
             pads.retain(|pad| pad.id != id);
             if pads.is_empty() {
-                effects::OPEN.store(false, Ordering::Release);
-                effects::clear();
+                super::set_open(false);
             }
         }
         // SAFETY: ours, and nothing uses them any more.

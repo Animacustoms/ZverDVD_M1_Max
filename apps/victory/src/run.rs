@@ -212,9 +212,11 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
         // macOS port: a DualSense read over HID (`VICTORY_DUALSENSE=1`) gets
-        // the title's trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`).
+        // the title's trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`)
+        // and its rumble, split as on the PS5, with the R2 notch
+        // (`VICTORY_DS_RUMBLE=1`).
         // SAFETY: as above.
-        if let Some(line) = unsafe { victory_hle::modules::gameinput::dualsense_at_start(image.base(), size) } {
+        for line in unsafe { victory_hle::modules::gameinput::dualsense_at_start(image.base(), size) } {
             println!("dualsense      {line}");
         }
     }
