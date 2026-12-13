@@ -3722,6 +3722,47 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
         double ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+        // One upscaling of textures of our own, run to its end here: what MetalFX builds at its first use (in the
+        // first game run with a background-made upscaler the first scene window still held about 1.8 s more CPU time
+        // in submit calls than the windows after it) is built on this thread, not in a frame. What it leaves in the
+        // picture and in the upscaler's history is dropped: a new upscaler's first real use resets it.
+        double warm_ms = 0;
+        if (s && picture) {
+            uint64_t w0 = mach_absolute_time();
+            @try {
+                MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)want.v[4]
+                                                                                              width:want.v[0] height:want.v[1] mipmapped:NO];
+                wd.usage = MTLTextureUsageShaderRead;
+                wd.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> wc = [device newTextureWithDescriptor:wd];
+                wd.pixelFormat = (MTLPixelFormat)want.v[5];
+                id<MTLTexture> wz = [device newTextureWithDescriptor:wd];
+                wd.pixelFormat = (MTLPixelFormat)want.v[6];
+                id<MTLTexture> wm = [device newTextureWithDescriptor:wd];
+                if (wc && wz && wm) {
+                    s.colorTexture = wc;
+                    s.depthTexture = wz;
+                    s.motionTexture = wm;
+                    s.outputTexture = picture;
+                    if (content) { s.inputContentWidth = want.v[0]; s.inputContentHeight = want.v[1]; }
+                    s.motionVectorScaleX = 1.0f;
+                    s.motionVectorScaleY = 1.0f;
+                    s.reset = YES;
+                    id<MTLCommandBuffer> wb = [queue commandBuffer];
+                    [s encodeToCommandBuffer:wb];
+                    [wb commit];
+                    [wb waitUntilCompleted];
+                    if (wb.error) fprintf(stderr, "victory_metal: the upscaler's first run on textures of our own failed: %s\n", wb.error.localizedDescription.UTF8String ?: "?");
+                    s.colorTexture = nil;
+                    s.depthTexture = nil;
+                    s.motionTexture = nil;
+                    s.outputTexture = nil;
+                }
+            } @catch (NSException *x) {
+                fprintf(stderr, "victory_metal: the upscaler's first run on textures of our own was refused: %s\n", x.reason.UTF8String ?: "?");
+            }
+            warm_ms = (double)(mach_absolute_time() - w0) * tb.numer / tb.denom / 1e6;
+        }
         int made = s && picture;
         os_unfair_lock_lock(&up_lock);
         int current = !memcmp(want.v, up_made, sizeof up_made);
@@ -3731,11 +3772,11 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             up_state = made ? 2 : 3;
         }
         os_unfair_lock_unlock(&up_lock);
-        fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s in %.0f ms%s: colour %llux%llu format %llu, depth format %llu, "
+        fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s in %.0f ms and first run in %.0f ms%s: colour %llux%llu format %llu, depth format %llu, "
                         "motion vectors %lux%lu format %llu, its picture %llux%llu RGBA16Float for the title's output of format %llu "
                         "(%lux%lu), render %ux%u, exposure %s, input content sizes %s, usages colour %#lx depth %#lx motion %#lx "
                         "output %#lx (the textures' %#lx %#lx %#lx %#lx)\n",
-                made ? "made" : "NOT made (the title's picture is enlarged by a plain bilinear pass instead)", ms,
+                made ? "made" : "NOT made (the title's picture is enlarged by a plain bilinear pass instead)", ms, warm_ms,
                 current ? "" : " (for sizes or formats that changed meanwhile: not used)",
                 want.v[0], want.v[1], want.v[4], want.v[5], mw, mh, want.v[6], want.v[2], want.v[3], want.v[7], ow, oh, rw, rh,
                 want.v[8] ? "found by the upscaler" : "the title's texture", content ? "on" : "off",
