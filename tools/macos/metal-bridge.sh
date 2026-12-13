@@ -319,6 +319,54 @@ static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
 static _Atomic u64 present_gpu_ns;
+// VICTORY_METAL_GS_PROBE=1 (a measurement, off by default; it turns VICTORY_METAL_GPU_BY_PASS on by itself, and the
+// picture is wrong in every other window): what the draws through the geometry emulation (rectangle lists: K_DRAW_GEOMETRY
+// and K_INDIRECT of kinds 4 and 5) cost in their passes' fragment stage. Command buffers are encoded in windows of 5 s
+// that change at a present, in the order normal, scissored, counted, scissored (`gsp_order`): in a scissored window
+// each such draw runs under a scissor of one texel (the title's scissors set again after it), so it keeps its object
+// and mesh stages and loses its pixels; in a counted window it runs with a visibility counter of its own (the samples
+// that passed its depth and stencil tests: the pixels its fragments cover); a normal window changes nothing in what
+// is encoded, and is what the other two are compared with. Every "gpu pass" row is kept apart by the window its
+// command buffer was encoded in and ends with that window, the pass's draw commands by kind, its different pipelines,
+// its counted samples and the gap before it; a "gs probe" line gives the presents of each kind of window, for ms a
+// frame. Without the switch nothing below is read or encoded.
+enum { GSW_NORMAL, GSW_COUNTED, GSW_SCISSORED, GSW_KINDS };
+static const char *const gsw_name[GSW_KINDS] = {"normal", "counted", "scissored"};
+static const int gsp_order[4] = {GSW_NORMAL, GSW_SCISSORED, GSW_COUNTED, GSW_SCISSORED};
+// Draw commands of a pass by kind (`gt_rec.gsk`): through the geometry emulation, vertex, mesh, pulled.
+enum { GSK_GEOMETRY, GSK_VERTEX, GSK_MESH, GSK_PULLED, GSK_KINDS };
+#define GSV_MAX 8192 // the most visibility results a command buffer keeps (64 KiB); draws past them go uncounted
+static _Atomic int gsp_window;
+static _Atomic u64 gsp_presents[GSW_KINDS], gsp_uncounted;
+static int gs_probe_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_GS_PROBE");
+        on = v && strcmp(v, "1") == 0;
+        if (on)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_GS_PROBE=1 (a measurement; THE PICTURE IS WRONG in every other window of 5 s): "
+                    "command buffers are encoded in windows normal, scissored, counted, scissored; draws through the geometry "
+                    "emulation run under a scissor of one texel in a scissored window and with a visibility counter each in a "
+                    "counted one; the \"gpu pass\" rows are kept apart by window (VICTORY_METAL_GPU_BY_PASS is on with it)\n");
+    }
+    return on;
+}
+static u64 now_ns(void);
+// Under the submit lock, at a present: it counts for the window its frame was encoded in; the window changes here,
+// 5 s after the last change (a frame's command buffers are all encoded before its present, so a frame is of one
+// window but for the command buffers of the next that a recording thread submitted early).
+static void gsp_present(void)
+{
+    static u64 changed_ns;
+    static unsigned phase;
+    atomic_fetch_add(&gsp_presents[atomic_load(&gsp_window)], 1);
+    const u64 now = now_ns();
+    if (!changed_ns) changed_ns = now;
+    if (now - changed_ns < 5000000000ull) return;
+    changed_ns = now;
+    atomic_store(&gsp_window, gsp_order[++phase & 3]);
+}
 // VICTORY_METAL_GPU_BY_PASS (with its table, further on): presents since its last lines, and a command buffer's note.
 static _Atomic u64 bp_presents;
 static void bp_cb_note(id<MTLCommandBuffer> done);
@@ -1550,6 +1598,7 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&bp_presents, 1);
+        if (gs_probe_on()) gsp_present();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
         struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
@@ -3953,7 +4002,11 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp;
+                // VICTORY_METAL_GS_PROBE (all 0 without it): the window the command buffer was encoded in (GSW_*), a render
+                // pass's draw commands by kind (GSK_*), its different pipelines (past 256 each set counts as new), its draw
+                // commands through the geometry emulation that had a visibility counter and the samples those counted.
+                uint32_t gsw, gsk[GSK_KINDS], pdist, gsv; u64 gsamples; };
 // `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
 // how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
 // The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
@@ -3999,14 +4052,17 @@ static const char *const dc_class_name[DC_CLASSES] = {"no draw", "1", "2-7", "8-
 static int bp_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("VICTORY_METAL_GPU_BY_PASS"); on = v && v[0] && strcmp(v, "0") != 0; }
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_GPU_BY_PASS"); on = (v && v[0] && strcmp(v, "0") != 0) || gs_probe_on(); }
     return on;
 }
 static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 #define BP_MAX 2048
 #define BP_TOP 100
 // Under gt_lock. `split`: render passes with their vertex and fragment stages apart (four samples).
-static struct bp_row { uint32_t kind, cause, w, h; u64 pipe, n, calls, pchg, split; double ms, vms, fms; } bp[BP_MAX];
+// VICTORY_METAL_GS_PROBE: a row is of one window kind too (`gsw`; 0 without it), with its passes' draw commands by kind,
+// different pipelines, counted commands and samples, and the gaps before its passes (`bp_gap`).
+static struct bp_row { uint32_t kind, cause, w, h; u64 pipe, n, calls, pchg, split; double ms, vms, fms;
+                       uint32_t gsw; u64 gsk[GSK_KINDS], pdist, gsv, gsamples, gaps; double gap_ms; } bp[BP_MAX];
 static int bp_n;
 static u64 bp_lost, bp_cbs, bp_full_cbs, bp_untimed;
 static double bp_last_end, bp_busy_ms, bp_idle_ms, bp_full_ms, bp_union_ms, bp_gaps_ms, bp_edges_ms;
@@ -4027,15 +4083,28 @@ static void bp_add(const struct gt_rec *r, double ms, double vms, double fms)
     const uint32_t cause = r->kind == 0 ? r->cause : 0, w = r->kind == 1 ? r->w : 0, h = r->kind == 1 ? r->h : 0;
     int g = -1;
     for (int j = 0; j < bp_n; j++)
-        if (bp[j].pipe == r->pipe && bp[j].kind == r->kind && bp[j].cause == cause && bp[j].w == w && bp[j].h == h) { g = j; break; }
+        if (bp[j].pipe == r->pipe && bp[j].kind == r->kind && bp[j].cause == cause && bp[j].w == w && bp[j].h == h && bp[j].gsw == r->gsw) { g = j; break; }
     if (g < 0) {
         if (bp_n == BP_MAX) { bp_lost++; return; }
         g = bp_n++;
         memset(&bp[g], 0, sizeof bp[g]);
-        bp[g].kind = r->kind; bp[g].cause = cause; bp[g].w = w; bp[g].h = h; bp[g].pipe = r->pipe;
+        bp[g].kind = r->kind; bp[g].cause = cause; bp[g].w = w; bp[g].h = h; bp[g].pipe = r->pipe; bp[g].gsw = r->gsw;
     }
     bp[g].ms += ms; bp[g].n++; bp[g].calls += r->kind == 1 ? r->dcmds : r->calls; bp[g].pchg += r->pchg;
     if (vms >= 0) { bp[g].vms += vms; bp[g].fms += fms; bp[g].split++; }
+    for (int q = 0; q < GSK_KINDS; q++) bp[g].gsk[q] += r->gsk[q];
+    bp[g].pdist += r->pdist; bp[g].gsv += r->gsv; bp[g].gsamples += r->gsamples;
+}
+// VICTORY_METAL_GS_PROBE, under gt_lock: the gap before render pass `r` (from the end of the encoder before it in its
+// command buffer to the start of its vertex stage: waits of ours, and the driver's hidden compute pass for the
+// pass's mesh draws), to the pass's row, which `bp_add` made.
+static void bp_gap(const struct gt_rec *r, double ms)
+{
+    for (int j = 0; j < bp_n; j++)
+        if (bp[j].pipe == r->pipe && bp[j].kind == 1 && bp[j].w == r->w && bp[j].h == r->h && bp[j].gsw == r->gsw) {
+            bp[j].gap_ms += ms; bp[j].gaps++;
+            return;
+        }
 }
 // Under gt_lock, once a window (`wall_ns`, 0 for the first): the lines, then a new window.
 static void bp_say(u64 wall_ns)
@@ -4050,15 +4119,29 @@ static void bp_say(u64 wall_ns)
                 bp_union_ms, bp_gaps_ms, bp_edges_ms, bp_untimed, bp_lost, (double)own0 / 1e6, (double)own1 / 1e6, bufs,
                 (double)bufs * 8.0 * 4 * GT_MAX / 1048576.0);
         static const char kc[3] = {'c', 'r', 'b'};
+        const int gsp = gs_probe_on();
+        if (gsp)
+            fprintf(stderr, "victory_metal: gs probe (5 s): presents by window: normal %llu, counted %llu, scissored %llu; draw commands "
+                    "through the geometry emulation left without a counter in counted windows %llu\n",
+                    atomic_exchange(&gsp_presents[GSW_NORMAL], 0), atomic_exchange(&gsp_presents[GSW_COUNTED], 0),
+                    atomic_exchange(&gsp_presents[GSW_SCISSORED], 0), atomic_exchange(&gsp_uncounted, 0));
         for (int t = 0; t < BP_TOP; t++) {
             int best = -1;
             for (int j = 0; j < bp_n; j++) if (bp[j].ms > 0 && (best < 0 || bp[j].ms > bp[best].ms)) best = j;
             if (best < 0) break;
             const struct bp_row *b = &bp[best];
+            char probe[400] = "";
+            if (gsp && b->kind == 1)
+                snprintf(probe, sizeof probe, "; window %s: draw commands geometry %llu, vertex %llu, mesh %llu, pulled %llu; %.2f different "
+                         "pipelines an encoder; samples %llu of %llu counted geometry commands; gaps before %.3f ms in %llu",
+                         gsw_name[b->gsw < GSW_KINDS ? b->gsw : 0], b->gsk[GSK_GEOMETRY], b->gsk[GSK_VERTEX], b->gsk[GSK_MESH],
+                         b->gsk[GSK_PULLED], b->n ? (double)b->pdist / (double)b->n : 0.0, b->gsamples, b->gsv, b->gap_ms, b->gaps);
+            else if (gsp)
+                snprintf(probe, sizeof probe, "; window %s", gsw_name[b->gsw < GSW_KINDS ? b->gsw : 0]);
             fprintf(stderr, "victory_metal: gpu pass %c %#llx fnv %016llx cause %u size %ux%u: %.3f ms, %llu encoders, %llu calls, "
-                    "%.2f pipelines an encoder; vertex %.3f ms, fragment %.3f ms in %llu split\n",
+                    "%.2f pipelines an encoder; vertex %.3f ms, fragment %.3f ms in %llu split%s\n",
                     kc[b->kind < 3 ? b->kind : 2], b->pipe, b->kind == 0 ? pf_find(b->pipe) : 0ull, b->cause, b->w, b->h, b->ms, b->n,
-                    b->calls, b->n ? (double)b->pchg / (double)b->n : 0.0, b->vms, b->fms, b->split);
+                    b->calls, b->n ? (double)b->pchg / (double)b->n : 0.0, b->vms, b->fms, b->split, probe);
             bp[best].ms = -bp[best].ms - 1.0;
         }
         double rest[3] = {0, 0, 0}; u64 rest_n[3] = {0, 0, 0}, rows = 0;
@@ -4274,6 +4357,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     if (ms > 1000.0) gt.gap_wild++;
                     else {
                         gt.gap_ms[g] += ms; gt.gap_n[g]++;
+                        if (rec[i].kind == 1 && gs_probe_on()) bp_gap(&rec[i], ms);
                         if (rec[i].kind == 1 && last_i >= 0) {
                             const struct gt_rec *pr = &rec[last_i];
                             int pk = across ? ENC_CAUSES + 2 : pr->kind == 1 ? ENC_CAUSES : pr->kind == 2 ? ENC_CAUSES + 1
@@ -4685,6 +4769,18 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         recover_queue_locked();
+        // VICTORY_METAL_GS_PROBE: the window this command buffer is encoded in (`gsw`; GSW_NORMAL without the switch);
+        // in a counted one, a visibility result buffer for its passes (`gsv_buf`, made below once its draws through
+        // the geometry emulation are counted), a result a draw command (`gsv_n` taken, each with its pass's record in
+        // `gsv_rec`); whether the open render encoder has that buffer; the scissors the title set in the open encoder
+        // (none: the whole target), to set again after a scissored draw; the pipelines the open pass has set.
+        const int gsp = gs_probe_on();
+        const int gsw = gsp ? atomic_load(&gsp_window) : GSW_NORMAL;
+        id<MTLBuffer> gsv_buf = nil;
+        int32_t *gsv_rec = NULL;
+        u64 gsv_n = 0, gsv_cap = 0, gs_cmds = 0, gsp_sc_n = 0, gsp_seen[256];
+        int gsv_pass = 0, gsv_open = 0, gsp_seen_n = 0;
+        MTLScissorRect gsp_sc[16];
         // VICTORY_METAL_ERROR_DETAIL=1: the same buffer (no retained references) with its encoders' execution status
         // kept for `report_error`; `ed_n` numbers its encoders in the order they are opened.
         const int ed = error_detail();
@@ -4853,6 +4949,7 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
+                if (gsp && w[i + 1] >= 4) gs_cmds++;
                 u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
                 scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
                 // A merged run's share per draw: its first group and arguments address, and the run's header,
@@ -4876,9 +4973,39 @@ static NTSTATUS submit(void *p)
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
+            } else if (gsp && k == K_DRAW_GEOMETRY && l == 11) {
+                gs_cmds++;
             }
             i += l;
         }
+        if (gsw == GSW_COUNTED && gs_cmds && gt_sb) {
+            gsv_cap = gs_cmds < GSV_MAX ? gs_cmds : GSV_MAX;
+            gsv_buf = [device newBufferWithLength:8 * gsv_cap options:MTLResourceStorageModeShared];
+            gsv_rec = gsv_buf ? calloc(gsv_cap, sizeof(int32_t)) : NULL;
+            if (!gsv_rec) { gsv_buf = nil; gsv_cap = 0; }
+        }
+        // A draw through the geometry emulation, between these two: under a scissor of one texel (as many as the title
+        // set, each of one texel), or with a visibility counter of its own (in a pass that is timed and has the buffer).
+#define GSP_BEFORE() do { \
+            if (gsw == GSW_SCISSORED) { \
+                MTLScissorRect one[16]; \
+                for (int q = 0; q < 16; q++) one[q] = (MTLScissorRect){0, 0, 1, 1}; \
+                if (gsp_sc_n) [render setScissorRects:one count:gsp_sc_n]; else [render setScissorRect:one[0]]; \
+            } else if (gsw == GSW_COUNTED) { \
+                if (gsv_pass && gsv_n < gsv_cap && gt_cur && gt_cur->kind == 1) { \
+                    [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * gsv_n]; \
+                    gsv_rec[gsv_n] = (int32_t)(gt_cur - gt_rec); \
+                    gsv_open = 1; \
+                } else atomic_fetch_add(&gsp_uncounted, 1); \
+            } } while (0)
+#define GSP_AFTER() do { \
+            if (gsw == GSW_SCISSORED) { \
+                if (gsp_sc_n) [render setScissorRects:gsp_sc count:gsp_sc_n]; \
+                else [render setScissorRect:(MTLScissorRect){0, 0, pass_w ? pass_w : 1, pass_h ? pass_h : 1}]; \
+            } else if (gsv_open) { \
+                [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:8 * gsv_n]; \
+                gsv_n++; gsv_open = 0; \
+            } } while (0)
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0 ? rect_expand_scratch_buf(rect_scratch_bytes) : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
@@ -5073,6 +5200,11 @@ static NTSTATUS submit(void *p)
                 else if (kind == K_INDIRECT && len == 17 && o[0] != 2 && o[4]) {
                     int32_t role = merge_role && indirect_seen < indirect ? merge_role[indirect_seen] : 0;
                     dk = role < 0 ? DK_NONE : role > 0 || o[0] >= 3 ? DK_MESH_INDIRECT : DK_VERTEX_INDIRECT;
+                }
+                if (gsp && dk != DK_NONE) {
+                    const int geometry = kind == K_DRAW_GEOMETRY || (kind == K_INDIRECT && o[0] >= 4);
+                    gt_cur->gsk[geometry ? GSK_GEOMETRY : dk == DK_PULL ? GSK_PULLED
+                                : dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT ? GSK_VERTEX : GSK_MESH]++;
                 }
                 if (dk != DK_NONE) {
                     gt_cur->dcmds++;
@@ -5297,6 +5429,7 @@ static NTSTATUS submit(void *p)
                     };
                     [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                     [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                    if (gsp) GSP_BEFORE();
                     for (u64 r = 0; r < records; r++) {
                         u64 rec = off + 32 * r;
                         [render setObjectBuffer:scratch offset:rec atIndex:4];
@@ -5305,6 +5438,7 @@ static NTSTATUS submit(void *p)
                                              threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
                         MQ_ADD(rec + 20, MQ_GEOMETRY, prims);
                     }
+                    if (gsp) GSP_AFTER();
                     break;
                 }
                 for (u64 r = 0; r < records; r++) {
@@ -6039,6 +6173,7 @@ static NTSTATUS submit(void *p)
                     break;
                 }
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                if (gsv_buf) pass.visibilityResultBuffer = gsv_buf; // VICTORY_METAL_GS_PROBE, a counted window
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
                 for (int i = 0; i < 8; i++) {
@@ -6089,6 +6224,7 @@ static NTSTATUS submit(void *p)
                         pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = GT_AT(gt_n) + 3;
                     }
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur);
+                    gsp_seen_n = 0;
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
                     gt_cur->prep = (uint32_t)(prep_jobs < 0xffffffffull ? prep_jobs : 0xffffffffull);
                     gt_cur->cont = bpx_cont ? (prep_jobs ? 2 : 1) : 0;
@@ -6110,6 +6246,7 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                gsv_pass = gsv_buf != nil; gsv_open = 0; gsp_sc_n = 0;
                 if (ed) render.label = [NSString stringWithFormat:@"render %u (%llux%llu)", ed_n++, (unsigned long long)o[48], (unsigned long long)o[49]];
                 if (shot_dir()) shot_note_pass(pass);
                 RESET_RENDER_CACHE();
@@ -6147,6 +6284,11 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
+                if (gsp && gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) {
+                    int seen = 0;
+                    for (int q = 0; q < gsp_seen_n; q++) if (gsp_seen[q] == o[0]) { seen = 1; break; }
+                    if (!seen) { if (gsp_seen_n < 256) gsp_seen[gsp_seen_n++] = o[0]; gt_cur->pdist++; }
+                }
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
@@ -6189,6 +6331,7 @@ static NTSTATUS submit(void *p)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+                if (gsp) { memcpy(gsp_sc, r, sizeof gsp_sc); gsp_sc_n = o[0]; }
                 mp_sc = 1;
                 break;
             }
@@ -6326,9 +6469,11 @@ static NTSTATUS submit(void *p)
                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 1;
+                if (gsp) GSP_BEFORE();
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+                if (gsp) GSP_AFTER();
                 if (mq_on) mq_note(MQ_DIRECT, (u64)((count + vertices - 1) / vertices) * instances, prims);
                 break;
             }
@@ -6602,9 +6747,12 @@ static NTSTATUS submit(void *p)
 #undef END_RENDER
 #undef COMPUTE
 #undef BLIT
+#undef GSP_BEFORE
+#undef GSP_AFTER
         if (!ok) {
             free(gq);
             free(mq);
+            free(gsv_rec);
             pull_seq = pull_seq_0;
             pfence_armed[0] = pfence_armed_0[0]; pfence_armed[1] = pfence_armed_0[1];
             a->bad = at;
@@ -6637,6 +6785,7 @@ static NTSTATUS submit(void *p)
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
         struct gt_rec *gt_copy = NULL;
+        if (gsp) for (int q = 0; q < gt_n; q++) gt_rec[q].gsw = (uint32_t)gsw;
         if (gt_sb && gt_n) {
             const u64 own0 = now_ns();
             gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy);
@@ -6653,6 +6802,15 @@ static NTSTATUS submit(void *p)
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            if (gsv_rec) {
+                // VICTORY_METAL_GS_PROBE: each counted draw command's samples, to its pass's record.
+                if (gt_copy && done.status == MTLCommandBufferStatusCompleted) {
+                    const uint64_t *seen = gsv_buf.contents;
+                    for (u64 q = 0; q < gsv_n; q++)
+                        if (gsv_rec[q] >= 0 && gsv_rec[q] < gt_count) { gt_copy[gsv_rec[q]].gsamples += seen[q]; gt_copy[gsv_rec[q]].gsv++; }
+                }
+                free(gsv_rec);
+            }
             if (gt_copy && gq && done.status == MTLCommandBufferStatusCompleted) {
                 // Each record's thread groups (x, y, z first in its 20 bytes), to its encoder's.
                 const uint8_t *g = gq_buf.contents;
