@@ -689,6 +689,23 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the screen effects left out of the title's programs (mac,
+    // `VICTORY_POSTFX_*`); none left out, nothing.
+    let key = if options.postfx.any() {
+        let p = options.postfx;
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"postfx strips");
+        h.update(&[
+            u8::from(p.vignette),
+            u8::from(p.gradient),
+            u8::from(p.dof),
+            u8::from(p.heat_haze),
+        ]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -810,6 +827,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_daz: crate::mac_switches::host_daz(),
         // mac: `VICTORY_FAST_MINMAX`.
         fast_minmax: crate::mac_switches::fast_minmax(),
+        // mac: `VICTORY_POSTFX_*`.
+        postfx: crate::mac_switches::postfx(),
     }
 }
 

@@ -396,6 +396,53 @@ fn fast_minmax_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// From vodka-macos e64c6ae (mathiash98/vodka-macos, GPL-3.0; its
+/// `LARP_VIGNETTE`, `LARP_DARK_EDGES`, `LARP_DEPTH_OF_FIELD`,
+/// `LARP_HEAT_HAZE`): the screen effects left out of the title's programs
+/// before they are translated (`victory_shader::emit::Options::postfx`).
+/// `VICTORY_POSTFX_VIGNETTE=0`, `VICTORY_POSTFX_DARK_EDGES=0`,
+/// `VICTORY_POSTFX_DOF=0`, `VICTORY_POSTFX_HEAT_HAZE=0` each leave one out;
+/// unset or anything else keeps the title's picture. Said once at start.
+pub(crate) fn postfx() -> victory_shader::emit::Strips {
+    static ASKED: OnceLock<victory_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let off = |name: &str| postfx_off(std::env::var(name).ok().as_deref());
+        let strips = victory_shader::emit::Strips {
+            vignette: off("VICTORY_POSTFX_VIGNETTE"),
+            gradient: off("VICTORY_POSTFX_DARK_EDGES"),
+            dof: off("VICTORY_POSTFX_DOF"),
+            heat_haze: off("VICTORY_POSTFX_HEAT_HAZE"),
+        };
+        if strips.any() {
+            tracing::info!(
+                vignette = !strips.vignette,
+                dark_edges = !strips.gradient,
+                depth_of_field = !strips.dof,
+                heat_haze = !strips.heat_haze,
+                "VICTORY_POSTFX_*=0: screen effects left out of the programs that carry them, before translation (true: kept)"
+            );
+        }
+        strips
+    })
+}
+
+/// A `VICTORY_POSTFX_*` switch's rule: the effect is left out only for `0`.
+fn postfx_off(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("0")
+}
+
+#[cfg(test)]
+mod postfx_tests {
+    #[test]
+    fn an_effect_is_left_out_only_for_0() {
+        assert!(super::postfx_off(Some("0")));
+        assert!(super::postfx_off(Some(" 0 ")));
+        for kept in [None, Some(""), Some("1"), Some("off"), Some("false")] {
+            assert!(!super::postfx_off(kept), "{kept:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod fast_minmax_tests {
     use super::fast_minmax_rule;
