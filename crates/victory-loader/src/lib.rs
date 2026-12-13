@@ -32,6 +32,7 @@ pub mod pool_watch;
 pub mod probe_guard;
 pub mod srl_slice;
 pub mod time_step;
+pub mod turn_limit;
 pub mod wide;
 #[cfg(windows)]
 mod patch;

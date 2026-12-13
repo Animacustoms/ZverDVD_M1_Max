@@ -198,6 +198,18 @@ pub fn run(
             None => println!("hang watchdog  left on: unknown build"),
         }
     }
+    // The title's limit on the camera's turn between two frames taken out,
+    // so the motion vectors of fast turns are whole
+    // (`VICTORY_TURN_LIMIT_PATCH=1`; off unless asked), from vodka-macos.
+    #[cfg(windows)]
+    if let Some(line) = victory_loader::turn_limit::at_start(
+        std::env::var(victory_loader::turn_limit::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("turn limit     {line}");
+    }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
     // `VICTORY_UI_SIZE`; each off without it), ported from
