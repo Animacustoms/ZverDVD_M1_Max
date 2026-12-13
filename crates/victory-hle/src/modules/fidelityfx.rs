@@ -14,6 +14,16 @@
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
 //! effects (frame generation) are refused.
+//!
+//! mac: `VICTORY_METAL_UPSCALER=probe` (off by default) answers the same five
+//! functions here, with no host library, and logs what the title asks: the
+//! context it makes, its queries and each upscaling it would run (sizes,
+//! flags, the seven resources' descriptions and states). Nothing is upscaled,
+//! so the world's picture is not written; the title's own console DLL does
+//! not run. It is the first step of an upscaler of the Metal backend's own
+//! (MetalFX in place of FidelityFX); the answers to the jitter queries are
+//! the ones vodka-macos gives (`larp-gpu/src/dlss.rs` at e64c6ae, GPL-3, which
+//! follows FSR's own `ffx_fsr3upscaler.cpp`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -21,7 +31,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -46,6 +57,10 @@ const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
+// The upscaler's queries the probe answers (`ffx_upscale.h`).
+const JITTER_PHASE_COUNT: u64 = 0x1_0004;
+const JITTER_OFFSET: u64 = 0x1_0005;
+const MEMORY_USAGE: u64 = 0x1_0008;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -146,12 +161,221 @@ macro_rules! once {
     }};
 }
 
+/// mac: the switch of the probe (and, later, of the Metal backend's own
+/// upscaler): `probe`; unset, empty, `0` and `off` leave everything as it is.
+pub const SWITCH: &str = "VICTORY_METAL_UPSCALER";
+
+/// What answers the title's calls when no host library does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// Nothing of ours: the title's own DLLs run.
+    Off,
+    /// The calls are answered and logged; nothing is upscaled.
+    Probe,
+}
+
+/// The switch's meaning; `Err` holds a value it does not know.
+fn own_of(value: Option<&str>) -> Result<Own, String> {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "off") => Ok(Own::Off),
+        Some("probe") => Ok(Own::Probe),
+        Some(other) => Err(other.to_owned()),
+    }
+}
+
+/// [`SWITCH`], read once.
+fn own() -> Own {
+    static OWN: OnceLock<Own> = OnceLock::new();
+    *OWN.get_or_init(|| {
+        own_of(std::env::var(SWITCH).ok().as_deref()).unwrap_or_else(|other| {
+            tracing::warn!("{SWITCH}={other}: expected probe; the title's own FidelityFX DLLs run");
+            Own::Off
+        })
+    })
+}
+
+/// Whether the probe answers: the switch asks for it and no host library
+/// serves.
+fn probing() -> bool {
+    HOST.get().is_none() && own() == Own::Probe
+}
+
+/// A context of the probe's: what the title made it with, and how many
+/// upscalings it has asked of it.
+struct Probe {
+    flags: u32,
+    max_render: [u32; 2],
+    max_output: [u32; 2],
+    dispatches: AtomicU64,
+}
+
+/// The upscaler's query for its jitter sequence's length.
+#[repr(C)]
+struct PhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out: *mut i32,
+}
+
+/// The upscaler's query for one jitter offset of the sequence.
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    count: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+/// The upscaler's query for its memory: total and aliasable bytes.
+#[repr(C)]
+struct MemoryUsage {
+    header: Header,
+    out: *mut [u64; 2],
+}
+
+const _: () = assert!(size_of::<PhaseCount>() == 0x20);
+const _: () = assert!(size_of::<JitterOffset>() == 0x28);
+const _: () = assert!(size_of::<MemoryUsage>() == 0x18);
+
+/// The length of the jitter sequence for a render and a display width, as
+/// FSR gives it: 8 times the ratio of the pixel areas.
+fn phase_count(render_width: u32, display_width: u32) -> i32 {
+    (8.0f32 * (display_width as f32 / render_width as f32).powi(2)) as i32
+}
+
+/// FSR's Halton number.
+fn halton(index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0f32, 0.0f32);
+    let mut current = index;
+    while current > 0 {
+        f /= base as f32;
+        result += f * (current % base) as f32;
+        current /= base;
+    }
+    result
+}
+
+/// Offset `index` of a jitter sequence of `count` (above 0), in pixels of
+/// the render size, each within half a pixel.
+fn jitter(index: i32, count: i32) -> [f32; 2] {
+    let i = index.rem_euclid(count) + 1;
+    [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+}
+
+/// The kinds of a chain of descriptions, the first 8.
+fn chain(mut desc: *const Header) -> Vec<String> {
+    let mut kinds = Vec::new();
+    // SAFETY: the title's chain, each description starting with its header.
+    while let Some(h) = unsafe { desc.as_ref() } {
+        if kinds.len() == 8 {
+            break;
+        }
+        kinds.push(format!("{:#x}", h.kind));
+        desc = h.next;
+    }
+    kinds
+}
+
+/// The names of an upscaling's resources, in the description's order.
+const RESOURCES: [&str; 7] = [
+    "colour",
+    "depth",
+    "motion vectors",
+    "exposure",
+    "reactive",
+    "transparency",
+    "output",
+];
+
+/// What of an upscaling stays the same from frame to frame: which resources
+/// it names, their descriptions and states, the render and output sizes,
+/// the motion-vector scale, sharpening and the flags.
+fn asked(dispatch: &DispatchUpscale) -> String {
+    let mut text = String::new();
+    for (name, r) in RESOURCES.iter().zip(&dispatch.resources) {
+        if r.resource.is_null() {
+            text.push_str(&format!("{name}: none; "));
+            continue;
+        }
+        let [kind, format, width, height, depth, mips, flags, usage] = r.description;
+        text.push_str(&format!(
+            "{name}: type {kind} format {format} {width}x{height}x{depth} mips {mips} flags {flags:#x} usage {usage:#x} state {:#x}; ",
+            r.state
+        ));
+    }
+    let r = &dispatch.rest;
+    let float = |i: usize| f32::from_bits(r[i]);
+    text.push_str(&format!(
+        "render {}x{} upscale {}x{} motion-vector scale {} {} sharpen {} at {} camera near {} far {} fov {} metres {} flags {:#x}",
+        r[4],
+        r[5],
+        r[6],
+        r[7],
+        float(2),
+        float(3),
+        r[8] & 0xff,
+        float(9),
+        float(13),
+        float(14),
+        float(15),
+        float(16),
+        r[17],
+    ));
+    text
+}
+
+/// The probe's line for an upscaling: said for the first, for the first 32
+/// that ask other than the one before, and for every 1,024th, so the log
+/// shows both what is asked and that it is asked every frame.
+fn probe_dispatch(probe: &Probe, dispatch: &DispatchUpscale) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let n = probe.dispatches.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = asked(dispatch);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = last.as_deref() != Some(now.as_str());
+    let r = &dispatch.rest;
+    let float = |i: usize| f32::from_bits(r[i]);
+    if changed && CHANGES.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::info!(
+            n,
+            list = !dispatch.list.is_null(),
+            jitter_x = float(0),
+            jitter_y = float(1),
+            frame_ms = float(10),
+            pre_exposure = float(11),
+            reset = r[12] & 0xff,
+            "FidelityFX probe: an upscaling asked (not run): {now}"
+        );
+    } else if n % 1024 == 0 {
+        tracing::info!(
+            n,
+            jitter_x = float(0),
+            jitter_y = float(1),
+            frame_ms = float(10),
+            reset = r[12] & 0xff,
+            "FidelityFX probe: upscalings asked of this context so far"
+        );
+    }
+    if changed {
+        *last = Some(now);
+    }
+}
+
 /// Serves the title's FidelityFX calls with the PC upscaler in `dir`
 /// (`VICTORY_FIDELITYFX_DIR`) if it offers one for the host GPU; else the
 /// title's own DLLs run. Call once, before the import registry is first
 /// used: it holds this module only when serving.
 pub fn use_host_dir(dir: Option<&Path>) {
     let Some(dir) = dir else {
+        if own() == Own::Probe {
+            tracing::info!(
+                "{SWITCH}=probe: the title's FidelityFX calls are answered here and logged; nothing is upscaled, the title's own FidelityFX DLLs do not run"
+            );
+            return;
+        }
         tracing::info!(
             "no FidelityFX folder (VICTORY_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"
         );
@@ -169,9 +393,175 @@ pub fn use_host_dir(dir: Option<&Path>) {
     }
 }
 
-/// Whether the host's FidelityFX serves the title's.
+/// Whether the title's FidelityFX calls are answered here: by the host's
+/// FidelityFX, or by the probe ([`SWITCH`]).
 pub(crate) fn serving() -> bool {
-    HOST.get().is_some()
+    HOST.get().is_some() || own() == Own::Probe
+}
+
+/// The probe's `ffxCreateContext`: a context of its own, and what the title
+/// asked for.
+fn probe_create(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if context.is_null() || desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a chain of descriptions.
+    let kind = unsafe { (*desc).kind };
+    if kind != CREATE_UPSCALE {
+        once!(
+            warn,
+            kind = format_args!("{kind:#x}"),
+            "FidelityFX probe: a context of another effect than the upscaler was refused"
+        );
+        return NO_PROVIDER;
+    }
+    // SAFETY: an upscaler description, by its type.
+    let upscale = unsafe { desc.cast::<CreateUpscale>().read() };
+    tracing::info!(
+        flags = format_args!("{:#x}", upscale.flags),
+        hdr = upscale.flags & 1 != 0,
+        display_size_motion_vectors = upscale.flags & 2 != 0,
+        jittered_motion_vectors = upscale.flags & 4 != 0,
+        depth_inverted = upscale.flags & 8 != 0,
+        depth_infinite = upscale.flags & 0x10 != 0,
+        auto_exposure = upscale.flags & 0x20 != 0,
+        dynamic_resolution = upscale.flags & 0x40 != 0,
+        max_render = format_args!("{}x{}", upscale.max_render[0], upscale.max_render[1]),
+        max_output = format_args!("{}x{}", upscale.max_output[0], upscale.max_output[1]),
+        chain = ?chain(desc),
+        "FidelityFX probe: the title made an upscaler context"
+    );
+    let probe = Box::new(Probe {
+        flags: upscale.flags,
+        max_render: upscale.max_render,
+        max_output: upscale.max_output,
+        dispatches: AtomicU64::new(0),
+    });
+    // SAFETY: the title's slot for its context.
+    unsafe { context.write(Box::into_raw(probe).cast()) };
+    OK
+}
+
+/// The probe's `ffxDestroyContext`.
+fn probe_destroy(context: *mut *mut c_void) -> u32 {
+    if context.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title's slot, holding what `probe_create` wrote.
+    let probe = unsafe { context.read() }.cast::<Probe>();
+    if probe.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: made by `probe_create`; the title destroys it once.
+    let probe = unsafe { Box::from_raw(probe) };
+    // SAFETY: the title's slot.
+    unsafe { context.write(null_mut()) };
+    tracing::info!(
+        flags = format_args!("{:#x}", probe.flags),
+        max_render = format_args!("{}x{}", probe.max_render[0], probe.max_render[1]),
+        max_output = format_args!("{}x{}", probe.max_output[0], probe.max_output[1]),
+        dispatches = probe.dispatches.load(Ordering::Relaxed),
+        "FidelityFX probe: the title destroyed its upscaler context"
+    );
+    OK
+}
+
+/// The probe's `ffxQuery`: the jitter sequence as FSR gives it, no memory
+/// used; any other query is refused and named.
+fn probe_query(desc: *mut Header) -> u32 {
+    if desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a description.
+    let kind = unsafe { (*desc).kind };
+    match kind {
+        JITTER_PHASE_COUNT => {
+            // SAFETY: a phase count query, by its type.
+            let q = unsafe { desc.cast::<PhaseCount>().read() };
+            if q.render_width == 0 || q.out.is_null() {
+                return PARAMETER;
+            }
+            let count = phase_count(q.render_width, q.display_width);
+            once!(
+                info,
+                render_width = q.render_width,
+                display_width = q.display_width,
+                count,
+                "FidelityFX probe: first jitter phase count asked"
+            );
+            // SAFETY: the title's out pointer.
+            unsafe { q.out.write(count) };
+            OK
+        }
+        JITTER_OFFSET => {
+            // SAFETY: a jitter offset query, by its type.
+            let q = unsafe { desc.cast::<JitterOffset>().read() };
+            if q.count <= 0 || q.x.is_null() || q.y.is_null() {
+                return PARAMETER;
+            }
+            let [x, y] = jitter(q.index, q.count);
+            once!(
+                info,
+                index = q.index,
+                count = q.count,
+                x,
+                y,
+                "FidelityFX probe: first jitter offset asked"
+            );
+            // SAFETY: the title's out pointers.
+            unsafe {
+                q.x.write(x);
+                q.y.write(y);
+            }
+            OK
+        }
+        MEMORY_USAGE => {
+            // SAFETY: a memory query, by its type.
+            let q = unsafe { desc.cast::<MemoryUsage>().read() };
+            if q.out.is_null() {
+                return PARAMETER;
+            }
+            // SAFETY: the title's out pointer.
+            unsafe { q.out.write_unaligned([0, 0]) };
+            OK
+        }
+        other => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    kind = format_args!("{other:#x}"),
+                    chain = ?chain(desc),
+                    "FidelityFX probe: a query of a kind not answered"
+                );
+            }
+            UNKNOWN_TYPE
+        }
+    }
+}
+
+/// The probe's `ffxDispatch`: the upscaling is logged, not run.
+fn probe_dispatch_call(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if context.is_null() || desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a description.
+    let kind = unsafe { (*desc).kind };
+    if kind != DISPATCH_UPSCALE {
+        once!(
+            warn,
+            kind = format_args!("{kind:#x}"),
+            "FidelityFX probe: a dispatch of another kind than an upscaling was refused"
+        );
+        return UNKNOWN_TYPE;
+    }
+    // SAFETY: the title's slot, holding what `probe_create` wrote.
+    let Some(probe) = (unsafe { context.read().cast::<Probe>().as_ref() }) else {
+        return PARAMETER;
+    };
+    // SAFETY: an upscaling, by its type.
+    let dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    probe_dispatch(probe, &dispatch);
+    OK
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
@@ -292,7 +682,7 @@ extern "C" fn ffxCreateContext(
     memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+        return if probing() { probe_create(context, desc) } else { NO_PROVIDER };
     };
     if context.is_null() || desc.is_null() {
         return PARAMETER;
@@ -348,21 +738,29 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    let Some(host) = HOST.get() else {
+        return if probing() { probe_destroy(context) } else { NO_PROVIDER };
+    };
     // SAFETY: the title passes its context.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
+    unsafe { (host.destroy)(context, memory) }
 }
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let Some(host) = HOST.get() else {
+        if !probing() {
+            return NO_PROVIDER;
+        }
+        once!(info, chain = ?chain(desc), "FidelityFX probe: first setting (taken, not kept)");
+        return OK;
+    };
     // SAFETY: the title passes its context and descriptions.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
+    unsafe { (host.configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+        return if probing() { probe_query(desc) } else { NO_PROVIDER };
     };
     if desc.is_null() {
         return PARAMETER;
@@ -384,7 +782,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+        return if probing() { probe_dispatch_call(context, desc) } else { NO_PROVIDER };
     };
     if desc.is_null() {
         return PARAMETER;
@@ -507,6 +905,132 @@ mod tests {
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
             None
         );
+    }
+
+    #[test]
+    fn the_probes_switch_takes_probe_alone() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" off ")] {
+            assert_eq!(own_of(off), Ok(Own::Off), "{off:?}");
+        }
+        assert_eq!(own_of(Some("probe")), Ok(Own::Probe));
+        assert_eq!(own_of(Some(" probe\n")), Ok(Own::Probe));
+        assert_eq!(own_of(Some("1")), Err("1".into()));
+        assert_eq!(own_of(Some("metalfx")), Err("metalfx".into()));
+    }
+
+    /// 1280x720 into 1920x1080 (the Series S profile): 8 * 1.5^2 phases,
+    /// each offset within half a pixel, the sequence repeating.
+    #[test]
+    fn the_jitter_sequence_is_fsrs() {
+        assert_eq!(phase_count(1280, 1920), 18);
+        assert_eq!(phase_count(1920, 1920), 8);
+        assert_eq!(phase_count(960, 1920), 32);
+        assert_eq!(halton(1, 2), 0.5);
+        assert_eq!(halton(2, 2), 0.25);
+        assert_eq!(halton(3, 2), 0.75);
+        assert!((halton(1, 3) - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(jitter(0, 18), [0.0, halton(1, 3) - 0.5]);
+        assert_eq!(jitter(18, 18), jitter(0, 18));
+        assert_eq!(jitter(-1, 18), jitter(17, 18));
+        for i in 0..18 {
+            let [x, y] = jitter(i, 18);
+            assert!(x.abs() <= 0.5 && y.abs() <= 0.5, "{i}: {x} {y}");
+        }
+    }
+
+    /// The probe's calls on a chain as the title passes it: a context is
+    /// written and freed, the queries are answered, an upscaling is counted.
+    #[test]
+    fn the_probe_answers_the_titles_calls() {
+        let mut console = Backend {
+            header: header(CONSOLE_BACKEND, null_mut()),
+            device: 0x1234 as *mut c_void,
+        };
+        let mut upscale = CreateUpscale {
+            header: header(CREATE_UPSCALE, &raw mut console.header),
+            flags: 0x29,
+            max_render: [1280, 720],
+            max_output: [1920, 1080],
+            message: 0,
+        };
+        assert_eq!(chain(&raw const upscale.header), ["0x10000", "0x1000002"]);
+        let mut context = null_mut();
+        assert_eq!(probe_create(&mut context, &raw mut upscale.header), OK);
+        assert!(!context.is_null());
+        assert_eq!(probe_create(null_mut(), &raw mut upscale.header), PARAMETER);
+        let mut other = header(0x2_0000, null_mut());
+        assert_eq!(probe_create(&mut null_mut(), &mut other), NO_PROVIDER);
+
+        let mut count = 0i32;
+        let mut phases = PhaseCount {
+            header: header(JITTER_PHASE_COUNT, null_mut()),
+            render_width: 1280,
+            display_width: 1920,
+            out: &mut count,
+        };
+        assert_eq!(probe_query(&raw mut phases.header), OK);
+        assert_eq!(count, 18);
+        let (mut x, mut y) = (9.0f32, 9.0f32);
+        let mut offset = JitterOffset {
+            header: header(JITTER_OFFSET, null_mut()),
+            index: 3,
+            count,
+            x: &mut x,
+            y: &mut y,
+        };
+        assert_eq!(probe_query(&raw mut offset.header), OK);
+        assert_eq!([x, y], jitter(3, 18));
+        let mut used = [7u64; 2];
+        let mut memory = MemoryUsage {
+            header: header(MEMORY_USAGE, null_mut()),
+            out: &mut used,
+        };
+        assert_eq!(probe_query(&raw mut memory.header), OK);
+        assert_eq!(used, [0, 0]);
+        let mut versions = header(GET_VERSIONS, null_mut());
+        assert_eq!(probe_query(&mut versions), UNKNOWN_TYPE);
+
+        let texture = |format, width, height, state| Resource {
+            resource: 0x1000 as *mut c_void,
+            description: [1, format, width, height, 1, 1, 0, 0],
+            state,
+        };
+        let none = Resource {
+            resource: null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
+        let mut rest = [0u32; 18];
+        rest[2] = 1280.0f32.to_bits();
+        rest[3] = 720.0f32.to_bits();
+        rest[4..8].copy_from_slice(&[1280, 720, 1920, 1080]);
+        let mut dispatch = DispatchUpscale {
+            header: header(DISPATCH_UPSCALE, null_mut()),
+            list: 0x2000 as *mut c_void,
+            resources: [
+                texture(10, 1280, 720, 0x4),
+                texture(40, 1280, 720, 0x4),
+                texture(34, 1280, 720, 0x4),
+                none,
+                none,
+                none,
+                texture(10, 1920, 1080, 0x2),
+            ],
+            rest,
+        };
+        let text = asked(&dispatch);
+        assert!(text.starts_with("colour: type 1 format 10 1280x720x1 mips 1 flags 0x0 usage 0x0 state 0x4; "), "{text}");
+        assert!(text.contains("exposure: none; reactive: none; transparency: none; output: type 1 format 10 1920x1080x1"), "{text}");
+        assert!(text.contains("render 1280x720 upscale 1920x1080 motion-vector scale 1280 720 "), "{text}");
+        assert_eq!(probe_dispatch_call(&mut context, &raw mut dispatch.header), OK);
+        assert_eq!(probe_dispatch_call(&mut context, &raw mut dispatch.header), OK);
+        // SAFETY: the context `probe_create` wrote.
+        assert_eq!(unsafe { &*context.cast::<Probe>() }.dispatches.load(Ordering::Relaxed), 2);
+        assert_eq!(probe_dispatch_call(&mut context, &mut other), UNKNOWN_TYPE);
+
+        assert_eq!(probe_destroy(&mut context), OK);
+        assert!(context.is_null());
+        assert_eq!(probe_destroy(&mut context), PARAMETER);
     }
 
     #[test]
