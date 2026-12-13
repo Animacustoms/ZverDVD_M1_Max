@@ -1375,7 +1375,11 @@ static void shot_write(const struct shot_item *it, const char *note)
 // VICTORY_FRAMEGEN=1: a simple frame generator. Between two frames of the title's it
 // shows one more, the half-way mix of both, then the newer frame half a frame later.
 // Moving things ghost; it adds about half a frame of latency.
-static int fg_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN"); on = v && strcmp(v, "1") == 0; } return on; }
+// VICTORY_FRAMEGEN=mvfg: the frame shown between is made from the title's motion vectors and depth instead
+// (fg_generate below); it needs VICTORY_METAL_UPSCALER=metalfx, whose upscaling command brings both.
+static int fg_mode(void) { static int m = -1; if (m < 0) { const char *v = getenv("VICTORY_FRAMEGEN"); m = !v ? 0 : strcmp(v, "1") == 0 ? 1 : strcmp(v, "mvfg") == 0 ? 2 : 0; } return m; }
+static int fg_on(void) { return fg_mode() != 0; }
+static int fg_mvfg(void) { return fg_mode() == 2; }
 // The title's thread only copies its frame (and UI plane) into a ring of three and
 // goes on; a thread of the FG's own shows the mix, waits half a frame, then the frame,
 // so waiting for the display never holds the title up.
@@ -1400,7 +1404,645 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
     td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
     return [device newTextureWithDescriptor:td];
 }
-// One picture to the window: the mix of slots `p` and `l` (p >= 0) or slot `l`, the UI and the pill over it.
+// VICTORY_FRAMEGEN=mvfg. The generator is vodka-macos's (mathiash98/vodka-macos e64c6ae, GPL-3.0-or-later,
+// crates/larp-gpu/src/mvfg.hlsl and mvfg.rs; there "adapted from larp-macos c97f36cc", a port of the frame generator
+// written for the PS5 version of the same title, ps5-mvfg fork, native/m3b3/mvfg.comp): its passes 9, 2, 3, 7 and 6/8
+// in the Metal shading language, the rules and their numbers as they are there. The newer frame's (B's) motion is
+// dilated by the nearest depth (mvfg_prep); B's texels are carried to the time being generated and the nearest wins a
+// place (mvfg_keys, mvfg_scatter); the gaps take their motion from a pyramid kept in one 64x64 tile's threadgroup
+// memory (mvfg_tiled); and each pixel is taken from the older frame (A) and B where both see it, from the one that
+// does where one does, and from the same place in both where the motion does not describe what is shown
+// (mvfg_resolve; mvfg_resolve_sdr is the same with the flags fixed at "inverted depth" alone). Motion vectors are in
+// render pixels after the title's scale and point from B to A; depth is kept as 1 at the near plane, 0 at the far one.
+//
+// A frame's depth and motion vectors are copied where its upscaling command stands (K_UPSCALE: fg_pdepth, fg_pmotion;
+// the title may write them again before it presents) and go with the frame into its slot of the ring at the present.
+// All of it is touched under submit_lock alone. VICTORY_FRAMEGEN_OFF=<names, comma separated> turns single rules off
+// for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way).
+struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
+struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2]; };
+static id<MTLTexture> fg_depth[3], fg_motion[3], fg_gen[3], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
+static id<MTLBuffer> fg_pbuf, fg_keys;
+static struct fg_inputs fg_in[3], fg_pin;
+static int fg_latest_gen;
+static u64 fg_context = ~0ull;
+static NSMutableArray *fg_retired;
+static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
+
+static const char *MVFG_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct K {\n"
+    "    uint2 rsz;\n"
+    "    uint2 rszA;\n"
+    "    uint2 osz;\n"
+    "    float2 vscale;\n"
+    "    float2 vscaleA;\n"
+    "    float t;\n"
+    "    uint level;\n"
+    "    uint flags;\n"
+    "    float nearp;\n"
+    "    float farp;\n"
+    "    uint pad0;\n"
+    "};\n"
+    "#define F_DEPTH_INVERTED 1u\n"
+    "#define F_HDR 2u\n"
+    "#define F_NOGAP 8u\n"
+    "#define F_NOEDGE 16u\n"
+    "#define F_NOSHADE 32u\n"
+    "#define F_NOCORE 64u\n"
+    "#define F_NOBOTH 128u\n"
+    "#define F_MVFLIP 256u\n"
+    "#define F_NOFRINGE 0x80000000u\n"
+    "typedef texture2d<float> T;\n"
+    "constexpr sampler linearClamp(filter::linear, mip_filter::none, address::clamp_to_edge);\n"
+    "static inline float rz_of(const K k, float d) { return (k.flags & F_DEPTH_INVERTED) != 0u ? d : 1.0f - d; }\n"
+    "static inline float meters(const K k, float rz)\n"
+    "{\n"
+    "    const float n = min(k.nearp, k.farp), f = max(k.nearp, k.farp);\n"
+    "    const float far_inf = n / max(rz, 1e-9f);\n"
+    "    const float finite = n * f / (n + max(rz, 0.0f) * (f - n));\n"
+    "    return rz <= 0.0f ? 1e5f : ((f > 1e6f || f <= n) ? far_inf : finite);\n"
+    "}\n"
+    "static inline float rzT(const K k, T depth, int2 q, uint2 size)\n"
+    "{\n"
+    "    return rz_of(k, depth.read(uint2(clamp(q, int2(0, 0), int2(size) - 1))).x);\n"
+    "}\n"
+    "static inline float2 mT(const K k, T mv, int2 q, uint2 size, float2 s)\n"
+    "{\n"
+    "    const float2 m = mv.read(uint2(clamp(q, int2(0, 0), int2(size) - 1))).xy * s;\n"
+    "    return (k.flags & F_MVFLIP) != 0u ? -m : m;\n"
+    "}\n"
+    "#define rzB(q) rzT(k, depthB, (q), k.rsz)\n"
+    "#define rzA(q) rzT(k, depthA, (q), k.rszA)\n"
+    "#define mB(q) mT(k, mvB, (q), k.rsz, k.vscale)\n"
+    "#define mA(q) mT(k, mvA, (q), k.rszA, k.vscaleA)\n"
+    "kernel void mvfg_prep(uint3 id [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]],\n"
+    "                      constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
+    "                      T depthB [[texture(2)]], T mvB [[texture(3)]],\n"
+    "                      texture2d<float, access::write> dil [[texture(6)]],\n"
+    "                      texture2d<float, access::write> lvl0 [[texture(7)]])\n"
+    "{\n"
+    "    const K k = kc;\n"
+    "    threadgroup float depths[12 * 12];\n"
+    "    const int2 o = int2(id.xy);\n"
+    "    const int2 origin = (o & ~7) - 2;\n"
+    "    for (uint n = 0; n < 3; ++n) {\n"
+    "        const uint i = lane + 64 * n;\n"
+    "        if (i < 144)\n"
+    "            depths[i] = rzB(origin + int2(i % 12, i / 12));\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#define prepDepth(q) depths[((q) - origin).y * 12 + ((q) - origin).x]\n"
+    "    if (o.x >= int(k.rsz.x) || o.y >= int(k.rsz.y))\n"
+    "        return;\n"
+    "    keys[uint(o.y) * k.rsz.x + uint(o.x)] = 0u;\n"
+    "    lvl0.write(float4(0.0f), uint2(o));\n"
+    "    float bd = -1.0f;\n"
+    "    int2 nearest = o;\n"
+    "    for (int dy = -1; dy <= 1; ++dy)\n"
+    "        for (int dx = -1; dx <= 1; ++dx) {\n"
+    "            const int2 q = o + int2(dx, dy);\n"
+    "            const float d = prepDepth(q);\n"
+    "            if (d > bd) {\n"
+    "                bd = d;\n"
+    "                nearest = q;\n"
+    "            }\n"
+    "        }\n"
+    "    float2 bm = bd > -1.0f ? mB(nearest) : float2(0.0f, 0.0f);\n"
+    "    if (bd > 0.0f && (k.flags & F_NOEDGE) == 0u) {\n"
+    "        const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };\n"
+    "        float fd = 1e30f;\n"
+    "        int2 farthest = o;\n"
+    "        for (int i = 0; i < 16; ++i) {\n"
+    "            const int2 q = o + DIRS[i & 7] * (1 + (i >> 3));\n"
+    "            const float d = max(prepDepth(q), 0.0f);\n"
+    "            if (d < fd) {\n"
+    "                fd = d;\n"
+    "                farthest = q;\n"
+    "            }\n"
+    "        }\n"
+    "        const float zn = meters(k, bd), zf = meters(k, fd);\n"
+    "        if (zf > zn * 1.2f + 0.1f) {\n"
+    "            const float2 fm = mB(farthest);\n"
+    "            float best = -1.0f;\n"
+    "            for (int j = 0; j < 17; ++j) {\n"
+    "                const int2 q = o + (j == 0 ? int2(0, 0) : DIRS[(j - 1) & 7] * (1 + ((j - 1) >> 3)));\n"
+    "                if (prepDepth(q) > bd * 0.9f) {\n"
+    "                    const float2 candidate = mB(q);\n"
+    "                    const float e = length(candidate - fm);\n"
+    "                    if (e > best) {\n"
+    "                        best = e;\n"
+    "                        bm = candidate;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    dil.write(float4(bm, max(bd, 0.0f), 1.0f), uint2(o));\n"
+    "#undef prepDepth\n"
+    "}\n"
+    "static inline uint scatter_key(float4 v)\n"
+    "{\n"
+    "    uint key = 1u;\n"
+    "    if (v.z > 0.0f) {\n"
+    "        const int q = max(int(floor((log2(v.z) + 40.0f) * 3.8018f)), 0);\n"
+    "        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;\n"
+    "    }\n"
+    "    return key;\n"
+    "}\n"
+    "kernel void mvfg_keys(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                      device atomic_uint *keys [[buffer(1)]], T dil [[texture(6)]])\n"
+    "{\n"
+    "    const K k = kc;\n"
+    "    const int2 o = int2(id.xy);\n"
+    "    if (o.x >= int(k.rsz.x) || o.y >= int(k.rsz.y))\n"
+    "        return;\n"
+    "    const float4 v = dil.read(uint2(o));\n"
+    "    if (v.w < 0.5f)\n"
+    "        return;\n"
+    "    const uint key = scatter_key(v);\n"
+    "    const float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
+    "    const int2 f = int2(floor(pos));\n"
+    "    for (int j = 0; j < 4; ++j) {\n"
+    "        const int2 q = f + int2(j & 1, j >> 1);\n"
+    "        if (q.x < 0 || q.y < 0 || q.x >= int(k.rsz.x) || q.y >= int(k.rsz.y))\n"
+    "            continue;\n"
+    "        atomic_fetch_max_explicit(&keys[uint(q.y) * k.rsz.x + uint(q.x)], key, memory_order_relaxed);\n"
+    "    }\n"
+    "}\n"
+    "kernel void mvfg_scatter(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                         const device uint *keys [[buffer(1)]], T dil [[texture(6)]],\n"
+    "                         texture2d<float, access::write> lvl0 [[texture(7)]])\n"
+    "{\n"
+    "    const K k = kc;\n"
+    "    const int2 o = int2(id.xy);\n"
+    "    if (o.x >= int(k.rsz.x) || o.y >= int(k.rsz.y))\n"
+    "        return;\n"
+    "    const float4 v = dil.read(uint2(o));\n"
+    "    if (v.w < 0.5f)\n"
+    "        return;\n"
+    "    const uint key = scatter_key(v);\n"
+    "    const float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
+    "    const int2 f = int2(floor(pos));\n"
+    "    for (int j = 0; j < 4; ++j) {\n"
+    "        const int2 q = f + int2(j & 1, j >> 1);\n"
+    "        if (q.x < 0 || q.y < 0 || q.x >= int(k.rsz.x) || q.y >= int(k.rsz.y))\n"
+    "            continue;\n"
+    "        if (keys[uint(q.y) * k.rsz.x + uint(q.x)] == key)\n"
+    "            lvl0.write(float4(v.xy, v.z, 1.0f), uint2(q));\n"
+    "    }\n"
+    "}\n"
+    "#define EMPTY 0xffffffffu\n"
+    "static inline uint farther(uint a, uint b) { return (b >> 12) < (a >> 12) ? b : a; }\n"
+    "kernel void mvfg_tiled(uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],\n"
+    "                       constant K &kc [[buffer(0)]], texture2d<float, access::read_write> lvl0 [[texture(7)]])\n"
+    "{\n"
+    "    const K k = kc;\n"
+    "    threadgroup uint winners[1365];\n"
+    "    const uint2 origin = group.xy * 64u;\n"
+    "    uint gaps = 0u;\n"
+    "    for (uint c = 0u; c < 4u; ++c) {\n"
+    "        const uint cell = lane + c * 256u;\n"
+    "        const uint2 top = uint2(cell & 31u, cell >> 5) * 2u;\n"
+    "        uint best = EMPTY;\n"
+    "        for (uint j = 0u; j < 4u; ++j) {\n"
+    "            const uint2 q = top + uint2(j & 1u, j >> 1);\n"
+    "            if (all(origin + q < k.rsz)) {\n"
+    "                const float4 v = lvl0.read(origin + q);\n"
+    "                if (v.w < 0.5f)\n"
+    "                    gaps |= 1u << (4u * c + j);\n"
+    "                else if (v.z < 1e30f)\n"
+    "                    best = farther(best, as_type<uint>(max(v.z, 0.0f)) | (q.y << 6) | q.x);\n"
+    "            }\n"
+    "        }\n"
+    "        winners[cell] = best;\n"
+    "    }\n"
+    "    uint start = 0u;\n"
+    "    for (uint side = 32u; side > 1u; side >>= 1) {\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        const uint hside = side >> 1;\n"
+    "        if (lane < hside * hside) {\n"
+    "            const uint child = start + 2u * (lane % hside + (lane / hside) * side);\n"
+    "            const uint a = farther(winners[child], winners[child + 1u]);\n"
+    "            const uint b = farther(winners[child + side], winners[child + side + 1u]);\n"
+    "            winners[start + side * side + lane] = farther(a, b);\n"
+    "        }\n"
+    "        start += side * side;\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (gaps == 0u) return;\n"
+    "    for (uint n = 0u; n < 4u; ++n) {\n"
+    "        const uint mask = (gaps >> (4u * n)) & 15u;\n"
+    "        if (mask == 0u) continue;\n"
+    "        const uint cell = lane + n * 256u;\n"
+    "        const uint2 parent = uint2(cell & 31u, cell >> 5);\n"
+    "        uint winner = winners[cell];\n"
+    "        uint offset = 0u;\n"
+    "        uint2 q = parent;\n"
+    "        for (uint width = 32u; width > 1u; width >>= 1) {\n"
+    "            offset += width * width;\n"
+    "            q >>= 1;\n"
+    "            if (winner == EMPTY)\n"
+    "                winner = winners[offset + q.y * (width >> 1) + q.x];\n"
+    "        }\n"
+    "        if (winner == EMPTY) continue;\n"
+    "        const float4 value = lvl0.read(origin + uint2(winner & 63u, (winner >> 6) & 63u));\n"
+    "        for (uint j = 0u; j < 4u; ++j)\n"
+    "            if ((mask & (1u << j)) != 0u)\n"
+    "                lvl0.write(value, origin + 2u * parent + uint2(j & 1u, j >> 1));\n"
+    "    }\n"
+    "}\n"
+    "static inline float3 pq_encode(float3 lin)\n"
+    "{\n"
+    "    const float3 y = pow(max(lin * (80.0f / 10000.0f), 0.0f), 0.1593017578f);\n"
+    "    return pow((0.8359375f + 18.8515625f * y) / (1.0f + 18.6875f * y), 78.84375f);\n"
+    "}\n"
+    "static inline float3 pq_decode(float3 e)\n"
+    "{\n"
+    "    const float3 p = pow(max(e, 0.0f), 1.0f / 78.84375f);\n"
+    "    return pow(max(p - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * p), 1.0f / 0.1593017578f) * (10000.0f / 80.0f);\n"
+    "}\n"
+    "static inline float4 enc(const K k, float4 c) { return (k.flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0f, c.a) : c * 255.0f; }\n"
+    "static inline float4 fetch(const K k, T s, int2 q) { return enc(k, s.read(uint2(clamp(q, int2(0, 0), int2(k.osz) - 1)))); }\n"
+    "static inline float4 bilinear(const K k, T s, float2 q) { return enc(k, s.sample(linearClamp, q / float2(k.osz), level(0.0f))); }\n"
+    "static inline float3 lp5(const K k, T s, float2 q)\n"
+    "{\n"
+    "    const int2 c = int2(q);\n"
+    "    float3 a = float3(0.0f);\n"
+    "    for (int i = 0; i < 5; ++i) {\n"
+    "        const int2 off = i == 0 ? int2(0, 0) : int2((i & 1) != 0 ? 8 : -8, i > 2 ? 8 : -8);\n"
+    "        a += fetch(k, s, c + off).rgb;\n"
+    "    }\n"
+    "    return a / 5.0f;\n"
+    "}\n"
+    "static inline float4 out_of(const K k, float3 c, float a)\n"
+    "{\n"
+    "    if ((k.flags & F_HDR) != 0u)\n"
+    "        return float4(pq_decode(c / 255.0f), a);\n"
+    "    return float4(saturate(c / 255.0f), a / 255.0f);\n"
+    "}\n"
+    "static inline bool near_edge(const K k, T depth, uint2 size, int2 q, float zP)\n"
+    "{\n"
+    "    for (int i = 0; i < 4; ++i) {\n"
+    "        const int2 n = q + (i == 0 ? int2(1, 0) : i == 1 ? int2(-1, 0) : i == 2 ? int2(0, 1) : int2(0, -1));\n"
+    "        if (meters(k, rzT(k, depth, n, size)) < zP * 0.8f - 0.1f)\n"
+    "            return true;\n"
+    "    }\n"
+    "    return false;\n"
+    "}\n"
+    "static inline void resolve_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
+    "                                T depthA, T mvA, T lvl0, texture2d<float, access::write> outImg)\n"
+    "{\n"
+    "    const float t = k.t;\n"
+    "    const int2 p = int2(gid);\n"
+    "    if (p.x >= int(k.osz.x) || p.y >= int(k.osz.y))\n"
+    "        return;\n"
+    "    const float2 sc = float2(k.osz) / float2(k.rsz);\n"
+    "    const float2 scA = float2(k.osz) / float2(k.rszA);\n"
+    "    const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(k.rsz) - 1);\n"
+    "    float4 v = lvl0.read(uint2(r));\n"
+    "    if (v.w < 0.5f)\n"
+    "        v = float4(mB(r), rzB(r), 1.0f);\n"
+    "    const bool hole = keys[uint(r.y) * k.rsz.x + uint(r.x)] == 0u;\n"
+    "    bool offB = false;\n"
+    "    if (hole && (k.flags & F_NOCORE) == 0u) {\n"
+    "        float2 M = v.xy;\n"
+    "        const float2 pr = (float2(p) + 0.5f) / sc, rlim = float2(k.rsz);\n"
+    "        for (int it = 0; it < 4 && !offB; ++it) {\n"
+    "            const float2 d = (1.0f - t) * M;\n"
+    "            float2 q = pr - d;\n"
+    "            const bool out_ = !(all(q >= float2(0.0f, 0.0f)) && all(q < rlim));\n"
+    "            if (out_) {\n"
+    "                float s = 1.0f;\n"
+    "                if (q.x < 0.5f)\n"
+    "                    s = min(s, (pr.x - 0.5f) / max(d.x, 1e-3f));\n"
+    "                if (q.x > rlim.x - 0.5f)\n"
+    "                    s = min(s, (pr.x - (rlim.x - 0.5f)) / min(d.x, -1e-3f));\n"
+    "                if (q.y < 0.5f)\n"
+    "                    s = min(s, (pr.y - 0.5f) / max(d.y, 1e-3f));\n"
+    "                if (q.y > rlim.y - 0.5f)\n"
+    "                    s = min(s, (pr.y - (rlim.y - 0.5f)) / min(d.y, -1e-3f));\n"
+    "                q = pr - max(s, 0.0f) * d;\n"
+    "            }\n"
+    "            const int2 iq = clamp(int2(q), int2(0, 0), int2(k.rsz) - 1);\n"
+    "            const float2 n = mB(iq);\n"
+    "            if (out_ && length(n - M) < 0.25f * length(M) + 2.0f) {\n"
+    "                offB = true;\n"
+    "                v.xyz = float3(n, rzB(iq));\n"
+    "            }\n"
+    "            M = n;\n"
+    "        }\n"
+    "    }\n"
+    "    if (hole && !offB && (k.flags & F_NOGAP) == 0u) {\n"
+    "        float2 cm = v.xy;\n"
+    "        float3 best = v.xyz, near_ = v.xyz;\n"
+    "        float best_z = -1.0f, near_r = 1e30f;\n"
+    "        for (int it = 0; it < 5; ++it) {\n"
+    "            const float2 q = ((float2(p) + 0.5f) / sc + t * cm) * (sc / scA);\n"
+    "            const bool in_ = all(q >= float2(0.0f, 0.0f)) && all(q < float2(k.rszA));\n"
+    "            const int2 iq = clamp(int2(q), int2(0, 0), int2(k.rszA) - 1);\n"
+    "            const float2 am = mA(iq);\n"
+    "            const float ad = rzA(iq);\n"
+    "            const float rr = length(am - cm);\n"
+    "            if (in_ && rr < near_r) {\n"
+    "                near_r = rr;\n"
+    "                near_ = float3(cm, ad);\n"
+    "            }\n"
+    "            if (in_ && rr < max(2.0f, 0.25f * length(cm)) && meters(k, ad) > best_z) {\n"
+    "                best_z = meters(k, ad);\n"
+    "                best = float3(cm, ad);\n"
+    "            }\n"
+    "            cm = am;\n"
+    "        }\n"
+    "        v.xyz = best_z >= 0.0f ? best : near_;\n"
+    "    }\n"
+    "    const float2 m = v.xy * sc;\n"
+    "    const float2 c = float2(p) + 0.5f;\n"
+    "    const float2 qA = c + t * m;\n"
+    "    const float2 qB = c - (1.0f - t) * m;\n"
+    "    const float4 cA = bilinear(k, frameA, qA);\n"
+    "    const float4 cB = bilinear(k, frameB, qB);\n"
+    "    const float2 lim = float2(k.osz);\n"
+    "    const bool inA = all(qA >= float2(0.0f, 0.0f)) && all(qA < lim);\n"
+    "    const bool inB = all(qB >= float2(0.0f, 0.0f)) && all(qB < lim);\n"
+    "    bool visA = inA;\n"
+    "    float softA = 1.0f;\n"
+    "    float2 mA_land = float2(1e4f, 1e4f);\n"
+    "    const bool visB0 = !hole && inB;\n"
+    "    if (visA) {\n"
+    "        const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(k.rszA) - 1);\n"
+    "        mA_land = mA(ra);\n"
+    "        const float zA = meters(k, rzA(ra)), zP = meters(k, v.z);\n"
+    "        const float far_k = (k.flags & F_NOCORE) == 0u ? length(m) / 150.0f : 0.0f;\n"
+    "        visA = zA > zP * 0.97f - 0.05f && zA < zP * (1.3f + far_k) + 1.0f;\n"
+    "        if (visA && visB0) {\n"
+    "            const float lim_m = max(4.0f, 0.6f * length(v.xy));\n"
+    "            softA = 1.0f - saturate((length(mA_land - v.xy) - lim_m) / (0.5f * lim_m));\n"
+    "        }\n"
+    "    }\n"
+    "    const float dA0 = rzA(int2(float2(p) / scA));\n"
+    "    bool visB = visB0;\n"
+    "    if (visA && visB && (k.flags & F_NOFRINGE) == 0u) {\n"
+    "        const float zE = meters(k, v.z);\n"
+    "        const bool eA = near_edge(k, depthA, k.rszA, int2(qA / scA), zE);\n"
+    "        const bool eB = near_edge(k, depthB, k.rsz, int2(qB / sc), zE);\n"
+    "        if (eA && !eB)\n"
+    "            visA = false;\n"
+    "        else if (eB && !eA)\n"
+    "            visB = false;\n"
+    "    }\n"
+    "    const float few = (k.flags & F_NOCORE) == 0u ? 200.0f : 48.0f;\n"
+    "    const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);\n"
+    "    const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);\n"
+    "    const float shA = visA ? (1.0f - t) * softA * max(fA, 0.02f) : 0.0f;\n"
+    "    const float shB = visB ? t * max(fB, 0.02f) : 0.0f;\n"
+    "    const float wNone = inA != inB ? (inA ? 1.0f : 0.0f) : 1.0f - t;\n"
+    "    const float wA = (shA + shB) > 0.0f ? shA / (shA + shB) : wNone;\n"
+    "    float4 o = cA * wA + cB * (1.0f - wA);\n"
+    "    const float4 a0 = fetch(k, frameA, p), b0 = fetch(k, frameB, p);\n"
+    "    const float3 dd = abs(a0.rgb - b0.rgb);\n"
+    "    const float du = max(dd.r, max(dd.g, dd.b));\n"
+    "    if ((k.flags & F_NOSHADE) == 0u) {\n"
+    "        bool want = false;\n"
+    "        float kdis = 1.0f;\n"
+    "        if (visA && visB && wA > 0.05f && wA < 0.95f && (k.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
+    "            const float3 dw3 = abs(cA.rgb - cB.rgb);\n"
+    "            kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0f) / 10.0f);\n"
+    "            if (min(fA, fB) < 1.0f)\n"
+    "                kdis = max(kdis, saturate((abs(wA - 0.5f) * 2.0f - 0.1f) / 0.8f));\n"
+    "            want = kdis > 0.0f;\n"
+    "        } else if (wA <= 0.05f && !hole && inA && inB)\n"
+    "            want = length(mA_land) * sc.x < 16.0f;\n"
+    "        else if (wA >= 0.95f && hole && inA) {\n"
+    "            want = !inB;\n"
+    "            if (inB) {\n"
+    "                const float2 mBq = mB(int2(qB / sc));\n"
+    "                want = length(mBq - v.xy) < 0.35f * length(v.xy) + 2.0f;\n"
+    "                if (!want && (k.flags & F_NOCORE) == 0u) {\n"
+    "                    const float2 u = c - (1.0f - t) * mBq * sc;\n"
+    "                    want = !(all(u >= float2(0.0f, 0.0f)) && all(u < lim));\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "        if (want) {\n"
+    "            const float3 A0 = lp5(k, frameA, float2(p)), B0 = lp5(k, frameB, float2(p));\n"
+    "            const float3 d0 = abs(A0 - B0);\n"
+    "            const float kst = kdis * (1.0f - saturate((max(d0.r, max(d0.g, d0.b)) - 6.0f) / 6.0f));\n"
+    "            if (kst > 0.0f && (k.flags & F_NOCORE) == 0u)\n"
+    "                o.rgb = mix(o.rgb, a0.rgb * (1.0f - t) + b0.rgb * t, kst);\n"
+    "            else if (kst > 0.0f) {\n"
+    "                const float3 Aw = lp5(k, frameA, qA), Bw = lp5(k, frameB, qB);\n"
+    "                o.rgb = clamp(o.rgb + kst * ((A0 * (1.0f - t) + B0 * t) - (Aw * wA + Bw * (1.0f - wA))), 0.0f, 255.0f);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (offB && inA && length(mA_land) * sc.x < 24.0f && length(mA_land - v.xy) > 0.6f * length(v.xy))\n"
+    "        o = a0 * (1.0f - t) + b0 * t;\n"
+    "    const float z0 = min(meters(k, dA0), meters(k, rzB(r)));\n"
+    "    const bool thin = visA && visB && z0 > 15.0f && meters(k, v.z) < z0 * 0.9f;\n"
+    "    bool text_here = false;\n"
+    "    if (du < 2.5f && length(m) > 2.0f && !thin) {\n"
+    "        int ns = 0;\n"
+    "        for (int i = 0; i < 4; ++i) {\n"
+    "            const int2 n = p + (i == 0 ? int2(2, 0) : i == 1 ? int2(-2, 0) : i == 2 ? int2(0, 2) : int2(0, -2));\n"
+    "            const float3 dn = abs(fetch(k, frameA, n).rgb - fetch(k, frameB, n).rgb);\n"
+    "            ns += max(dn.r, max(dn.g, dn.b)) < 2.5f ? 1 : 0;\n"
+    "        }\n"
+    "        text_here = ns >= 3;\n"
+    "    }\n"
+    "    if (text_here)\n"
+    "        o = (a0 + b0) * 0.5f;\n"
+    "    else if (visA && visB && !thin) {\n"
+    "        const float3 dwv = abs(cA.rgb - cB.rgb);\n"
+    "        const float dw = max(dwv.r, max(dwv.g, dwv.b));\n"
+    "        if (du < 0.25f * dw && du < 24.0f && dw > 48.0f)\n"
+    "            o = a0 * (1.0f - t) + b0 * t;\n"
+    "    }\n"
+    "    outImg.write(out_of(k, o.rgb, b0.a), uint2(p));\n"
+    "}\n"
+    "kernel void mvfg_resolve(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                         const device uint *keys [[buffer(1)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                         T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                         T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "{\n"
+    "    resolve_body(kc, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
+    "}\n"
+    "kernel void mvfg_resolve_sdr(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                             const device uint *keys [[buffer(1)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                             T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "{\n"
+    "    K k = kc;\n"
+    "    k.flags = F_DEPTH_INVERTED;\n"
+    "    resolve_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> fg_pipe[6];
+static BOOL fg_pipelines(void)
+{
+    static dispatch_once_t once;
+    static BOOL ok;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        u64 start = now_ns();
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:nil error:&e];
+        static NSString *names[6] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve"};
+        ok = l != nil;
+        for (int i = 0; i < 6 && ok; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!fg_pipe[i]) ok = NO;
+        }
+        if (ok) fprintf(stderr, "victory_metal: framegen mvfg: 6 passes built in %.0f ms\n", (double)(now_ns() - start) * 1e-6);
+        else fprintf(stderr, "victory_metal: framegen mvfg: its passes did not build (%s); the title's frames are shown as they are\n",
+                     e.localizedDescription.UTF8String ?: "?");
+    });
+    return ok;
+}
+static uint32_t fg_switches(void)
+{
+    static int once; static uint32_t flags;
+    if (!once) {
+        const char *v = getenv("VICTORY_FRAMEGEN_OFF");
+        static const struct { const char *name; uint32_t bit; } all[7] = { {"nogap", 8}, {"noedge", 16}, {"noshade", 32}, {"nocore", 64},
+                                                                         {"noboth", 128}, {"mvflip", 256}, {"nofringe", 0x80000000u} };
+        for (int i = 0; v && i < 7; i++) if (strstr(v, all[i].name)) flags |= all[i].bit;
+        if (flags) fprintf(stderr, "victory_metal: framegen mvfg: rules off by VICTORY_FRAMEGEN_OFF=%s (flags %#x)\n", v, flags);
+        once = 1;
+    }
+    return flags;
+}
+// A texture of ours of this kind; one replaced is kept, since command buffers of the title's work do not retain.
+static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w, NSUInteger h, MTLTextureUsage u)
+{
+    if (have && have.width == w && have.height == h && have.pixelFormat == f && (have.usage & u) == u) return have;
+    if (!fg_retired) fg_retired = [NSMutableArray new];
+    if (have) [fg_retired addObject:have];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+    td.usage = u; td.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:td];
+}
+static id<MTLBuffer> fg_buf(id<MTLBuffer> have, NSUInteger bytes)
+{
+    if (have && have.length >= bytes) return have;
+    if (!fg_retired) fg_retired = [NSMutableArray new];
+    if (have) [fg_retired addObject:have];
+    return [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+}
+// The copies an upscaling's depth and motion vectors go into (render size w x h); NO, said once, where there are none.
+static BOOL fg_capture_fit(id<MTLTexture> depth, id<MTLTexture> motion, uint32_t w, uint32_t h, MTLBlitOption *option)
+{
+    MTLPixelFormat df = depth.pixelFormat, mf = motion.pixelFormat;
+    BOOL depth_ok = df == MTLPixelFormatDepth32Float || df == MTLPixelFormatDepth32Float_Stencil8 || df == MTLPixelFormatR32Float;
+    BOOL motion_ok = mf == MTLPixelFormatRG16Float || mf == MTLPixelFormatRG32Float || mf == MTLPixelFormatRGBA16Float;
+    if (!depth_ok || !motion_ok || !w || !h || w > depth.width || h > depth.height || w > motion.width || h > motion.height) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            fprintf(stderr, "victory_metal: framegen mvfg: no copies for depth %lux%lu format %lu and motion vectors %lux%lu format %lu at render %ux%u; "
+                    "no frames are generated\n", (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)df,
+                    (unsigned long)motion.width, (unsigned long)motion.height, (unsigned long)mf, w, h);
+        return NO;
+    }
+    *option = df == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+    fg_pdepth = fg_tex(fg_pdepth, MTLPixelFormatR32Float, w, h, MTLTextureUsageShaderRead);
+    fg_pmotion = fg_tex(fg_pmotion, mf, w, h, MTLTextureUsageShaderRead);
+    fg_pbuf = fg_buf(fg_pbuf, (NSUInteger)w * h * 4);
+    return fg_pdepth && fg_pmotion && fg_pbuf;
+}
+// What the copies just recorded are of (c: K_UPSCALE's constants, 20 dwords).
+static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTexture> motion)
+{
+    union { uint32_t u; float f; } f[20];
+    for (int i = 0; i < 20; i++) f[i].u = c[i];
+    struct fg_inputs in = { .valid = 1, .reset = (c[8] & 8) != 0 || fg_context != c[11] || (fg_pin.valid && fg_pin.reset),
+                            .rsz = { c[0], c[1] }, .inverted = (c[8] & 2) != 0, .vscale = { f[6].f, f[7].f }, .planes = { f[16].f, f[17].f } };
+    fg_context = c[11];
+    static u64 last[6]; static int said;
+    u64 now[6] = { c[0], c[1], depth.pixelFormat, motion.pixelFormat, ((u64)c[6] << 32) | c[7], c[8] & 2 };
+    if (memcmp(now, last, sizeof now) && said < 8) {
+        said++; memcpy(last, now, sizeof now);
+        fprintf(stderr, "victory_metal: framegen mvfg: inputs: render %ux%u, depth %lux%lu format %lu%s, motion vectors %lux%lu format %lu scale %g %g, "
+                "planes %g %g, frame %g ms\n", c[0], c[1], (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
+                in.inverted ? " inverted" : "", (unsigned long)motion.width, (unsigned long)motion.height, (unsigned long)motion.pixelFormat,
+                (double)f[6].f, (double)f[7].f, (double)f[16].f, (double)f[17].f, (double)f[19].f);
+    }
+    fg_pin = in;
+}
+// Records the frame half-way between slots a (the older) and b into fg_gen[b], in a command buffer of its own (its GPU
+// time is the generation's alone); NO where it cannot be.
+static BOOL fg_generate(int a, int b)
+{
+    id<MTLTexture> pa = fg_ring[a], pb = fg_ring[b];
+    const struct fg_inputs *ia = &fg_in[a], *ib = &fg_in[b];
+    MTLPixelFormat pf = pb.pixelFormat;
+    uint32_t flags = fg_switches() | (ib->inverted ? 1u : 0u);
+    if (pf == MTLPixelFormatRGBA16Float) flags |= 2u;
+    else if (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGB10A2Unorm) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            fprintf(stderr, "victory_metal: framegen mvfg: no generation for a picture of format %lu; the title's frames are shown as they are\n", (unsigned long)pf);
+        return NO;
+    }
+    if (!fg_pipelines()) return NO;
+    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    fg_gen[b] = fg_tex(fg_gen[b], pf, pb.width, pb.height, rw);
+    fg_dil = fg_tex(fg_dil, MTLPixelFormatRGBA16Float, ib->rsz[0], ib->rsz[1], rw);
+    fg_lvl = fg_tex(fg_lvl, MTLPixelFormatRGBA16Float, ib->rsz[0], ib->rsz[1], rw);
+    fg_keys = fg_buf(fg_keys, (NSUInteger)ib->rsz[0] * ib->rsz[1] * 4);
+    if (!fg_gen[b] || !fg_dil || !fg_lvl || !fg_keys) return NO;
+    struct fg_k k = { { ib->rsz[0], ib->rsz[1] }, { ia->rsz[0], ia->rsz[1] }, { (uint32_t)pb.width, (uint32_t)pb.height },
+                      { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0 };
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> c = [commands computeCommandEncoder];
+    [c waitForFence:fence];
+    [c setBytes:&k length:sizeof k atIndex:0];
+    [c setBuffer:fg_keys offset:0 atIndex:1];
+    [c setTexture:pa atIndex:0]; [c setTexture:pb atIndex:1];
+    [c setTexture:fg_depth[b] atIndex:2]; [c setTexture:fg_motion[b] atIndex:3];
+    [c setTexture:fg_depth[a] atIndex:4]; [c setTexture:fg_motion[a] atIndex:5];
+    [c setTexture:fg_dil atIndex:6]; [c setTexture:fg_lvl atIndex:7]; [c setTexture:fg_gen[b] atIndex:8];
+    MTLSize g8 = MTLSizeMake(8, 8, 1), rg = MTLSizeMake((k.rsz[0] + 7) / 8, (k.rsz[1] + 7) / 8, 1);
+    MTLBarrierScope all = MTLBarrierScopeTextures | MTLBarrierScopeBuffers;
+    for (int i = 0; i < 3; i++) {
+        [c setComputePipelineState:fg_pipe[i]];
+        [c dispatchThreadgroups:rg threadsPerThreadgroup:g8];
+        [c memoryBarrierWithScope:all];
+    }
+    [c setComputePipelineState:fg_pipe[3]];
+    [c dispatchThreadgroups:MTLSizeMake((k.rsz[0] + 63) / 64, (k.rsz[1] + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [c memoryBarrierWithScope:all];
+    [c setComputePipelineState:fg_pipe[flags == 1u ? 4 : 5]];
+    [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] + 7) / 8, 1) threadsPerThreadgroup:g8];
+    [c updateFence:fence];
+    if (rr_frag_level() >= 3) [c updateFence:gfence];
+    [c endEncoding];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
+            atomic_fetch_add(&fg_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            atomic_fetch_add(&fg_gpu_n, 1);
+        } else if (done.status == MTLCommandBufferStatusError) {
+            static _Atomic u64 said;
+            if (atomic_fetch_add(&said, 1) < 4)
+                fprintf(stderr, "victory_metal: framegen mvfg: its command buffer failed: code %ld, %s\n", (long)done.error.code,
+                        done.error.localizedDescription.UTF8String ?: "?");
+        }
+    }];
+    [commands commit];
+    return YES;
+}
+// Every 300 frames of the title's: what became of them since the start.
+static void fg_report(void)
+{
+    u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
+    if (!real || real % 300) return;
+    fprintf(stderr, "victory_metal: framegen mvfg: %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
+            "inputs, %llu shorter than 40 ms; %llu frames of the title's not shown (the next came first); generation %.2f ms of GPU each\n",
+            real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast), atomic_load(&fg_n_skipped),
+            n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
+}
+// One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
+// `l`, the UI and the pill over it.
 static void fg_show(int p, int l)
 {
     @autoreleasepool {
@@ -1417,7 +2059,7 @@ static void fg_show(int p, int l)
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
         [e waitForFence:fence beforeStages:MTLRenderStageFragment];
         [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pipeline];
-        [e setFragmentTexture:fg_ring[p >= 0 ? p : l] atIndex:0];
+        [e setFragmentTexture:p == -2 ? fg_gen[l] : fg_ring[p >= 0 ? p : l] atIndex:0];
         if (p >= 0) [e setFragmentTexture:fg_ring[l] atIndex:1];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         if (fg_ohas[l] && overlay_pipeline) {
@@ -1447,11 +2089,11 @@ static void *fg_thread(void *unused)
     for (;;) {
         pthread_mutex_lock(&fg_mu);
         while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
-        seen = fg_seq; int l = fg_latest, p = fg_prevslot; double dt = fg_dt;
+        seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_dt;
         pthread_mutex_unlock(&fg_mu);
-        // Above about 25 frames a second a mix adds judder, not smoothness.
-        if (p >= 0 && dt > 0.04) {
-            fg_show(p, l);
+        // Above about 25 frames a second a mix adds judder, not smoothness. (mvfg: fg_submit decided, and generated.)
+        if (fg_mvfg() ? g : (p >= 0 && dt > 0.04)) {
+            fg_show(fg_mvfg() ? -2 : p, l);
             // Half a frame on screen, unless the next frame is already here.
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
             u64 ns = (u64)until.tv_nsec + (u64)(dt * 0.5e9);
@@ -1460,7 +2102,7 @@ static void *fg_thread(void *unused)
             while (fg_seq == seen && pthread_cond_timedwait(&fg_cv, &fg_mu, &until) == 0) {}
             int newer = fg_seq != seen;
             pthread_mutex_unlock(&fg_mu);
-            if (newer) continue;
+            if (newer) { if (fg_mvfg()) atomic_fetch_add(&fg_n_skipped, 1); continue; }
         }
         fg_show(-1, l);
     }
@@ -1483,6 +2125,14 @@ static void fg_submit(struct present_args *a)
     if (ov) fg_oring[w] = fg_fit(fg_oring[w], ov);
     fg_ohas[w] = ov != nil;
     BOOL fresh = l >= 0 && (fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
+    int gen = 0;
+    if (fg_mvfg()) {
+        // The frame's inputs: what its upscaling left since the present before (none: nothing is generated to it).
+        id<MTLTexture> td = fg_depth[w], tm = fg_motion[w];
+        fg_depth[w] = fg_pdepth; fg_motion[w] = fg_pmotion; fg_pdepth = td; fg_pmotion = tm;
+        fg_in[w] = fg_pin;
+        memset(&fg_pin, 0, sizeof fg_pin);
+    }
     recover_queue_locked();
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
@@ -1493,9 +2143,17 @@ static void fg_submit(struct present_args *a)
     if (rr_frag_level() >= 3) [b updateFence:gfence];
     [b endEncoding];
     [commands commit];
+    if (fg_mvfg()) {
+        atomic_fetch_add(&fg_n_real, 1);
+        if (!fg_in[w].valid) atomic_fetch_add(&fg_n_noin, 1);
+        else if (fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid) atomic_fetch_add(&fg_n_reset, 1);
+        else if (fg_dt <= 0.04) atomic_fetch_add(&fg_n_fast, 1);
+        else if (fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
+        fg_report();
+    }
     pthread_mutex_unlock(&submit_lock);
     pthread_mutex_lock(&fg_mu);
-    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_seq++;
+    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen; fg_seq++;
     pthread_cond_signal(&fg_cv);
     pthread_mutex_unlock(&fg_mu);
     CGSize sz = layer.drawableSize;
@@ -6785,6 +7443,28 @@ static NTSTATUS submit(void *p)
                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 compute_dirty = 0;
+                // VICTORY_FRAMEGEN=mvfg: the frame's depth and motion vectors, kept for the frame generated at its present
+                // (the depth through a buffer, into an R32Float texture: a blit does not change a format).
+                if (fg_mvfg()) {
+                    MTLBlitOption fg_opt = MTLBlitOptionNone;
+                    if (o[6] < 80) {
+                        static atomic_int fg_said;
+                        if (!atomic_exchange(&fg_said, 1))
+                            fprintf(stderr, "victory_metal: framegen mvfg: the upscaling command has no camera planes (%llu bytes of constants); no frames are generated\n", o[6]);
+                    } else if (fg_capture_fit(udepth, umotion, uc[0], uc[1], &fg_opt)) {
+                        BLIT
+                        MTLSize fg_sz = MTLSizeMake(uc[0], uc[1], 1);
+                        MTLOrigin fg_at = MTLOriginMake(0, 0, 0);
+                        NSUInteger fg_row = (NSUInteger)uc[0] * 4, fg_all = fg_row * uc[1];
+                        [blit copyFromTexture:udepth sourceSlice:0 sourceLevel:0 sourceOrigin:fg_at sourceSize:fg_sz toBuffer:fg_pbuf
+                            destinationOffset:0 destinationBytesPerRow:fg_row destinationBytesPerImage:fg_all options:fg_opt];
+                        [blit copyFromBuffer:fg_pbuf sourceOffset:0 sourceBytesPerRow:fg_row sourceBytesPerImage:fg_all sourceSize:fg_sz
+                                   toTexture:fg_pdepth destinationSlice:0 destinationLevel:0 destinationOrigin:fg_at];
+                        [blit copyFromTexture:umotion sourceSlice:0 sourceLevel:0 sourceOrigin:fg_at sourceSize:fg_sz
+                                    toTexture:fg_pmotion destinationSlice:0 destinationLevel:0 destinationOrigin:fg_at];
+                        fg_capture_note(uc, udepth, umotion);
+                    }
+                }
                 break;
             }
             case K_CLEAR_UAV: {
