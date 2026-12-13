@@ -163,6 +163,8 @@ The build stamp includes SDL2 so setup upgrades existing installs once. Wine con
 
 Build-script regression checks (no controller or Wine compilation needed): `zsh tools/macos/tests/controller-build.sh`.
 
+`VICTORY_DUALSENSE=1` reads PlayStation pads (DualSense, DualSense Edge, DualShock 4; USB and Bluetooth) straight from HID instead (from vodka-macos e64c6ae, `crates/victory-hle/src/modules/gameinput_ds.rs`). A HID pad takes the first XInput slot left empty. It needs the opposite of the registry value above: with `DisableHidraw` = 1 Wine's HID bus keeps no raw device (`is_hidraw_enabled` in `dlls/winebus.sys/main.c` says no before anything else) and the switch finds no pad. Without it the bus drops a Sony pad's SDL device for its raw one, so XInput no longer lists the pad and only this switch reads it; Xbox pads stay SDL's. Use a prefix of its own for it. Not yet tried with a pad on this Mac.
+
 ## CrossOver's Wine is patched
 
 `tools/macos/build-crossover-wine.sh` applies the patches in `tools/macos/patches` to CrossOver's source. One of them, `wineserver-view-tree.patch`, is UwUCammie's from fxceless/victory-fork#184 (see #155 and WineHQ bug 60868). Wine's server keeps a process's memory views in a list and walks the list on every map and unmap request. The patch also keeps them in a red-black tree by base address, so those requests take O(log n). The protocol is unchanged.

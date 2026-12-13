@@ -29,6 +29,10 @@ mod mac;
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
 mod menu;
+// macOS port: `VICTORY_DUALSENSE=1`, PlayStation pads read over HID.
+#[cfg(any(windows, test))]
+#[path = "gameinput_ds.rs"]
+mod ds;
 
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
@@ -752,7 +756,9 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    let host: Box<dyn Source> = Box::new(host::Host::default());
+    // macOS port: PlayStation pads over HID in the empty slots.
+    if ds::wanted() { ds::Hid::wrap(host) } else { host }
 }
 
 #[cfg(not(windows))]
