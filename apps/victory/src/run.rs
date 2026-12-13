@@ -371,6 +371,16 @@ pub fn run(
     ) {
         println!("upscaler       {line}");
     }
+    // macOS port: the aim and speed vignette left out
+    // (victory_loader::aim_vignette); only with `VICTORY_POSTFX_AIM_VIGNETTE=0`.
+    if let Some(line) = victory_loader::aim_vignette::at_start(
+        std::env::var(victory_loader::aim_vignette::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("postfx         {line}");
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
