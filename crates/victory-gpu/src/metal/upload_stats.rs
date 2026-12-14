@@ -77,9 +77,47 @@ pub(crate) enum C {
     SyncNs,
     /// Of `SyncNs`, summed over the workers: the changed slots' writing.
     ChangedNs,
+    /// `VICTORY_HEAP_SYNC_REPORT=1`: of the slots made a view, those whose
+    /// view record was made into a slot before ([`seen_before`]).
+    SeenBefore,
 }
 
-const COUNTERS: usize = C::ChangedNs as usize + 1;
+const COUNTERS: usize = C::SeenBefore as usize + 1;
+
+/// `VICTORY_HEAP_SYNC_REPORT=1` (log only, off by default): the heap sync
+/// counts, among the slots it makes a view, those whose view record (its
+/// index and generation) it made into some slot before. Most of a heap
+/// sync's time is making changed slots, and the title builds its tables anew
+/// each frame from the same views: the count says how much of that a table
+/// of made entries by view record could answer, before one is written.
+pub(crate) fn report() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HEAP_SYNC_REPORT");
+        if on {
+            tracing::info!(
+                "VICTORY_HEAP_SYNC_REPORT=1: the heap sync counts the slots made a view whose view record was made before (the frame line's \"metal heap sync split\"; counts only)"
+            );
+        }
+        on
+    })
+}
+
+/// View records made into a slot, by a hash of their key: a direct-mapped
+/// table, so a record pushed out by another counts as not seen.
+const SEEN_SLOTS: usize = 1 << 16;
+static SEEN: [AtomicU64; SEEN_SLOTS] = [const { AtomicU64::new(0) }; SEEN_SLOTS];
+
+/// Where `key` lies in a table of `slots` (a power of two) entries.
+fn seen_slot(key: u64, slots: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (slots - 1)
+}
+
+/// Whether the view record `key` (never 0) was made into a slot before,
+/// as far as the table remembers; it is remembered now.
+pub(crate) fn seen_before(key: u64) -> bool {
+    SEEN[seen_slot(key, SEEN_SLOTS)].swap(key, Ordering::Relaxed) == key
+}
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -164,7 +202,8 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
     );
     let heap = format!(
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
-         write {:.2} ms (the changed ones {:.2} ms over the workers)",
+         write {:.2} ms (the changed ones {:.2} ms over the workers); to a view whose record was made before {:.0} (counted with \
+         VICTORY_HEAP_SYNC_REPORT=1)",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -174,6 +213,7 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         ms(C::RangesNs),
         ms(C::SyncNs),
         ms(C::ChangedNs),
+        n(C::SeenBefore),
     );
     (upload, heap)
 }
@@ -213,5 +253,23 @@ mod tests {
         assert!(upload.contains("looked at 5.0, with work 0.0"), "{upload}");
         assert!(heap.starts_with("takings 0.0, told 100, changed 25 "), "{heap}");
         assert!(heap.contains("compare and write 1.50 ms"), "{heap}");
+        assert!(heap.contains("whose record was made before 0 (counted with"), "{heap}");
+        t[C::SeenBefore as usize] = 40;
+        assert!(lines(&t, 2.0).1.contains("whose record was made before 20 "));
+    }
+
+    /// A record is seen from its second making on, until another record of
+    /// the same place in the table pushes it out.
+    #[test]
+    fn a_view_record_is_seen_from_its_second_making() {
+        // Keys of this test's own: other tests' syncs do not use them.
+        let key = 0x7fff_fff1_0000_0001u64;
+        assert!(!seen_before(key));
+        assert!(seen_before(key));
+        assert!(seen_before(key));
+        let other = (2..u64::MAX).map(|g| g << 32 | 1).find(|&k| k != key && seen_slot(k, SEEN_SLOTS) == seen_slot(key, SEEN_SLOTS)).unwrap();
+        assert!(!seen_before(other));
+        assert!(!seen_before(key), "pushed out");
+        assert!(seen_slot(key, 16) < 16);
     }
 }
