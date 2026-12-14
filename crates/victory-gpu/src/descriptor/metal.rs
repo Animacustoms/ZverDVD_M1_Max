@@ -153,6 +153,58 @@ fn building_short() -> bool {
 /// (to the end of the stripe it is in).
 const SHORT_CHUNK: usize = 256;
 
+/// mac: slots made while mapped views enter and leave, many threads at once.
+#[cfg(test)]
+mod stress;
+
+/// Held by each test that turns `VICTORY_MIRROR_VIEW_NOLOCK` on or off for
+/// the process (`crate::metal::memory::VIEW_NOLOCK_TEST`), that holds
+/// `BUILDING` for long, or that needs it free, so that no two run at once.
+/// Why: one of them enters a view from inside a slot's making, which holds
+/// `BUILDING` shared; had another turned the switch off just then, the view
+/// would take `BUILDING` alone on the thread that holds it, and wait for
+/// ever (the descriptor tests hung so, 14 Dec 2026). And one holds it
+/// shared with a view waiting to take it alone, for tens of milliseconds:
+/// the tests of slots put off, which try to take it and must not fail to,
+/// failed whenever they ran in that time.
+#[cfg(test)]
+static BUILDING_TESTS: Mutex<()> = Mutex::new(());
+
+/// The stress test turns the stalls on ([`stall_point`]).
+#[cfg(test)]
+pub(crate) static STALLS_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A point between two steps of a slot's making, of a view's entering, or
+/// of the forgotten slots' sync, where the stress test (`stress`) makes the
+/// thread stand for a while now and then: the steps are nanoseconds apart,
+/// and what another thread does between them shows only when one is held
+/// there. Nothing outside tests, and nothing in a test that has not turned
+/// [`STALLS_TEST`] on.
+#[cfg(test)]
+pub(crate) fn stall_point() {
+    thread_local! {
+        static TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9e37_79b9_7f4a_7c15) };
+    }
+    if !STALLS_TEST.load(Ordering::Relaxed) {
+        return;
+    }
+    let turn = TURN.with(|t| {
+        let mut x = t.get() ^ (t.as_ptr() as u64);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        t.set(x);
+        x
+    });
+    // One time in 24 it stands for a while (a few thousand turns of a spin:
+    // long enough for a view to enter and wake its slots).
+    if turn.is_multiple_of(24) {
+        for _ in 0..2_000 + turn % 6_000 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// Tests turn the switch on and off for the process.
 static BUILDING_SHORT_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -169,6 +221,7 @@ thread_local! {
 /// has, 2 once its key is stored, 3 after its look at the wraps' count.
 #[cfg(test)]
 fn missed_stop(step: u8) {
+    stall_point();
     // Taken out while it runs: what it does may make slots of its own.
     let stop = MISSED_STOP.with(|s| s.borrow_mut().take());
     if let Some(stop) = stop {
@@ -849,6 +902,8 @@ impl MetalHeap {
         if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
             return;
         }
+        #[cfg(test)]
+        stall_point();
         let mut slots = {
             let mut list = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
             if list.is_empty() {
@@ -860,6 +915,8 @@ impl MetalHeap {
         };
         slots.sort_unstable();
         slots.dedup();
+        #[cfg(test)]
+        stall_point();
         let mut reg_end = 0u64;
         let mut reg_ok = false;
         let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -1326,6 +1383,8 @@ impl MetalHeap {
                 }
                 pos = end_pos;
             }
+            #[cfg(test)]
+            stall_point();
             // Before the lock is let go: a release finds the slots made from its wrap.
             if !noted.is_empty() {
                 self.note_uses_batch(&mut noted);
@@ -1443,6 +1502,8 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
+        #[cfg(test)]
+        stall_point();
         // mac: a timed making's parts (log only): the entry made, then its words, then its writing.
         let entry_made = timer.map(|_| std::time::Instant::now());
         let words = if self.memory.is_some() {
@@ -1604,6 +1665,8 @@ impl MetalHeap {
         }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), entry) };
+        #[cfg(test)]
+        stall_point();
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1636,6 +1699,8 @@ impl MetalHeap {
             missed_stop(2);
             let retry_now = crate::metal::memory::wrap_epoch() != epoch_before
                 && crate::metal::memory::translate(meta.missed_va, 1).is_some();
+            #[cfg(test)]
+            stall_point();
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
@@ -1894,6 +1959,8 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
     if woken.is_empty() {
         return;
     }
+    #[cfg(test)]
+    stall_point();
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
@@ -3226,6 +3293,7 @@ mod tests {
         use crate::metal::memory::{BUILDING, VIEW_NOLOCK_TEST, translate, unwrap_deferred, wrap_slice};
         use std::sync::atomic::AtomicBool;
         let name = "a_mapped_view_enters_past_a_shared_holder_and_wakes_the_slot_that_missed_it";
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = crate::metal::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;
@@ -3306,6 +3374,7 @@ mod tests {
     fn a_view_entering_at_any_step_of_a_slot_that_missed_it_has_the_slot_made_again() {
         use crate::metal::memory::{VIEW_NOLOCK_TEST, translate, unwrap_deferred, wrap_slice};
         let name = "a_view_entering_at_any_step_of_a_slot_that_missed_it_has_the_slot_made_again";
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = crate::metal::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;
@@ -3693,6 +3762,7 @@ mod tests {
             println!("SKIPPED slots_are_put_off_while_building_is_busy_and_made_by_the_heap_sync: no Metal bridge");
             return;
         };
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Two cleared records (no view tag) over slots that hold made views (keys 77, 78): both need mirroring.
         let records = [[0u32; 3]; 2];
         let at = |n: usize| records[n].as_ptr() as u64;
@@ -3758,6 +3828,7 @@ mod tests {
             println!("SKIPPED slots_put_off_are_made_at_close_only_when_nothing_holds_them_up: no Metal bridge");
             return;
         };
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let record = [0u32; 3];
         let at = record.as_ptr() as u64;
         h.keys[4].store(77, Ordering::Release);
