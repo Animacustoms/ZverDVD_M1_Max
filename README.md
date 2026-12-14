@@ -150,9 +150,13 @@ Measured so far, on an M1 Max:
 - The `mvfg` generator costs 1.3–1.5 ms a frame on a test stand.
 - Reading a DualSense over USB takes about 2 % of one core.
 
-Picture quality is not measured; in the owner's play-testing the picture is cleaner and shows fewer artefacts than earlier builds.
+Frame rate is about where it was in earlier builds; the picture is cleaner and shows fewer artefacts (owner's play-testing, not measured).
 
 Not measured yet: the fps gained with frame generation, an A/B series for the MetalFX upscaler, and the cost or gain of the screen-effect switches and of `VICTORY_METAL_BG_NO_WAIT`.
+
+> **Work in progress.** A new launcher and the next step on frame rate are expected in the next update. Eight agents work on the port in parallel, each on its own task.
+
+**Testing wanted.** The port is tuned on an M1 Max, but owners of any Mac with Apple Silicon are welcome to test it. On the M1 Max its results are comparable with those of other ports, which are mostly tested on considerably faster machines. A faster Mac may well reach a higher frame rate, but we have not measured that: please send your logs and numbers.
 
 ---
 
