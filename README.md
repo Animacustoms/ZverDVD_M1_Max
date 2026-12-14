@@ -140,6 +140,8 @@ The port is tuned on an M1 Max, but owners of any Mac with Apple Silicon are wel
 - **Quiet Mac.** No builds or tests run during a measured run; the background load is logged once a minute.
 - **A/B in pairs.** A switch's effect is taken from two runs with it against two without, since one run against one can only show effects of about 5 ms or more.
 
+What we tried, how it was tested and what we learned: [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
+
 ---
 
 ## Known limitations
