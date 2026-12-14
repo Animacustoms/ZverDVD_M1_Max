@@ -32,6 +32,8 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PEN
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
+// mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
+mod inflate_cache;
 mod stats;
 
 /// The factory interface Grand Theft Auto VI asks for.
@@ -145,7 +147,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let generation = FILE_GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    let file =
+        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation });
     put(out, file)
 }
 
@@ -277,7 +281,14 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    /// mac: this open's number, never given twice in a run: what the
+    /// inflate cache keys a file by (`VICTORY_DSTORAGE_INFLATE_CACHE`), since
+    /// an object's address may be a later open's.
+    generation: u64,
 }
+
+/// The last [`File::generation`] given.
+static FILE_GENERATIONS: AtomicU64 = AtomicU64::new(0);
 
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
@@ -1096,6 +1107,33 @@ thread_local! {
     static SCATTERED: Scratch = const { Scratch::new() };
 }
 
+/// The inflated bytes of a plain zlib request from a file
+/// (`VICTORY_DSTORAGE_INFLATE_CACHE`): kept from before, or read and
+/// inflated now and kept within `budget` (a shard's). `None` when the read
+/// or the stream fails: the request then goes the usual way, which reads it
+/// again and writes and reports as it always did.
+fn cached_inflate(request: &Request, input: &mut Vec<u8>, budget: usize) -> Option<std::sync::Arc<Vec<u8>>> {
+    // SAFETY: a file object we created (no memory source: the caller
+    // checked the options); the title keeps it open.
+    let generation = unsafe { &*request.source.cast::<Instance<File>>() }.state.generation;
+    let key = inflate_cache::Key {
+        generation,
+        offset: request.offset,
+        source: request.source_size,
+        size: request.destination_size,
+    };
+    if let Some(bytes) = inflate_cache::get(&key) {
+        return Some(bytes);
+    }
+    let source = read_source(request, input).ok()?;
+    let mut data = vec![0; request.destination_size as usize];
+    let n = inflate(&source, &mut data).ok()?;
+    data.truncate(n);
+    let data = std::sync::Arc::new(data);
+    inflate_cache::keep(key, data.clone(), budget);
+    Some(data)
+}
+
 /// [`execute`], with `direct`: `VICTORY_DSTORAGE_BCPACK_DIRECT`.
 fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1128,6 +1166,19 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         let size = request.source_size as usize;
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
+    }
+    // mac (`VICTORY_DSTORAGE_INFLATE_CACHE`): a plain zlib request from a
+    // file whose stream inflated before is written from what it gave.
+    if options == ZLIB && inflate_cache::Key::fits(size) {
+        let budget = inflate_cache::shard_budget();
+        if budget > 0 && let Some(bytes) = cached_inflate(request, input, budget) {
+            into_destination(request, size, |out| {
+                out[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            })?;
+            tracing::trace!(offset = request.offset, size, "dstorage: request done (inflate cache)");
+            return Ok(());
+        }
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
@@ -2047,6 +2098,33 @@ mod tests {
             assert_eq!(execute_as(&r, &mut Vec::new(), direct), Ok(()), "BCPack, direct {direct}");
             assert_eq!(out, bc4_blocks(), "BCPack, direct {direct}");
         }
+    }
+
+    /// `VICTORY_DSTORAGE_INFLATE_CACHE`: a stream from a file is inflated
+    /// once and then served from what it gave; another open of the same
+    /// file is another key; a bad stream is not kept.
+    #[test]
+    fn the_inflate_cache_serves_a_file_streams_bytes_again_and_keeps_no_failure() {
+        let plain: Vec<u8> = (0..8192u32).map(|i| (i * 7 % 251) as u8).collect();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0u8; plain.len()];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), file, 0, packed.len());
+        let budget = 1 << 20;
+        let first = cached_inflate(&r, &mut Vec::new(), budget).expect("inflates");
+        assert_eq!(first.as_slice(), plain.as_slice());
+        let again = cached_inflate(&r, &mut Vec::new(), budget).expect("kept");
+        assert!(std::sync::Arc::ptr_eq(&first, &again), "served from the cache");
+        let (_dir2, reopened) = file_with(&packed);
+        let other = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), reopened, 0, packed.len());
+        let fresh = cached_inflate(&other, &mut Vec::new(), budget).expect("inflates");
+        assert!(!std::sync::Arc::ptr_eq(&first, &fresh), "another open, another key");
+        let mut bad = packed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let (_dir3, broken) = file_with(&bad);
+        let r = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), broken, 0, bad.len());
+        assert!(cached_inflate(&r, &mut Vec::new(), budget).is_none());
+        assert!(cached_inflate(&r, &mut Vec::new(), budget).is_none(), "a failure is not kept");
     }
 
     #[test]
