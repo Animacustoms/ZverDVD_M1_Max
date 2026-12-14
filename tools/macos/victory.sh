@@ -106,6 +106,18 @@ if [ "${VICTORY_METAL:-0}" = 1 ]; then
     [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libvictory_metal_host.dylib" "$@"
 fi
+# mac: VICTORY_QOS=1 (off by default; idea from vodka-macos e64c6ae's placement and macbox e02ecac, 3b15bbc run.sh):
+# Wine and the game start under taskpolicy with throughput and latency tier 0, the best, which their children
+# (wineserver, the game) inherit; VICTORY_QOS=app adds the resource management given to applications (-a). Outermost,
+# so that the env above, not taskpolicy (a protected binary, which drops DYLD_ variables), sets the bridge's library.
+# Under Wine nothing pins threads to cores (vodka's SetThreadGroupAffinity has nothing to act on), so this is the
+# level left; Game Mode needs a full-screen window and is not asked for.
+case "${VICTORY_QOS:-0}" in
+    1) set -- /usr/sbin/taskpolicy -t 0 -l 0 "$@" ;;
+    app) set -- /usr/sbin/taskpolicy -a -t 0 -l 0 "$@" ;;
+    0) ;;
+    *) echo "VICTORY_QOS=$VICTORY_QOS: unknown (1 or app), off" >&2 ;;
+esac
 # FORJAVI_DRY_RUN=1: the game's environment (the VICTORY_ variables, then Wine's and the others this chain sets) and
 # its command, one argument a line; nothing is started.
 if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
