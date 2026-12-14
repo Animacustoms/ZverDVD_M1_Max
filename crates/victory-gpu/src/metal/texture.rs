@@ -202,6 +202,20 @@ unsafe impl Send for MetalTexture {}
 unsafe impl Sync for MetalTexture {}
 
 impl MetalTexture {
+    /// mac: its bytes for the "metal textures held" line: the estimate it
+    /// was made with, else (made with none) width x height x depth or
+    /// layers x samples x 4 bytes; mips not counted.
+    fn bytes_guess(&self) -> u64 {
+        if self.est_bytes != 0 {
+            return self.est_bytes;
+        }
+        u64::from(self.width.max(1))
+            * u64::from(self.height.max(1))
+            * u64::from(self.depth_or_layers.max(1))
+            * u64::from(self.samples.max(1))
+            * 4
+    }
+
     /// mac (`VICTORY_METAL_MESH_PULL`): notes a pass with this texture as its
     /// depth attachment, with colour targets (`colours`) or without, and
     /// says whether the pass's mesh draws may be pulled: only where the
@@ -304,6 +318,37 @@ pub(crate) fn forget_at(memory: u64) {
     drop(evicted);
 }
 
+/// mac: a "metal textures held" line at most every 5 s (from
+/// [`evict_unused`]'s walk, so it costs a lock of [`REMADE`] and a sum):
+/// what [`TEXTURES`] holds, the targets (render targets, depth, unordered
+/// access: neither [`forget_at`] nor [`evict_unused`] lets them go) apart,
+/// and what [`REMADE`] keeps (never emptied). Bytes are estimates: a
+/// texture's tiled size, else width x height x depth or layers x samples x
+/// 4 (`bytes_guess`). Log only, always on.
+fn say_held(frame: u64, all_n: u64, target_n: u64, target_b: u64, live_b: u64, unused_b: u64, cold: usize) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let (remade_n, remade_b, remade_target) = {
+        let r = REMADE.lock().unwrap_or_else(|e| e.into_inner());
+        (r.len(), r.iter().map(|t| t.bytes_guess()).sum::<u64>(), r.iter().filter(|t| t.target).count())
+    };
+    let mib = |b: u64| b as f64 / 1048576.0;
+    tracing::info!(
+        "metal textures held (frame {frame}): in the map {all_n}, of them targets {target_n} ({:.0} MiB, kept for good), \
+         others with live slots {:.0} MiB, others unused {:.0} MiB ({cold} cold); remade and kept {remade_n} ({:.0} MiB, {remade_target} targets)",
+        mib(target_b),
+        mib(live_b),
+        mib(unused_b),
+        mib(remade_b)
+    );
+}
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
@@ -315,6 +360,8 @@ pub(crate) fn evict_unused(frame: u64) {
     if watch {
         super::evict_watch::report();
     }
+    // mac: the targets' count and bytes, for the "metal textures held" line.
+    let (mut target_n, mut target_b, mut all_n) = (0u64, 0u64, 0u64);
     let (live_b, unused_b, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
@@ -325,7 +372,10 @@ pub(crate) fn evict_unused(frame: u64) {
             let Some(m) = map.as_ref() else { continue };
             any = true;
             for (&k, t) in m {
+                all_n += 1;
                 if t.target {
+                    target_n += 1;
+                    target_b += t.bytes_guess();
                     continue;
                 }
                 if t.live_slots.load(Ordering::Acquire) > 0 {
@@ -347,6 +397,7 @@ pub(crate) fn evict_unused(frame: u64) {
     if std::env::var_os("VICTORY_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
     }
+    say_held(frame, all_n, target_n, target_b, live_b, unused_b, cands.len());
     if (unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
