@@ -508,6 +508,14 @@ mod made {
         }
     }
 
+    /// Held by each test that keeps a record and then looks for it: one of
+    /// them releases more wraps than are remembered ([`RELEASED`]), after
+    /// which a record another has just kept cannot be told good and is taken
+    /// out (`a_record_kept_is_found_…` failed so in two runs of five of the
+    /// tests under "metal::", 14 Dec 2026).
+    #[cfg(test)]
+    pub(super) static RING_TESTS: Mutex<()> = Mutex::new(());
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -529,6 +537,7 @@ mod made {
 
         #[test]
         fn a_record_kept_is_found_until_its_resource_or_its_wrap_is_released() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let (a, b, c) = (0xfff1_0000_0000_0011u64, 0xfff1_0000_0000_0012u64, 0xfff1_0000_0000_0013u64);
             let (wrap_a, wrap_b) = (0xfff1_0000_0000_00a0u64, 0xfff1_0000_0000_00b0u64);
             let mut stale = 0;
@@ -563,6 +572,7 @@ mod made {
 
         #[test]
         fn a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let (d, wrap_d) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_00d0u64);
             let mut stale = 0;
             put(made(d, wrap_d));
@@ -582,6 +592,7 @@ mod made {
 
         #[test]
         fn a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let (e, wrap_e) = (0xfff3_0000_0000_0031u64, 0xfff3_0000_0000_00e0u64);
             let mut stale = 0;
             // The count is read before the entry is made (`MetalHeap::write_view_in_stripe`): a wrap
@@ -597,6 +608,7 @@ mod made {
 
         #[test]
         fn another_record_at_the_same_place_takes_it() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             let f = 0xfff4_0000_0000_0041u64;
             let other = (1u64..).map(|i| 0xfff4_0001_0000_0000 + i).find(|&k| std::ptr::eq(place(k), place(f))).unwrap();
             let mut stale = 0;
@@ -3207,6 +3219,8 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         }
+        // (Its records kept are looked for: not while a test of `made` releases wraps by the hundred.)
+        let _alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         made::TEST_ON.store(true, Ordering::Relaxed);
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;

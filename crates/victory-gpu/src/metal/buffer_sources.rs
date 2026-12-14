@@ -131,14 +131,31 @@ mod tests {
         assert!(!pooled(4096));
     }
 
+    /// (The counts are the process's, and other tests make and release
+    /// buffers of this source meanwhile: a buffer of 64 KiB made between two
+    /// readings failed this test in one run of five of the tests under
+    /// "metal::", 14 Dec 2026. So the balance is looked for in a moment when
+    /// nobody else changes the count, of many tries; a count that a made
+    /// buffer does not raise by its bytes, or that a release, or a second
+    /// one, leaves off, never balances.)
     #[test]
     fn made_and_released_balance() {
         let h: Handle = 0xdead_0001;
-        let before = COUNTS[Source::Other as usize][1].load(Relaxed);
-        made(h, 128 << 10, Source::Other);
-        assert_eq!(COUNTS[Source::Other as usize][1].load(Relaxed), before + (128 << 10));
-        released(h);
-        released(h);
-        assert_eq!(COUNTS[Source::Other as usize][1].load(Relaxed), before);
+        let bytes = || COUNTS[Source::Other as usize][1].load(Relaxed);
+        let balanced = (0..1000).any(|_| {
+            let before = bytes();
+            made(h, 128 << 10, Source::Other);
+            let with = bytes();
+            released(h);
+            released(h);
+            let after = bytes();
+            let quiet = with == before + (128 << 10) && after == before;
+            if !quiet {
+                std::thread::yield_now();
+            }
+            quiet
+        });
+        assert!(balanced, "made and released never balanced in 1000 tries");
+        assert!(!LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&h)));
     }
 }
