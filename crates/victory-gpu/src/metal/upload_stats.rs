@@ -80,9 +80,28 @@ pub(crate) enum C {
     /// `VICTORY_HEAP_SYNC_REPORT=1`: of the slots made a view, those whose
     /// view record was made into a slot before ([`seen_before`]).
     SeenBefore,
+    /// Of `UntriedTextures`: those never uploaded before (the others wait
+    /// for a finer mip).
+    UntriedFirst,
+    /// The longest single wait for a background look, and the longest
+    /// single later look, of the window (ns; kept by [`longest`]).
+    WorstBgWaitNs,
+    WorstUntriedNs,
+    /// `VICTORY_METAL_BG_NO_WAIT=1`: submissions that left a running
+    /// background look to a later one, and those that waited for it all the
+    /// same: it held a texture never uploaded (or one that waits for a finer
+    /// mip), or one the submission's own later look was to upload.
+    BgLeft,
+    BgWaitedFirst,
+    BgWaitedShared,
 }
 
-const COUNTERS: usize = C::SeenBefore as usize + 1;
+const COUNTERS: usize = C::BgWaitedShared as usize + 1;
+
+/// Keeps `ns` in `c` if it is the window's longest.
+pub(crate) fn longest(c: C, ns: u64) {
+    N[c as usize].fetch_max(ns, Ordering::Relaxed);
+}
 
 /// `VICTORY_HEAP_SYNC_REPORT=1` (log only, off by default): the heap sync
 /// counts, among the slots it makes a view, those whose view record (its
@@ -176,7 +195,9 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         "scan {:.2} ms, phase 1 {:.2} ms (of it checksums {:.2} ms: {:.1} textures, {:.2} MB), detile {:.2} ms, later looks {:.2} ms \
          ({:.1} textures); looked at {:.1}, with work {:.1} (first {:.1}, again {:.1}), commands {:.1}; first bound frames after \
          the view: same {:.2}, next {:.2}, 2-3 {:.2}, 4-15 {:.2}, 16+ {:.2}, no view call {:.2}; background look {:.2} ms/{:.2}, \
-         waited for {:.2} ms",
+         waited for {:.2} ms; longest single wait {:.2} ms, longest single later look {:.2} ms; later looks' textures never \
+         uploaded {:.1}; running background looks left to a later submission {:.2}, waited for a first upload {:.2}, for a \
+         texture of the later look {:.2}",
         ms(C::ScanNs),
         ms(C::Phase1Ns),
         ms(C::SumNs),
@@ -199,6 +220,13 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         ms(C::BgNs),
         n(C::BgLooks),
         ms(C::BgWaitNs),
+        // The two longest are of the window, not per frame.
+        t[C::WorstBgWaitNs as usize] as f64 / 1e6,
+        t[C::WorstUntriedNs as usize] as f64 / 1e6,
+        n(C::UntriedFirst),
+        n(C::BgLeft),
+        n(C::BgWaitedFirst),
+        n(C::BgWaitedShared),
     );
     let heap = format!(
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
@@ -251,6 +279,14 @@ mod tests {
         let (upload, heap) = lines(&t, 2.0);
         assert!(upload.starts_with("scan 2.00 ms, phase 1 0.00 ms"), "{upload}");
         assert!(upload.contains("looked at 5.0, with work 0.0"), "{upload}");
+        // The longest wait and later look are the window's own, not divided by its frames.
+        t[C::WorstBgWaitNs as usize] = 31_000_000;
+        t[C::WorstUntriedNs as usize] = 7_500_000;
+        t[C::UntriedFirst as usize] = 3;
+        t[C::BgLeft as usize] = 1;
+        let upload = lines(&t, 2.0).0;
+        assert!(upload.contains("longest single wait 31.00 ms, longest single later look 7.50 ms; later looks' textures never uploaded 1.5; "), "{upload}");
+        assert!(upload.ends_with("left to a later submission 0.50, waited for a first upload 0.00, for a texture of the later look 0.00"), "{upload}");
         assert!(heap.starts_with("takings 0.0, told 100, changed 25 "), "{heap}");
         assert!(heap.contains("compare and write 1.50 ms"), "{heap}");
         assert!(heap.contains("whose record was made before 0 (counted with"), "{heap}");
