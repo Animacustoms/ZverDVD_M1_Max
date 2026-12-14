@@ -141,9 +141,23 @@ pub(crate) enum C {
     UnkeptTyped,
     UnkeptPart,
     UnkeptNoWrap,
+    /// The timed makings' parts, all kinds together ([`parts_timed`]): the
+    /// entry made from the view, its address words and stride, and the
+    /// slot's writing (its bookkeeping and the tables).
+    PartEntryNs,
+    PartWordsNs,
+    PartWriteNs,
 }
 
-const COUNTERS: usize = C::UnkeptNoWrap as usize + 1;
+const COUNTERS: usize = C::PartWriteNs as usize + 1;
+
+/// A timed making took `entry` to make its entry, `words` for its address
+/// words and stride, and `write` to write the slot.
+pub(crate) fn parts_timed(entry: std::time::Duration, words: std::time::Duration, write: std::time::Duration) {
+    add(C::PartEntryNs, entry.as_nanos() as u64);
+    add(C::PartWordsNs, words.as_nanos() as u64);
+    add(C::PartWriteNs, write.as_nanos() as u64);
+}
 
 /// The asking timed from `started` was answered and its slot written.
 pub(crate) fn kept_timed(started: std::time::Instant) {
@@ -416,7 +430,8 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
          (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released; a view slot's making by kind, \
          about ms (every 64th timed, the clock's own time in it): texture {:.2}, buffer {:.2}, constants {:.2}, sampler {:.2}, \
          empty or null {:.2}; asked and written from what was kept, about {:.2} ms (timed the same way); buffer and constant \
-         views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}",
+         views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}; of the makings' time, about ms: the \
+         entry {:.2}, its address words and stride {:.2}, the slot's writing {:.2}",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -451,6 +466,9 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         n(C::UnkeptTyped),
         n(C::UnkeptPart),
         n(C::UnkeptNoWrap),
+        ms(C::PartEntryNs) * f64::from(TIMED_EVERY),
+        ms(C::PartWordsNs) * f64::from(TIMED_EVERY),
+        ms(C::PartWriteNs) * f64::from(TIMED_EVERY),
     );
     (upload, heap)
 }
@@ -543,9 +561,12 @@ mod tests {
         t[C::UnkeptNoWrap as usize] = 2;
         let heap = lines(&t, 2.0).1;
         assert!(
-            heap.ends_with("from what was kept, about 0.80 ms (timed the same way); buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1"),
+            heap.contains("from what was kept, about 0.80 ms (timed the same way); buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1; "),
             "{heap}"
         );
+        t[C::PartEntryNs as usize] = 25_000;
+        t[C::PartWriteNs as usize] = 50_000;
+        assert!(lines(&t, 2.0).1.ends_with("of the makings' time, about ms: the entry 0.80, its address words and stride 0.00, the slot's writing 1.60"));
     }
 
     /// A thread's every 64th making is timed, and its time goes to its kind.
