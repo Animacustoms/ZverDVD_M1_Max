@@ -583,6 +583,19 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// blank for a frame.
 fn upload_viewed() {
     let frame = crate::frame::current();
+    // mac (`VICTORY_METAL_BIND_DETILE=1`, `texture::at_bind`): the first
+    // uploads detiled since their textures were bound go before every look's
+    // uploads queued below; the thread that makes them is kept from another
+    // round until this submission's uploads are queued. The wait for the
+    // round it is in is part of `upload_ms`.
+    let held = std::time::Instant::now();
+    let order = super::texture::at_bind::hold();
+    if order.is_some() {
+        for (stream, staging) in super::texture::at_bind::take_ready() {
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
+        }
+        UPLOAD_NS.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // mac (`VICTORY_METAL_BG_REFRESH=1`): the look begun at the last present
     // (`texture::background`), waited for if it still runs. Its uploads go
     // first, before any look of this thread's and before the submission.

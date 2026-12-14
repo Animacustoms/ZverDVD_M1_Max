@@ -94,9 +94,16 @@ pub(crate) enum C {
     BgLeft,
     BgWaitedFirst,
     BgWaitedShared,
+    /// `VICTORY_METAL_BIND_DETILE=1` (`super::texture::at_bind`): first
+    /// uploads detiled from their binding on, the thread's rounds and time
+    /// in them, and how long submissions waited for a round.
+    BindTextures,
+    BindRounds,
+    BindNs,
+    BindWaitNs,
 }
 
-const COUNTERS: usize = C::BgWaitedShared as usize + 1;
+const COUNTERS: usize = C::BindWaitNs as usize + 1;
 
 /// Keeps `ns` in `c` if it is the window's longest.
 pub(crate) fn longest(c: C, ns: u64) {
@@ -197,7 +204,8 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
          the view: same {:.2}, next {:.2}, 2-3 {:.2}, 4-15 {:.2}, 16+ {:.2}, no view call {:.2}; background look {:.2} ms/{:.2}, \
          waited for {:.2} ms; longest single wait {:.2} ms, longest single later look {:.2} ms; later looks' textures never \
          uploaded {:.1}; running background looks left to a later submission {:.2}, waited for a first upload {:.2}, for a \
-         texture of the later look {:.2}",
+         texture of the later look {:.2}; detiled from their binding on {:.1} textures in {:.2} rounds, {:.2} ms on that \
+         thread, submissions waited for it {:.2} ms",
         ms(C::ScanNs),
         ms(C::Phase1Ns),
         ms(C::SumNs),
@@ -227,6 +235,10 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         n(C::BgLeft),
         n(C::BgWaitedFirst),
         n(C::BgWaitedShared),
+        n(C::BindTextures),
+        n(C::BindRounds),
+        ms(C::BindNs),
+        ms(C::BindWaitNs),
     );
     let heap = format!(
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
@@ -286,7 +298,16 @@ mod tests {
         t[C::BgLeft as usize] = 1;
         let upload = lines(&t, 2.0).0;
         assert!(upload.contains("longest single wait 31.00 ms, longest single later look 7.50 ms; later looks' textures never uploaded 1.5; "), "{upload}");
-        assert!(upload.ends_with("left to a later submission 0.50, waited for a first upload 0.00, for a texture of the later look 0.00"), "{upload}");
+        assert!(upload.contains("left to a later submission 0.50, waited for a first upload 0.00, for a texture of the later look 0.00; "), "{upload}");
+        t[C::BindTextures as usize] = 90;
+        t[C::BindRounds as usize] = 5;
+        t[C::BindNs as usize] = 6_000_000;
+        t[C::BindWaitNs as usize] = 500_000;
+        let upload = lines(&t, 2.0).0;
+        assert!(
+            upload.ends_with("detiled from their binding on 45.0 textures in 2.50 rounds, 3.00 ms on that thread, submissions waited for it 0.25 ms"),
+            "{upload}"
+        );
         assert!(heap.starts_with("takings 0.0, told 100, changed 25 "), "{heap}");
         assert!(heap.contains("compare and write 1.50 ms"), "{heap}");
         assert!(heap.contains("whose record was made before 0 (counted with"), "{heap}");
