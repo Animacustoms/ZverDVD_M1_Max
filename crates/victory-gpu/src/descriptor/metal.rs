@@ -88,6 +88,122 @@ struct SlotMeta {
     /// A texture view's title resource (0: no texture view), whatever the
     /// view's format, levels or twin: [`MetalHeap::slot_resource`].
     tex_root: u64,
+    /// mac: what the slot was made, for the heap sync's counts
+    /// (`crate::metal::upload_stats::kind`; log only).
+    kind: u8,
+}
+
+/// The CPU-fed texture each slot of a stripe views, by the slot's place
+/// among the stripe's slots ([`SlotTextures::place`]): a pointer a slot, no
+/// hashing. Grown to the highest slot that held one. Asked as the map it
+/// replaces was: by slot index.
+struct SlotTextures<T>(Vec<Option<T>>);
+
+impl<T> SlotTextures<T> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Slot `index`'s place among its stripe's slots: the stripes take the
+    /// heap's blocks of 256 slots in turn (`(index >> 8) & (SLOT_LOCKS - 1)`),
+    /// so a stripe's blocks are every `SLOT_LOCKS`th.
+    #[inline]
+    fn place(index: u32) -> usize {
+        ((index as usize >> 8) / SLOT_LOCKS) << 8 | (index as usize & 0xff)
+    }
+
+    #[inline]
+    fn get(&self, index: &u32) -> Option<&T> {
+        self.0.get(Self::place(*index))?.as_ref()
+    }
+
+    /// Slot `index` holds `value` from now on: what it held.
+    #[inline]
+    fn insert(&mut self, index: u32, value: T) -> Option<T> {
+        let at = Self::place(index);
+        if self.0.len() <= at {
+            self.0.resize_with(at + 1, || None);
+        }
+        self.0[at].replace(value)
+    }
+
+    /// Slot `index` holds nothing from now on: what it held.
+    #[inline]
+    fn remove(&mut self, index: &u32) -> Option<T> {
+        self.0.get_mut(Self::place(*index))?.take()
+    }
+
+    /// No slot holds anything from now on: what they held.
+    fn take_all(&mut self) -> impl Iterator<Item = T> + use<T> {
+        std::mem::take(&mut self.0).into_iter().flatten()
+    }
+}
+
+#[cfg(test)]
+mod slot_textures_tests {
+    use super::{SLOT_LOCKS, SlotTextures};
+    use std::collections::HashMap;
+
+    /// The stripes' arrays answer as the maps by slot index they replace:
+    /// the same answers to the same inserts, removals and lookups, each slot
+    /// asked of its own stripe, over slots of every stripe and of several
+    /// blocks of one stripe.
+    #[test]
+    fn the_array_by_slot_answers_as_the_map_by_slot_index_did() {
+        let stripe_of = |index: u32| (index as usize >> 8) & (SLOT_LOCKS - 1);
+        let mut arrays: Vec<SlotTextures<u64>> = (0..SLOT_LOCKS).map(|_| SlotTextures::new()).collect();
+        let mut maps: Vec<HashMap<u32, u64>> = (0..SLOT_LOCKS).map(|_| HashMap::new()).collect();
+        // Slots up to five blocks of every stripe, and the last slot of a heap of a million.
+        let slots = (SLOT_LOCKS as u32 * 256 * 5).max(1 << 12);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for step in 0..200_000u64 {
+            let r = next();
+            let index = if r & 0xff == 0 { 999_999 } else { (r >> 8) as u32 % slots };
+            let s = stripe_of(index);
+            match (r >> 40) % 4 {
+                0 | 1 => assert_eq!(arrays[s].insert(index, step), maps[s].insert(index, step), "insert at {index}"),
+                2 => assert_eq!(arrays[s].remove(&index), maps[s].remove(&index), "remove at {index}"),
+                _ => assert_eq!(arrays[s].get(&index), maps[s].get(&index), "get at {index}"),
+            }
+        }
+        // What is left is the same, slot by slot, and nothing else is held.
+        let mut held = 0usize;
+        for index in (0..slots).chain([999_999]) {
+            let s = stripe_of(index);
+            assert_eq!(arrays[s].get(&index), maps[s].get(&index), "left at {index}");
+            held += usize::from(arrays[s].get(&index).is_some());
+        }
+        assert_eq!(held, maps.iter().map(HashMap::len).sum::<usize>());
+        assert_eq!(arrays.iter().map(|a| a.0.iter().flatten().count()).sum::<usize>(), held);
+        assert!(held > 1000, "the test holds something: {held}");
+        // Taken all at once (a heap's end), they are what the maps hold, and the arrays hold nothing more.
+        let mut taken: Vec<u64> = arrays.iter_mut().flat_map(|a| a.take_all().collect::<Vec<_>>()).collect();
+        let mut expected: Vec<u64> = maps.iter().flat_map(|m| m.values().copied()).collect();
+        taken.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(taken, expected);
+        assert!(arrays.iter().all(|a| a.0.is_empty()));
+    }
+
+    /// Two slots of one stripe never share a place, and a stripe's places
+    /// are as many as its slots.
+    #[test]
+    fn a_slots_place_is_its_own_in_its_stripe() {
+        let slots = SLOT_LOCKS as u32 * 256 * 3;
+        let mut taken = vec![vec![false; 256 * 3]; SLOT_LOCKS];
+        for index in 0..slots {
+            let stripe = (index as usize >> 8) & (SLOT_LOCKS - 1);
+            let place = SlotTextures::<u64>::place(index);
+            assert!(place < 256 * 3, "slot {index} at {place}");
+            assert!(!std::mem::replace(&mut taken[stripe][place], true), "slot {index} shares place {place}");
+        }
+    }
 }
 
 /// What a view heap's slot names, for the dry run of compute waves
@@ -123,8 +239,12 @@ pub(crate) struct MetalHeap {
     chunk_seen: Box<[[AtomicU64; 8]]>,
     /// Per-slot stripe locks guarding `entries`/`addresses`/`strides`/`keys`
     /// and the currently-bound CPU-fed texture per slot (for `live_slots`).
-    slot_locks: Box<[Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>]>,
-    /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
+    ///
+    /// mac: the textures in an array by slot ([`SlotTextures`]), where a
+    /// map by slot index was hashed into for every slot that gains, loses
+    /// or changes its texture (a heap sync's changed texture slots).
+    slot_locks: Box<[Mutex<SlotTextures<Arc<crate::metal::texture::MetalTexture>>>]>,
+    /// Lock-free bitset mirroring the slots held in `slot_locks` so non-texture slots skip the lookup.
     tex_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
@@ -221,7 +341,7 @@ impl MetalHeap {
             slot_wraps,
             slot_nulls,
             chunk_seen,
-            slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
+            slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(SlotTextures::new())).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
@@ -658,6 +778,12 @@ impl MetalHeap {
         // those whose view record was made into a slot before.
         let report = stats::report();
         let mut seen = 0u64;
+        // mac (log only): of the slots made a view, those of the view records
+        // sampled (every 8th index), and of those the ones made into a slot in
+        // the last 8 frames: what a table of made entries by view record
+        // would answer.
+        let frame = crate::frame::current();
+        let (mut sampled, mut recent) = (0u64, 0u64);
         for &(first, last) in ranges {
             let end = last.min(self.count);
             for idx in first..end {
@@ -674,11 +800,19 @@ impl MetalHeap {
                 if report && !clears {
                     seen += u64::from(stats::seen_before(key));
                 }
+                if !clears && stats::recent_sampled(key) {
+                    sampled += 1;
+                    recent += u64::from(stats::seen_recently(key, frame));
+                }
                 changed.push((idx, handle));
             }
         }
         if changed.is_empty() {
             return;
+        }
+        if sampled != 0 {
+            stats::add(Stat::RecentSampled, sampled);
+            stats::add(Stat::RecentSeen, recent);
         }
         if seen != 0 {
             stats::add(Stat::SeenBefore, seen);
@@ -694,6 +828,10 @@ impl MetalHeap {
     /// Makes `changed` slots (sorted, distinct) under `BUILDING.read()`:
     /// `held` where the caller took it (mac: `crate::put_off`), else taken here.
     fn sync_changed(&self, changed: &[(u32, u64)], held: Option<std::sync::RwLockReadGuard<'static, ()>>) {
+        // mac: the slots made, by what (`crate::metal::upload_stats::kind`; log
+        // only), added once when the sync is done.
+        use crate::metal::upload_stats::{self as stats, kind};
+        let mut kinds = [0u64; kind::COUNT];
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
@@ -711,10 +849,11 @@ impl MetalHeap {
                     None
                 } else if tag != VIEW_TAG || key == 0 {
                     drop_item = self.clear_in_stripe(&mut stripe, idx);
+                    kinds[usize::from(kind::EMPTY)] += 1;
                     None
                 } else {
                     let view = view_at(i, generation);
-                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view);
+                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
                     drop_item = d;
                     n
                 };
@@ -724,6 +863,7 @@ impl MetalHeap {
                 }
             }
             drop(drop_item);
+            stats::add_kinds(&kinds);
             return;
         }
         let mut drops = Vec::new();
@@ -757,6 +897,7 @@ impl MetalHeap {
                         if let Some(d) = self.clear_in_stripe(&mut stripe, idx) {
                             drops.push(d);
                         }
+                        kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
                         stripe_live.push((idx, key));
                         batch_keys.push((i, generation));
@@ -765,7 +906,7 @@ impl MetalHeap {
                 if !batch_keys.is_empty() {
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
-                        let (drop_item, use_item) = self.write_view_in_stripe(&mut stripe, idx, key, pin);
+                        let (drop_item, use_item) = self.write_view_in_stripe(&mut stripe, idx, key, pin, &mut kinds);
                         if let Some(d) = drop_item {
                             drops.push(d);
                         }
@@ -781,6 +922,7 @@ impl MetalHeap {
             }
         }
         drop(drops);
+        stats::add_kinds(&kinds);
     }
 
     #[inline]
@@ -813,7 +955,7 @@ impl MetalHeap {
     #[allow(clippy::type_complexity)]
     fn clear_in_stripe(
         &self,
-        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
     ) -> Option<(
         Option<super::ViewPin>,
@@ -863,10 +1005,11 @@ impl MetalHeap {
     #[allow(clippy::type_complexity)]
     fn write_view_in_stripe(
         &self,
-        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
         key: u64,
         view: Option<super::ViewPin>,
+        kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
     ) -> (
         Option<(
             Option<super::ViewPin>,
@@ -886,6 +1029,8 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
+        // mac: by what it was made, for the heap sync split's line (log only).
+        kinds[usize::from(meta.kind)] += 1;
         let new_tex = meta.texture;
         let new_depth = meta.depth;
         let new_texback = meta.texback;
@@ -1010,7 +1155,8 @@ impl MetalHeap {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else {
                 let view = view_at(i, generation);
-                self.write_view_in_stripe(&mut stripe, index, key, view)
+                // (mac: a slot made outside a heap sync is not in its counts by kind.)
+                self.write_view_in_stripe(&mut stripe, index, key, view, &mut [0; crate::metal::upload_stats::kind::COUNT])
             };
             drop(stripe);
             if let Some((wrap, chunk)) = noted {
@@ -1265,8 +1411,8 @@ impl Drop for MetalHeap {
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
         for stripe in self.slot_locks.iter() {
-            let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
-            for (_, t) in textures {
+            let textures = stripe.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+            for t in textures {
                 crate::metal::texture::remove_slot(&t);
             }
         }
@@ -1313,17 +1459,29 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
 }
 
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
+    // mac: what the slot is made, for the heap sync's counts (log only): a
+    // null view, and a view nothing is made for, stay `kind::EMPTY`.
+    use crate::metal::upload_stats::kind;
     match view {
         View::Constant(address, size) => {
             pages::name_holding(*address, u64::from(*size));
-            buffer(*address, u64::from(*size), meta)
+            let e = buffer(*address, u64::from(*size), meta);
+            meta.kind = kind::CONSTANTS;
+            e
         }
         View::Shader(resource, desc) | View::Unordered(resource, _, desc) => {
             let unordered = matches!(view, View::Unordered(..));
             match crate::resource::buffer_bytes(*resource as This) {
-                Some((at, len)) => buffer_view(at as u64, len, desc.as_ref(), unordered, meta),
+                Some((at, len)) => {
+                    let e = buffer_view(at as u64, len, desc.as_ref(), unordered, meta);
+                    meta.kind = kind::BUFFER;
+                    e
+                }
                 None => match texture_entry(*resource as This, desc.as_ref(), unordered, meta) {
-                    Some(e) => e,
+                    Some(e) => {
+                        meta.kind = kind::TEXTURE;
+                        e
+                    }
                     None => {
                         meta.depth = None;
                         meta.texback = None;
@@ -1341,7 +1499,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
             if resource[0] == 1 {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();
-                buffer_view(address, len, words.as_ref(), *unordered, meta)
+                let e = buffer_view(address, len, words.as_ref(), *unordered, meta);
+                meta.kind = kind::BUFFER;
+                e
             } else if address == 0 {
                 null_view(desc[..10].try_into().ok(), *unordered)
             } else {
@@ -1354,8 +1514,12 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 }
             }
         }
-        View::Sampler(words) if sampler => sampler_entry(*words),
+        View::Sampler(words) if sampler => {
+            meta.kind = kind::SAMPLER;
+            sampler_entry(*words)
+        }
         View::ConsoleSampler(words) if sampler => {
+            meta.kind = kind::SAMPLER;
             let d = crate::sampler::console(words, true);
             let b = d.BorderColor;
             sampler_entry([

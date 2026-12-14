@@ -101,9 +101,102 @@ pub(crate) enum C {
     BindRounds,
     BindNs,
     BindWaitNs,
+    /// The slots a heap sync made, by what they were made ([`kind`]; in
+    /// its order, [`C::KindEmpty`] first).
+    KindEmpty,
+    KindTexture,
+    KindBuffer,
+    KindConstants,
+    KindSampler,
+    /// A texture's memory key asked for a slot ([`timed_memory_key`]): the
+    /// calls (counted by [`MEMORY_KEY_EVERY`]), those timed and their time.
+    MemoryKeyCalls,
+    MemoryKeyTimed,
+    MemoryKeyTimedNs,
+    /// Of the slots made a view, those of the view records sampled
+    /// ([`recent_sampled`]), and of those the ones made into a slot within
+    /// the last [`RECENT_FRAMES`] frames ([`seen_recently`]).
+    RecentSampled,
+    RecentSeen,
 }
 
-const COUNTERS: usize = C::BindWaitNs as usize + 1;
+const COUNTERS: usize = C::RecentSeen as usize + 1;
+
+/// What a heap sync made a slot, for its counts ([`add_kinds`]).
+pub(crate) mod kind {
+    /// Unwritten, cleared, a null view, or a view nothing was made for.
+    pub(crate) const EMPTY: u8 = 0;
+    pub(crate) const TEXTURE: u8 = 1;
+    pub(crate) const BUFFER: u8 = 2;
+    pub(crate) const CONSTANTS: u8 = 3;
+    pub(crate) const SAMPLER: u8 = 4;
+    pub(crate) const COUNT: usize = 5;
+}
+
+/// Adds a heap sync's slots by kind (`tally[kind]`), once for the sync:
+/// its threads do not write one counter slot by slot.
+pub(crate) fn add_kinds(tally: &[u64; kind::COUNT]) {
+    for (k, &n) in tally.iter().enumerate() {
+        if n != 0 {
+            N[C::KindEmpty as usize + k].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A call in this many is timed by [`timed_memory_key`].
+const MEMORY_KEY_EVERY: u32 = 64;
+
+/// `f` (a texture's memory key asked for a slot), every
+/// [`MEMORY_KEY_EVERY`]th call of a thread timed: a clock read costs about
+/// what the key does, so timing each would double what it measures. The
+/// counts are added with the timed call, so up to that many calls a thread
+/// are not counted yet.
+pub(crate) fn timed_memory_key<T>(f: impl FnOnce() -> T) -> T {
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = CALLS.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        n
+    });
+    if !n.is_multiple_of(MEMORY_KEY_EVERY) {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let out = f();
+    since(C::MemoryKeyTimedNs, started);
+    add(C::MemoryKeyTimed, 1);
+    add(C::MemoryKeyCalls, u64::from(MEMORY_KEY_EVERY));
+    out
+}
+
+/// The frames a view record counts as made lately for ([`seen_recently`]).
+pub(crate) const RECENT_FRAMES: u32 = 8;
+/// View records by their index, every 8th one ([`recent_sampled`]): the
+/// record last made into a slot from that place and the frame it was. Two
+/// sampled records share a place only 524,288 indices apart.
+const RECENT_SLOTS: usize = 1 << 16;
+static RECENT_KEY: [AtomicU64; RECENT_SLOTS] = [const { AtomicU64::new(0) }; RECENT_SLOTS];
+static RECENT_FRAME: [std::sync::atomic::AtomicU32; RECENT_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; RECENT_SLOTS];
+
+/// Whether the view record `key` (generation << 32 | index) is one the
+/// heap sync asks [`seen_recently`] about: every 8th index, all of whose
+/// makings are then asked, so the share among them is the share among all.
+pub(crate) fn recent_sampled(key: u64) -> bool {
+    key & 7 == 0
+}
+
+/// Whether the sampled view record `key` was made into a slot within the
+/// last [`RECENT_FRAMES`] frames before `frame` (or earlier in it); it is
+/// remembered as made in `frame`. What a table of made entries by view
+/// record, emptied of what was not used for that long, would have answered.
+pub(crate) fn seen_recently(key: u64, frame: u64) -> bool {
+    let at = (key as u32 >> 3) as usize & (RECENT_SLOTS - 1);
+    let was = RECENT_KEY[at].swap(key, Ordering::Relaxed);
+    let then = RECENT_FRAME[at].swap(frame as u32, Ordering::Relaxed);
+    was == key && (frame as u32).wrapping_sub(then) <= RECENT_FRAMES
+}
 
 /// Keeps `ns` in `c` if it is the window's longest.
 pub(crate) fn longest(c: C, ns: u64) {
@@ -243,7 +336,9 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
     let heap = format!(
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
          write {:.2} ms (the changed ones {:.2} ms over the workers); to a view whose record was made before {:.0} (counted with \
-         VICTORY_HEAP_SYNC_REPORT=1)",
+         VICTORY_HEAP_SYNC_REPORT=1); slots made, by kind: texture {:.0}, buffer {:.0}, constants {:.0}, sampler {:.0}, empty or \
+         null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); of the view records \
+         sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0})",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -254,6 +349,17 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         ms(C::SyncNs),
         ms(C::ChangedNs),
         n(C::SeenBefore),
+        n(C::KindTexture),
+        n(C::KindBuffer),
+        n(C::KindConstants),
+        n(C::KindSampler),
+        n(C::KindEmpty),
+        n(C::MemoryKeyCalls),
+        // The timed calls' mean over all the calls.
+        ms(C::MemoryKeyTimedNs) * t[C::MemoryKeyCalls as usize] as f64 / t[C::MemoryKeyTimed as usize].max(1) as f64,
+        100.0 * t[C::RecentSeen as usize] as f64 / t[C::RecentSampled as usize].max(1) as f64,
+        n(C::RecentSeen),
+        n(C::RecentSampled),
     );
     (upload, heap)
 }
@@ -313,6 +419,60 @@ mod tests {
         assert!(heap.contains("whose record was made before 0 (counted with"), "{heap}");
         t[C::SeenBefore as usize] = 40;
         assert!(lines(&t, 2.0).1.contains("whose record was made before 20 "));
+        // By kind per frame; the key's time is the timed calls' mean over all calls; the share is of the sampled.
+        let mut tally = [0u64; kind::COUNT];
+        tally[usize::from(kind::TEXTURE)] = 30;
+        tally[usize::from(kind::EMPTY)] = 4;
+        for (k, n) in tally.iter().enumerate() {
+            t[C::KindEmpty as usize + k] = *n;
+        }
+        t[C::KindSampler as usize] = 2;
+        t[C::MemoryKeyCalls as usize] = 640;
+        t[C::MemoryKeyTimed as usize] = 10;
+        t[C::MemoryKeyTimedNs as usize] = 5_000;
+        t[C::RecentSampled as usize] = 8;
+        t[C::RecentSeen as usize] = 6;
+        let heap = lines(&t, 2.0).1;
+        assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls, about 0.160 ms "), "{heap}");
+        assert!(heap.ends_with("75% were made into a slot in the last 8 frames (3 of 4)"), "{heap}");
+    }
+
+    /// A sampled view record counts as made lately from its second making
+    /// on, for eight frames after the last one, and not once another record
+    /// took its place or it was left for longer.
+    #[test]
+    fn a_view_record_is_made_lately_for_eight_frames_after_its_last_making() {
+        // Indices of this test's own (the table's last places, which other tests' few views do not reach): every 8th
+        // is sampled.
+        let key = |generation: u64, index: u64| generation << 32 | index;
+        let a = key(3, 0x7_fff8);
+        assert!(recent_sampled(a) && !recent_sampled(a + 1) && recent_sampled(key(9, 0)));
+        assert!(!seen_recently(a, 100), "never made");
+        assert!(seen_recently(a, 100), "again in the frame");
+        assert!(seen_recently(a, 108), "eight frames later");
+        assert!(!seen_recently(a, 117), "nine frames later");
+        assert!(seen_recently(a, 118));
+        // The record at that index made anew (another generation) is another record.
+        assert!(!seen_recently(key(4, 0x7_fff8), 118));
+        assert!(!seen_recently(a, 119), "its place was taken");
+        // Its neighbour among the sampled has a place of its own.
+        assert!(!seen_recently(key(3, 0x7_fff0), 119));
+        assert!(seen_recently(a, 120));
+    }
+
+    /// Every 64th call of a thread is timed, and the calls are counted with it.
+    #[test]
+    fn a_memory_key_call_in_sixty_four_is_timed() {
+        std::thread::spawn(|| {
+            let before = (N[C::MemoryKeyCalls as usize].load(Ordering::Relaxed), N[C::MemoryKeyTimed as usize].load(Ordering::Relaxed));
+            let sum: u32 = (0..200).map(|i| timed_memory_key(|| i)).sum();
+            assert_eq!(sum, 199 * 200 / 2, "each call's own result");
+            let after = (N[C::MemoryKeyCalls as usize].load(Ordering::Relaxed), N[C::MemoryKeyTimed as usize].load(Ordering::Relaxed));
+            // (Other tests' threads may add theirs meanwhile.)
+            assert!(after.0 >= before.0 + 192 && after.1 >= before.1 + 3, "{before:?} {after:?}");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A record is seen from its second making on, until another record of
