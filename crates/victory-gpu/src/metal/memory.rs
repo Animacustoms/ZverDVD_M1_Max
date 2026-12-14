@@ -1101,6 +1101,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         if !overlapped(&map, at, len) {
             insert_slice(&mut map, at, len, handle, base_offset, gpu);
             drop(map);
+            #[cfg(test)]
+            crate::descriptor::metal::stall_point();
             crate::mirror_cover::entered_shared();
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
             return;

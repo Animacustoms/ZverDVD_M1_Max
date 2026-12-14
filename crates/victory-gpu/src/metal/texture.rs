@@ -4556,12 +4556,19 @@ mod tests {
         let new_view = t.view(same).expect("view");
         assert_ne!(new_view.handle, old_view.handle, "the old texture's view");
         assert_eq!(new_view.handle, n.view(same).expect("view").handle, "not the promoted texture's view");
-        assert!(repoints_waiting());
+        // (The slots to rewrite are the process's, and any submission rewrites
+        // them: another test's, come between the promotion and this look, had
+        // this read false in one run of five of the tests under "metal::",
+        // 14 Dec 2026. So it must hold only when no submission but this
+        // test's own came between its two.)
+        let waiting = repoints_waiting();
+        let cleared = serial;
         let out = alloc();
         let w = m.wrap(out as *const u8, 1 << 16).expect("wrap");
         let mut s = Stream::default();
         s.download(n.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, 0, 256, 256 * 64);
         let serial = m.submit(&mut s).expect("submit");
+        assert!(waiting || serial > cleared + 1, "the promotion left no slots to rewrite");
         assert!(!repoints_waiting(), "the submission did not rewrite the slots first");
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the download timed out");
         // SAFETY: the GPU is done with it.
@@ -4783,6 +4790,13 @@ mod tests {
         assert_eq!(e.kept_clean(|bit| bit == 9), Some(true));
     }
 
+    /// Held by the two tests of the trackers waiting to be dropped
+    /// (`PENDING_DETACH`, the process's): one counts those it left waiting,
+    /// the other drops all that wait before its pool goes, and the count was
+    /// 0 for 8 when they ran together (one run of five of the tests under
+    /// "metal::", 14 Dec 2026).
+    static PENDING_DETACH_TESTS: Mutex<()> = Mutex::new(());
+
     /// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0, c6b97b8):
     /// between two walks that take entries out, the entries with a clean kept
     /// bit are passed over, a write to a texture's memory brings it back, and
@@ -4794,6 +4808,7 @@ mod tests {
     #[test]
     fn with_viewed_fast_clean_entries_are_passed_over_and_detaches_are_paced() {
         use crate::metal::streaming::{C, counted};
+        let _alone = PENDING_DETACH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let page = crate::watch::PAGE;
         let pool = crate::watch::tests::pool(3);
         // A texture (no Metal object behind it) with a tracker of `[at, at + page)`, its pages
@@ -4916,6 +4931,7 @@ mod tests {
     #[test]
     fn with_viewed_fast_a_finer_mip_is_uploaded_though_the_kept_bit_is_clean() {
         let name = "with_viewed_fast_a_finer_mip_is_uploaded_though_the_kept_bit_is_clean";
+        let _alone = PENDING_DETACH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         if super::super::metal().is_none() {
             println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
             return;
