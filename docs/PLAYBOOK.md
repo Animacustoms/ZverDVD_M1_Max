@@ -4,6 +4,8 @@
 
 Everything else was measured in a log or read in code. Single-run numbers are marked as such; they are not A/B results.
 
+Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES.md).
+
 ---
 
 ## 1. How we test
