@@ -1032,6 +1032,72 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
+    execute_as(request, input, bcpack_direct())
+}
+
+/// mac: `VICTORY_DSTORAGE_BCPACK_DIRECT=1` (off by default), from vodka-macos
+/// e64c6ae's BCPack path (`dstorage/store.rs`), without its disk store: a
+/// BCPack request's buffers are the worker's own, kept between requests
+/// ([`Scratch`]), where each request allocated and zeroed new ones: the
+/// inflated source of a zlib-then-BCPack request (its intermediate size, up
+/// to 24 MiB) and, for a destination of scattered physical pages, the
+/// unpacked bytes before they are written to the pages. BCPack is still
+/// unpacked straight into the destination otherwise, as before. The bytes
+/// written are the same; what it saves (allocation, zeroing, the first
+/// touch of fresh pages under Rosetta) is not measured yet.
+fn bcpack_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_BCPACK_DIRECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                keep_mib = Scratch::KEEP >> 20,
+                "VICTORY_DSTORAGE_BCPACK_DIRECT=1: BCPack requests reuse each worker's buffers"
+            );
+        }
+        on
+    })
+}
+
+/// A worker's buffer kept between requests (`VICTORY_DSTORAGE_BCPACK_DIRECT`):
+/// grown to the largest request since, never shrunk below [`Scratch::KEEP`];
+/// one larger is given back after its request.
+struct Scratch(std::cell::RefCell<Vec<u8>>);
+
+impl Scratch {
+    /// The most kept per buffer and worker: two buffers a worker, so with
+    /// the pool's workers a bound of its own beside the staging budget,
+    /// which counts a request's intermediate only while it runs.
+    const KEEP: usize = 4 << 20;
+
+    const fn new() -> Self {
+        Self(std::cell::RefCell::new(Vec::new()))
+    }
+
+    /// Runs `f` on the buffer's first `len` bytes. Bytes there may be an
+    /// earlier request's: `f` reads only what it wrote.
+    fn with<R>(&self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut buffer = self.0.borrow_mut();
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        let result = f(&mut buffer[..len]);
+        if buffer.len() > Self::KEEP {
+            *buffer = Vec::new();
+        }
+        result
+    }
+}
+
+thread_local! {
+    /// The inflated source of a zlib-then-BCPack request.
+    static INFLATED: Scratch = const { Scratch::new() };
+    /// A BCPack request's unpacked bytes for scattered physical pages.
+    static SCATTERED: Scratch = const { Scratch::new() };
+}
+
+/// [`execute`], with `direct`: `VICTORY_DSTORAGE_BCPACK_DIRECT`.
+fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1069,6 +1135,37 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         None
     };
     let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
+    let done = || {
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size,
+            "dstorage: request done"
+        );
+    };
+    // mac (`VICTORY_DSTORAGE_BCPACK_DIRECT`): BCPack through the worker's
+    // own buffers.
+    if let (true, Some(tables)) = (direct, tables) {
+        let unpack = |packed: &[u8]| {
+            into_destination_with(request, size, Some(&SCATTERED), |out| {
+                bcpack::decode(bc, packed, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            })
+        };
+        if options & ZLIB != 0 {
+            INFLATED.with(|scratch| {
+                scratch.with(request.intermediate_size as usize, |packed| {
+                    let n = inflate(&source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                    unpack(&packed[..n])
+                })
+            })?;
+        } else {
+            unpack(&source)?;
+        }
+        done();
+        return Ok(());
+    }
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1084,12 +1181,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
-    tracing::trace!(
-        options = format_args!("{options:#x}"),
-        offset = request.offset,
-        size,
-        "dstorage: request done"
-    );
+    done();
     Ok(())
 }
 
@@ -1267,6 +1359,17 @@ fn into_destination(
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    into_destination_with(request, len, None, fill)
+}
+
+/// [`into_destination`], the buffer for scattered pages from `scratch`
+/// (`VICTORY_DSTORAGE_BCPACK_DIRECT`) when given, else allocated.
+fn into_destination_with(
+    request: &Request,
+    len: usize,
+    scratch: Option<&'static std::thread::LocalKey<Scratch>>,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
@@ -1291,10 +1394,33 @@ fn into_destination(
     if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
         return fill(window.bytes()).map(drop);
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    match scratch {
+        Some(scratch) => scratch.with(|scratch| {
+            scratch.with(len, |data| {
+                let n = fill(data)?;
+                write_scattered(request, offset, len, &list, &data[..n])
+            })
+        }),
+        None => {
+            let mut data = vec![0; len];
+            let n = fill(&mut data)?;
+            write_scattered(request, offset, len, &list, &data[..n])
+        }
+    }
+}
+
+/// Writes `data` (the first bytes of the destination's `len`) to the
+/// physical pages the request's list names (`list` reads it), from `offset`
+/// in the first.
+fn write_scattered(
+    request: &Request,
+    offset: usize,
+    len: usize,
+    list: &dyn Fn() -> Vec<usize>,
+    data: &[u8],
+) -> Result<(), HRESULT> {
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    if super::xmem::write_physical(&pages, offset, data) {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1308,7 +1434,7 @@ fn into_destination(
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
-        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
+        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, data) {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -1884,6 +2010,57 @@ mod tests {
         l.finish(&second, Ok(()));
         assert_eq!(l.staged, 0);
         assert_eq!(outputs[1], bc4_blocks());
+    }
+
+    /// `VICTORY_DSTORAGE_BCPACK_DIRECT`: zlib-then-BCPack and BCPack alone
+    /// write the same bytes through the worker's buffers, request after
+    /// request, with stale bytes left in them from a longer one.
+    #[test]
+    fn bcpack_through_the_workers_buffers_writes_the_same_bytes() {
+        with_test_tables();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        // A longer intermediate first leaves stale bytes past the stream.
+        INFLATED.with(|s| s.with(BC4_STREAM.len() + 64, |b| b.fill(0xEE)));
+        for direct in [false, true, true] {
+            let mut out = [0u8; 16];
+            let mut r = request(
+                ZLIB | (4 << 1) | MEMORY_SOURCE,
+                out.as_mut_ptr().cast(),
+                16,
+                packed.as_ptr().cast(),
+                0,
+                packed.len(),
+            );
+            r.intermediate_size = BC4_STREAM.len() as u32;
+            assert_eq!(execute_as(&r, &mut Vec::new(), direct), Ok(()), "zlib then BCPack, direct {direct}");
+            assert_eq!(out, bc4_blocks(), "zlib then BCPack, direct {direct}");
+            let mut out = [0u8; 16];
+            let stream = BC4_STREAM.to_vec();
+            let r = request(
+                (4 << 1) | MEMORY_SOURCE,
+                out.as_mut_ptr().cast(),
+                16,
+                stream.as_ptr().cast(),
+                0,
+                stream.len(),
+            );
+            assert_eq!(execute_as(&r, &mut Vec::new(), direct), Ok(()), "BCPack, direct {direct}");
+            assert_eq!(out, bc4_blocks(), "BCPack, direct {direct}");
+        }
+    }
+
+    #[test]
+    fn a_workers_buffer_is_kept_up_to_its_bound_and_given_back_past_it() {
+        let scratch = Scratch::new();
+        scratch.with(100, |b| {
+            assert_eq!(b.len(), 100);
+            b.fill(7);
+        });
+        // Kept: a shorter request sees the earlier bytes, and keeps them.
+        scratch.with(10, |b| assert_eq!(b, [7; 10]));
+        assert_eq!(scratch.0.borrow().len(), 100);
+        scratch.with(Scratch::KEEP + 1, |b| assert_eq!(b.len(), Scratch::KEEP + 1));
+        assert_eq!(scratch.0.borrow().capacity(), 0, "past the bound it is given back");
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
