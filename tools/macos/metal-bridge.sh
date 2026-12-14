@@ -740,6 +740,12 @@ static void remap_drop(u64 handle)
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
 static _Atomic long long mem_wrap, mem_buf, mem_tex;
+// make_buffer's buffers (the title's physical-page sections, mostly): made in the buffer heaps and let go from them
+// (count, bytes), and made standalone; with the released objects still held for the GPU (VICTORY_METAL_HOLD_RELEASE),
+// printed by say_memory as a "section buffers" line: whether the "buf heaps" use that grows in play is sections the
+// title keeps or ones that never come back. Counting only, always on (a few atomic adds a section).
+static _Atomic u64 sb_made_n, sb_made_b, sb_solo_n, sb_solo_b, sb_gone_n, sb_gone_b;
+static unsigned long held_count(void);
 static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
 // Guard the pools: tex_heap_lock for tex_heaps and rt_heaps, buf_heap_lock for buf_heaps.
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
@@ -773,6 +779,17 @@ static void say_memory(const char *when)
     fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    {
+        static u64 p_made_n, p_made_b, p_gone_n, p_gone_b;
+        const u64 mn = atomic_load(&sb_made_n), mb = atomic_load(&sb_made_b), gn = atomic_load(&sb_gone_n), gb2 = atomic_load(&sb_gone_b);
+        fprintf(stderr, "victory_metal: section buffers: in heaps made %llu (%.1f MiB) and let go %llu (%.1f MiB) since the line before; "
+                "live %lld (%.1f MiB); made %llu (%.1f MiB) and let go %llu (%.1f MiB) in all; standalone made %llu (%.1f MiB); "
+                "released objects held for the GPU %lu\n",
+                mn - p_made_n, (mb - p_made_b) / 1048576.0, gn - p_gone_n, (gb2 - p_gone_b) / 1048576.0,
+                (long long)(mn - gn), ((double)mb - (double)gb2) / 1048576.0, mn, mb / 1048576.0, gn, gb2 / 1048576.0,
+                atomic_load(&sb_solo_n), atomic_load(&sb_solo_b) / 1048576.0, held_count());
+        p_made_n = mn; p_made_b = mb; p_gone_n = gn; p_gone_b = gb2;
+    }
 }
 
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -2639,6 +2656,13 @@ static int hold_release(void) { static int on = -1; if (on < 0) { const char *v 
 static NSMutableArray *held_objects;     // released objects, oldest first
 static NSMutableArray *held_serials;     // NSNumber: the serial each must see completed
 static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
+static unsigned long held_count(void)
+{
+    os_unfair_lock_lock(&held_lock);
+    const unsigned long n = held_objects.count;
+    os_unfair_lock_unlock(&held_lock);
+    return n;
+}
 static NTSTATUS release_now(void *raw);
 // Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
 static void release_held_in_pool(void);
@@ -2721,6 +2745,11 @@ static NTSTATUS release_now(void *raw)
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
+        // Only make_buffer makes buffers in a heap (the buffer heap pool): one let go, for the "section buffers" line.
+        if (from_heap && [object conformsToProtocol:@protocol(MTLBuffer)]) {
+            atomic_fetch_add(&sb_gone_n, 1);
+            atomic_fetch_add(&sb_gone_b, ((id<MTLBuffer>)object).length);
+        }
         if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             os_unfair_lock_lock(&residency_lock);
             if (res_batch()) {
@@ -8355,9 +8384,11 @@ static NTSTATUS make_buffer(void *p)
         if (pooled) {
             // Reused heap regions are not guaranteed zeroed by Metal.
             memset(b.contents, 0, a->len);
+            atomic_fetch_add(&sb_made_n, 1); atomic_fetch_add(&sb_made_b, b.length);
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
+            atomic_fetch_add(&sb_solo_n, 1); atomic_fetch_add(&sb_solo_b, a->len);
             atomic_fetch_add(&mem_buf, (long long)a->len);
             make_resident(b);
         }
