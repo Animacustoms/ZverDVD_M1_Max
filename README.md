@@ -24,11 +24,6 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
   - The most expensive GPU passes.
   - A new launcher.
 
-> [!IMPORTANT]
-> **Older numbers are not comparable.** The numbers on earlier front pages (up to "18.1 FPS") came from older builds, a fixed standing scene at 720p output and often a cold shader cache.
->
-> The tables below are from build **`9dabe448`** (11 Dec 2026), measured in free play as described in [How we measure](#how-we-measure). The 13 December figures above come from a newer build and the owner's own driving route, so they are not an A/B against those tables either.
-
 ---
 
 ## Current performance (M1 Max, 32 GB)
@@ -76,6 +71,8 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 ## From 7 fps to now
 
 These milestones are **not comparable with each other**. Scenes, output size, method and switches differ from row to row. The table only shows the direction of travel.
+
+Since 10 Dec every number is taken at 1080p output, a much heavier load than the 720p output of the earlier rows (the title renders at 2/3 of the output); how we measure is in [How we measure](#how-we-measure).
 
 | Date | Output | What changed | fps | `gpu_ms` |
 |---|---|---|---|---|
