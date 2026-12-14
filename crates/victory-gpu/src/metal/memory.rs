@@ -1089,7 +1089,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         return;
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        // mac: its wait and its hold counted by reason (`crate::mirror_cover`, log only), here and below.
+        let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::WrapSlice);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&at)
@@ -1141,7 +1142,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
         return;
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Wrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
@@ -1603,7 +1604,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
         return;
     }
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
@@ -1624,7 +1625,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)

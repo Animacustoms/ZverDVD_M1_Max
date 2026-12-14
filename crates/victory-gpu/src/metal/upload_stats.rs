@@ -125,9 +125,66 @@ pub(crate) enum C {
     MadeAsked,
     MadeFound,
     MadeStale,
+    /// A view slot's making (its entry made and written), timed every
+    /// [`TIMED_EVERY`]th time a thread makes one ([`kind_timer`]), by what
+    /// it was made ([`kind`]; in its order): the time of the timed ones.
+    KindNsEmpty,
+    KindNsTexture,
+    KindNsBuffer,
+    KindNsConstants,
+    KindNsSampler,
+    /// `VICTORY_HEAP_SYNC_CACHE=1`: the time of the timed askings that were
+    /// answered (the asking and the slot's writing from what was kept), and
+    /// the buffer and constant buffer views made and not kept, by why
+    /// (`crate::descriptor::metal`, `unkept`; in its order from 1).
+    KeptNs,
+    UnkeptTyped,
+    UnkeptPart,
+    UnkeptNoWrap,
 }
 
-const COUNTERS: usize = C::MadeStale as usize + 1;
+const COUNTERS: usize = C::UnkeptNoWrap as usize + 1;
+
+/// The asking timed from `started` was answered and its slot written.
+pub(crate) fn kept_timed(started: std::time::Instant) {
+    since(C::KeptNs, started);
+}
+
+/// A buffer or constant buffer view was made and not kept, for `why` (1 a
+/// typed view, 2 a wrap holds part of it, 3 no wrap holds it).
+pub(crate) fn add_unkept(why: u8) {
+    if (1..=3).contains(&why) {
+        add_at(C::UnkeptTyped as usize + usize::from(why) - 1, 1);
+    }
+}
+
+fn add_at(at: usize, n: u64) {
+    N[at].fetch_add(n, Ordering::Relaxed);
+}
+
+thread_local! {
+    static MAKINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Before a view slot is made: the clock's reading every [`TIMED_EVERY`]th
+/// time on this thread, none otherwise (a reading costs about what a buffer
+/// slot's making does).
+pub(crate) fn kind_timer() -> Option<std::time::Instant> {
+    let n = MAKINGS.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        n
+    });
+    n.is_multiple_of(TIMED_EVERY).then(std::time::Instant::now)
+}
+
+/// The slot timed from `started` was made a `kind`.
+pub(crate) fn kind_timed(started: std::time::Instant, kind: u8) {
+    N[C::KindNsEmpty as usize + usize::from(kind).min(kind::COUNT - 1)].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// A making in this many is timed ([`kind_timer`]).
+const TIMED_EVERY: u32 = 64;
 
 /// Adds a heap sync's slots asked of what is kept, found there and found
 /// no longer good, once for the sync.
@@ -356,7 +413,10 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
          VICTORY_HEAP_SYNC_REPORT=1); slots made, by kind: texture {:.0}, buffer {:.0}, constants {:.0}, sampler {:.0}, empty or \
          null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); of the view records \
          sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0}); written from what was kept \
-         (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released",
+         (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released; a view slot's making by kind, \
+         about ms (every 64th timed, the clock's own time in it): texture {:.2}, buffer {:.2}, constants {:.2}, sampler {:.2}, \
+         empty or null {:.2}; asked and written from what was kept, about {:.2} ms (timed the same way); buffer and constant \
+         views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -381,6 +441,16 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         n(C::MadeFound),
         n(C::MadeAsked),
         n(C::MadeStale),
+        // The timed makings' time for all the makings.
+        ms(C::KindNsTexture) * f64::from(TIMED_EVERY),
+        ms(C::KindNsBuffer) * f64::from(TIMED_EVERY),
+        ms(C::KindNsConstants) * f64::from(TIMED_EVERY),
+        ms(C::KindNsSampler) * f64::from(TIMED_EVERY),
+        ms(C::KindNsEmpty) * f64::from(TIMED_EVERY),
+        ms(C::KeptNs) * f64::from(TIMED_EVERY),
+        n(C::UnkeptTyped),
+        n(C::UnkeptPart),
+        n(C::UnkeptNoWrap),
     );
     (upload, heap)
 }
@@ -456,11 +526,41 @@ mod tests {
         let heap = lines(&t, 2.0).1;
         assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls, about 0.160 ms "), "{heap}");
         assert!(heap.contains("75% were made into a slot in the last 8 frames (3 of 4); "), "{heap}");
-        assert!(heap.ends_with("written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 0 of 0 asked, 0.0 kept ones dropped for a wrap released"), "{heap}");
+        assert!(heap.contains("written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 0 of 0 asked, 0.0 kept ones dropped for a wrap released; "), "{heap}");
         t[C::MadeAsked as usize] = 100;
         t[C::MadeFound as usize] = 80;
         t[C::MadeStale as usize] = 3;
-        assert!(lines(&t, 2.0).1.ends_with("(VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked, 1.5 kept ones dropped for a wrap released"));
+        // A kind's time is its timed makings' time for all its makings: 64 times it.
+        t[C::KindNsTexture as usize] = 50_000;
+        t[C::KindNsBuffer as usize] = 12_500;
+        let heap = lines(&t, 2.0).1;
+        assert!(heap.contains("(VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked, 1.5 kept ones dropped for a wrap released; "), "{heap}");
+        assert!(heap.contains("the clock's own time in it): texture 1.60, buffer 0.40, constants 0.00, sampler 0.00, empty or null 0.00; "), "{heap}");
+        t[C::KeptNs as usize] = 25_000;
+        add_unkept(0);
+        add_unkept(9);
+        t[C::UnkeptTyped as usize] = 6;
+        t[C::UnkeptNoWrap as usize] = 2;
+        let heap = lines(&t, 2.0).1;
+        assert!(
+            heap.ends_with("from what was kept, about 0.80 ms (timed the same way); buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1"),
+            "{heap}"
+        );
+    }
+
+    /// A thread's every 64th making is timed, and its time goes to its kind.
+    #[test]
+    fn a_making_in_sixty_four_is_timed_by_its_kind() {
+        std::thread::spawn(|| {
+            let before = N[C::KindNsBuffer as usize].load(Ordering::Relaxed);
+            let timed: Vec<bool> = (0..128).map(|_| kind_timer().is_some()).collect();
+            assert_eq!(timed.iter().filter(|&&t| t).count(), 2);
+            assert!(timed[63] && timed[127]);
+            kind_timed(std::time::Instant::now() - std::time::Duration::from_micros(5), kind::BUFFER);
+            assert!(N[C::KindNsBuffer as usize].load(Ordering::Relaxed) >= before + 5_000);
+        })
+        .join()
+        .unwrap();
     }
 
     /// A sampled view record counts as made lately from its second making

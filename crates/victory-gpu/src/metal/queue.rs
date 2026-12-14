@@ -368,6 +368,8 @@ fn pump(s: &mut State) {
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        // mac: how long it is held shared here (`crate::mirror_cover`, log only).
+        let _held = crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::Submission);
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
