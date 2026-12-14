@@ -132,6 +132,11 @@ impl<T> SlotTextures<T> {
     fn remove(&mut self, index: &u32) -> Option<T> {
         self.0.get_mut(Self::place(*index))?.take()
     }
+
+    /// No slot holds anything from now on: what they held.
+    fn take_all(&mut self) -> impl Iterator<Item = T> + use<T> {
+        std::mem::take(&mut self.0).into_iter().flatten()
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +182,13 @@ mod slot_textures_tests {
         assert_eq!(held, maps.iter().map(HashMap::len).sum::<usize>());
         assert_eq!(arrays.iter().map(|a| a.0.iter().flatten().count()).sum::<usize>(), held);
         assert!(held > 1000, "the test holds something: {held}");
+        // Taken all at once (a heap's end), they are what the maps hold, and the arrays hold nothing more.
+        let mut taken: Vec<u64> = arrays.iter_mut().flat_map(|a| a.take_all().collect::<Vec<_>>()).collect();
+        let mut expected: Vec<u64> = maps.iter().flat_map(|m| m.values().copied()).collect();
+        taken.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(taken, expected);
+        assert!(arrays.iter().all(|a| a.0.is_empty()));
     }
 
     /// Two slots of one stripe never share a place, and a stripe's places
@@ -1399,8 +1411,8 @@ impl Drop for MetalHeap {
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
         for stripe in self.slot_locks.iter() {
-            let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
-            for (_, t) in textures {
+            let textures = stripe.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+            for t in textures {
                 crate::metal::texture::remove_slot(&t);
             }
         }
