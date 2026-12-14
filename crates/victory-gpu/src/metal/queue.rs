@@ -590,9 +590,12 @@ fn upload_viewed() {
     // presented frame too: what it recorded is never held back. The wait is
     // part of `upload_ms`, as the look it stands for was.
     let started = std::time::Instant::now();
-    let background = super::texture::background::take();
-    let taken = background.is_some();
-    if let Some((stream, staging)) = background {
+    use super::texture::background::{self, Taken};
+    let background = background::take();
+    // mac (`VICTORY_METAL_BG_NO_WAIT=1`): a look left running stands for the
+    // frame's whole look all the same; a later submission takes it.
+    let taken = !matches!(background, Taken::None);
+    if let Taken::Uploads(stream, staging) = background {
         UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !stream.is_empty() {
             enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
@@ -621,9 +624,22 @@ fn upload_viewed() {
     let staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else {
-        super::texture::refresh_untried(frame, &mut uploads)
+        let staging = super::texture::refresh_untried(frame, &mut uploads);
+        // mac: the longest single later look of the window (the upload split's line).
+        super::upload_stats::longest(super::upload_stats::C::WorstUntriedNs, started.elapsed().as_nanos() as u64);
+        staging
     };
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // mac (`VICTORY_METAL_BG_NO_WAIT=1`): a look left running that has ended
+    // meanwhile took its pages before this thread's later look took any of
+    // the same textures (`texture::background::wait_if_shared`): its uploads
+    // go first.
+    if background::no_wait()
+        && let Some((stream, staging)) = background::take_done()
+        && !stream.is_empty()
+    {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
+    }
     if uploads.is_empty() {
         return;
     }
