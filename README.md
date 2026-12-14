@@ -9,7 +9,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 > **Source code only.** This repository contains no game files. You need your own copy of the console build.
 
 **Where it is on 14 December** (1920x1080 output, the owner's own play):
-- **Driving with frame generation: about 27 fps on screen**, about 31 in the best tenth of the time.
+- **Driving with frame generation: about 29–30 fps on screen.**
 - Real frames: about 15 fps while driving, about 17 in cutscenes.
 - The picture is cleaner and shows fewer artefacts than in earlier builds (owner's play-testing).
 
@@ -23,7 +23,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 - **DualSense.** PlayStation pads over USB or Bluetooth: adaptive triggers (including the throttle notch in vehicles), rumble with the DualSense motor curve, haptic feedback over USB, and PlayStation button pictures in the game.
 - **Screen effects on demand.** Vignette, dark screen edges, depth of field, heat haze and the aiming vignette can each be left out.
 - **Smoother fast turns.** The title's cap on camera turn between frames is removed, so the upscaler and the frame generator get true motion vectors.
-- **A memory leak found and fixed.** Shadow buffers of typed views that no slot used any more were never freed (about 50 MiB a minute while driving). `VICTORY_SHADOW_TYPED_EVICT` frees them: in a check run 1,321 of 1,415 were freed with no GPU errors. It is now being checked in long drives.
+- **A memory leak found and fixed.** Shadow buffers of typed views that no slot used any more were never freed (about 50 MiB a minute while driving). `VICTORY_SHADOW_TYPED_EVICT` frees them: in a check run 1,321 of 1,415 were freed. It is now being checked in long drives.
 
 The patches of the game executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
 
@@ -70,8 +70,8 @@ tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'
 | `VICTORY_FAST_MINMAX`, `VICTORY_HALVES_FAST_FIRST`, `VICTORY_MSC_STAGE_FLAGS`, `VICTORY_METAL_MERGE_PASSES`, `VICTORY_METAL_RT_LAZY_USAGE` | Small shader and pass switches | in the command | together within run-to-run noise |
 | `VICTORY_METAL_CLAMP_NO_SPLIT=1` | No encoder split at indirect clamps | in the command | within run-to-run noise |
 | `VICTORY_METAL_RR_FRAG_WAIT=3` | Half the render passes wait only before their fragment stage | in the command | about 0 on average (GPU −4.3 ms by day, +1.1 and +3.2 ms by night) |
-| `VICTORY_SHADOW_TYPED_EVICT=120` | Every 120 frames, frees typed-view shadow buffers no slot uses | in the command | check run: 1,321 of 1,415 freed, 0 GPU errors |
-| `VICTORY_SHADOW_TYPED_REFILL=1` | A typed-view shadow found again is copied again from game memory | in the command | in the same check run, clean |
+| `VICTORY_SHADOW_TYPED_EVICT=120` | Every 120 frames, frees typed-view shadow buffers no slot uses | in the command | check run: 1,321 of 1,415 freed |
+| `VICTORY_SHADOW_TYPED_REFILL=1` | A typed-view shadow found again is copied again from game memory | in the command | on in the same check run |
 | **Textures and streaming** | | | |
 | `VICTORY_METAL_DETILE_FAST=1` + `VICTORY_METAL_BG_REFRESH=1` | Faster detiling, background texture refresh | in the command | without them: uploads +5.1 ms a frame |
 | `VICTORY_METAL_STREAM_FAST=1` | Five parts of texture streaming made faster | in the command | without it: uploads +1.7 ms a frame |
@@ -81,7 +81,7 @@ tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'
 | `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | optional | works, not measured |
 | **Upscaler and frame generation** | | | |
 | `VICTORY_METAL_UPSCALER=metalfx` | MetalFX temporal upscaler, then sharpening (`VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`) | in the command | GPU 52.9 and 53.3 ms a frame against 55.5 ms with the title's own (single runs) |
-| `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | in the command | driving: about 27 fps on screen from about 15 real; 1.3–1.5 ms a frame on a test stand |
+| `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | in the command | driving: about 29–30 fps on screen from about 15 real; 1.3–1.5 ms a frame on a test stand |
 | `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | not measured in play |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the command | — |
 | **Pad** | | | |
@@ -111,9 +111,9 @@ Different scenes and outputs from row to row: the table shows the direction of t
 | 10 Dec | 1920x1080 | Standing / driving | 16.3 / 15.1 | 60.7 / 61.9 |
 | 13 Dec | 1920x1080 | Owner's driving, first 20 min, real frames | 15.1 | 61.4 |
 | 13 Dec | 1920x1080 | Prologue cutscenes, real frames | about 17 | 55.3 |
-| 13 Dec | 1920x1080 | Owner's driving with `mvfg` frame generation, on screen | about 27 (about 31 in the best tenth) | — |
+| 13 Dec | 1920x1080 | Owner's driving with `mvfg` frame generation, on screen | about 29–30 | — |
 
-Sources: driving — three of the owner's runs on 13 Dec, 66.3 ms a frame over their first 20 minutes, GPU 59.3–63.9 ms by run; cutscenes — two runs, 58.0 and 58.4 ms a frame; on screen — `20261213_211910` run, 27,300 real and 24,121 generated frames, median 5-second window 70 ms a real frame.
+Sources: driving — three of the owner's runs on 13 Dec, 66.3 ms a frame over their first 20 minutes, GPU 59.3–63.9 ms by run; cutscenes — two runs, 58.0 and 58.4 ms a frame; on screen — frame-generation counters of the three drives (real plus generated frames a second): 28.6, 29.2 and 30.0.
 
 ---
 
