@@ -1075,6 +1075,14 @@ pub struct Options {
     /// outputs or system values besides the position (clip distances and
     /// the like) are refused, so far. The shader cache keys on it.
     pub mesh_pull: bool,
+    /// Mac (`VICTORY_METAL_MESH_PULL_MORE=clip`), with `mesh_pull`: a mesh
+    /// program with clip distances has a compute form too. The distances
+    /// are elements of the vertex in the ring like the others (their
+    /// position exports write them there), and the vertex program declares
+    /// them as the mesh program does, so the rasteriser clips by them.
+    /// Cull distances and the other system values are refused as before.
+    /// The shader cache keys on it.
+    pub mesh_pull_clip: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1291,6 +1299,12 @@ pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
 /// outputs a compute form takes: a position, elements without a system
 /// value, nothing per primitive.
 pub fn mesh_pullable(dxil: &[u8]) -> bool {
+    mesh_pullable_with(dxil, false)
+}
+
+/// [`mesh_pullable`], with `clip` ([`Options::mesh_pull_clip`]) also for a
+/// program with clip distances.
+pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
     let Ok(c) = Container::parse(dxil) else { return false };
     let elements = |fourcc| -> Option<Vec<container::SigElement>> {
         match c.part(fourcc) {
@@ -1299,7 +1313,7 @@ pub fn mesh_pullable(dxil: &[u8]) -> bool {
         }
     };
     mesh_outputs(dxil).is_some()
-        && matches!((elements(FourCC::OSG1), elements(FourCC::PSG1)), (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p).is_none())
+        && matches!((elements(FourCC::OSG1), elements(FourCC::PSG1)), (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p, clip).is_none())
 }
 
 struct Prepared<'a> {
@@ -1752,6 +1766,7 @@ fn emit_form_with(
             fast_flush: options.fast_flush,
             merged_draws: options.merged_draws,
             mesh_pull: options.mesh_pull,
+            mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,
@@ -2676,12 +2691,31 @@ mod tests {
         };
         let outs = [el(3, Some(0), 4), el(0, Some(1), 3), el(0, None, 4), el(0, Some(2), 2)];
         assert_eq!(pull_layout(&outs), (vec![Some(0), Some(16), None, Some(28)], 36));
-        assert!(pull_refused(&outs, &[]).is_none());
-        assert!(pull_refused(&outs, &[el(0, Some(0), 1)]).is_some());
-        assert!(pull_refused(&outs[1..], &[]).is_some());
+        assert!(pull_refused(&outs, &[], false).is_none());
+        assert!(pull_refused(&outs, &[el(0, Some(0), 1)], false).is_some());
+        assert!(pull_refused(&outs[1..], &[], false).is_some());
         for system in [4, 5, 6, 7] {
-            assert!(pull_refused(&[el(3, Some(0), 4), el(system, Some(1), 1)], &[]).is_some(), "{system}");
+            assert!(pull_refused(&[el(3, Some(0), 4), el(system, Some(1), 1)], &[], false).is_some(), "{system}");
         }
+        // `Options::mesh_pull_clip`: clip distances (6) are elements of the
+        // vertex like the others, in their place in the ring; cull distances
+        // and the other system values are refused as before, and so is what
+        // was refused without it.
+        let clipped = [el(3, Some(0), 4), el(6, Some(1), 3), el(0, Some(2), 2)];
+        assert!(pull_refused(&clipped, &[], false).is_some());
+        assert!(pull_refused(&clipped, &[], true).is_none());
+        assert_eq!(pull_layout(&clipped), (vec![Some(0), Some(16), Some(28)], 36));
+        for system in [4, 5, 7] {
+            assert!(pull_refused(&[el(3, Some(0), 4), el(system, Some(1), 1)], &[], true).is_some(), "{system}");
+        }
+        assert!(pull_refused(&clipped, &[el(0, Some(0), 1)], true).is_some());
+        assert!(pull_refused(&clipped[1..], &[], true).is_some());
+        // The vertex program declares the distances as the mesh program
+        // does: the same elements, the clip distances a system value still.
+        let vertex = lower::mesh::pull_vertex(&clipped);
+        let declared = signature(Container::parse(&vertex).unwrap().part(FourCC::OSG1).unwrap().data).unwrap();
+        let shape = |els: &[SigElement]| els.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>();
+        assert_eq!(shape(&declared), shape(&clipped));
     }
 
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,

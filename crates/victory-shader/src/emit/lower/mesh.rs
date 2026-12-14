@@ -812,7 +812,7 @@ impl Lower<'_> {
             // Mac (`Mac::mesh_pull`): no counts to set; every thread's
             // primitive starts culled in the scratch ring (the draw takes
             // every thread's of every group).
-            if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims) {
+            if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims, self.x.mac.mesh_pull_clip) {
                 return Err(why);
             }
             let first = self.pull_base().3;
@@ -1428,16 +1428,24 @@ pub(crate) fn pull_layout(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
 }
 
 /// Mac (`Mac::mesh_pull`): why a mesh program with these outputs has no
-/// compute form (so far), if it has none.
-pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement]) -> Option<Why> {
+/// compute form (so far), if it has none. With `clip`
+/// (`Mac::mesh_pull_clip`) clip distances are no reason: they are elements
+/// of the vertex like the others, written to the ring by their position
+/// exports and declared by the vertex program as the mesh program declares
+/// them, so the rasteriser clips by them as before.
+pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement], clip: bool) -> Option<Why> {
     if !prims.is_empty() {
         return Some("mesh pull: per-primitive outputs");
     }
     if !outputs.iter().any(|e| e.kind == 3 && e.row.is_some()) {
         return Some("mesh pull: no position");
     }
-    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3)) {
-        return Some("mesh pull: a system value besides the position (clip distances and the like)");
+    if outputs.iter().any(|e| !(matches!(e.kind, 0 | 3) || (clip && e.kind == 6))) {
+        return Some(if clip {
+            "mesh pull: a system value besides the position and clip distances"
+        } else {
+            "mesh pull: a system value besides the position (clip distances and the like)"
+        });
     }
     None
 }

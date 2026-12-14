@@ -178,6 +178,52 @@ fn the_converter_takes_a_pulled_mesh_program_and_its_vertex_program() {
     }
 }
 
+/// The converter takes the vertex program of a pulled mesh program with clip
+/// distances (`Options::mesh_pull_clip`, `VICTORY_METAL_MESH_PULL_MORE=clip`):
+/// a position, three clip distances and an attribute, each loaded from the
+/// ring, the distances declared a system value as the mesh program declares
+/// them. With `VICTORY_DXIL_OUT=<folder>` the metallib is written there
+/// (`pull_clip_vs.metallib`).
+#[test]
+fn the_converter_takes_a_pulled_vertex_program_with_clip_distances() {
+    use super::container::SigElement;
+    use victory_metal_proto::STAGE_VERTEX;
+    let el = |name: &str, kind: u8, row: u32, cols: u8| SigElement {
+        name: name.into(),
+        index: 0,
+        kind,
+        comp: 9,
+        interp: if kind == 3 { 4 } else { 2 },
+        row: Some(row),
+        col: 0,
+        cols,
+        usage: 0,
+        half: false,
+    };
+    let outputs = [el("SV_Position", 3, 0, 4), el("SV_ClipDistance", 6, 1, 3), el("TEXCOORD", 0, 2, 2)];
+    assert!(super::lower::mesh::pull_refused(&outputs, &[], true).is_none());
+    assert_eq!(super::lower::mesh::pull_layout(&outputs).1, 36);
+    let vertex = super::lower::mesh::pull_vertex(&outputs);
+    if !installed() {
+        return;
+    }
+    let param = RootParam {
+        kind: RootParam::SRV,
+        register: u32::from(super::PULL_RING),
+        space: super::ROOT_CBV_SPACE,
+        value: 2, // D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        visibility: 0,
+    };
+    let vs = msc::convert(&vertex, STAGE_VERTEX, GRAPHICS_FLAGS, [param].into_iter(), &[], &[], false)
+        .unwrap_or_else(|e| panic!("the vertex program with clip distances: {e}"));
+    assert!(!vs.metallib.is_empty(), "no vertex metallib");
+    if let Some(dir) = std::env::var_os("VICTORY_DXIL_OUT") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("pull_clip_vs.metallib"), &vs.metallib).unwrap();
+    }
+}
+
 /// With `VICTORY_DXIL_OUT=<folder>`: writes the emitter's one-triangle mesh
 /// program (32 threads) as `emitted_ms.dxil`, for
 /// `tools/metal/msc-smoke/run-mesh.sh`, which draws it through the native

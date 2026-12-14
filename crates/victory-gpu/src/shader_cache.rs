@@ -706,6 +706,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a pulled mesh program with clip distances
+    // (`VICTORY_METAL_MESH_PULL_MORE=clip`); off, nothing.
+    let key = if options.mesh_pull && options.mesh_pull_clip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull clip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -815,6 +825,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         merged_draws: false,
         // Only for a mesh pipeline's pull variant, which asks for it.
         mesh_pull: false,
+        mesh_pull_clip: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),

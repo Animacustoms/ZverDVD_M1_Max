@@ -876,6 +876,26 @@ pub(crate) fn pull_scope() -> u8 {
     })
 }
 
+/// `VICTORY_METAL_MESH_PULL_MORE=<clip,linked>` (with
+/// `VICTORY_METAL_MESH_PULL=1`; off by default until measured): the two
+/// kinds of mesh pipeline that have no pull variant for want of the code,
+/// not by their nature, get one. `clip`: a mesh program with clip distances
+/// (`victory_shader::emit::Options::mesh_pull_clip`). `linked`: a pipeline
+/// made of a linked pair (`metal::PullPipeline::new`). (clip, linked).
+#[cfg(windows)]
+pub(crate) fn pull_more() -> (bool, bool) {
+    static MORE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MORE.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_MESH_PULL_MORE").unwrap_or_default();
+        let has = |name: &str| list.split(',').any(|n| n.trim() == name);
+        let more = (has("clip"), has("linked"));
+        if (more.0 || more.1) && mesh_pull() {
+            tracing::info!(clip = more.0, linked = more.1, "VICTORY_METAL_MESH_PULL_MORE: mesh programs with clip distances and pipelines of linked pairs get pull variants too");
+        }
+        more
+    })
+}
+
 /// `VICTORY_METAL_MESH_PULL`: whether the bridge converts mesh and vertex
 /// programs with position invariance (its compatibility flag 16, set unless
 /// `VICTORY_METAL_MSC_FLAGS` gives a mask without it; `metal-bridge.sh`
@@ -935,7 +955,12 @@ pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
         return hit.clone();
     }
     let base = ms.translated()?;
-    let result = if !victory_shader::emit::mesh_pullable(&base.host.dxil) {
+    // A program with clip distances only with the switch, and only such a
+    // program is translated with the option: the others' forms, and their
+    // place in the shader cache, stay as they were.
+    let plain = victory_shader::emit::mesh_pullable(&base.host.dxil);
+    let clip = !plain && pull_more().0 && victory_shader::emit::mesh_pullable_with(&base.host.dxil, true);
+    let result = if !plain && !clip {
         None
     } else {
         let container = {
@@ -949,6 +974,7 @@ pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
         };
         let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
         options.mesh_pull = true;
+        options.mesh_pull_clip = clip;
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None

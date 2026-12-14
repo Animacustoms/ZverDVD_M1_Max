@@ -274,6 +274,8 @@ pub(crate) struct Mac {
     /// A mesh program as a compute program writing a scratch ring
     /// (`emit::Options::mesh_pull`).
     pub mesh_pull: bool,
+    /// And one with clip distances too (`emit::Options::mesh_pull_clip`).
+    pub mesh_pull_clip: bool,
     /// A legacy multiply is the plain product (`emit::Options::plain_legacy_mul`,
     /// a measurement: not exact for zero times infinity or NaN).
     pub plain_legacy_mul: bool,
