@@ -39,11 +39,6 @@ windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 miniz_oxide = "0.9.1"
-# Whole-buffer DEFLATE/zlib (the C library is MIT, the bindings Apache-2.0):
-# the optional inflater of hardware decompression (victory-formats' `zlib`).
-libdeflate-sys = "1.27.1"
-# Only for the inflate microtest (victory-formats' `zlib-rs` feature).
-zlib-rs = "0.6.9"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"

@@ -307,15 +307,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libdeflate-sys"
-version = "1.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -838,11 +829,6 @@ dependencies = [
 [[package]]
 name = "victory-formats"
 version = "0.1.0"
-dependencies = [
- "libdeflate-sys",
- "miniz_oxide",
- "zlib-rs",
-]
 
 [[package]]
 name = "victory-game"
@@ -1107,9 +1093,3 @@ dependencies = [
  "clap",
  "walkdir",
 ]
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
