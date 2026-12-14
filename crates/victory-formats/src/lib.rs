@@ -5,9 +5,10 @@
 //! [`pagetable`] (the title-memory page table the GPU's shaders look
 //! addresses up in), [`extents`] (where the copies a submission flushed
 //! sit in memory, so a byte window reaches only the copies that can
-//! hold it), [`bcpack`] (BCPack texture decompression) and [`xma`] (the XMA2
-//! audio decoder). Opus and the zlib streams used by hardware decompression
-//! are decoded in `victory-hle`, with `opus-pure` and `miniz_oxide`.
+//! hold it), [`bcpack`] (BCPack texture decompression), [`xma`] (the XMA2
+//! audio decoder) and [`zlib`] (the zlib streams of hardware decompression,
+//! with `miniz_oxide` or libdeflate). Opus is decoded in `victory-hle`,
+//! with `opus-pure`.
 
 pub mod abc;
 pub mod bcpack;
@@ -18,3 +19,4 @@ pub mod gfx;
 pub mod pagetable;
 pub mod texture;
 pub mod xma;
+pub mod zlib;
