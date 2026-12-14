@@ -1695,7 +1695,7 @@ impl Recording {
                 if out_bytes == 0 {
                     continue;
                 }
-                let Some(buf) = m.new_buffer(out_bytes.next_multiple_of(65536)) else {
+                let Some(buf) = m.new_buffer_from(out_bytes.next_multiple_of(65536), crate::metal::buffer_sources::Source::Expand) else {
                     self.stage_args = stages;
                     return None;
                 };
@@ -3593,7 +3593,7 @@ impl Recording {
                     let row = u64::from(bw) * fe;
                     let image = row * u64::from(bh);
                     let bytes = (image * u64::from(src_size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_from(bytes.next_multiple_of(1 << 16), crate::metal::buffer_sources::Source::Temp)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3675,7 +3675,7 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_from(alloc, crate::metal::buffer_sources::Source::Temp)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3719,7 +3719,7 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_from(alloc, crate::metal::buffer_sources::Source::Temp)) else {
                         return false;
                     };
                     self.end_pass();

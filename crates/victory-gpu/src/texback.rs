@@ -836,7 +836,7 @@ pub(crate) fn record_metal(
             (h, c)
         } else {
             drop(free);
-            let b = m.new_buffer(alloc_bytes)?;
+            let b = m.new_buffer_from(alloc_bytes, crate::metal::buffer_sources::Source::Readback)?;
             (b.handle, b.cpu)
         }
     };
