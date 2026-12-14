@@ -125,6 +125,7 @@ fn lowered_with(
 const EARLY: Mac = Mac {
     merged_draws: false,
     mesh_pull: false,
+    mesh_pull_clip: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,
@@ -309,6 +310,7 @@ fn the_early_depth_option_reaches_the_translation() {
 const WRITERS: Mac = Mac {
     merged_draws: false,
     mesh_pull: false,
+    mesh_pull_clip: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,

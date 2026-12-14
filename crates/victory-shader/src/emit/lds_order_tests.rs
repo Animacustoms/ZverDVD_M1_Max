@@ -20,6 +20,7 @@ const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
     merged_draws: false,
     mesh_pull: false,
+    mesh_pull_clip: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,
