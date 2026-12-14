@@ -352,10 +352,13 @@ fn say_held(frame: u64, all_n: u64, target_n: u64, target_b: u64, live_b: u64, u
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
-    const UNUSED_HIGH: u64 = 256 << 20;
-    const UNUSED_LOW: u64 = 64 << 20;
-    const TOTAL_HIGH: u64 = 3 << 30;
-    const MIN_AGE: u64 = 30;
+    // mac: 256/64 MiB unused, 3 GiB in all, 30 frames, unless `VICTORY_TEX_EVICT_*` say otherwise.
+    let super::evict_limits::Limits {
+        unused_high,
+        unused_low,
+        total_high,
+        min_age,
+    } = super::evict_limits::get();
     let watch = super::evict_watch::on();
     if watch {
         super::evict_watch::report();
@@ -383,7 +386,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 } else {
                     ub += t.est_bytes;
                     let lu = t.last_used.load(Ordering::Relaxed);
-                    if frame.saturating_sub(lu) >= MIN_AGE {
+                    if frame.saturating_sub(lu) >= min_age {
                         cands.push((lu, k, t.memory, t.est_bytes));
                     }
                 }
@@ -398,14 +401,14 @@ pub(crate) fn evict_unused(frame: u64) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
     }
     say_held(frame, all_n, target_n, target_b, live_b, unused_b, cands.len());
-    if (unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH) && !cands.is_empty() {
+    if (unused_b > unused_high || live_b + unused_b > total_high) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         // In the order of their last use, each under the lock of its memory's map.
         for (_, k, mem, sz) in cands {
-            if rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH {
+            if rem_unused <= unused_low && live_b + rem_unused <= total_high {
                 break;
             }
             let mut map = texture_shard(mem).write().unwrap_or_else(|e| e.into_inner());
@@ -413,7 +416,7 @@ pub(crate) fn evict_unused(frame: u64) {
             let ok = m.get(&k).is_some_and(|t| {
                 !t.target
                     && t.live_slots.load(Ordering::Acquire) == 0
-                    && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
+                    && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
             });
             if ok && let Some(t) = m.remove(&k) {
                 if watch {
