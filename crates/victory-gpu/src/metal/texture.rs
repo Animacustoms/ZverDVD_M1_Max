@@ -1797,7 +1797,7 @@ impl StagingChunk {
             min_bytes.next_multiple_of(1 << 16)
         };
         let m = super::metal()?;
-        if let Some(b) = m.new_buffer(size) {
+        if let Some(b) = m.new_buffer_from(size, super::buffer_sources::Source::Staging) {
             return Some(Self {
                 raw: Some(RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false }),
             });

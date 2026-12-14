@@ -321,6 +321,8 @@ pub fn metal_wait_serial(serial: u64) {
         metal::waits::add(metal::waits::Wait::Xmem, started.elapsed());
     }
 }
+// mac: the title's physical-page allocations, for the "buffer sources" line.
+pub use metal::buffer_sources::physical_allocation as note_physical_allocation;
 // mac: stage 2's counts (`notes/alias-physical-design.md`, I0).
 #[cfg(windows)]
 pub use physical_runs::{

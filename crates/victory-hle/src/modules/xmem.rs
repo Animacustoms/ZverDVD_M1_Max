@@ -873,6 +873,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    // mac: the "buffer sources" line's count of the title's allocations.
+    victory_gpu::note_physical_allocation(n);
     if victory_gpu::metal_physical_heaps() {
         let Some(sections) = allocate_sections(n, |pages| {
             let size = pages * PAGE;

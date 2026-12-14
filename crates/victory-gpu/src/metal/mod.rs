@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 pub(crate) mod bridge;
+pub(crate) mod buffer_sources;
 pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
@@ -205,10 +206,20 @@ impl Metal {
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
+    // Outside tests every caller names its source (`new_buffer_from`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
+        self.new_buffer_from(len, buffer_sources::Source::Other)
+    }
+
+    /// [`Self::new_buffer`] for `source` (mac: the "buffer sources" line).
+    pub(crate) fn new_buffer_from(&self, len: usize, source: buffer_sources::Source) -> Option<SharedBuffer> {
         let mut a = NewBufferArgs { len: len as u64, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+        if a.ok != 0 && a.cpu != 0 {
+            buffer_sources::made(a.handle, len as u64, source);
+        }
         (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
@@ -218,6 +229,7 @@ impl Metal {
 
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
+        buffer_sources::released(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
