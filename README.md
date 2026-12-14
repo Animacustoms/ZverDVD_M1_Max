@@ -121,6 +121,36 @@ The full approved launch set, the per-switch verdicts and the open questions are
 
 Still in the base but unproven: five small shader switches (`FAST_MINMAX`, `HALVES_FAST_FIRST`, `MSC_STAGE_FLAGS`, `MERGE_PASSES`, `RT_LAZY_USAGE`). Without them the frame was 3.1 ms longer and `gpu_ms` 0.2 ms shorter. Both are below what one run can tell apart.
 
+### Added in December 2026: upscaler, frame generation, DualSense, screen effects
+
+Every item is off by default and turned on by its own switch. Frame generation is not counted in the fps figures above.
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_METAL_UPSCALER=metalfx` | Apple's MetalFX temporal upscaler in place of the title's own, then a sharpening pass (`VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`) |
+| `VICTORY_FRAMEGEN=mvfg` or `=metalfx` | One generated frame between two real ones: from the title's motion vectors (`mvfg`) or with Apple's `MTLFXFrameInterpolator` (`metalfx`) |
+| `VICTORY_DUALSENSE=1` | PlayStation pads (DualSense, DualSense Edge, DualShock 4; USB and Bluetooth) read directly over HID; needs a Wine prefix without `DisableHidraw` |
+| `VICTORY_DS_TRIGGERS=1` | Adaptive trigger effects, including the throttle notch in vehicles |
+| `VICTORY_DS_RUMBLE=1` | Rumble with the motor curve the title uses for a DualSense |
+| `VICTORY_DS_HAPTICS=1` | Haptic feedback, over USB only: played on the pad's actuators through its 4-channel USB audio endpoint (`VICTORY_DS_HAPTICS_GAIN_DB`) |
+| `VICTORY_PROMPTS=playstation` or `=auto` | PlayStation button pictures in place of Xbox ones (`auto`: when a PlayStation pad is open) |
+| `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on how far the camera turns between frames, so a fast turn keeps its true motion vectors (less smearing with an upscaler) |
+| `VICTORY_POSTFX_VIGNETTE=0`, `_DARK_EDGES=0`, `_DOF=0`, `_HEAT_HAZE=0` | Leave out the vignette, the dark screen edges, depth of field or heat haze; the shaders are patched before translation |
+| `VICTORY_POSTFX_AIM_VIGNETTE=0` | Leaves out the darker vignette when aiming or moving fast |
+| `VICTORY_METAL_MESH_PULL_MORE=linked` | Mesh pipelines made of a linked pair (linked only to fit Metal's limit on mesh outputs) also get the compute variant that runs before the pass (the M1 has no mesh shading) |
+| `VICTORY_METAL_BG_NO_WAIT=1` | With `VICTORY_METAL_BG_REFRESH=1`: a submission leaves a background texture look that is still running to a later submission, unless the look holds a first upload |
+
+The patches of the executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
+
+Measured so far, on an M1 Max:
+- A check run with the upscaler, frame generation, the DualSense set, the turn-limit patch and every screen effect left out ran into the story's first cutscenes with no crash and 0 GPU errors; 7,304 frames were generated.
+- With `VICTORY_METAL_MESH_PULL_MORE=linked`, the linked mesh draws left to the mesh stage went from 144 to 0. Three check runs reached the end of the prologue with 0 GPU errors.
+- In single check runs with the MetalFX upscaler, the GPU time per frame was 2–3 ms lower than in a run of the base (52.9 and 53.3 ms against 55.5 ms); one run each, not an A/B series.
+- The `mvfg` generator costs 1.3–1.5 ms a frame on a test stand.
+- Reading a DualSense over USB takes about 2 % of one core.
+
+Not measured yet: the fps gained with frame generation, an A/B series for the MetalFX upscaler, and the cost or gain of the screen-effect switches and of `VICTORY_METAL_BG_NO_WAIT`.
+
 ---
 
 ## How we measure
@@ -200,6 +230,8 @@ Step-by-step guide: [docs/USAGE.md](docs/USAGE.md). Every switch is documented u
 ## Credits and origins
 
 ZverDVD is a fork of [devkingsos/ForjaVI](https://github.com/devkingsos/ForjaVI), which builds on *VIctory* and *ApplePickerVI* by halfwave50, Marvis, Pragyaan Gaur, maxdp66 and their contributors.
+
+Parts of the December additions are ported from [mathiash98/vodka-macos](https://github.com/mathiash98/vodka-macos) at e64c6ae (GPL-3.0, like this project), which builds on Darner and VIda: the MetalFX upscaler's FidelityFX answers, the `mvfg` frame generator, the DualSense support (pads, triggers, rumble, haptics), the PlayStation button pictures, the turn-limit patch and the screen-effect patches (the vignette and dark-edge ones go back to ZiZc3's VI-Patch). Each ported file and commit names its source.
 
 This project is not affiliated with or endorsed by the publisher of any game, Microsoft or Apple.
 
