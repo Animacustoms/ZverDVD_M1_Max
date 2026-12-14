@@ -112,6 +112,50 @@ mod unkept {
     pub(super) const NO_WRAP: u8 = 3;
 }
 
+/// mac: `VICTORY_BUILDING_SHORT=1` (off by default; from arch/ds-queue
+/// 53d5201c, its readers' part alone): a heap sync's batch
+/// (`MetalHeap::sync_changed`, where it takes `BUILDING` itself) lets the
+/// lock go and takes it again about every [`SHORT_CHUNK`] slots, after
+/// noting the uses of the slots made so far.
+///
+/// Why: an exclusive take (a mapped view entering or going, 197 a frame)
+/// waits for the batch to end, and every shared take that comes meanwhile
+/// queues behind it: 6.9 of the recording threads' 9.1 ms a frame of waiting
+/// (runs p3_1 and p3_c, 14 Dec 2026). The batches held it 4.0 ms a frame in
+/// 14.8 holds, 5 ms the longest of a typical window.
+///
+/// What stays: a slot is made whole under one hold (a release cannot fall
+/// between finding its wrap, making the slot and noting the use). What
+/// changes: a wrap may be released between two pieces of one batch; the
+/// slots made from it earlier in the batch are then made null and listed to
+/// be made again, as any slot of a wrap released is.
+///
+/// Not taken from 53d5201c: `wrap` making its Metal buffer before the lock
+/// (0.1 takes a frame in those runs).
+fn building_short() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if cfg!(test) && BUILDING_SHORT_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_BUILDING_SHORT");
+        if on {
+            tracing::info!(
+                "VICTORY_BUILDING_SHORT=1: a heap sync lets BUILDING go about every 256 slots (the \"building holds\" line \
+                 counts the times)"
+            );
+        }
+        on
+    })
+}
+
+/// Slots a heap sync makes under one hold of `BUILDING` with the switch
+/// (to the end of the stripe it is in).
+const SHORT_CHUNK: usize = 256;
+
+/// Tests turn the switch on and off for the process.
+static BUILDING_SHORT_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What a slot is made: its entry and what is written with it
 /// ([`MetalHeap::write_made_in_stripe`]).
 struct MadeSlot {
@@ -1179,18 +1223,28 @@ impl MetalHeap {
             return;
         }
         let mut drops = Vec::new();
-        {
+        // mac (`VICTORY_BUILDING_SHORT=1`, [`building_short`]): where this sync
+        // takes BUILDING itself, it lets it go about every SHORT_CHUNK slots,
+        // the uses of the slots made so far noted first; one hold otherwise.
+        let chunk = if held.is_none() && building_short() { SHORT_CHUNK } else { usize::MAX };
+        let mut held = held;
+        let mut noted: Vec<(u64, u32)> = Vec::new();
+        let mut stripe_live: Vec<(u32, u64)> = Vec::new();
+        let mut batch_keys: Vec<(u32, u32)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < changed.len() {
+            if pos > 0 {
+                crate::mirror_cover::let_go();
+            }
+            let piece = (changed.len() - pos).min(chunk);
             // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
-            let _building = held.unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, changed.len()));
+            let _building = held.take().unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, piece));
             // mac: how long a batch holds it shared (`crate::mirror_cover`, log only).
-            let _held = (changed.len() >= crate::mirror_cover::LONG_BATCH)
+            let _held = (piece >= crate::mirror_cover::LONG_BATCH)
                 .then(|| crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::HeapSync));
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let mut noted: Vec<(u64, u32)> = Vec::new();
-            let mut stripe_live: Vec<(u32, u64)> = Vec::new();
-            let mut batch_keys: Vec<(u32, u32)> = Vec::new();
-            let mut pos = 0usize;
-            while pos < changed.len() {
+            let until = pos.saturating_add(chunk);
+            while pos < changed.len() && pos < until {
                 let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut end_pos = pos + 1;
                 while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
@@ -1251,8 +1305,10 @@ impl MetalHeap {
                 }
                 pos = end_pos;
             }
+            // Before the lock is let go: a release finds the slots made from its wrap.
             if !noted.is_empty() {
                 self.note_uses_batch(&mut noted);
+                noted.clear();
             }
         }
         drop(drops);
@@ -1366,6 +1422,8 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
+        // mac: a timed making's parts (log only): the entry made, then its words, then its writing.
+        let entry_made = timer.map(|_| std::time::Instant::now());
         let words = if self.memory.is_some() {
             super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
         } else {
@@ -1377,6 +1435,7 @@ impl MetalHeap {
             0
         };
         let has_view = view.is_some();
+        let words_made = timer.map(|_| std::time::Instant::now());
         if keeping
             && has_view
             && let Some(named) = meta.named
@@ -1403,8 +1462,9 @@ impl MetalHeap {
         }
         let kind = meta.kind;
         let written = self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds);
-        if let Some(started) = timer {
+        if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
+            crate::metal::upload_stats::parts_timed(entry_made - started, words_made - entry_made, words_made.elapsed());
         }
         written
     }
@@ -3111,6 +3171,137 @@ mod tests {
         assert!(made::get(key, &mut stale).is_some());
 
         drop(heap);
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, records] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`): a mapped view that takes no
+    /// wrap's place enters while `BUILDING` is held shared (as a heap sync
+    /// holds it for a batch), and a slot that had found no wrap there is
+    /// woken and made from it; a view that overlaps one mapped before still
+    /// waits for the shared holder, and so does every view without the
+    /// switch.
+    #[test]
+    fn a_mapped_view_enters_past_a_shared_holder_and_wakes_the_slot_that_missed_it() {
+        use crate::metal::memory::{BUILDING, VIEW_NOLOCK_TEST, translate, unwrap_deferred, wrap_slice};
+        use std::sync::atomic::AtomicBool;
+        let name = "a_mapped_view_enters_past_a_shared_holder_and_wakes_the_slot_that_missed_it";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: fresh allocations of ours; the view's addresses are reserved only (nothing reads them here).
+        let alloc = |kind| unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, kind, PAGE_READWRITE) } as u64;
+        let (backing, records, view) = (alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE));
+        assert!(backing != 0 && records != 0 && view != 0);
+        // The physical pages' buffer, and a view heap whose slot 0 names a constant buffer view inside the view to come.
+        let section = m.wrap(backing as *const u8, 1 << 16).expect("a buffer over the pages");
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        let [i, generation] = super::super::inline::words(&View::Constant(view + 0x100, 256), false).expect("named whole");
+        let key = u64::from(generation) << 32 | u64::from(i);
+        // SAFETY: inside `records` and the heap's entries.
+        unsafe { (records as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        let entry_at = |slot: usize| unsafe { heap.entries.add(slot).read() };
+        heap.sync_ranges(&[(0, 8)], records, 16);
+        assert!(translate(view + 0x100, 1).is_none());
+        assert_eq!((entry_at(0).gpu, entry_at(0).metadata), (pages::null_gpu(false), 0), "no wrap holds it yet");
+        assert_eq!(heap.keys[0].load(Ordering::Acquire), key);
+        // Whether a view entered within `wait` while this thread held BUILDING shared; it has entered on return.
+        let enters_while_held = |base_offset: usize, len: usize, wait: std::time::Duration| -> bool {
+            let entered = AtomicBool::new(false);
+            let held = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    wrap_slice(view as usize, len, section.handle, base_offset, section.gpu + base_offset as u64);
+                    entered.store(true, Ordering::Release);
+                });
+                let began = std::time::Instant::now();
+                while !entered.load(Ordering::Acquire) && began.elapsed() < wait {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let while_held = entered.load(Ordering::Acquire);
+                drop(held);
+                while_held
+            })
+        };
+        let (long, short) = (std::time::Duration::from_secs(5), std::time::Duration::from_millis(60));
+
+        VIEW_NOLOCK_TEST.store(true, Ordering::Relaxed);
+        assert!(enters_while_held(0, 1 << 16, long), "a view that takes no wrap's place waited for the shared holder");
+        assert_eq!(translate(view + 0x100, 1).expect("the view is in").gpu, section.gpu + 0x100);
+        assert_eq!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY, "the slot that missed the view was not woken");
+        heap.sync_forgotten(records, 16);
+        assert_eq!((entry_at(0).gpu, entry_at(0).metadata), (section.gpu + 0x100, 256), "made from the view that entered");
+
+        // The same addresses mapped anew, elsewhere in the pages: the view there is taken out first, under BUILDING alone.
+        assert!(!enters_while_held(0x1000, 0x8000, short), "a view over one mapped before entered past the shared holder");
+        assert_eq!(translate(view + 0x100, 1).expect("the new view is in").gpu, section.gpu + 0x1100);
+        heap.sync_forgotten(records, 16);
+        assert_eq!(entry_at(0).gpu, section.gpu + 0x1100, "the slot of the view taken out is made from the new one");
+
+        // Without the switch every view waits for the shared holder, as before.
+        VIEW_NOLOCK_TEST.store(false, Ordering::Relaxed);
+        let _ = unwrap_deferred(view as usize, 0x8000);
+        assert!(translate(view + 0x100, 1).is_none());
+        assert!(!enters_while_held(0, 1 << 16, short), "without the switch a view entered past the shared holder");
+        assert_eq!(translate(view + 0x100, 1).expect("the view is in").gpu, section.gpu + 0x100);
+
+        let _ = unwrap_deferred(view as usize, 1 << 16);
+        drop(heap);
+        m.release(section.handle);
+        for at in [backing, records, view] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// mac (`VICTORY_BUILDING_SHORT=1`): a heap sync that lets `BUILDING` go
+    /// between pieces of a batch makes every slot of the batch as one that
+    /// holds it throughout does.
+    #[test]
+    fn with_building_short_a_batch_is_made_in_pieces_and_its_slots_are_the_same() {
+        let name = "with_building_short_a_batch_is_made_in_pieces_and_its_slots_are_the_same";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 700;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records) = (alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        // Constant buffer views, one a slot, each 64 bytes further in.
+        for slot in 0..u64::from(SLOTS) {
+            let [i, generation] = super::super::inline::words(&View::Constant(data + slot * 64, 64), false).expect("named whole");
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        }
+        // What a heap's slots are once the batch is made, and how many times the lock was let go in it.
+        let made = |short: bool| {
+            let heap = MetalHeap::new(false, 1024).expect("a view heap");
+            BUILDING_SHORT_TEST.store(short, Ordering::Relaxed);
+            let before = crate::mirror_cover::let_go_count();
+            heap.sync_ranges(&[(0, SLOTS)], records, 16);
+            let let_go = crate::mirror_cover::let_go_count() - before;
+            BUILDING_SHORT_TEST.store(false, Ordering::Relaxed);
+            // SAFETY: inside the heap's entries.
+            let slots: Vec<(Entry, u64, u64)> = (0..SLOTS as usize)
+                .map(|s| (unsafe { heap.entries.add(s).read() }, heap.keys[s].load(Ordering::Acquire), heap.slot_wraps[s].load(Ordering::Relaxed)))
+                .collect();
+            (slots, let_go)
+        };
+        let (whole, let_go_whole) = made(false);
+        let (pieces, let_go_pieces) = made(true);
+        assert_eq!(let_go_whole, 0, "one hold without the switch");
+        assert_eq!(let_go_pieces, 2, "700 slots of three stripes: three pieces");
+        assert_eq!(pieces, whole);
+        let base = crate::metal::memory::translate(data, 1).expect("wrapped").gpu;
+        assert_eq!((whole[3].0.gpu, whole[3].0.metadata), (base + 3 * 64, 64));
+        assert_eq!((whole[699].0.gpu, whole[699].0.metadata), (base + 699 * 64, 64), "the last piece's last slot");
+        assert!(whole.iter().all(|s| s.1 != 0 && s.2 != 0), "every slot has its key and its wrap");
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, records] {
             // SAFETY: ours, no longer used.

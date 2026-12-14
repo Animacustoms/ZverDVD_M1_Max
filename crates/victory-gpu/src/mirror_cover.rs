@@ -526,12 +526,37 @@ fn slow_line(frame: u64, lasted: Duration, shared_ns: Option<[u64; 3]>, excl: &E
     )
 }
 
-fn window_line(excl: &Excl, frames: u64, longest: ([u64; WHYS], [u64; WHYS], [u64; 2]), unsaid: u64) -> String {
+/// Mapped views that entered with no exclusive take in the window
+/// (`VICTORY_MIRROR_VIEW_NOLOCK=1`, `metal::memory::wrap_slice`).
+static W_ENTERED_SHARED: AtomicU64 = AtomicU64::new(0);
+
+/// A mapped view entered the wraps with no exclusive take of `BUILDING`.
+pub(crate) fn entered_shared() {
+    W_ENTERED_SHARED.fetch_add(1, Relaxed);
+}
+
+/// Times a heap sync let `BUILDING` go between two pieces of a batch in the
+/// window (`VICTORY_BUILDING_SHORT=1`, `MetalHeap::sync_changed`).
+static W_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// A heap sync let `BUILDING` go between two pieces of a batch.
+pub(crate) fn let_go() {
+    W_LET_GO.fetch_add(1, Relaxed);
+}
+
+/// The times counted since the window's line (tests read it).
+#[cfg(test)]
+pub(crate) fn let_go_count() -> u64 {
+    W_LET_GO.load(Relaxed)
+}
+
+fn window_line(excl: &Excl, frames: u64, longest: ([u64; WHYS], [u64; WHYS], [u64; 2]), unsaid: u64, entered: u64, let_go: u64) -> String {
     let ms = |ns: u64| ns as f64 / 1e6;
     let longest_by = |ns: &[u64; WHYS]| (0..WHYS).map(|w| format!("{} {:.2}", WHY_NAMES[w], ms(ns[w]))).collect::<Vec<_>>().join(", ");
     format!(
         "building holds (5 s, {frames} frames; per frame): {}; longest in the window ms: waited {}; held {}; shared hold of {} \
-         {:.2}, of {} {:.2}; slow frames with no line of their own {unsaid}",
+         {:.2}, of {} {:.2}; slow frames with no line of their own {unsaid}; mapped views entered with no exclusive take \
+         (VICTORY_MIRROR_VIEW_NOLOCK=1) {:.1}; a heap sync let go between pieces (VICTORY_BUILDING_SHORT=1) {:.1}",
         excl.parts(frames.max(1) as f64),
         longest_by(&longest.0),
         longest_by(&longest.1),
@@ -539,6 +564,8 @@ fn window_line(excl: &Excl, frames: u64, longest: ([u64; WHYS], [u64; WHYS], [u6
         ms(longest.2[0]),
         SHARED_NAMES[1],
         ms(longest.2[1]),
+        entered as f64 / frames.max(1) as f64,
+        let_go as f64 / frames.max(1) as f64,
     )
 }
 
@@ -549,7 +576,7 @@ fn say_exclusive() {
     let longest = (four(&W_X_WAIT_LONGEST), four(&W_X_HOLD_LONGEST), [W_LONG_LONGEST[0].swap(0, Relaxed), W_LONG_LONGEST[1].swap(0, Relaxed)]);
     SLOW_SAID.store(0, Relaxed);
     let unsaid = SLOW_UNSAID.swap(0, Relaxed);
-    tracing::info!("{}", window_line(&excl, frames, longest, unsaid));
+    tracing::info!("{}", window_line(&excl, frames, longest, unsaid, W_ENTERED_SHARED.swap(0, Relaxed), W_LET_GO.swap(0, Relaxed)));
 }
 
 /// Per frame: (found, put-off slots, put-off batches, waits by kind in ns).
@@ -749,9 +776,9 @@ mod tests {
         assert!(slow.starts_with("building slow frame 77: 130.0 ms between the first submissions of two frames; shared waits for BUILDING ms: recording 9.00, rayon 0.00, other 0.50; exclusive takes: "), "{slow}");
         assert!(slow.contains("wrap 8.0 takes, waited 6.00 ms, held 2.00 ms"), "{slow}");
         assert!(slow_line(1, Duration::from_millis(101), None, &excl).contains("not timed (VICTORY_MIRROR_COVER=1 times them)"));
-        let window = window_line(&excl, 2, ([0, 5_000_000, 0, 0], [0, 0, 700_000, 0], [9_000_000, 4_000_000]), 3);
+        let window = window_line(&excl, 2, ([0, 5_000_000, 0, 0], [0, 0, 700_000, 0], [9_000_000, 4_000_000]), 3, 150, 31);
         assert!(window.starts_with("building holds (5 s, 2 frames; per frame): exclusive takes: wrap of a mapped view 0.0 takes"), "{window}");
-        assert!(window.ends_with("longest in the window ms: waited wrap of a mapped view 0.00, wrap 5.00, unwrap 0.00, unwrap of a mapped view 0.00; held wrap of a mapped view 0.00, wrap 0.00, unwrap 0.70, unwrap of a mapped view 0.00; shared hold of heap sync batches 9.00, of submission pieces 4.00; slow frames with no line of their own 3"), "{window}");
+        assert!(window.ends_with("longest in the window ms: waited wrap of a mapped view 0.00, wrap 5.00, unwrap 0.00, unwrap of a mapped view 0.00; held wrap of a mapped view 0.00, wrap 0.00, unwrap 0.70, unwrap of a mapped view 0.00; shared hold of heap sync batches 9.00, of submission pieces 4.00; slow frames with no line of their own 3; mapped views entered with no exclusive take (VICTORY_MIRROR_VIEW_NOLOCK=1) 75.0; a heap sync let go between pieces (VICTORY_BUILDING_SHORT=1) 15.5"), "{window}");
     }
 
     #[test]

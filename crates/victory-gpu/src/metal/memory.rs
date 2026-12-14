@@ -1088,6 +1088,25 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     if super::metal().is_none() || len == 0 || handle == 0 {
         return;
     }
+    // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
+    // takes no wrap's place enters under the wraps' lock alone.
+    if view_nolock() {
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&at)
+            .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
+        {
+            return;
+        }
+        if !overlapped(&map, at, len) {
+            insert_slice(&mut map, at, len, handle, base_offset, gpu);
+            drop(map);
+            crate::mirror_cover::entered_shared();
+            crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+            return;
+        }
+        // A wrap or span lies there: it is taken out first, the exclusive way.
+    }
     loop {
         // mac: its wait and its hold counted by reason (`crate::mirror_cover`, log only), here and below.
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::WrapSlice);
@@ -1105,33 +1124,95 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
             finish_removed(removed);
             continue;
         }
-        let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
-            || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
-        let id = super::pages::added(at as u64, len as u64, gpu);
-        map.insert(
-            at,
-            Wrap {
-                len,
-                handle,
-                base_offset,
-                gpu,
-                id,
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(false),
-            },
-        );
-        WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-        WRAP_EPOCH.fetch_add(1, Ordering::Release);
-        if adj_touched {
-            MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-        }
+        insert_slice(&mut map, at, len, handle, base_offset, gpu);
         drop(map);
         drop(_building);
         crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         return;
     }
 }
+
+/// The view `[at, at + len)` of [`wrap_slice`] enters `map` (its lock held
+/// for writing, nothing of it overlapped): named in the page tables, and
+/// the epochs moved on.
+fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
+    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
+        || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
+    let id = super::pages::added(at as u64, len as u64, gpu);
+    map.insert(
+        at,
+        Wrap {
+            len,
+            handle,
+            base_offset,
+            gpu,
+            id,
+            wrap_id: next_wrap_id(),
+            owned: false,
+            touched: AtomicBool::new(false),
+        },
+    );
+    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+    if adj_touched {
+        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a wrap or a span lies over any of `[at, at + len)`: what
+/// [`remove_in`] would take out (`map`'s lock held).
+fn overlapped(map: &WrapsTable, at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    if map.range(..end).next_back().is_some_and(|(&start, w)| start + w.len > at) {
+        return true;
+    }
+    let end = at.saturating_add(len.max(1));
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    spans.range(..(end, 0)).any(|(&(s, l), _)| s + l > at)
+}
+
+/// mac: `VICTORY_MIRROR_VIEW_NOLOCK=1` (off by default): a mapped view of
+/// physical pages that takes no wrap's place enters the wraps without
+/// `BUILDING` taken alone ([`wrap_slice`]).
+///
+/// Why: `BUILDING` is taken alone so that a wrap's release cannot fall
+/// between the steps of a slot built from it. A view that enters releases
+/// nothing. Yet half of the exclusive takes were these (103 of 197 a frame),
+/// each waited for the heap sync's batch to let go, and every shared take
+/// that came meanwhile queued behind it: three quarters of the recording
+/// threads' 9 ms a frame of waiting (runs p3_1 and p3_c, 14 Dec 2026).
+///
+/// What a slot's builder may see now, while it holds `BUILDING` shared: a
+/// wrap that was not there a moment ago. It is ready for that, since
+/// `descriptor::metal::wraps_arrived` has always run after the locks were
+/// let go: a slot that found no wrap notes itself as waiting and then looks
+/// at the wraps' count again; a view that entered before that look is
+/// found by it, one that enters after it finds the note. The wraps
+/// themselves are under their own lock, as for the lists' recording, which
+/// reads them without `BUILDING` at all.
+///
+/// What stays: a view that overlaps a wrap or a span (the memory was mapped
+/// anew) takes them out first, under `BUILDING` alone as before; every
+/// release still takes it alone.
+fn view_nolock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if cfg!(test) && VIEW_NOLOCK_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK");
+        if on {
+            tracing::info!(
+                "VICTORY_MIRROR_VIEW_NOLOCK=1: a mapped view that takes no wrap's place enters without BUILDING taken alone \
+                 (the \"building holds\" line counts them)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests turn the switch on and off for the process.
+pub(crate) static VIEW_NOLOCK_TEST: AtomicBool = AtomicBool::new(false);
 
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
