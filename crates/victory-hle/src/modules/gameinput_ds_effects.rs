@@ -43,7 +43,7 @@ pub(super) const fn effect_off() -> Trigger {
 
 /// Whether a PlayStation pad is open (set by the HID scan): the effects
 /// are kept and sent only then.
-pub(super) static OPEN: AtomicBool = AtomicBool::new(false);
+pub(in super::super) static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// The title's own effects (from the hook) and the `SetRumble` levels.
 static HOOKED: Mutex<Triggers> = Mutex::new(Triggers { left: [0; 11], right: [0; 11] });

@@ -34,6 +34,19 @@ mod menu;
 #[path = "gameinput_ds.rs"]
 mod ds;
 
+/// `VICTORY_DUALSENSE=1`: PlayStation pads are read over HID.
+#[cfg(windows)]
+pub fn dualsense_wanted() -> bool {
+    ds::wanted()
+}
+
+/// Whether a PlayStation pad read over HID is open now
+/// (`VICTORY_PROMPTS=auto` shows PlayStation symbols while one is).
+#[cfg(windows)]
+pub fn playstation_pad_open() -> bool {
+    ds::effects::OPEN.load(Ordering::Acquire)
+}
+
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).

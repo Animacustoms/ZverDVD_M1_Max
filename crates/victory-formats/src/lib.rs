@@ -9,8 +9,12 @@
 //! audio decoder). Opus and the zlib streams used by hardware decompression
 //! are decoded in `victory-hle`, with `opus-pure` and `miniz_oxide`.
 
+pub mod abc;
 pub mod bcpack;
 pub mod extents;
+// macOS port: Scaleform UI movies and the AS3 bytecode they carry, for the
+// PlayStation button prompts (`VICTORY_PROMPTS`); from vodka-macos e64c6ae.
+pub mod gfx;
 pub mod pagetable;
 pub mod texture;
 pub mod xma;
