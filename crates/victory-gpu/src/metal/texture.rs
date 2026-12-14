@@ -1829,7 +1829,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    // mac: timed every 64th time, for the heap sync split's line (`super::upload_stats`).
+    let key = (super::upload_stats::timed_memory_key(|| crate::resource::memory_key(memory as u64, desc))?, class);
     let needed = usage_for(desc);
     // What `t` lacks of it: a lazily made texture gets pixel format views
     // only when a view needs them (`MetalTexture::view`).
