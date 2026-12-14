@@ -156,6 +156,27 @@ const SHORT_CHUNK: usize = 256;
 /// Tests turn the switch on and off for the process.
 static BUILDING_SHORT_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does at each step of a slot that found no wrap
+    /// (`MetalHeap::write_made_in_stripe`): called with the step's number on
+    /// the thread that makes the slot.
+    static MISSED_STOP: std::cell::RefCell<Option<Box<dyn Fn(u8)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A step of a slot that found no wrap, for the test that lets a view enter
+/// at each of them: 0 before the slot notes itself as waiting, 1 once it
+/// has, 2 once its key is stored, 3 after its look at the wraps' count.
+#[cfg(test)]
+fn missed_stop(step: u8) {
+    // Taken out while it runs: what it does may make slots of its own.
+    let stop = MISSED_STOP.with(|s| s.borrow_mut().take());
+    if let Some(stop) = stop {
+        stop(step);
+        MISSED_STOP.with(|s| *s.borrow_mut() = Some(stop));
+    }
+}
+
 /// What a slot is made: its entry and what is written with it
 /// ([`MetalHeap::write_made_in_stripe`]).
 struct MadeSlot {
@@ -1594,18 +1615,34 @@ impl MetalHeap {
         if meta.missed_va != 0 {
             let heap_addr = self as *const MetalHeap as usize;
             let page = meta.missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(meta.missed_va, 1).is_some()
-            };
+            // The slot notes itself as waiting, stores its key, and only
+            // then looks whether a wrap came meanwhile. In that order a wrap
+            // that enters at any point is not lost: one counted before the
+            // look sends the slot to be made again here; one counted after
+            // it runs `wraps_arrived` after the key is stored, and its mark
+            // stays. (mac: the key was stored after the look, which held
+            // while `BUILDING` kept a slot's making and a wrap's entering
+            // apart; with `VICTORY_MIRROR_VIEW_NOLOCK=1` a view entered
+            // between the two, `wraps_arrived` marked the slot, the slot's
+            // key went over the mark, and the slot stayed null: run bd_w of
+            // 14 Dec 2026, characters without faces.)
+            #[cfg(test)]
+            missed_stop(0);
+            note_missed_slot(page, heap_addr, index);
+            #[cfg(test)]
+            missed_stop(1);
+            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            #[cfg(test)]
+            missed_stop(2);
+            let retry_now = crate::metal::memory::wrap_epoch() != epoch_before
+                && crate::metal::memory::translate(meta.missed_va, 1).is_some();
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
             }
+            #[cfg(test)]
+            missed_stop(3);
         } else {
             self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
         }
@@ -3256,6 +3293,66 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`): a view may enter at any step of
+    /// a slot that found no wrap for its memory, since nothing keeps the
+    /// two apart any more; whichever step it is, the slot is made from the
+    /// view by the next sync of the forgotten slots. (The step between the
+    /// look at the wraps' count and the slot's key lost the slot when the
+    /// key was stored after the look: characters drew without faces, run
+    /// bd_w of 14 Dec 2026.)
+    #[test]
+    fn a_view_entering_at_any_step_of_a_slot_that_missed_it_has_the_slot_made_again() {
+        use crate::metal::memory::{VIEW_NOLOCK_TEST, translate, unwrap_deferred, wrap_slice};
+        let name = "a_view_entering_at_any_step_of_a_slot_that_missed_it_has_the_slot_made_again";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: fresh allocations of ours; the view's addresses are reserved only.
+        let alloc = |kind| unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, kind, PAGE_READWRITE) } as u64;
+        let (backing, records, view) = (alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE));
+        assert!(backing != 0 && records != 0 && view != 0);
+        let section = m.wrap(backing as *const u8, 1 << 16).expect("a buffer over the pages");
+        let (handle, gpu) = (section.handle, section.gpu);
+        let [i, generation] = super::super::inline::words(&View::Constant(view + 0x100, 256), false).expect("named whole");
+        // SAFETY: inside `records`.
+        unsafe { (records as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        VIEW_NOLOCK_TEST.store(true, Ordering::Relaxed);
+        let mut lost = Vec::new();
+        for step in 0..4u8 {
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            assert!(translate(view + 0x100, 1).is_none(), "step {step}: the view is out");
+            let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = entered.clone();
+            MISSED_STOP.with(|s| {
+                *s.borrow_mut() = Some(Box::new(move |at| {
+                    if at == step && !seen.replace(true) {
+                        wrap_slice(view as usize, 1 << 16, handle, 0, gpu);
+                    }
+                }))
+            });
+            heap.sync_ranges(&[(0, 8)], records, 16);
+            MISSED_STOP.with(|s| *s.borrow_mut() = None);
+            assert!(entered.get(), "step {step}: the slot never reached it");
+            assert!(translate(view + 0x100, 1).is_some(), "step {step}: the view is in");
+            heap.sync_forgotten(records, 16);
+            // SAFETY: inside the heap's entries.
+            let made = unsafe { heap.entries.read() };
+            if (made.gpu, made.metadata) != (gpu + 0x100, 256) {
+                lost.push((step, made.gpu == pages::null_gpu(false), heap.keys[0].load(Ordering::Acquire) == FORGOTTEN_KEY));
+            }
+            drop(heap);
+            let _ = unwrap_deferred(view as usize, 1 << 16);
+        }
+        VIEW_NOLOCK_TEST.store(false, Ordering::Relaxed);
+        m.release(handle);
+        for at in [backing, records, view] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(lost.is_empty(), "the slot stayed as it was made without the view at steps (step, null, still marked): {lost:?}");
     }
 
     /// mac (`VICTORY_BUILDING_SHORT=1`): a heap sync that lets `BUILDING` go
