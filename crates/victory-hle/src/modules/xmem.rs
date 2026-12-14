@@ -67,6 +67,56 @@ fn take_direct_reservation(base: usize) -> Option<usize> {
         .map(|end| end.saturating_sub(base))
 }
 
+/// mac: the host placeholder reservations of 64 KiB pages `XMemVirtualAlloc`
+/// made (`start -> end`; not the direct Metal ones), so that
+/// [`title_virtual_free`] can tell their release and, with
+/// `VICTORY_XMEM_UNMAP_PLACEHOLDER=1`, take the physical-page views still in
+/// one down as it does a direct reservation's: a view left in `views` holds
+/// its section, and the section's Metal buffer, for ever.
+static PLACEHOLDER_RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// `VICTORY_XMEM_UNMAP_PLACEHOLDER=1` (off by default): see
+/// [`PLACEHOLDER_RESERVATIONS`].
+fn unmap_placeholder_on_free() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XMEM_UNMAP_PLACEHOLDER").as_deref() == Ok("1"))
+}
+
+/// mac: the title's releases (`VirtualFree` with `MEM_RELEASE` and no size)
+/// by path: a direct reservation, a placeholder reservation, anything else;
+/// then the placeholder ones that still had physical-page views in them and
+/// those views. Counted always (a few atomics a release); an `xmem releases`
+/// line at a release, at most every 5 s.
+static RELEASES: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+const RELEASE_DIRECT: usize = 0;
+const RELEASE_PLACEHOLDER: usize = 1;
+const RELEASE_OTHER: usize = 2;
+
+fn note_release(path: usize, views: usize) {
+    RELEASES[path].fetch_add(1, Ordering::Relaxed);
+    if views > 0 {
+        RELEASES[3].fetch_add(1, Ordering::Relaxed);
+        RELEASES[4].fetch_add(views, Ordering::Relaxed);
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let r: Vec<usize> = RELEASES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    tracing::info!(
+        "xmem releases since the start: direct reservations {}, placeholder reservations {} ({} with physical-page \
+         views still in them, {} views; taken down: {}), other {}",
+        r[RELEASE_DIRECT],
+        r[RELEASE_PLACEHOLDER],
+        r[3],
+        r[4],
+        if unmap_placeholder_on_free() { "yes, VICTORY_XMEM_UNMAP_PLACEHOLDER=1" } else { "no" },
+        r[RELEASE_OTHER],
+    );
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
@@ -225,6 +275,12 @@ pub extern "system" fn XMemVirtualAlloc(
             .unwrap_or_else(|e| e.into_inner())
             .insert(at as usize, (at as usize).saturating_add(size));
         victory_gpu::metal_physical_reserved(at as usize, size);
+    }
+    if !at.is_null() && placeholder && !direct_metal && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        PLACEHOLDER_RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, (at as usize).saturating_add(size));
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         victory_gpu::title_memory_committed(at as usize, size);
@@ -1907,6 +1963,23 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 unmap(&mut physical(), address as usize, res_len, false);
                 let _ = take_direct_reservation(address as usize);
                 victory_gpu::metal_physical_released(address as usize);
+                note_release(RELEASE_DIRECT, 0);
+            } else if let Some(end) = PLACEHOLDER_RESERVATIONS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+            {
+                // mac: views still in a placeholder reservation the title lets go.
+                let at = address as usize;
+                let mut physical = physical();
+                let views = physical.views.range(at..end).count();
+                if views > 0 && unmap_placeholder_on_free() {
+                    unmap(&mut physical, at, end - at, false);
+                }
+                drop(physical);
+                note_release(RELEASE_PLACEHOLDER, views);
+            } else {
+                note_release(RELEASE_OTHER, 0);
             }
         }
         let len = if kind & MEM_RELEASE != 0 { 0 } else { size };
