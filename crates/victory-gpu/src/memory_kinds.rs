@@ -91,6 +91,11 @@ impl Drop for Marking {
     }
 }
 
+/// What the marks this thread makes now are for (`crate::dirty_why`).
+pub(crate) fn current() -> Why {
+    WHY.with(std::cell::Cell::get)
+}
+
 /// A tracker's page at `at` marked changed for the first time since its
 /// last take.
 pub(crate) fn marked(at: usize) {

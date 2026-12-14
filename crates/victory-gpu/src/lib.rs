@@ -200,6 +200,9 @@ mod mac_switches;
 // its tests run everywhere.
 #[cfg(any(windows, test))]
 mod marks;
+// mac: `VICTORY_METAL_DIRTY_WHY=1`, what marked the pages of texture looks (log only).
+#[cfg(windows)]
+mod dirty_why;
 mod memory_kinds;
 mod sync_census;
 mod switch;
