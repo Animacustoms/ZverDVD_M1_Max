@@ -3342,6 +3342,13 @@ impl MetalTexture {
         let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
         let sub_count = slices.saturating_mul(mips) as usize;
+        // mac (`VICTORY_METAL_DIRTY_WHY=1`, log only): what marked the pages
+        // this look took, asked before the state's lock is taken.
+        let whys = (crate::dirty_why::on() && is_tracked && tried).then(|| {
+            let runs: Vec<(usize, usize)> = copy.iter().chain(zero).copied().collect();
+            let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|t| t.why_taken(&runs)).unwrap_or_default()
+        });
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.hashes.len() != sub_count {
             st.hashes.resize(sub_count, 0);
@@ -3473,6 +3480,9 @@ impl MetalTexture {
                 && (0..sub_count).all(|sub| sub as u32 % mips < min_mip.max(self.drop) || st.hashes[sub] != 0);
             if nothing_to_plan {
                 super::streaming::add(super::streaming::C::CleanLooks, 1);
+            }
+            if let Some(w) = &whys {
+                crate::dirty_why::look(w, memory, memory + len, changed_pages.is_empty());
             }
             let walked = if nothing_to_plan { 0 } else { sub_count };
             for sub in 0..walked {

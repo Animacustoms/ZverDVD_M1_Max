@@ -166,6 +166,9 @@ pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
 
 impl Drop for Changed {
     fn drop(&mut self) {
+        if crate::dirty_why::on() {
+            crate::dirty_why::forget(self as *const Self as usize);
+        }
         if let Some(bit) = self.2 {
             set_dirty(Some(bit), false);
             FREE_BITS.lock().unwrap_or_else(|e| e.into_inner()).0.push(bit);
@@ -259,6 +262,14 @@ pub(crate) struct Tracked {
     /// Parts of the range on pages that are not the runtime's memory (in
     /// order): not tracked, copied whole at each use ([`Tracked::untracked`]).
     untracked: Vec<(usize, usize)>,
+}
+
+impl Tracked {
+    /// mac (`VICTORY_METAL_DIRTY_WHY=1`, log only): what marked the pages of
+    /// byte runs `runs` that a look took, taken out (`crate::dirty_why::take`).
+    pub(crate) fn why_taken(&self, runs: &[(usize, usize)]) -> Vec<(usize, Option<crate::dirty_why::PageWhy>)> {
+        crate::dirty_why::take(Arc::as_ptr(&self.changed) as usize, runs)
+    }
 }
 
 struct Guards {
@@ -1955,6 +1966,7 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
     // nothing writes through them now, and opening them only made the next
     // take guard them again, one Wine call each (two thirds of all
     // protection changes in #50's world).
+    let _aliased = crate::dirty_why::aliased();
     for page in others {
         mark_changed(g, page, page + 1, save);
     }
@@ -1985,6 +1997,7 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
     // mac (E2c of flights): whether a tracker other than a buffer copy's
     // (a texture's staging) was marked ([`texture_marks`]).
     let mut texture = false;
+    let why = crate::dirty_why::on();
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let first_write = {
@@ -1992,6 +2005,10 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
                 set_dirty(c.2, true);
                 set.insert(page)
             };
+            // mac (`VICTORY_METAL_DIRTY_WHY=1`, log only): what marked a texture's page.
+            if why && !c.3 {
+                crate::dirty_why::marked(Arc::as_ptr(c) as usize, page, holders.len() > 1);
+            }
             // mac: by what and the kind of memory (`VICTORY_MEMORY_KINDS`).
             if first_write {
                 crate::memory_kinds::marked(page * PAGE);
@@ -2046,6 +2063,8 @@ pub(crate) fn frame_done() {
 pub struct Writing {
     first: usize,
     last: usize,
+    /// The bytes written, `[start, end)` (`crate::dirty_why`, log only).
+    bytes: (usize, usize),
 }
 
 impl Drop for Writing {
@@ -2055,6 +2074,7 @@ impl Drop for Writing {
             g.busy.swap_remove(i);
         }
         let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+        let _bytes = crate::dirty_why::range(self.bytes.0, self.bytes.1);
         changed(&mut g, self.first, self.last, false);
     }
 }
@@ -2068,11 +2088,13 @@ impl Drop for Writing {
 pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let bytes = (at, at.saturating_add(len));
     let mut g = guards();
     g.busy.push((first, last));
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+    let _bytes = crate::dirty_why::range(bytes.0, bytes.1);
     changed(&mut g, first, last, true);
-    Writing { first, last }
+    Writing { first, last, bytes }
 }
 
 /// mac (`VICTORY_LANDER=verify`'s detail lines, `crate::host::lander`): what

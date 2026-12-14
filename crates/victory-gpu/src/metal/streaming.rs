@@ -445,6 +445,8 @@ fn line(t: &[u64; COUNTERS], frames: f64) -> String {
 /// Logs the line for the `frames` frames since the last call.
 pub(crate) fn log(frames: f64) {
     tracing::info!("metal streaming split (per frame): {}", line(&take(), frames));
+    // mac (`VICTORY_METAL_DIRTY_WHY=1`): beside it.
+    crate::dirty_why::log(frames);
 }
 
 #[cfg(test)]
