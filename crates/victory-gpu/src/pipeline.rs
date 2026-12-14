@@ -266,8 +266,12 @@ impl Shader {
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     })) || (merge_draws() && done.0.is_ok() && matches!(self.stage, "mesh" | "pixel"))
                         // mac: and, with the mesh pull, a mesh shader's whose
-                        // compute form is translated from it (`translate_pull`).
-                        || (mesh_pull() && self.stage == "mesh" && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable(&t.host.dxil)));
+                        // compute form is translated from it (`translate_pull`;
+                        // with `VICTORY_METAL_MESH_PULL_MORE=clip` one with
+                        // clip distances too).
+                        || (mesh_pull()
+                            && self.stage == "mesh"
+                            && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)));
                     if !keep {
                         *container = Vec::new();
                     }
