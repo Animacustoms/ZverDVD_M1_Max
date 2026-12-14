@@ -136,6 +136,25 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture::Texture::new(&layout_desc(desc)?).ok()
+}
+
+/// The swizzle mode of the layout [`texture_layout`] gives `desc`
+/// (`planes[0].layout.desc.swizzle.0`), `None` where it gives none, with
+/// no layout built: the same description ([`layout_desc`]) passed through
+/// the layout's checks alone (`Texture::check`). A layout keeps the mode of
+/// its description. For [`memory_key`], which asks once for every texture
+/// slot a heap sync writes, where the layout cost five allocations and two
+/// passes over the mips.
+pub(crate) fn layout_swizzle(desc: &ResourceDesc) -> Option<u32> {
+    let d = layout_desc(desc)?;
+    texture::Texture::check(&d).ok().map(|()| d.swizzle.0)
+}
+
+/// What [`texture_layout`] asks the layout of: `desc` in the layout
+/// library's terms, the swizzle mode resolved; `None` for what is no
+/// texture, a layout field it does not know, or a width past 32 bits.
+fn layout_desc(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -156,7 +175,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -166,7 +185,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1350,10 +1368,98 @@ pub(crate) fn memory_key(address: u64, desc: &ResourceDesc) -> Option<MemoryKey>
         depth_or_array: desc.depth_or_array_size,
         mips: mip_count(desc),
         samples: desc.sample_count.max(1),
-        swizzle: texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0),
+        // The layout's own mode, the description's field where there is no
+        // layout; asked of the layout's checks alone ([`layout_swizzle`]).
+        swizzle: layout_swizzle(desc).unwrap_or(desc.layout),
         element: element(desc.format)?,
         depth: desc.flags & DEPTH != 0,
     })
+}
+
+#[cfg(test)]
+mod memory_key_tests {
+    use super::*;
+
+    /// The key's swizzle as it was taken before: from a layout built for it.
+    fn from_layout(desc: &ResourceDesc) -> u32 {
+        texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0)
+    }
+
+    fn desc(dimension: u32, width: u64, height: u32, depth: u16, mips: u16, format: u32, samples: u32, layout: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: depth,
+            mip_levels: mips,
+            format,
+            sample_count: samples,
+            sample_quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    /// mac: a texture memory's key holds the swizzle mode it held when a
+    /// layout was built for it at every asking: for every format number and
+    /// every layout field (the library's pick by the flags, linear, each
+    /// mode, and fields with no layout, where the key keeps the field), over
+    /// the dimensions and shapes a layout is made of and refused for.
+    #[test]
+    fn the_keys_swizzle_is_the_built_layouts_for_every_format_and_layout_field() {
+        const ADDRESS: u64 = 0x1_0000;
+        let (mut with_layout, mut without) = (0u32, 0u32);
+        let mut same = |d: &ResourceDesc| {
+            let old = from_layout(d);
+            assert_eq!(layout_swizzle(d).unwrap_or(d.layout), old, "{d:?}");
+            if d.dimension != BUFFER
+                && let Some(key) = memory_key(ADDRESS, d)
+            {
+                assert_eq!(key.swizzle, old, "{d:?}");
+            }
+            if texture_layout(d).is_some() { with_layout += 1 } else { without += 1 }
+        };
+        let shapes: [(u64, u32); 6] = [(64, 64), (1, 1), (64, 1), (0, 4), (20_000, 4), (1 << 33, 4)];
+        // Every format, over the fields the library picks a mode for and some it is told.
+        for format in 0..=200 {
+            for dimension in [BUFFER, 2, 3, TEXTURE_3D, 7] {
+                for layout in [0, 1, 0x105, 0x109, 0x11b, 2, 0x200] {
+                    for flags in [0, 1, DEPTH, 3] {
+                        for (width, height) in shapes {
+                            for depth in [1, 6] {
+                                for mips in [0, 1, 5] {
+                                    for samples in [1, 4] {
+                                        same(&desc(dimension, width, height, depth, mips, format, samples, layout, flags));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every layout field, over formats of each element size, block and plane count.
+        const FORMATS: [u32; 9] = [0, 2, 10, 28, 40, 45, 61, 71, 98];
+        for layout in (0..=0x120).chain([0x200, 0x1ff, 0xffff_ffff]) {
+            for format in FORMATS {
+                for dimension in [2, 3, TEXTURE_3D] {
+                    for flags in [0, 1, DEPTH] {
+                        for (width, height) in [(64, 64), (64, 1), (0, 4)] {
+                            for depth in [0, 1, 6] {
+                                for mips in [1, 5, 17] {
+                                    for samples in [0, 2, 3] {
+                                        same(&desc(dimension, width, height, depth, mips, format, samples, layout, flags));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(with_layout > 10_000 && without > 10_000, "both sides are tried: {with_layout} with a layout, {without} without");
+    }
 }
 
 /// The formats a host texture of `format` is made castable to: every

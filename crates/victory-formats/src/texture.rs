@@ -345,6 +345,20 @@ const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4],
 impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
         let d = *desc;
+        let block_log2 = Layout::check(desc)?;
+        if block_log2 == 0 {
+            Ok(Layout::linear(d))
+        } else {
+            Ok(Layout::tiled(d, block_log2))
+        }
+    }
+
+    /// What [`Layout::new`] checks before it lays anything out: the log2 of
+    /// the swizzle mode's block size (0 for linear) for a description it
+    /// makes a layout of, the error it gives for one it refuses. Nothing is
+    /// built: for a caller that only asks whether there is a layout.
+    pub fn check(desc: &Desc) -> Result<u32, Error> {
+        let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -363,11 +377,7 @@ impl Layout {
         if !valid {
             return Err(Error::Invalid);
         }
-        if block_log2 == 0 {
-            Ok(Layout::linear(d))
-        } else {
-            Ok(Layout::tiled(d, block_log2))
-        }
+        Ok(block_log2)
     }
 
     /// `HwlComputeSurfaceInfoLinear`: rows aligned to 256 bytes, mips packed
@@ -1578,36 +1588,53 @@ pub struct Texture {
     pub alignment: u64,
 }
 
+/// The description of a plane of `desc` with elements of `element_bytes`
+/// in blocks of `block` texels a side: a mip count of 0 is the full chain.
+fn plane_desc(desc: &TextureDesc, element_bytes: u32, block: u32) -> Desc {
+    let depth3d = if desc.dimension == Dimension::Tex3d {
+        desc.depth_or_array
+    } else {
+        1
+    };
+    let mips = match desc.mips {
+        0 => {
+            32 - desc
+                .width
+                .max(desc.height)
+                .max(depth3d)
+                .max(1)
+                .leading_zeros()
+        }
+        n => n,
+    };
+    Desc {
+        dimension: desc.dimension,
+        width: desc.width,
+        height: desc.height,
+        depth: desc.depth_or_array,
+        mips,
+        element_bytes,
+        block,
+        samples: desc.samples.max(1),
+        swizzle: desc.swizzle,
+    }
+}
+
 impl Texture {
+    /// Whether [`Texture::new`] makes a texture of `desc` (the error it
+    /// gives if not), with nothing built: the format looked up and the
+    /// first plane's description checked ([`Layout::check`]). The stencil
+    /// plane of a format that has one differs from the first in its element
+    /// (one byte) alone, which the check accepts, so it is refused only with
+    /// the first.
+    pub fn check(desc: &TextureDesc) -> Result<(), Error> {
+        let f = format(desc.format).ok_or(Error::Invalid)?;
+        Layout::check(&plane_desc(desc, f.bytes, f.block)).map(|_| ())
+    }
+
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
-        let depth3d = if desc.dimension == Dimension::Tex3d {
-            desc.depth_or_array
-        } else {
-            1
-        };
-        let mips = match desc.mips {
-            0 => {
-                32 - desc
-                    .width
-                    .max(desc.height)
-                    .max(depth3d)
-                    .max(1)
-                    .leading_zeros()
-            }
-            n => n,
-        };
-        let plane = |bytes| Desc {
-            dimension: desc.dimension,
-            width: desc.width,
-            height: desc.height,
-            depth: desc.depth_or_array,
-            mips,
-            element_bytes: bytes,
-            block: f.block,
-            samples: desc.samples.max(1),
-            swizzle: desc.swizzle,
-        };
+        let plane = |bytes| plane_desc(desc, bytes, f.block);
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
@@ -1636,6 +1663,54 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Texture::check`] accepts what [`Texture::new`] makes a texture of
+    /// and refuses the rest, for every format number and swizzle mode over
+    /// shapes on both sides of each bound; and the texture made keeps the
+    /// description's swizzle mode in its first plane.
+    #[test]
+    fn the_check_alone_says_what_new_makes_a_texture_of() {
+        let (mut made, mut refused) = (0u32, 0u32);
+        for format in 0..=200 {
+            for swizzle in 0..=40 {
+                for dimension in [Dimension::Tex1d, Dimension::Tex2d, Dimension::Tex3d] {
+                    for (width, height) in [(64, 64), (1, 1), (64, 1), (0, 4), (4, 0), (4096, 8), (20_000, 4)] {
+                        for depth_or_array in [0, 1, 6] {
+                            for mips in [0, 1, 5, 17] {
+                                for samples in [0, 1, 3, 4, 16] {
+                                    let d = TextureDesc {
+                                        dimension,
+                                        width,
+                                        height,
+                                        depth_or_array,
+                                        mips,
+                                        format,
+                                        samples,
+                                        swizzle: Swizzle(swizzle),
+                                    };
+                                    let new = Texture::new(&d);
+                                    assert_eq!(
+                                        Texture::check(&d).is_ok(),
+                                        new.is_ok(),
+                                        "format {format}, swizzle {swizzle}, {dimension:?}, {width}x{height}x{depth_or_array}, \
+                                         mips {mips}, samples {samples}"
+                                    );
+                                    match new {
+                                        Ok(t) => {
+                                            assert_eq!(t.planes[0].layout.desc.swizzle, d.swizzle);
+                                            made += 1;
+                                        }
+                                        Err(_) => refused += 1,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(made > 10_000 && refused > 10_000, "both sides are tried: {made} made, {refused} refused");
+    }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
         Desc {
