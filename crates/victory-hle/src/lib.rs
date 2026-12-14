@@ -13,6 +13,9 @@
 
 mod host;
 pub mod modules;
+// macOS port: `VICTORY_PROMPTS`, PlayStation symbols in place of the
+// title's Xbox button pictures (from vodka-macos e64c6ae, GPL-3.0).
+pub mod prompts;
 mod registry;
 pub mod runtime;
 mod stream_watch;

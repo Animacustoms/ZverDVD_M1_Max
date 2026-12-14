@@ -231,6 +231,13 @@ pub fn run(
         for line in unsafe { victory_hle::modules::gameinput::dualsense_at_start(image.base(), size) } {
             println!("dualsense      {line}");
         }
+        // macOS port: PlayStation symbols in place of the title's Xbox button
+        // pictures (`VICTORY_PROMPTS=playstation`, or `auto` while a pad read
+        // over HID is open; off by default), from vodka-macos e64c6ae.
+        // SAFETY: as above.
+        for line in unsafe { victory_hle::prompts::at_start(image.base(), size) } {
+            println!("prompts        {line}");
+        }
     }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta (#50).
