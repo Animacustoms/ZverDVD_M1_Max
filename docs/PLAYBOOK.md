@@ -1,0 +1,131 @@
+# PLAYBOOK — what we tested on an M1 Max and what we learned (14 Dec)
+
+[est.] = estimate, [hyp.] = hypothesis.
+
+Everything else was measured in a log or read in code. Single-run numbers are marked as such; they are not A/B results.
+
+---
+
+## 1. How we test
+
+### The machine and the build
+- One Apple M1 Max, macOS 27.3. The title's Windows build runs under CrossOver Wine, x86-64 under Rosetta. The D3D12.X work is translated by our own Metal bridge, not by Apple's D3DMetal.
+- The title renders 1280x720 and outputs 1080p (the console profile we target).
+- Game time step: the title's own 1/15 s; launchers do not override it. Runs before that change used 0.25 s and cannot be mixed with later ones.
+
+### Two kinds of runs
+1. **Autoruns of the prologue cutscenes** (our autorun script). They are repeatable and need nobody at the keyboard.
+   - The launcher presses Enter on a timer (`VICTORY_KEYS`, at 20/30/40 s; later also 60/90/120 s for slow starts).
+   - A hang watch stops a run that is stuck (limit 900 s). It does not catch every GPU hang: we also stop a run by hand when gpu_errors pass 1000 or a frame stays above 2 s for over a minute.
+   - The cutscenes are GPU-bound: frame − GPU time is about 1 ms there, against 13–16 ms when driving (prologue autoruns against the owner's drives, 12–13 Dec). CPU-side changes are invisible in cutscenes by construction.
+2. **The owner's drives.** They are the only real test for CPU-side changes and streaming, but each drive takes a different route.
+   - Driving is 10–15 times noisier than the prologue (8 repeated prologue runs by the owner against drives).
+   - Memory problems appear only after ~27 min, so drives for stability must last ≥ 30 min (owner's drives, 13 Dec).
+
+### Noise and how many runs
+- Owner's prologue runs: σ of the mean frame 0.19 ms (8 runs). Autoruns: σ ≈ 0.39 ms (three pairs of runs) [est.]; σ between blocks ≈ 0.58 ms (warm autoruns, 4+4+4).
+- 2+2 runs resolve ≈ 1.2 ms, 3+3 ≈ 0.95 ms [est.]. In a static scene with async-compute changes, 2+2 could not resolve effects below ≈ 4–9 ms (static 2+2 series).
+- Order **ABBA** (or blocks: one warm-up run, then counted runs) so that drift and warm-up do not favour one arm.
+- **Warm cache, own cache per variant.** Switches that change shaders evict each other's Metal pipelines when they share a cache. Each variant gets its own `VICTORY_METAL_CACHE`, and the warm-up run is not counted.
+- **Criterion first.** The pass/fail rule is written down before the first counted run.
+- "Noise" is not "no effect": we state the smallest effect the series could have seen.
+
+### Sharing one Mac between many workers
+- A lock file on the Mac names who measures and since when. While it exists, nobody builds, runs tests or heavy scripts. If something must run, it runs with `nice -n 19`, one process.
+- **No builds during counted runs.** A build in the background spoils the run (see §3).
+- Background load is measured, not guessed. `VICTORY_CPU_LOAD=1` writes a line a minute on the Mac's cores (the game, Wine, the Metal compiler, other processes) and a summary at the end of the log.
+
+### Log lines we read
+- `switches given from outside` — what the run really had on. We compare these lines between runs before comparing any numbers.
+- `metal frame summary` (frame, GPU, gpu_errors) and `frame_hist` (p95 by buckets, so p95 is a bucket's upper edge).
+- Scene windows only: 5 s windows with GPU > 30 ms and > 20 frames; means are weighted by frames.
+- Cost lines:
+  - `metal heap sync split`, `send report`, `metal upload split`;
+  - `mesh pull`, `mesh pull variants`, `gpu gaps`;
+  - `framegen` / `framegen: shown`;
+  - `dstorage lag`;
+  - `timeline SLOW FRAME` (dumps of slow frames);
+  - `buffer sources`;
+  - `cpu_load summary`.
+- **Read the whole log, not its first screen.** Report first how the run ended (reached the end, the game quit by itself, a hang), then the numbers.
+
+---
+
+## 2. Hypotheses that did not hold
+
+| idea | how we tested | number | why it did not work |
+|---|---|---|---|
+| **More parallel heap sync** (`HEAP_SYNC_PAR_MIN=512`; the default threshold is 4096 slots) | two owner drives against three base drives; compared at equal load (equal "told" slots) | "compare and write" 14.2 / 11.3 ms vs 6.7 / 7.2 / 5.5; at equal load ×1.8–2.3; heap-sync wait in the frame 15.0 / 12.0 vs 6.4–7.9 ms (owner's drives of 23 and 13 min, 14 Dec, against three base drives of 13 Dec) | Each share was about 20 µs, shorter than waking a worker [hyp.], and the workers are busy recording the title's lists. The submit thread waited for them. Back to 4096. |
+| **Detile at bind time on a separate thread** (`BIND_DETILE`) | same drives | wait +0.86…+1.11 ms per frame; detile on the submit thread did not drop (2.54 / 2.65 vs 1.23–1.82); the extra thread costs 4.0–4.7 ms CPU per frame | Work moved but the submit thread still waits. Effect on route not separated. Off. |
+| **GS emulation, part B** (rect lists through the vertex pipeline instead of mesh) | code review, then a GPU probe run (`VICTORY_METAL_GS_PROBE`) | rect pixels 2.41 + 0.12 ms, paid by the title's pixel shader; ceiling ≈ 1.1 ms, realistic 0.4–0.8 ms [est.] (one prologue autorun with the probe, 13 Dec) | Code review: our path does not make fragments dearer. About 1 % of the frame for a risky translator change: not done. |
+| **Merge draws with mesh pull** (`MERGE_DRAWS`) | owner A/B, 11 Dec | without it GPU −2.1…−3.5 ms (noise), pipelines −29 % | No gain. Removed. |
+| **`RR_FRAG_WAIT=3`, `CLAMP_NO_SPLIT=1`** | bench, then owner A/B ×3 | `RR_FRAG_WAIT`: bench −3.6 ms GPU, in play ≈ 0 on average (−4.3, +1.1, +3.2); `CLAMP_NO_SPLIT`: frame +0.4, GPU −2.1 without it — noise | Neutral in play. They stay in the base and may only be removed together. |
+| **Unmapping on placeholder `VirtualFree` as the cause of the memory leak** (`XMEM_UNMAP_PLACEHOLDER`) | code review, a fix behind a switch, counters of free paths and buffer sources in a drive | the game's sections were 4 buffers, 4679 MiB, outside the pool; the pool grew from typed shadow buffers 2737 → 15243 (953 MiB) in ≈ 20 min (owner's drives, 14 Dec) | Placeholder reservations are rare with Metal. The leak was elsewhere (see §4). |
+| **Write-order barriers from a sibling fork** (`uav_order`, upstream 254ad95) | code reading | 0 ms: our write-order barriers exist only under `VICTORY_HALVES_ORDER=1`, off in the base; among the top-20 shaders there is only one barrier without a UAV fence | Nothing to remove. Closed without code. |
+| **Fewer barriers between dispatches** (a "ComputeWave"-style barrier pass) | trial run, 10 Dec | removable barriers 0 of 32 558; the trial cost +2.75 ms and failures | Every dispatch reads and writes "unknown" resources, so no barrier can be proven safe. Not ported. |
+| **"MetalFX frame interpolation does not work on M1"** | direct call to `MTLFXFrameInterpolator` outside the game, then in the game | outside: `supportsDevice` = 1, created for 4 colour formats × depth, 0 failures in 18 calls per set, native and under Rosetta (stand outside the game); in the game: 3.74 ms GPU per generated frame, run reached the end (one prologue autorun) | What failed was another port's path through D3DMetal (error `0xbad00000`). MetalFX interpolation itself works on M1 Max. |
+| **Prototype: fewer repeated loads in a heavy compute shader** | shader override in the bridge, equal work | +3.4 % (control), +5.5 %, +15.2 % per call | Slower. Spill rose in the same order (304 → 1008 B) [hyp.: longer value lifetimes]. |
+| **Writer threads off the submit path** | owner A/B drives, 12 Dec | frame −6.0 ms (76.4 → 70.4), but streaming p95 ×≈ 2 and heap sync +5.8 | Faster frames, worse streaming. Not accepted: the owner ranks streaming above fps. |
+| **Spin on `BUILDING`** (`METAL_BUILDING_SPIN=1`) | owner A/B | heap sync +1.03; ≥ 100 ms frames +7.7 pp | Worse everywhere. Reverted. |
+| **`HOT_OPEN=2`** | owner A/B | upload +8.7; p99 +26.5 | Worse. |
+| **Two async-compute chains in one queue** (`QUEUE_FENCES=ceiling`) | static scene, 2+2 | GPU busy −1.2 ms (noise); idle 2.3 → 11.9 ms | No effect in static scenes; not tried in driving. |
+| **`FLOAT_EMU=ftz,minmax`** | warm autoruns, 4+4+4 | −0.54 ms frame, under the −0.83 threshold; a code 9 in warm-up | Not a candidate. (The `plain` variant: −1.33 frame / −1.64 GPU, ≈ 2.3σ, not merged.) |
+
+---
+
+## 3. Mistakes in our process (and the lesson)
+
+1. **Builds during counted runs.** A run in one arm had 5.16 cores of background load (a test build without `-j1`). Cutscenes started at 149 s instead of 59–62 s, and the run was useless (prologue autorun, 13 Dec). Bridge builds were also done twice under someone else's lock, and one database reload overlapped a warm-up run.
+   **Lesson:** the lock is checked in the same command that does the work. Builds use `CARGO_BUILD_JOBS=1 nice -n 19`, and only when the lock is free. A queue runner may drop the lock between runs, so wait for the runner process to exit, not only for the lock file to disappear.
+2. **Black screen from a missing translator library.** A run in a fresh worktree had no `wine-cx` in its `target`, so `libmetalirconverter` was not found. Every pipeline was refused (≈ 2600–2900 skipped) and the picture stayed black. At first it looked like an effect of the change under test.
+   **Lesson:** a dry run checks that the converter library loads. A run with `skipped_refused > 0` is void.
+3. **Auto-press lost.**
+   - With `VICTORY_DUALSENSE=1` the HID pad took slot 0 and the keyboard's stand-in pad went away. The script's Enter presses reached nobody. Fix: 882bec21; not yet verified in play.
+   - When a background build slowed the start, the presses at 20/30/40 s came before the "press a key" screen. Fix: extra presses at 60/90/120 s.
+   **Lesson:** check in the log that the title left the menu before you read any numbers.
+4. **First start without data.** A run of another port stopped on the first-start menus (licence, gamma) because it was pointed at a data folder that had never been started.
+   **Lesson:** use a copy of a data folder that has already been through first start.
+5. **"Code 3 in every D3DMetal log".** We counted `Code=3` lines in another port's logs and called them GPU page faults. A real `MTLCommandBufferErrorDomain Code=3` page fault appeared in 1 log of 6 (2 lines). The other 16–31 lines per log were a different error with the same number: `AGXMetalG13X Code=3 "Unsupported i64 atomic operation"` while building a compute pipeline.
+   **Lesson:** match the error domain and text, not the code number.
+6. **Comparing drives on different routes.** A new build looked 3.5 ms worse than the base, but the routes differed: a heavy stretch with GPU 72–74 ms existed only in the new drive. Only heap sync could be separated reliably, by comparing windows at equal load.
+   **Lesson:** A/B on one route, or compare at equal load (bins by draws or by slots), and say which numbers are separated and which are not.
+7. **Detached chains not dry-run.** A night chain died on a shell quoting bug (`"$@"`) and the Mac stood idle for 1 h 45 min (13 Dec).
+   **Lesson:** dry-run every step and run the first command by hand before detaching.
+8. **Instrumentation that was not there.** A CPU-load switch was set in a series, but the tree under test did not contain the observer. The flag was in the log, the data was not (autorun series, 13 Dec).
+   **Lesson:** a switch counts only if its own output line is in the log.
+
+---
+
+## 4. What worked
+
+| change | number | switch | source |
+|---|---|---|---|
+| **Concurrent compute encoders** | without it frame +14.4, GPU +19.5 ms (owner A/B) | `VICTORY_METAL_SERIAL_COMPUTE=0` | owner A/B drive, 11 Dec |
+| **Mesh pull** (M1 has no mesh shading: mesh programs run as compute before the pass) | without it (with AHEAD) frame +7.4, GPU +8.8 ms; bench GPU 71.30 → 66.00 | `VICTORY_METAL_MESH_PULL=1`, `MESH_PULL_AHEAD=1`, needs `MSC_FLAGS=0x487` | owner A/B drive, 11 Dec; static bench, 9 Dec |
+| **Mesh pull for linked mesh + pixel pairs, and for `SV_ClipDistance`** | linked: un-pulled 144 → 0, frame 57.2 vs 59.3 (one run); in drives GPU −1.4…−6 ms at equal draws, idle after pull −2…−3 ms. clip: 38 → 0 after a fix | `VICTORY_METAL_MESH_PULL_MORE=linked` (`clip` merged later) | prologue autoruns, one run per arm; owner's drives, 14 Dec, at equal draws |
+| **f16 through host conversion + plain legacy multiply** | without them frame +10.0, GPU +12.1 ms (pair not split) | `VICTORY_F16_HOST=1`, `VICTORY_LEGACY_MUL=plain` | owner A/B drive, 11 Dec |
+| **Group skips in the half-wave walk** | bench: compute 32.44 → 26.50, frame 69.1 → 64.6 (static only; not measured in driving) | `HALVES_GROUP_SKIP=1` | static bench |
+| **Fast detile + background refresh + streaming fast path** | upload −5.1 ms; without `STREAM_FAST` upload +1.7 | `DETILE_FAST=1`, `BG_REFRESH=1`, `STREAM_FAST=1` | owner A/B drives, 11 Dec |
+| **Submit thread does not wait for the background view** | wait 0.80–1.17 → 0.17–0.19 ms per frame (−0.6…−1.0) | `VICTORY_METAL_BG_NO_WAIT=1` | owner's drives, 14 Dec, against 13 Dec |
+| **MetalFX upscaler + RCAS instead of the title's TAA** | MetalFX 1.89 + RCAS 0.21 ≈ 2.1 ms vs ≈ 4.8 ms for the title's TAA; cutscene frame −1.9…−2.2, GPU −2.2…−3.4 (single runs) | `VICTORY_METAL_UPSCALER=metalfx` | prologue autoruns, single runs, 13 Dec |
+| **Frame generation, our own port of a motion-vector generator** | 0.94 ms GPU per generated frame; runs to the end with shader build on its own thread (1214 ms); ≈ 27 fps on screen in driving | `VICTORY_FRAMEGEN=mvfg` | prologue autoruns, one run each; owner's drive, 13 Dec |
+| **Frame generation with MetalFX interpolation** | 3.74 ms GPU per generated frame (one run) | `VICTORY_FRAMEGEN=metalfx` | prologue autorun, one run, 13 Dec |
+| **DualSense** (triggers, rumble, haptics) | Wine exposes a 4-channel output of the pad (float32, 48 kHz); haptics over USB only | `VICTORY_DUALSENSE`, `_DS_TRIGGERS`, `_DS_RUMBLE`, `_DS_HAPTICS` | stand tests; full-build prologue autorun, 13 Dec |
+| **Memory leak fixed by evicting typed shadow buffers** | before: live = made, 2737 → 15243 (953 MiB) in ≈ 20 min, code 8 (out of memory) after ≈ 27 min; after: 1261 of 1361 evicted, 100 live (6.5 MiB), sweep ≤ 53 ms on its own thread, 0 GPU errors | `VICTORY_SHADOW_TYPED_EVICT=120`, `VICTORY_SHADOW_TYPED_REFILL=1` | before: owner's drives, 14 Dec; after: prologue autorun with eviction, one run |
+| **CPU I/O: libdeflate + inflate cache** | libdeflate 2.23× faster than miniz under Rosetta, byte-identical; frame ≈ 0 (cutscenes are GPU-bound); inflate cache 11 % hits, 2049 MiB reused in one run | libdeflate, `INFLATE_CACHE`, `BCPACK_DIRECT`, `QOS` | decompression stand outside the game; full-build prologue autorun, one run |
+
+---
+
+## 5. Where to go next
+
+| idea | why | expected | status |
+|---|---|---|---|
+| **Heap sync, three code fixes** (no parallelism change) | per changed texture slot the full texture layout is rebuilt just to read its swizzle; two hash lookups under locks per slot | A (no layout rebuild) −1…−2.5 ms, no picture risk; V −0.3…−0.8; B (cache of ready entries by view index and generation) −1.5…−3, medium risk [est.] | planned: core team, next window |
+| **Skip textures that did not change** | ≈ 243 textures per frame are re-viewed and many end with the same bytes | not estimated | open for anyone |
+| **Compare our shaders with D3DMetal's** for the same title shaders | find where our translation is longer or spills more | not estimated | planned: core team, after the current window (deferred 13 Dec) |
+| **New launcher** | the current launcher is out of date | — | planned: core team, possibly 15 Dec |
+| **p95 tails on the submit thread's CPU** | in driving a slow frame is CPU: GPU idles ≥ 15 ms in one piece in 104 of 105 dumps; the tail matches texture loading on the submit thread most (≈ 39 %) [est.]; even removing all tails gives ≈ −5.7 ms and p95 ≈ 95–100, while p95 ≤ 50 needs a mean of ≈ 40 ms | first submit not waiting for textures already loading: −2 ms mean, −10…−30 in tails [est.] | partly planned (background view no-wait is in, see §4); the rest open for anyone |
+| **Bounds checks off** (shader converter mask without bit 1, plus a null guard: `VICTORY_METAL_MSC_FLAGS=0x486`, `VICTORY_METAL_NULL_GUARD=1`) | one probe run is alive: reached the end of the prologue in 445 s, 0 exceptions, 2 GPU code 9 errors without a crash; one screenshot shows an artefact on the left half — the owner judges the picture; siblings on another Mac report compute 64.5 → 32.9 ms with the same idea (their number) | possibly the largest single lever [hyp.]; speed not measured (the probe was cold) | tried once, not yet measured, planned: core team (ABBA 2+2, then the owner judges the picture) |
+| **Encoder-order changes from a reviewer's branch** (`CB_CARRY` + `BLIT_KEEP`) | aim at the 9.1 ms of idle inside command buffers; the first ABBA series stopped after 1 run of A and 0 counted runs of B (the B run ended by itself) | −3…−5 ms of the 9.1 for the whole set, `CB_CARRY` 0.3–1, `BLIT_KEEP` ≤ 0.5 [est.] | tried once, not yet measured, planned: core team |
+| **GPU gaps in driving** | 11 ms between buffers, 8.4–8.6 ms before render passes, 7.8 ms between vertex and fragment stages | the largest unexplained reserve | open for anyone |
+| **Mesh pull for the remaining un-pulled mesh passes** | un-pulled mesh passes cost a hidden compute pass of the driver | ceiling ≈ 1.1 ms | open for anyone |
