@@ -118,9 +118,26 @@ pub(crate) enum C {
     /// the last [`RECENT_FRAMES`] frames ([`seen_recently`]).
     RecentSampled,
     RecentSeen,
+    /// `VICTORY_HEAP_SYNC_CACHE=1` (`crate::descriptor::metal`, `made`): the
+    /// slots whose view record was asked of what is kept, those written
+    /// from it, and those found kept but no longer good (their wrap
+    /// released).
+    MadeAsked,
+    MadeFound,
+    MadeStale,
 }
 
-const COUNTERS: usize = C::RecentSeen as usize + 1;
+const COUNTERS: usize = C::MadeStale as usize + 1;
+
+/// Adds a heap sync's slots asked of what is kept, found there and found
+/// no longer good, once for the sync.
+pub(crate) fn add_made(asked: u64, found: u64, stale: u64) {
+    if asked != 0 {
+        add(C::MadeAsked, asked);
+        add(C::MadeFound, found);
+        add(C::MadeStale, stale);
+    }
+}
 
 /// What a heap sync made a slot, for its counts ([`add_kinds`]).
 pub(crate) mod kind {
@@ -338,7 +355,8 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
          write {:.2} ms (the changed ones {:.2} ms over the workers); to a view whose record was made before {:.0} (counted with \
          VICTORY_HEAP_SYNC_REPORT=1); slots made, by kind: texture {:.0}, buffer {:.0}, constants {:.0}, sampler {:.0}, empty or \
          null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); of the view records \
-         sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0})",
+         sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0}); written from what was kept \
+         (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -360,6 +378,9 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         100.0 * t[C::RecentSeen as usize] as f64 / t[C::RecentSampled as usize].max(1) as f64,
         n(C::RecentSeen),
         n(C::RecentSampled),
+        n(C::MadeFound),
+        n(C::MadeAsked),
+        n(C::MadeStale),
     );
     (upload, heap)
 }
@@ -434,7 +455,12 @@ mod tests {
         t[C::RecentSeen as usize] = 6;
         let heap = lines(&t, 2.0).1;
         assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls, about 0.160 ms "), "{heap}");
-        assert!(heap.ends_with("75% were made into a slot in the last 8 frames (3 of 4)"), "{heap}");
+        assert!(heap.contains("75% were made into a slot in the last 8 frames (3 of 4); "), "{heap}");
+        assert!(heap.ends_with("written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 0 of 0 asked, 0.0 kept ones dropped for a wrap released"), "{heap}");
+        t[C::MadeAsked as usize] = 100;
+        t[C::MadeFound as usize] = 80;
+        t[C::MadeStale as usize] = 3;
+        assert!(lines(&t, 2.0).1.ends_with("(VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked, 1.5 kept ones dropped for a wrap released"));
     }
 
     /// A sampled view record counts as made lately from its second making

@@ -91,6 +91,25 @@ struct SlotMeta {
     /// mac: what the slot was made, for the heap sync's counts
     /// (`crate::metal::upload_stats::kind`; log only).
     kind: u8,
+    /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): set where the entry may
+    /// be kept by its view record: a raw or structured buffer view, or a
+    /// constant buffer view, all of whose bytes one wrap holds; the memory
+    /// named for the page table at its making (address, bytes).
+    named: Option<(u64, u64)>,
+}
+
+/// What a slot is made: its entry and what is written with it
+/// ([`MetalHeap::write_made_in_stripe`]).
+struct MadeSlot {
+    entry: Entry,
+    meta: SlotMeta,
+    /// The slot's address words, and its stride and kind word.
+    words: [u32; 4],
+    stride: u32,
+    /// Whether the record named a current view (else the slot is unwritten).
+    has_view: bool,
+    /// `crate::metal::memory::wrap_epoch` before the entry was made.
+    epoch_before: u64,
 }
 
 /// The CPU-fed texture each slot of a stripe views, by the slot's place
@@ -202,6 +221,259 @@ mod slot_textures_tests {
             let place = SlotTextures::<u64>::place(index);
             assert!(place < 256 * 3, "slot {index} at {place}");
             assert!(!std::mem::replace(&mut taken[stripe][place], true), "slot {index} shares place {place}");
+        }
+    }
+}
+
+/// mac: `VICTORY_HEAP_SYNC_CACHE=1` (off by default): what a buffer or
+/// constant buffer view was made is kept by its view record (index and
+/// generation), and a heap sync that finds a changed slot naming a record
+/// kept writes the slot from it: no view pinned, no buffer or wrap looked
+/// up, no address words made again.
+///
+/// Why: the title writes its tables anew each frame from the same views:
+/// 81 % of the records a heap sync made into a slot it had made within the
+/// last 8 frames, and of 57,500 changed slots a frame 48,500 were buffers
+/// and constants (run morn_1, 14 Dec 2026, 9586f6d4).
+///
+/// What is kept ([`Made`]): only an entry that depends on nothing but the
+/// view and the wrap its memory lies in: a buffer or constant buffer view
+/// whose whole range one wrap holds, raw or structured (the stand-in
+/// texture buffer for typed accesses lives for the run). Not kept: texture
+/// views (the texture may be remade, promoted or evicted, and a slot's
+/// making marks and lists it), samplers, typed buffer views (their texture
+/// buffers and shadows have a life of their own), a view no wrap holds yet
+/// or holds in part, and null views.
+///
+/// When a kept one goes:
+/// - its wrap is released ([`wrap_gone`]): the wrap's GPU addresses are
+///   gone. Each kept entry carries the count of wraps released when it was
+///   made or last found good; one found later is good only if its wrap is
+///   not among those released since ([`made::RELEASED`] of them are
+///   remembered: with more since, it goes);
+/// - its view's resource is released (`super::forget`): the record's
+///   generation is spent, and the entry is taken out by its key;
+/// - another record takes its place in the table.
+mod made {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::Entry;
+
+    /// Whether the switch is on (read once, said once).
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if cfg!(test) && TEST_ON.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_HEAP_SYNC_CACHE");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE=1: a heap sync writes a changed slot from what its buffer or constant buffer \
+                     view was made before, kept by view record until its wrap or its resource is released (the frame \
+                     line's \"metal heap sync split\")"
+                );
+            }
+            on
+        })
+    }
+
+    /// Tests turn the switch on for the process.
+    pub(super) static TEST_ON: AtomicBool = AtomicBool::new(false);
+
+    /// What a view record was made, to write a slot from.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Made {
+        /// The view record: generation << 32 | index (never 0).
+        pub(super) key: u64,
+        /// [`released`] when it was made or last found good.
+        pub(super) seq: u64,
+        pub(super) entry: Entry,
+        /// The slot's address words and its stride and kind word.
+        pub(super) words: [u32; 4],
+        pub(super) stride: u32,
+        /// The wrap its memory lies in (never 0) and the stand-in the slot
+        /// takes when the wrap goes.
+        pub(super) wrap_id: u64,
+        pub(super) null_view: u64,
+        /// The memory named for the page table at each making: address, bytes.
+        pub(super) named: (u64, u64),
+        /// `crate::metal::upload_stats::kind`.
+        pub(super) kind: u8,
+    }
+
+    const SLOTS: usize = 1 << 17;
+
+    fn table() -> &'static [Mutex<Option<Made>>] {
+        static TABLE: OnceLock<Box<[Mutex<Option<Made>>]>> = OnceLock::new();
+        TABLE.get_or_init(|| (0..SLOTS).map(|_| Mutex::new(None)).collect())
+    }
+
+    fn place(key: u64) -> &'static Mutex<Option<Made>> {
+        &table()[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (SLOTS - 1)]
+    }
+
+    /// The wraps released last, by their turn ([`released`] modulo this).
+    pub(super) const RELEASED: usize = 256;
+    static RING: [AtomicU64; RELEASED] = [const { AtomicU64::new(0) }; RELEASED];
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static RELEASING: Mutex<()> = Mutex::new(());
+
+    /// Wraps released so far.
+    pub(super) fn released() -> u64 {
+        SEQ.load(Ordering::Acquire)
+    }
+
+    /// Wrap `wrap_id` is released: an entry made from it is no longer good.
+    pub(super) fn wrap_gone(wrap_id: u64) {
+        let _one = RELEASING.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = SEQ.load(Ordering::Acquire);
+        RING[seq as usize % RELEASED].store(wrap_id, Ordering::Release);
+        SEQ.store(seq + 1, Ordering::Release);
+    }
+
+    /// Whether wrap `wrap_id`, there when [`released`] was `since`, is still
+    /// there as far as is remembered: not among the wraps released from then
+    /// on, all of which are still remembered; and the count now.
+    fn wrap_there(wrap_id: u64, since: u64) -> (bool, u64) {
+        let now = released();
+        if now.wrapping_sub(since) > RELEASED as u64 {
+            return (false, now);
+        }
+        let gone = (since..now).any(|seq| RING[seq as usize % RELEASED].load(Ordering::Acquire) == wrap_id);
+        // More released meanwhile may have taken the places just read.
+        (!gone && released().wrapping_sub(since) <= RELEASED as u64, now)
+    }
+
+    /// What the view record `key` was made, if it is kept and still good;
+    /// one no longer good is taken out (`stale` then counts it).
+    pub(super) fn get(key: u64, stale: &mut u64) -> Option<Made> {
+        let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
+        let made = kept.as_mut().filter(|m| m.key == key)?;
+        if made.seq != released() {
+            let (there, now) = wrap_there(made.wrap_id, made.seq);
+            if !there {
+                *kept = None;
+                *stale += 1;
+                return None;
+            }
+            made.seq = now;
+        }
+        Some(*made)
+    }
+
+    /// Keeps `made` (in the place of whatever record was there).
+    pub(super) fn put(made: Made) {
+        *place(made.key).lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    }
+
+    /// The view record `key` is spent (its resource released): not kept.
+    pub(super) fn forget(key: u64) {
+        let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_some_and(|m| m.key == key) {
+            *kept = None;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Records and wraps of these tests' own (other tests make slots and release wraps meanwhile).
+        fn made(key: u64, wrap_id: u64) -> Made {
+            Made {
+                key,
+                seq: released(),
+                entry: Entry { gpu: key ^ 0x55, view: 7, metadata: 64 },
+                words: [1, 2, 3, 4],
+                stride: 16,
+                wrap_id,
+                null_view: 9,
+                named: (0x1000, 64),
+                kind: crate::metal::upload_stats::kind::BUFFER,
+            }
+        }
+
+        #[test]
+        fn a_record_kept_is_found_until_its_resource_or_its_wrap_is_released() {
+            let (a, b, c) = (0xfff1_0000_0000_0011u64, 0xfff1_0000_0000_0012u64, 0xfff1_0000_0000_0013u64);
+            let (wrap_a, wrap_b) = (0xfff1_0000_0000_00a0u64, 0xfff1_0000_0000_00b0u64);
+            let mut stale = 0;
+            assert_eq!(get(a, &mut stale), None, "never made");
+            put(made(a, wrap_a));
+            put(made(b, wrap_b));
+            put(made(c, wrap_a));
+            assert_eq!(get(a, &mut stale).map(|m| (m.key, m.entry.gpu, m.wrap_id)), Some((a, a ^ 0x55, wrap_a)));
+            // Its resource released: that record alone goes.
+            forget(a);
+            assert_eq!(get(a, &mut stale), None);
+            assert!(get(b, &mut stale).is_some() && get(c, &mut stale).is_some());
+            forget(0xfff1_0000_0000_0099);
+            assert_eq!(stale, 0);
+            // Another wrap released: both stay, found good as of now.
+            wrap_gone(0xfff1_0000_0000_00c0);
+            assert!(get(b, &mut stale).is_some() && get(c, &mut stale).is_some(), "their wraps are there");
+            assert_eq!(stale, 0);
+            // Its wrap released: every record made from it goes, the others stay.
+            put(made(a, wrap_a));
+            wrap_gone(wrap_a);
+            assert_eq!(get(a, &mut stale), None);
+            assert_eq!(get(c, &mut stale), None);
+            assert_eq!(stale, 2);
+            assert!(get(b, &mut stale).is_some());
+            // Made again from the wrap that came in its place, it is found again.
+            put(made(a, 0xfff1_0000_0000_00a1));
+            assert!(get(a, &mut stale).is_some());
+            forget(a);
+            forget(b);
+        }
+
+        #[test]
+        fn a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes() {
+            let (d, wrap_d) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_00d0u64);
+            let mut stale = 0;
+            put(made(d, wrap_d));
+            // (Half of what is remembered: other tests may release wraps of theirs meanwhile.)
+            for i in 0..RELEASED as u64 / 2 {
+                wrap_gone(0xfff2_0000_0001_0000 + i);
+            }
+            assert!(get(d, &mut stale).is_some(), "fewer than are remembered, none of them its own");
+            for i in 0..=RELEASED as u64 {
+                wrap_gone(0xfff2_0000_0002_0000 + i);
+            }
+            assert_eq!(get(d, &mut stale), None, "one more than is remembered: it cannot be told");
+            assert_eq!(stale, 1);
+            assert_eq!(get(d, &mut stale), None, "taken out");
+            assert_eq!(stale, 1);
+        }
+
+        #[test]
+        fn a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it() {
+            let (e, wrap_e) = (0xfff3_0000_0000_0031u64, 0xfff3_0000_0000_00e0u64);
+            let mut stale = 0;
+            // The count is read before the entry is made (`MetalHeap::write_view_in_stripe`): a wrap
+            // released between the two is looked for at the next finding.
+            let before = released();
+            wrap_gone(wrap_e);
+            put(Made { seq: before, ..made(e, wrap_e) });
+            assert_eq!(get(e, &mut stale), None, "its wrap went after the count was read");
+            put(made(e, wrap_e));
+            assert!(get(e, &mut stale).is_some(), "made after it went: another wrap of that id is not the one released");
+            forget(e);
+        }
+
+        #[test]
+        fn another_record_at_the_same_place_takes_it() {
+            let f = 0xfff4_0000_0000_0041u64;
+            let other = (1u64..).map(|i| 0xfff4_0001_0000_0000 + i).find(|&k| std::ptr::eq(place(k), place(f))).unwrap();
+            let mut stale = 0;
+            put(made(f, 0xfff4_0000_0000_00f0));
+            put(made(other, 0xfff4_0000_0000_00f0));
+            assert_eq!(get(f, &mut stale), None);
+            assert!(get(other, &mut stale).is_some());
+            assert_eq!(stale, 0);
+            forget(other);
         }
     }
 }
@@ -832,6 +1104,11 @@ impl MetalHeap {
         // only), added once when the sync is done.
         use crate::metal::upload_stats::{self as stats, kind};
         let mut kinds = [0u64; kind::COUNT];
+        // mac (`VICTORY_HEAP_SYNC_CACHE=1`, `made`): a slot whose view record
+        // was made before and kept is written from that; asked, found, and
+        // found no longer good (its wrap released), counted for the line.
+        let keeping = self.keeps_made();
+        let (mut asked, mut found, mut stale) = (0u64, 0u64, 0u64);
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
@@ -852,8 +1129,22 @@ impl MetalHeap {
                     kinds[usize::from(kind::EMPTY)] += 1;
                     None
                 } else {
-                    let view = view_at(i, generation);
-                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
+                    let kept = if keeping {
+                        asked += 1;
+                        made::get(key, &mut stale)
+                    } else {
+                        None
+                    };
+                    let (d, n) = match kept {
+                        Some(kept) => {
+                            found += 1;
+                            self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds)
+                        }
+                        None => {
+                            let view = view_at(i, generation);
+                            self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds)
+                        }
+                    };
                     drop_item = d;
                     n
                 };
@@ -864,6 +1155,7 @@ impl MetalHeap {
             }
             drop(drop_item);
             stats::add_kinds(&kinds);
+            stats::add_made(asked, found, stale);
             return;
         }
         let mut drops = Vec::new();
@@ -899,6 +1191,20 @@ impl MetalHeap {
                         }
                         kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
+                        if keeping {
+                            asked += 1;
+                            if let Some(kept) = made::get(key, &mut stale) {
+                                found += 1;
+                                let (drop_item, use_item) = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
+                                if let Some(d) = drop_item {
+                                    drops.push(d);
+                                }
+                                if let Some(u) = use_item {
+                                    noted.push(u);
+                                }
+                                continue;
+                            }
+                        }
                         stripe_live.push((idx, key));
                         batch_keys.push((i, generation));
                     }
@@ -923,6 +1229,7 @@ impl MetalHeap {
         }
         drop(drops);
         stats::add_kinds(&kinds);
+        stats::add_made(asked, found, stale);
     }
 
     #[inline]
@@ -1018,17 +1325,111 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
+        let mut meta = SlotMeta::default();
+        let epoch_before = crate::metal::memory::wrap_epoch();
+        // mac (`VICTORY_HEAP_SYNC_CACHE=1`): the wraps released so far, read
+        // before the entry is made from one.
+        let keeping = self.keeps_made();
+        let released = if keeping { made::released() } else { 0 };
+        let entry = match view.as_deref() {
+            Some(v) => entry(v, self.sampler, &mut meta),
+            None => unwritten(self.sampler),
+        };
+        let words = if self.memory.is_some() {
+            super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
+        } else {
+            [0; 4]
+        };
+        let stride = if self.strides.is_some() {
+            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
+        } else {
+            0
+        };
+        let has_view = view.is_some();
+        if keeping
+            && has_view
+            && let Some(named) = meta.named
+            && meta.wrap_id != 0
+            && meta.missed_va == 0
+            && meta.texture.is_none()
+            && meta.depth.is_none()
+            && meta.texback.is_none()
+        {
+            made::put(made::Made {
+                key,
+                seq: released,
+                entry,
+                words,
+                stride,
+                wrap_id: meta.wrap_id,
+                null_view: meta.null_view,
+                named,
+                kind: meta.kind,
+            });
+        }
+        self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds)
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): whether this heap's slots
+    /// are written from what view records were made before: a view heap with
+    /// its address and stride tables (what is kept holds their words).
+    fn keeps_made(&self) -> bool {
+        !self.sampler && self.memory.is_some() && self.strides.is_some() && made::on()
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_CACHE=1`): writes slot `index` from `kept`,
+    /// what its view record `key` was made before ([`made::get`]), while
+    /// holding `BUILDING.read()` and its stripe lock: as
+    /// [`Self::write_view_in_stripe`] writes a buffer view just made, the
+    /// view's memory named for the page table again.
+    #[allow(clippy::type_complexity)]
+    fn write_kept_in_stripe(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        kept: &made::Made,
+        kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
+        pages::name_holding(kept.named.0, kept.named.1);
+        let meta = SlotMeta { wrap_id: kept.wrap_id, null_view: kept.null_view, kind: kept.kind, ..SlotMeta::default() };
+        let slot = MadeSlot { entry: kept.entry, meta, words: kept.words, stride: kept.stride, has_view: true, epoch_before: 0 };
+        self.write_made_in_stripe(stripe, index, key, None, slot, kinds)
+    }
+
+    /// Writes what slot `index` was made (`made`, from the view `view` of
+    /// record `key`, or from what was kept of it) while holding
+    /// `BUILDING.read()` and its stripe lock.
+    #[allow(clippy::type_complexity)]
+    fn write_made_in_stripe(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        view: Option<super::ViewPin>,
+        slot: MadeSlot,
+        kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let mut meta = SlotMeta::default();
-        let epoch_before = crate::metal::memory::wrap_epoch();
-        let entry = match view.as_deref() {
-            Some(v) => entry(v, self.sampler, &mut meta),
-            None => unwritten(self.sampler),
-        };
+        let MadeSlot { entry, meta, words, stride: stride_val, has_view, epoch_before } = slot;
         // mac: by what it was made, for the heap sync split's line (log only).
         kinds[usize::from(meta.kind)] += 1;
         let new_tex = meta.texture;
@@ -1036,17 +1437,6 @@ impl MetalHeap {
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
-        let words = if self.memory.is_some() {
-            super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
-        } else {
-            [0; 4]
-        };
-        let stride_val = if self.strides.is_some() {
-            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
-        } else {
-            0
-        };
-        let has_view = view.is_some();
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
@@ -1905,6 +2295,12 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            // mac (`made`): kept by its view record if one wrap holds all of
+            // it and it is no typed view (those have texture buffers of
+            // their own, made and swept apart).
+            if typed.is_none() && p.wrap_id != 0 && size <= p.left as u64 {
+                meta.named = Some((at + offset, size));
+            }
             Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64) & 0xffff_ffff }
         }
         None => {
@@ -2297,10 +2693,20 @@ fn typed_view(
     Ok(v.resource_id)
 }
 
+/// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): the view record of table
+/// entry `index` under `generation` is spent (`super::forget`: its resource
+/// is released): what it was made is no longer kept.
+pub(crate) fn forget_made(index: u32, generation: u32) {
+    made::forget(u64::from(generation) << 32 | u64::from(index));
+}
+
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
 /// returned to be buried once in-flight GPU work finishes.
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
+    // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
+    // longer good (remembered whether or not a slot still names the wrap).
+    made::wrap_gone(wrap_id);
     forget_uses(wrap_id);
     let mut views = Vec::new();
     if let Some(removed) = typed_shard(wrap_id)
@@ -2335,6 +2741,10 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.null_view = view;
+            // mac (`made`): kept by its view record if one wrap holds all of it.
+            if p.wrap_id != 0 && size <= p.left as u64 {
+                meta.named = Some((address, size));
+            }
             Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64) & 0xffff_ffff }
         }
         None => {
@@ -2570,6 +2980,94 @@ mod tests {
         m.release(heap_wrap.handle);
         m.release(pipeline.handle);
         for at in [data, uav, out, heap] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_CACHE=1`): a heap sync writes a slot from what
+    /// its view record was made before (told apart here by a mark put on
+    /// what is kept), with the slot's key, wrap, address words and stride as
+    /// a slot made from the view has them; and once the wrap is released
+    /// nothing kept of it is written again: the slots are made anew from the
+    /// wrap that came.
+    #[test]
+    fn a_slot_is_written_from_what_its_view_record_was_made_until_its_wrap_is_released() {
+        let name = "a_slot_is_written_from_what_its_view_record_was_made_until_its_wrap_is_released";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        made::TEST_ON.store(true, Ordering::Relaxed);
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records) = (alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        assert!(heap.keeps_made(), "a view heap with its tables");
+        // A constant buffer view of 256 bytes, named whole in its record (no table entry).
+        let view = View::Constant(data + 0x100, 256);
+        let [i, generation] = super::super::inline::words(&view, false).expect("a constant buffer view named whole");
+        let key = u64::from(generation) << 32 | u64::from(i);
+        // SAFETY: inside `records`, 16 bytes a record.
+        let record = |slot: u64| unsafe { ((records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        let sync = || heap.sync_ranges(&[(0, 8)], records, 16);
+        // SAFETY: inside the heap's entries and tables, a slot of the eight.
+        let entry_at = |slot: usize| unsafe { heap.entries.add(slot).read() };
+        let words_at = |slot: usize| unsafe { heap.memory.as_ref().expect("tables").1.at.cast::<[u32; 4]>().add(slot).read() };
+        let stride_at = |slot: usize| unsafe { heap.strides.as_ref().expect("strides").at.cast::<u32>().add(slot).read() };
+        let gpu_now = || crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").gpu;
+
+        // Slot 0 is made from the view, and what it was made is kept.
+        record(0);
+        sync();
+        let first = entry_at(0);
+        assert_eq!((first.gpu, first.metadata), (gpu_now(), 256));
+        let mut stale = 0;
+        let kept = made::get(key, &mut stale).expect("kept by its view record");
+        assert_eq!((kept.entry, kept.words, kept.stride), (first, words_at(0), stride_at(0)));
+        assert_eq!(kept.wrap_id, heap.slot_wraps[0].load(Ordering::Relaxed));
+        assert_ne!(kept.wrap_id, 0);
+
+        // Slot 1 names the same record: written from what is kept, which carries a mark here.
+        let marked = Entry { metadata: 128, ..kept.entry };
+        made::put(made::Made { entry: marked, ..kept });
+        record(1);
+        sync();
+        assert_eq!(entry_at(1), marked, "not written from what was kept");
+        assert_eq!(entry_at(0), first, "an unchanged slot is left alone");
+        assert_eq!((words_at(1), stride_at(1)), (words_at(0), stride_at(0)));
+        assert_eq!(heap.keys[1].load(Ordering::Acquire), key);
+        assert_eq!(heap.slot_wraps[1].load(Ordering::Relaxed), kept.wrap_id);
+        assert_eq!(heap.slot_nulls[1].load(Ordering::Relaxed), heap.slot_nulls[0].load(Ordering::Relaxed));
+
+        // The wrap is released: its slots are null, and the marked entry is never written again.
+        crate::metal::memory::unwrap(data as usize, 0);
+        assert_eq!(heap.keys[1].load(Ordering::Acquire), FORGOTTEN_KEY, "the slot still names the wrap released");
+        assert_ne!(entry_at(1), marked);
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        record(2);
+        sync();
+        let again = entry_at(2);
+        assert_eq!((again.gpu, again.metadata), (gpu_now(), 256), "written from what was kept of a wrap released");
+        assert_eq!((entry_at(0), entry_at(1)), (again, again), "the slots of the wrap released are made anew");
+        let kept = made::get(key, &mut stale).expect("kept anew");
+        assert_eq!(kept.entry, again);
+        assert_eq!(kept.wrap_id, heap.slot_wraps[2].load(Ordering::Relaxed));
+
+        // A record whose resource is released is taken out by its table entry and generation.
+        let (index, spent) = (0x7fff_fff0u32, 5u32);
+        let of_resource = u64::from(spent) << 32 | u64::from(index);
+        made::put(made::Made { key: of_resource, ..kept });
+        forget_made(index, spent + 1);
+        assert!(made::get(of_resource, &mut stale).is_some(), "another generation's record");
+        forget_made(index, spent);
+        assert_eq!(made::get(of_resource, &mut stale), None);
+        assert!(made::get(key, &mut stale).is_some());
+
+        drop(heap);
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, records] {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }

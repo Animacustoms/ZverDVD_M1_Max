@@ -1528,6 +1528,10 @@ pub(crate) fn forget(resource: usize) {
         // mac: below the bits that say a record is no table entry
         // (`inline::GENERATIONS`; a billion releases of one entry away).
         views.list[i as usize].1 = (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
+        // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what the record of the spent
+        // generation was made is no longer kept.
+        #[cfg(windows)]
+        metal::forget_made(i, generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
