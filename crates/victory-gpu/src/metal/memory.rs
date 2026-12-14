@@ -1455,6 +1455,7 @@ fn drain_deferred_ids() {
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     super::buffer_sources::maybe_log();
+    crate::descriptor::metal::maybe_sweep_shadows(frame);
     if frame.is_multiple_of(15) && frame > 0 {
         super::texture::evict_unused(frame);
     }

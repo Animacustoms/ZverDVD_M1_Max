@@ -1811,7 +1811,129 @@ struct ShadowTyped {
     view_handle: Handle,
     buf_handle: Handle,
     resource_id: u64,
+    /// mac: [`SHADOW_EPOCH`] when last looked up ([`sweep_shadows`]).
+    stamp: AtomicU64,
+    /// mac: its buffer's CPU address, bytes and widening, to fill it again
+    /// (`VICTORY_SHADOW_TYPED_REFILL=1`).
+    buf_cpu: usize,
+    alloc_len: u64,
+    widen_w: Option<u32>,
 }
+
+/// mac: the typed shadows' sweep count; a shadow looked up takes the current
+/// one, so a sweep leaves alone any looked up since it began.
+static SHADOW_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// mac: `VICTORY_SHADOW_TYPED_EVICT=<frames>`: every that many frames, the
+/// typed shadows no slot of any live view heap names any more go (0, the
+/// default: never, a shadow lives as long as its wrap).
+fn shadow_evict_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SHADOW_TYPED_EVICT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// mac: `VICTORY_SHADOW_TYPED_REFILL=1`: a typed shadow found again is copied
+/// again from title memory (it is filled once when made otherwise, and reads
+/// stale data where the title rewrote it).
+fn shadow_refill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADOW_TYPED_REFILL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// mac (`VICTORY_SHADOW_TYPED_EVICT`, called once a frame from
+/// `crate::metal::memory::reap`): every N frames, on a thread of its own,
+/// the typed shadows no slot names go ([`sweep_shadows`]).
+pub(crate) fn maybe_sweep_shadows(frame: u64) {
+    static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let n = shadow_evict_frames();
+    if n == 0 || frame == 0 || !frame.is_multiple_of(n) || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if SWEEPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("shadow-sweep".into()).spawn(|| {
+        sweep_shadows();
+        SWEEPING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        SWEEPING.store(false, Ordering::Release);
+    }
+}
+
+/// mac: the typed shadows that no slot of any live view heap names, and that
+/// nobody looked up since this sweep began, go (their view and buffer
+/// buried, so work in flight keeps them till it is done); the number gone.
+/// Each slot is read under its stripe lock, which a slot's writer holds from
+/// looking its shadow up until its entry is written ([`repoint`]): a writer
+/// that found a shadow before the sweep began has written the slot by the
+/// time the sweep reads it, and one after stamps the shadow with this
+/// sweep's epoch, which keeps it.
+fn sweep_shadows() -> usize {
+    let started = std::time::Instant::now();
+    let epoch = SHADOW_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut unnamed: std::collections::HashSet<u64, crate::fast_keys::Keys> = {
+        let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().flat_map(|m| m.values()).flat_map(|w| w.values()).map(|s| s.resource_id).collect()
+    };
+    if unnamed.is_empty() {
+        return 0;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flat_map(|m| m.values()).filter_map(Weak::upgrade).collect()
+    };
+    let mut slots = 0usize;
+    for heap in heaps.iter().filter(|h| !h.sampler) {
+        let count = heap.count as usize;
+        let mut first = 0;
+        while first < count && !unnamed.is_empty() {
+            let end = (first + 256).min(count);
+            let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            for idx in first..end {
+                // SAFETY: inside the entries; `Entry` is three `u64`s, 8-byte aligned.
+                let words = unsafe { &*(heap.entries.add(idx).cast::<[AtomicU64; 3]>()) };
+                unnamed.remove(&words[1].load(Ordering::Acquire));
+            }
+            slots += end - first;
+            first = end;
+        }
+    }
+    let (mut gone, mut gone_bytes, mut kept) = (0usize, 0u64, 0usize);
+    {
+        let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            for by_wrap in map.values_mut() {
+                by_wrap.retain(|_, s| {
+                    if unnamed.contains(&s.resource_id) && s.stamp.load(Ordering::Acquire) < epoch {
+                        crate::metal::memory::bury_view(s.view_handle);
+                        crate::metal::memory::bury(s.buf_handle);
+                        gone += 1;
+                        gone_bytes += s.alloc_len;
+                        false
+                    } else {
+                        kept += 1;
+                        true
+                    }
+                });
+            }
+            map.retain(|_, w| !w.is_empty());
+        }
+        SHADOW_TYPED_COUNT.fetch_sub(gone, Ordering::Relaxed);
+    }
+    SHADOWS_SWEPT.fetch_add(gone as u64, Ordering::Relaxed);
+    tracing::info!(
+        "typed shadows swept (VICTORY_SHADOW_TYPED_EVICT): {gone} gone ({:.1} MiB), {kept} kept, {} gone since the start; {slots} slots of {} heaps read in {:.1} ms",
+        gone_bytes as f64 / 1048576.0,
+        SHADOWS_SWEPT.load(Ordering::Relaxed),
+        heaps.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    gone
+}
+
+/// mac: typed shadows swept since the start.
+static SHADOWS_SWEPT: AtomicU64 = AtomicU64::new(0);
 
 type ShadowKey = (u64, u64, u32);
 type ShadowMap = HashMap<u64, HashMap<ShadowKey, ShadowTyped>>;
@@ -1865,15 +1987,17 @@ fn shadow_typed_view(
         return Err(0);
     }
     let key = (address, src_bytes, dxgi);
-    if let Some(id) = SHADOW_TYPED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&wrap_id))
-        .and_then(|w| w.get(&key))
-        .map(|s| s.resource_id)
     {
-        return Ok(id);
+        let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_ref().and_then(|m| m.get(&wrap_id)).and_then(|w| w.get(&key)) {
+            s.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+            if shadow_refill() {
+                // The buffer lives while its entry does, and a sweep takes it
+                // out only under the write lock.
+                let _ = fill_shadow_typed(address, src_bytes as usize, s.buf_cpu, s.widen_w, &mut Vec::new());
+            }
+            return Ok(s.resource_id);
+        }
     }
     let m = crate::metal::metal().ok_or(4usize)?;
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
@@ -1888,6 +2012,7 @@ fn shadow_typed_view(
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
+        existing.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
         return Ok(existing.resource_id);
@@ -1899,6 +2024,10 @@ fn shadow_typed_view(
             view_handle: v.handle,
             buf_handle: buf.handle,
             resource_id: id,
+            stamp: AtomicU64::new(SHADOW_EPOCH.load(Ordering::Acquire)),
+            buf_cpu: buf.cpu,
+            alloc_len: alloc_len as u64,
+            widen_w,
         },
     );
     SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2644,6 +2773,40 @@ mod tests {
         h.sync_put_off_now();
         assert_eq!(h.keys[4].load(Ordering::Acquire), 0, "nothing in the way: made at Close");
         assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_typed_shadow_no_slot_names_is_swept() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_typed_shadow_no_slot_names_is_swept: no Metal bridge");
+            return;
+        };
+        let data = [7u32; 12];
+        let at = data.as_ptr() as u64;
+        let wrap_id = 0x5eed_0000_0001;
+        let present = |id: u64| {
+            SHADOW_TYPED
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&wrap_id))
+                .is_some_and(|w| w.values().any(|s| s.resource_id == id))
+        };
+        let id = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()))
+            .expect("a shadow");
+        // SAFETY: inside the entries.
+        unsafe { write_entry(h.entries.add(3), Entry { gpu: 0, view: id, metadata: 0 }) };
+        sweep_shadows();
+        assert!(present(id), "named by a slot: kept");
+        // SAFETY: inside the entries.
+        unsafe { write_entry(h.entries.add(3), Entry::default()) };
+        sweep_shadows();
+        assert!(!present(id), "named by none and not looked up since: gone");
+        let again = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()))
+            .expect("made again");
+        assert_ne!(again, 0);
+        crate::metal::memory::reap(crate::frame::current(), 0);
+        let _ = wrap_gone(wrap_id);
     }
 
     #[test]
