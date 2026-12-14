@@ -139,6 +139,7 @@ Every item is off by default and turned on by its own switch. Frame generation i
 | `VICTORY_POSTFX_AIM_VIGNETTE=0` | Leaves out the darker vignette when aiming or moving fast |
 | `VICTORY_METAL_MESH_PULL_MORE=linked` | Mesh pipelines made of a linked pair (linked only to fit Metal's limit on mesh outputs) also get the compute variant that runs before the pass (the M1 has no mesh shading) |
 | `VICTORY_METAL_BG_NO_WAIT=1` | With `VICTORY_METAL_BG_REFRESH=1`: a submission leaves a background texture look that is still running to a later submission, unless the look holds a first upload |
+| `VICTORY_SHADOW_TYPED_EVICT=<frames>` | Every that many frames, frees the shadow buffers of typed views that are in no slot any more (they leaked about 50 MiB a minute while driving) |
 
 The patches of the executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
 
