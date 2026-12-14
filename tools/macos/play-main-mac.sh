@@ -58,7 +58,8 @@ case " $* " in *series-s*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSIT
 if [ "${VICTORY_GPU:-}" = metal ]; then
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
-    d VICTORY_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
+    # LC_ALL=C: in a locale with a decimal comma awk wrote "14,4", which the bridge's atof read as 14.
+    d VICTORY_METAL_BUDGET_GB "$(LC_ALL=C awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
     d VICTORY_METAL_MEMLOG 1
     [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
   fi
