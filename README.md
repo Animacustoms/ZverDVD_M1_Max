@@ -150,6 +150,8 @@ Measured so far, on an M1 Max:
 - The `mvfg` generator costs 1.3–1.5 ms a frame on a test stand.
 - Reading a DualSense over USB takes about 2 % of one core.
 
+Picture quality is not measured; in the owner's play-testing the picture is cleaner and shows fewer artefacts than earlier builds.
+
 Not measured yet: the fps gained with frame generation, an A/B series for the MetalFX upscaler, and the cost or gain of the screen-effect switches and of `VICTORY_METAL_BG_NO_WAIT`.
 
 ---
@@ -191,6 +193,8 @@ Not measured yet: the fps gained with frame generation, an A/B series for the Me
 ---
 
 ## ZverDVD, the launcher
+
+> **Out of date:** the launcher does not yet know the switches above; it will be rewritten.
 
 **ZverDVD** is a native macOS app that sets everything this README talks about in one window and starts the run:
 - the console profile and output;
