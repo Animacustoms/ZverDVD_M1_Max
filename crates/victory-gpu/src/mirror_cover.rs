@@ -112,9 +112,12 @@ pub(crate) fn read<'a>(lock: &'a RwLock<()>, slots: usize) -> RwLockReadGuard<'a
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
+            // mac: what the try met (an exclusive holder, or one waiting): the wait is put down to it.
+            let met = met();
             let waiting = Instant::now();
             let guard = lock.read().unwrap_or_else(|e| e.into_inner());
             let ns = waiting.elapsed().as_nanos() as u64;
+            blame(met, ns);
             W_FAILS[k].fetch_add(1, Relaxed);
             W_LONGEST_NS[k].fetch_max(ns, Relaxed);
             F_WAIT_NS[k].fetch_add(ns, Relaxed);
@@ -242,6 +245,313 @@ fn inside(merged: &[(u32, u32)], i: u32) -> bool {
     at > 0 && i < merged[at - 1].1
 }
 
+/// mac: who takes `BUILDING` alone, and what the shared takes wait behind
+/// (always counted: a few clock reads for each wrap made or released; log
+/// only). The waits above say that a recording thread waited; these say for
+/// what:
+///
+/// - **Each exclusive take by its reason** ([`Why`]): how long it waited for
+///   the lock (for the shared holders to let go: a heap sync holds it for a
+///   whole batch of slots) and how long it held it (a wrap is made under it,
+///   and a release makes null the slots of the wrap released).
+/// - **Long shared holds**: a heap sync's batches of [`LONG_BATCH`] slots or
+///   more, which an exclusive take waits behind, and every shared take that
+///   comes after it with it.
+/// - **What a failed shared try met** (with `VICTORY_MIRROR_COVER=1`, where
+///   the tries are): the reason of the exclusive holder, or, with none
+///   holding, of an exclusive take still waiting (the lock lets no new shared
+///   take pass a waiting exclusive one). The wait that follows is put down to
+///   it ([`blame`]).
+///
+/// A line every 5 s, and a line for each frame longer than [`SLOW_FRAME`]
+/// between the first submissions of two frames (at most [`SLOW_LINES`] a
+/// window): that frame's own waits and takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// `metal::memory::wrap_slice`: a mapped view of physical pages enters.
+    WrapSlice = 0,
+    /// `metal::memory::wrap`: committed memory is wrapped (its Metal buffer made under the lock).
+    Wrap = 1,
+    /// `metal::memory::unwrap`: memory released or unmapped.
+    Unwrap = 2,
+    /// `metal::memory::unwrap_deferred`: a mapped view of physical pages goes.
+    UnwrapDeferred = 3,
+}
+
+const WHYS: usize = 4;
+const WHY_NAMES: [&str; WHYS] = ["wrap of a mapped view", "wrap", "unwrap", "unwrap of a mapped view"];
+/// A heap sync's batch of this many slots or more is a long shared hold.
+pub(crate) const LONG_BATCH: usize = 64;
+const SLOW_FRAME: Duration = Duration::from_millis(100);
+const SLOW_LINES: u64 = 6;
+
+type Four = [AtomicU64; WHYS];
+const fn four() -> Four {
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]
+}
+
+/// The exclusive holder's reason + 1 (0: none holds).
+static HOLDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Exclusive takes now waiting, by reason.
+static WAITING: Four = four();
+// This frame's (folded when the frame changes) and the window's.
+static F_X_TAKES: Four = four();
+static F_X_WAIT_NS: Four = four();
+static F_X_HOLD_NS: Four = four();
+static W_X_WAIT_LONGEST: Four = four();
+static W_X_HOLD_LONGEST: Four = four();
+/// Shared waits by what the failed try met: held by a reason, behind a waiting one.
+static F_BLAME_HELD_NS: Four = four();
+static F_BLAME_WAITING_NS: Four = four();
+static F_BLAME_NONE_NS: AtomicU64 = AtomicU64::new(0);
+/// Long shared holds by holder ([`Shared`]): how many, their time, the longest.
+static F_LONG: [[AtomicU64; 2]; 2] = [[AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]];
+static W_LONG_LONGEST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Who holds `BUILDING` shared for long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shared {
+    /// A heap sync's batch of [`LONG_BATCH`] slots or more (`MetalHeap::sync_changed`).
+    HeapSync = 0,
+    /// A submission's piece while its addresses are resolved and it is queued (`metal::queue`).
+    Submission = 1,
+}
+
+const SHARED_NAMES: [&str; 2] = ["heap sync batches", "submission pieces"];
+
+/// A long shared hold of `BUILDING`, timed until dropped (made after the
+/// lock is taken, so dropped before it is let go).
+pub(crate) struct SharedHold(Shared, Instant);
+
+impl SharedHold {
+    pub(crate) fn begin(who: Shared) -> Self {
+        SharedHold(who, Instant::now())
+    }
+}
+
+impl Drop for SharedHold {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        let who = self.0 as usize;
+        F_LONG[who][0].fetch_add(1, Relaxed);
+        F_LONG[who][1].fetch_add(ns, Relaxed);
+        W_LONG_LONGEST[who].fetch_max(ns, Relaxed);
+    }
+}
+
+/// An exclusive hold of `BUILDING`, timed until dropped.
+pub(crate) struct Writing<'a> {
+    why: usize,
+    held: Instant,
+    _guard: std::sync::RwLockWriteGuard<'a, ()>,
+}
+
+/// An exclusive take of `lock` (`BUILDING`) for `why`: its wait and its hold
+/// are counted.
+pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
+    let why = why as usize;
+    let waiting = Instant::now();
+    WAITING[why].fetch_add(1, Relaxed);
+    let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    WAITING[why].fetch_sub(1, Relaxed);
+    HOLDER.store(why as u8 + 1, Relaxed);
+    let held = Instant::now();
+    let ns = (held - waiting).as_nanos() as u64;
+    F_X_TAKES[why].fetch_add(1, Relaxed);
+    F_X_WAIT_NS[why].fetch_add(ns, Relaxed);
+    W_X_WAIT_LONGEST[why].fetch_max(ns, Relaxed);
+    Writing { why, held, _guard: guard }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let ns = self.held.elapsed().as_nanos() as u64;
+        F_X_HOLD_NS[self.why].fetch_add(ns, Relaxed);
+        W_X_HOLD_LONGEST[self.why].fetch_max(ns, Relaxed);
+        // Before the lock is let go (the guard goes after this).
+        HOLDER.store(0, Relaxed);
+    }
+}
+
+/// What a shared try that failed just now met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Met {
+    Held(usize),
+    Waiting(usize),
+    /// Neither seen: the holder let go meanwhile.
+    Nothing,
+}
+
+fn met() -> Met {
+    match HOLDER.load(Relaxed) {
+        0 => (0..WHYS).find(|&w| WAITING[w].load(Relaxed) != 0).map_or(Met::Nothing, Met::Waiting),
+        h => Met::Held(usize::from(h) - 1),
+    }
+}
+
+fn blame(met: Met, ns: u64) {
+    match met {
+        Met::Held(w) => F_BLAME_HELD_NS[w].fetch_add(ns, Relaxed),
+        Met::Waiting(w) => F_BLAME_WAITING_NS[w].fetch_add(ns, Relaxed),
+        Met::Nothing => F_BLAME_NONE_NS.fetch_add(ns, Relaxed),
+    };
+}
+
+/// A frame's exclusive takes and what the shared ones met.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Excl {
+    takes: [u64; WHYS],
+    wait_ns: [u64; WHYS],
+    hold_ns: [u64; WHYS],
+    blame_held_ns: [u64; WHYS],
+    blame_waiting_ns: [u64; WHYS],
+    blame_none_ns: u64,
+    /// By [`Shared`].
+    long: [u64; 2],
+    long_ns: [u64; 2],
+}
+
+impl Excl {
+    fn taken() -> Self {
+        let four = |a: &Four| [a[0].swap(0, Relaxed), a[1].swap(0, Relaxed), a[2].swap(0, Relaxed), a[3].swap(0, Relaxed)];
+        Excl {
+            takes: four(&F_X_TAKES),
+            wait_ns: four(&F_X_WAIT_NS),
+            hold_ns: four(&F_X_HOLD_NS),
+            blame_held_ns: four(&F_BLAME_HELD_NS),
+            blame_waiting_ns: four(&F_BLAME_WAITING_NS),
+            blame_none_ns: F_BLAME_NONE_NS.swap(0, Relaxed),
+            long: [F_LONG[0][0].swap(0, Relaxed), F_LONG[1][0].swap(0, Relaxed)],
+            long_ns: [F_LONG[0][1].swap(0, Relaxed), F_LONG[1][1].swap(0, Relaxed)],
+        }
+    }
+
+    fn add(&mut self, o: &Excl) {
+        for w in 0..WHYS {
+            self.takes[w] += o.takes[w];
+            self.wait_ns[w] += o.wait_ns[w];
+            self.hold_ns[w] += o.hold_ns[w];
+            self.blame_held_ns[w] += o.blame_held_ns[w];
+            self.blame_waiting_ns[w] += o.blame_waiting_ns[w];
+        }
+        self.blame_none_ns += o.blame_none_ns;
+        for who in 0..2 {
+            self.long[who] += o.long[who];
+            self.long_ns[who] += o.long_ns[who];
+        }
+    }
+
+    /// Its parts, each divided by `frames`: by reason "takes, waited ms, held
+    /// ms", the long shared holds, and what the shared waits were put down to.
+    fn parts(&self, frames: f64) -> String {
+        let per = |n: u64| n as f64 / frames;
+        let ms = |ns: u64| ns as f64 / 1e6 / frames;
+        let takes: Vec<String> = (0..WHYS)
+            .map(|w| format!("{} {:.1} takes, waited {:.2} ms, held {:.2} ms", WHY_NAMES[w], per(self.takes[w]), ms(self.wait_ns[w]), ms(self.hold_ns[w])))
+            .collect();
+        let named = |ns: &[u64; WHYS]| -> String {
+            let some: Vec<String> = (0..WHYS).filter(|&w| ns[w] != 0).map(|w| format!("{} {:.2}", WHY_NAMES[w], ms(ns[w]))).collect();
+            if some.is_empty() { "none".into() } else { some.join(", ") }
+        };
+        format!(
+            "exclusive takes: {}; long shared holds: {} of {LONG_BATCH} slots or more {:.1}, {:.2} ms, {} {:.1}, {:.2} ms; shared \
+             waits ms put down to a holder: {}; to a waiting exclusive take: {}; to neither {:.2}",
+            takes.join("; "),
+            SHARED_NAMES[0],
+            per(self.long[0]),
+            ms(self.long_ns[0]),
+            SHARED_NAMES[1],
+            per(self.long[1]),
+            ms(self.long_ns[1]),
+            named(&self.blame_held_ns),
+            named(&self.blame_waiting_ns),
+            ms(self.blame_none_ns),
+        )
+    }
+}
+
+/// The window's exclusive takes and the frames in it; when the frame began
+/// (at its first submission); slow-frame lines said in the window.
+static EXCL: Mutex<(Excl, u64)> = Mutex::new((
+    Excl {
+        takes: [0; WHYS],
+        wait_ns: [0; WHYS],
+        hold_ns: [0; WHYS],
+        blame_held_ns: [0; WHYS],
+        blame_waiting_ns: [0; WHYS],
+        blame_none_ns: 0,
+        long: [0; 2],
+        long_ns: [0; 2],
+    },
+    0,
+));
+static FRAME_BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
+static SLOW_SAID: AtomicU64 = AtomicU64::new(0);
+static SLOW_UNSAID: AtomicU64 = AtomicU64::new(0);
+static X_FRAME_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The frame changed: its exclusive takes join the window's, and a slow
+/// frame gets its line (`shared_ns`: its shared waits by thread kind, with
+/// `VICTORY_MIRROR_COVER=1`).
+fn fold_exclusive(was: u64, shared_ns: Option<[u64; 3]>) {
+    let frame = Excl::taken();
+    let lasted = FRAME_BEGAN.lock().unwrap_or_else(|e| e.into_inner()).replace(Instant::now()).map(|began| began.elapsed());
+    {
+        let mut window = EXCL.lock().unwrap_or_else(|e| e.into_inner());
+        window.0.add(&frame);
+        window.1 += 1;
+    }
+    let Some(lasted) = lasted.filter(|&d| d >= SLOW_FRAME) else { return };
+    if SLOW_SAID.fetch_add(1, Relaxed) >= SLOW_LINES {
+        SLOW_UNSAID.fetch_add(1, Relaxed);
+        return;
+    }
+    tracing::info!("{}", slow_line(was, lasted, shared_ns, &frame));
+}
+
+fn slow_line(frame: u64, lasted: Duration, shared_ns: Option<[u64; 3]>, excl: &Excl) -> String {
+    let shared = match shared_ns {
+        Some([recording, rayon, other]) => format!(
+            "shared waits for BUILDING ms: recording {:.2}, rayon {:.2}, other {:.2}",
+            recording as f64 / 1e6,
+            rayon as f64 / 1e6,
+            other as f64 / 1e6
+        ),
+        None => "shared waits for BUILDING not timed (VICTORY_MIRROR_COVER=1 times them)".into(),
+    };
+    format!(
+        "building slow frame {frame}: {:.1} ms between the first submissions of two frames; {shared}; {}",
+        lasted.as_secs_f64() * 1e3,
+        excl.parts(1.0)
+    )
+}
+
+fn window_line(excl: &Excl, frames: u64, longest: ([u64; WHYS], [u64; WHYS], [u64; 2]), unsaid: u64) -> String {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let longest_by = |ns: &[u64; WHYS]| (0..WHYS).map(|w| format!("{} {:.2}", WHY_NAMES[w], ms(ns[w]))).collect::<Vec<_>>().join(", ");
+    format!(
+        "building holds (5 s, {frames} frames; per frame): {}; longest in the window ms: waited {}; held {}; shared hold of {} \
+         {:.2}, of {} {:.2}; slow frames with no line of their own {unsaid}",
+        excl.parts(frames.max(1) as f64),
+        longest_by(&longest.0),
+        longest_by(&longest.1),
+        SHARED_NAMES[0],
+        ms(longest.2[0]),
+        SHARED_NAMES[1],
+        ms(longest.2[1]),
+    )
+}
+
+/// The window's line of the exclusive takes (every 5 s, by [`report`]).
+fn say_exclusive() {
+    let (excl, frames) = std::mem::take(&mut *EXCL.lock().unwrap_or_else(|e| e.into_inner()));
+    let four = |a: &Four| [a[0].swap(0, Relaxed), a[1].swap(0, Relaxed), a[2].swap(0, Relaxed), a[3].swap(0, Relaxed)];
+    let longest = (four(&W_X_WAIT_LONGEST), four(&W_X_HOLD_LONGEST), [W_LONG_LONGEST[0].swap(0, Relaxed), W_LONG_LONGEST[1].swap(0, Relaxed)]);
+    SLOW_SAID.store(0, Relaxed);
+    let unsaid = SLOW_UNSAID.swap(0, Relaxed);
+    tracing::info!("{}", window_line(&excl, frames, longest, unsaid));
+}
+
 /// Per frame: (found, put-off slots, put-off batches, waits by kind in ns).
 type Frame = (u64, u64, u64, [u64; 3]);
 static FRAMES: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
@@ -250,6 +560,19 @@ static FRAMES: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 /// 5 s. From the submitting thread (`metal::queue::execute`).
 pub(crate) fn report() {
     if !on() {
+        // mac: the exclusive takes are counted without the switch.
+        let frame = crate::frame::current();
+        let was = X_FRAME_AT.swap(frame, Relaxed);
+        if was != frame && was != u64::MAX {
+            fold_exclusive(was, None);
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+            *last = Some(Instant::now());
+            drop(last);
+            say_exclusive();
+        }
         return;
     }
     let frame = crate::frame::current();
@@ -262,6 +585,8 @@ pub(crate) fn report() {
             [F_WAIT_NS[0].swap(0, Relaxed), F_WAIT_NS[1].swap(0, Relaxed), F_WAIT_NS[2].swap(0, Relaxed)],
         );
         FRAMES.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+        // mac: the frame's exclusive takes, and its line if it was slow.
+        fold_exclusive(was, Some(f.3));
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
@@ -274,6 +599,7 @@ pub(crate) fn report() {
     }
     let frames = std::mem::take(&mut *FRAMES.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!("{}", line(&frames, window()));
+    say_exclusive();
 }
 
 /// The window's counts (taken).
@@ -370,6 +696,62 @@ mod tests {
             assert!(!inside(&ranges, i), "{i}");
         }
         assert!(!inside(&[], 0));
+    }
+
+    /// An exclusive take is counted under its reason, with its wait and its
+    /// hold; a shared try that fails while it holds meets it, one that fails
+    /// while it still waits behind a shared holder meets a waiting take; and
+    /// the lines give the parts by reason.
+    #[test]
+    fn an_exclusive_take_is_counted_by_its_reason_and_a_failed_shared_try_meets_it() {
+        // A lock of this test's own; the counts are the process's (no other test takes these reasons' counts down).
+        static LOCK: RwLock<()> = RwLock::new(());
+        let before = (F_X_TAKES[Why::Unwrap as usize].load(Relaxed), F_X_HOLD_NS[Why::Unwrap as usize].load(Relaxed));
+        let writing = write(&LOCK, Why::Unwrap);
+        assert_eq!(met(), Met::Held(Why::Unwrap as usize));
+        assert!(LOCK.try_read().is_err());
+        std::thread::sleep(Duration::from_millis(2));
+        drop(writing);
+        assert!(LOCK.try_read().is_ok(), "let go");
+        assert!(F_X_TAKES[Why::Unwrap as usize].load(Relaxed) > before.0);
+        assert!(F_X_HOLD_NS[Why::Unwrap as usize].load(Relaxed) >= before.1 + 2_000_000, "its hold is timed");
+
+        // A shared holder, then an exclusive take that waits behind it.
+        let shared = LOCK.read().unwrap();
+        let waited = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| drop(write(&LOCK, Why::Wrap)));
+            while WAITING[Why::Wrap as usize].load(Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(met(), Met::Waiting(Why::Wrap as usize), "none holds, one waits");
+            std::thread::sleep(Duration::from_millis(2));
+            drop(shared);
+        });
+        assert!(F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed) >= waited + 2_000_000, "its wait is timed");
+        assert_eq!(WAITING[Why::Wrap as usize].load(Relaxed), 0);
+
+        let mut excl = Excl::default();
+        excl.takes[Why::Wrap as usize] = 8;
+        excl.wait_ns[Why::Wrap as usize] = 6_000_000;
+        excl.hold_ns[Why::Wrap as usize] = 2_000_000;
+        excl.blame_held_ns[Why::Unwrap as usize] = 3_000_000;
+        excl.blame_waiting_ns[Why::Wrap as usize] = 10_000_000;
+        (excl.long, excl.long_ns) = ([4, 2], [12_000_000, 1_000_000]);
+        let mut twice = excl;
+        twice.add(&excl);
+        assert_eq!(twice.takes[Why::Wrap as usize], 16);
+        let parts = excl.parts(2.0);
+        assert!(parts.contains("; wrap 4.0 takes, waited 3.00 ms, held 1.00 ms; unwrap 0.0 takes"), "{parts}");
+        assert!(parts.contains("long shared holds: heap sync batches of 64 slots or more 2.0, 6.00 ms, submission pieces 1.0, 0.50 ms; "), "{parts}");
+        assert!(parts.ends_with("put down to a holder: unwrap 1.50; to a waiting exclusive take: wrap 5.00; to neither 0.00"), "{parts}");
+        let slow = slow_line(77, Duration::from_millis(130), Some([9_000_000, 0, 500_000]), &excl);
+        assert!(slow.starts_with("building slow frame 77: 130.0 ms between the first submissions of two frames; shared waits for BUILDING ms: recording 9.00, rayon 0.00, other 0.50; exclusive takes: "), "{slow}");
+        assert!(slow.contains("wrap 8.0 takes, waited 6.00 ms, held 2.00 ms"), "{slow}");
+        assert!(slow_line(1, Duration::from_millis(101), None, &excl).contains("not timed (VICTORY_MIRROR_COVER=1 times them)"));
+        let window = window_line(&excl, 2, ([0, 5_000_000, 0, 0], [0, 0, 700_000, 0], [9_000_000, 4_000_000]), 3);
+        assert!(window.starts_with("building holds (5 s, 2 frames; per frame): exclusive takes: wrap of a mapped view 0.0 takes"), "{window}");
+        assert!(window.ends_with("longest in the window ms: waited wrap of a mapped view 0.00, wrap 5.00, unwrap 0.00, unwrap of a mapped view 0.00; held wrap of a mapped view 0.00, wrap 0.00, unwrap 0.70, unwrap of a mapped view 0.00; shared hold of heap sync batches 9.00, of submission pieces 4.00; slow frames with no line of their own 3"), "{window}");
     }
 
     #[test]

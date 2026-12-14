@@ -96,6 +96,20 @@ struct SlotMeta {
     /// constant buffer view, all of whose bytes one wrap holds; the memory
     /// named for the page table at its making (address, bytes).
     named: Option<(u64, u64)>,
+    /// mac (`made`, log only): why a buffer or constant buffer view's entry
+    /// may not be kept ([`unkept`]; 0: it may, or it is no such view).
+    unkept: u8,
+}
+
+/// Why a buffer or constant buffer view is not kept by its view record
+/// (`crate::metal::upload_stats::add_unkept` counts them).
+mod unkept {
+    /// A typed view: its texture buffer has a life of its own.
+    pub(super) const TYPED: u8 = 1;
+    /// A wrap holds only the first part of it.
+    pub(super) const PART: u8 = 2;
+    /// No wrap holds it (yet).
+    pub(super) const NO_WRAP: u8 = 3;
 }
 
 /// What a slot is made: its entry and what is written with it
@@ -1129,6 +1143,8 @@ impl MetalHeap {
                     kinds[usize::from(kind::EMPTY)] += 1;
                     None
                 } else {
+                    // mac: every 64th asking of a thread is timed (log only).
+                    let timer = if keeping { stats::kind_timer() } else { None };
                     let kept = if keeping {
                         asked += 1;
                         made::get(key, &mut stale)
@@ -1138,7 +1154,11 @@ impl MetalHeap {
                     let (d, n) = match kept {
                         Some(kept) => {
                             found += 1;
-                            self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds)
+                            let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
+                            if let Some(started) = timer {
+                                stats::kept_timed(started);
+                            }
+                            written
                         }
                         None => {
                             let view = view_at(i, generation);
@@ -1162,6 +1182,9 @@ impl MetalHeap {
         {
             // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
             let _building = held.unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, changed.len()));
+            // mac: how long a batch holds it shared (`crate::mirror_cover`, log only).
+            let _held = (changed.len() >= crate::mirror_cover::LONG_BATCH)
+                .then(|| crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::HeapSync));
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             let mut noted: Vec<(u64, u32)> = Vec::new();
             let mut stripe_live: Vec<(u32, u64)> = Vec::new();
@@ -1193,9 +1216,14 @@ impl MetalHeap {
                     } else {
                         if keeping {
                             asked += 1;
+                            // mac: every 64th asking of a thread is timed (log only).
+                            let timer = stats::kind_timer();
                             if let Some(kept) = made::get(key, &mut stale) {
                                 found += 1;
                                 let (drop_item, use_item) = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
+                                if let Some(started) = timer {
+                                    stats::kept_timed(started);
+                                }
                                 if let Some(d) = drop_item {
                                     drops.push(d);
                                 }
@@ -1325,6 +1353,9 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
+        // mac: every 64th making of a thread is timed, by what the slot is
+        // made (`crate::metal::upload_stats`, the heap sync split's line).
+        let timer = crate::metal::upload_stats::kind_timer();
         let mut meta = SlotMeta::default();
         let epoch_before = crate::metal::memory::wrap_epoch();
         // mac (`VICTORY_HEAP_SYNC_CACHE=1`): the wraps released so far, read
@@ -1366,8 +1397,16 @@ impl MetalHeap {
                 named,
                 kind: meta.kind,
             });
+        } else if keeping && has_view && meta.unkept != 0 {
+            // mac (log only): why a buffer view is not kept.
+            crate::metal::upload_stats::add_unkept(meta.unkept);
         }
-        self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds)
+        let kind = meta.kind;
+        let written = self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds);
+        if let Some(started) = timer {
+            crate::metal::upload_stats::kind_timed(started, kind);
+        }
+        written
     }
 
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): whether this heap's slots
@@ -2300,6 +2339,8 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // their own, made and swept apart).
             if typed.is_none() && p.wrap_id != 0 && size <= p.left as u64 {
                 meta.named = Some((at + offset, size));
+            } else {
+                meta.unkept = if typed.is_some() { unkept::TYPED } else { unkept::PART };
             }
             Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64) & 0xffff_ffff }
         }
@@ -2307,6 +2348,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             if at + offset != 0 {
                 meta.missed_va = at + offset;
             }
+            meta.unkept = if typed.is_some() { unkept::TYPED } else { unkept::NO_WRAP };
             Entry { gpu: pages::null_gpu(unordered), ..Entry::default() }
         }
     };
@@ -2744,10 +2786,13 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             // mac (`made`): kept by its view record if one wrap holds all of it.
             if p.wrap_id != 0 && size <= p.left as u64 {
                 meta.named = Some((address, size));
+            } else {
+                meta.unkept = unkept::PART;
             }
             Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64) & 0xffff_ffff }
         }
         None => {
+            meta.unkept = unkept::NO_WRAP;
             if address != 0 {
                 meta.missed_va = address;
             }
