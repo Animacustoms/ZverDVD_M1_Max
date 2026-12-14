@@ -10,24 +10,24 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 ---
 
-## Status — 11 December 2026
+## Status — 14 December 2026
 
 - **What changed since the last front page.**
-  - **The A/B series is done for the first group of switches:** 20 runs on one build (`9dabe448`). Every switch in the launch command was checked on its own against a shared base, and the base was then trimmed. The base is now final for v0.1.0.
-  - **ZverDVD, the macOS app,** replaces hand-typed launch commands (see [ZverDVD](#zverdvd-the-launcher)).
-  - **The A/B runs logged more**:
-    - a frame-time histogram per 5 s window;
-    - a dump of every switch at start;
-    - a header with the commit and build times.
-- **Where it stands.** The game is playable at 1080p output. In free play it averages **13.7 fps** on the current base. It is GPU-bound most of the time, and CPU-bound while the world streams in.
-- **What is next (v0.1.1).**
-  - Two switches turned out neutral (`RR_FRAG_WAIT`, `CLAMP_NO_SPLIT`). They will be taken out **together**, and only after two 25–30 minute runs without them show the same speed and no GPU fault.
-  - Then the remaining suspects for speed and for the GPU page faults (see [Known limitations](#known-limitations)).
+  - **December additions:** a MetalFX upscaler, frame generation, DualSense support, PlayStation button pictures, screen-effect switches and more, each behind its own switch and off by default (see [Added in December 2026](#added-in-december-2026-upscaler-frame-generation-dualsense-screen-effects)).
+  - **The ZverDVD launcher is out of date:** it does not yet know the new switches (see the note in [ZverDVD](#zverdvd-the-launcher)).
+- **Where it stands.**
+  - In the owner's driving on 13 December, the first 20 minutes of three runs averaged **15.1 fps** (66.3 ms a frame; GPU time 59.3–63.9 ms a frame by run, 61.4 on average). The frame generator was on, but these are the real frames only.
+  - Frame rate is about where it was in earlier builds; the picture is cleaner (owner's play-testing, not measured).
+  - After about 25 minutes of driving the frame time grows, and in two of the three runs the GPU began to report errors (code 8).
+- **What is next.**
+  - The CPU time of the thread that submits GPU work: syncing the descriptor heaps and uploading textures.
+  - The most expensive GPU passes.
+  - A new launcher.
 
 > [!IMPORTANT]
-> **All earlier numbers are void.** The numbers on the previous front page (up to "18.1 FPS") came from older builds. Those builds had a different Metal bridge, a different pipeline wait and often a cold shader cache. They were measured on a fixed standing scene at 720p output, and some of them under a time step the loader silently threw away.
+> **Older numbers are not comparable.** The numbers on earlier front pages (up to "18.1 FPS") came from older builds, a fixed standing scene at 720p output and often a cold shader cache.
 >
-> The only numbers that count now are those from build **`9dabe448`** (`victory.exe` built 10 Dec 2026 23:57), measured as described in [How we measure](#how-we-measure).
+> The tables below are from build **`9dabe448`** (11 Dec 2026), measured in free play as described in [How we measure](#how-we-measure). The 13 December figures above come from a newer build and the owner's own driving route, so they are not an A/B against those tables either.
 
 ---
 
@@ -86,6 +86,7 @@ These milestones are **not comparable with each other**. Scenes, output size, me
 | 8 Dec | 1280x720 | Render passes wait only before their fragment stage (`RR_FRAG_WAIT`) | 16.0 | 60.1 |
 | 10 Dec | **1920x1080** | 1080p output, mesh pull, f16 host maths; standing / driving | 16.3 / 15.1 | 60.7 / 61.9 |
 | 11 Dec | **1920x1080** | Approved base, free play, **all** warm windows incl. streaming | **13.7** (average) | 64.7 |
+| 13 Dec | 1920x1080 | Owner's driving, first 20 min | 15.1 | 61.4 |
 
 The last row is lower than the 10 Dec row, but that does not mean the game got slower. The last row is an **average over all of free play**, heaviest streaming included. The 10 Dec row is a median over a calmer stretch of one long run.
 
