@@ -466,6 +466,9 @@ fn open_under_lock(page: usize) {
 /// line that took it ([`held_times`]).
 struct Held {
     guard: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
+    /// mac (`VICTORY_METAL_DELIVERY_LOG=1`, log only): when the lock was
+    /// got, how long it was waited for (ns), and who took it.
+    clocked: Option<(std::time::Instant, u64, crate::delivery_log::Who)>,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
@@ -495,6 +498,8 @@ fn waited_for_guards(started: std::time::Instant) {
 #[track_caller]
 fn guards() -> Held {
     use std::sync::atomic::Ordering::AcqRel;
+    // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the take and its hold timed.
+    let asked = crate::delivery_log::on().then(std::time::Instant::now);
     // mac: a wait for the lock is timed ([`TIMES`]).
     let guard = match GUARDS.try_write() {
         Ok(guard) => guard,
@@ -507,8 +512,13 @@ fn guards() -> Held {
         }
     };
     HOLDING.with(|h| h.set(true));
+    let clocked = asked.map(|asked| {
+        let got = std::time::Instant::now();
+        (got, got.duration_since(asked).as_nanos() as u64, crate::delivery_log::who(IN_FAULT.with(|f| f.get())))
+    });
     let mut held = Held {
         guard: Some(guard),
+        clocked,
         #[cfg(feature = "diagnostics")]
         since: std::time::Instant::now(),
         #[cfg(feature = "diagnostics")]
@@ -608,6 +618,9 @@ impl Drop for Held {
     fn drop(&mut self) {
         drop(self.guard.take());
         HOLDING.with(|h| h.set(false));
+        if let Some((got, waited, who)) = self.clocked {
+            crate::delivery_log::guard_held(who, waited, got.elapsed().as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -1236,6 +1249,7 @@ impl Tracked {
     /// `[from, to)`, in order. A page whose part in the tracked memory lies
     /// only partly in `[from, to)` is copied in part and stays changed.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Take);
         let (copy, zero) = self.take_split(from, to);
         let mut runs: Vec<(usize, usize)> = copy.into_iter().chain(zero).collect();
         runs.sort_unstable();
@@ -1263,6 +1277,7 @@ impl Tracked {
     /// read as zeros, with no copy to try (each such page cost a dozen
     /// failing kernel reads, 7-30 ms a frame in run perf4).
     pub(crate) fn take_split(&self, from: usize, to: usize) -> (Runs, Runs) {
+        let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Take);
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
             return (Vec::new(), Vec::new());
@@ -1382,6 +1397,7 @@ impl Tracked {
     ///
     /// Only where nothing else decides per take ([`take_many_allowed`]).
     pub(crate) fn take_many(reqs: &[(&Tracked, usize, usize)]) -> Vec<(Runs, Runs)> {
+        let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Take);
         /// Pages guarded in one hold at most: a title thread's write fault
         /// waits for the hold.
         const HOLD_PAGES: usize = 1024;
@@ -2069,6 +2085,7 @@ pub struct Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
+        let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Writing);
         let mut g = guards();
         if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
             g.busy.swap_remove(i);
@@ -2089,6 +2106,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let bytes = (at, at.saturating_add(len));
+    let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Writing);
     let mut g = guards();
     g.busy.push((first, last));
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);

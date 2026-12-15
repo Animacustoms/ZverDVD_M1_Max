@@ -3369,6 +3369,9 @@ impl MetalTexture {
         }
         // Counted when it goes, at whichever return.
         let mut reads = Reads::default();
+        // mac (`VICTORY_METAL_DELIVERY_LOG=1`, log only): timed by step, and all of it.
+        use crate::delivery_log::{Step, clock, step};
+        let _all = crate::delivery_log::timed_all();
         let (memory, len) = (self.memory, layout.size as usize);
         let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
@@ -3463,6 +3466,14 @@ impl MetalTexture {
                         if off_lo >= off_hi {
                             continue;
                         }
+                        let t = clock();
+                        if t.is_some()
+                            && let Some(w) = &whys
+                        {
+                            let why = w.iter().find(|&&(q, _)| q == p).and_then(|&(_, w)| w);
+                            crate::delivery_log::page_marked(crate::dirty_why::marked_as(why), off_hi - off_lo);
+                        }
+                        let read = if st.unmapped.contains(&p) { 0 } else { off_hi - off_lo };
                         let new_hash = if st.unmapped.contains(&p) {
                             1
                         } else if let Some(wraps) = direct {
@@ -3479,6 +3490,7 @@ impl MetalTexture {
                             );
                             page_hash_again(&tiled[off_lo..off_hi], st.page_hashes[pi], fast, &mut zero_pages)
                         };
+                        step(Step::PageHash, t, read);
                         if st.page_hashes[pi] == new_hash {
                             continue;
                         }
@@ -3616,7 +3628,9 @@ impl MetalTexture {
                     None => span(sub),
                 };
                 if a < b && !read_spans.contains(&(a, b)) {
+                    let t = clock();
                     read_span(tiled, memory, a, b, &st.unmapped, direct, &mut reads);
+                    step(Step::Copy, t, b - a);
                     read_spans.push((a, b));
                 }
             }
@@ -3655,7 +3669,10 @@ impl MetalTexture {
                         };
                         // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
                         let band_lin = unsafe { std::slice::from_raw_parts_mut(ptr, band_bytes) };
-                        if let Err(e) = layout.detile_rows_band(tiled, mip, slice, band_lin, row as usize, rows.clone()) {
+                        let t = clock();
+                        let res = layout.detile_rows_band(tiled, mip, slice, band_lin, row as usize, rows.clone());
+                        step(Step::Detile, t, band_bytes);
+                        if let Err(e) = res {
                             batch.rewind(saved);
                             tracing::debug!(?e, mip, slice, "metal: texture rows not detiled");
                             #[cfg(test)]
@@ -3689,6 +3706,7 @@ impl MetalTexture {
                     super::streaming::add(super::streaming::C::FirstSubs, 1);
                     super::streaming::add(super::streaming::C::FirstBytes, (b - a) as u64);
                 }
+                let t = clock();
                 let hash = if first_sub && one_pass {
                     // Its pages wholly inside it, as the pass after the uploads takes them.
                     sub_pages.clear();
@@ -3711,6 +3729,7 @@ impl MetalTexture {
                 } else {
                     hash_bytes(&tiled[a..b])
                 };
+                step(Step::SubHash, t, b - a);
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
@@ -3735,6 +3754,7 @@ impl MetalTexture {
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
+                let t = clock();
                 let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
                     // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
                     // mac (`VICTORY_METAL_DETILE_MACRO=1`): each band begins on a micro tile
@@ -3759,6 +3779,7 @@ impl MetalTexture {
                 } else {
                     layout.detile(tiled, mip, slice, linear, row as usize, image as usize)
                 };
+                step(Step::Detile, t, sub_bytes);
                 if let Err(e) = detile_res {
                     batch.rewind(saved);
                     tracing::debug!(?e, mip, slice, "metal: texture not detiled");
@@ -3793,6 +3814,7 @@ impl MetalTexture {
                 // Record page hashes for newly uploaded full subresources (only pages
                 // wholly contained inside that subresource's span).
                 let (mut again, mut again_bytes) = (0u64, 0u64);
+                let t = clock();
                 for sub in first_upload_subs {
                     if failed_subs.contains(&sub) {
                         continue;
@@ -3816,6 +3838,7 @@ impl MetalTexture {
                         }
                     }
                 }
+                step(Step::SubHash, t, again_bytes as usize);
                 super::streaming::add(super::streaming::C::PagesAgain, again);
                 super::streaming::add(super::streaming::C::PagesAgainBytes, again_bytes);
             }

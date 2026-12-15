@@ -529,6 +529,7 @@ impl Metal {
             crate::texback::log(frames);
             upload_stats::log(frames);
             streaming::log(frames);
+            crate::delivery_log::log(frames);
             #[cfg(windows)]
             crate::exception_stats::log(frames);
             // mac: with `VICTORY_MEMORY_KINDS=1`, the costs per kind of
