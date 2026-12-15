@@ -11,7 +11,12 @@
 //! - `VICTORY_METAL_TEX_MIP_KEEP_SCREEN=1` (off by default): a texture whose
 //!   sides are not both powers of two (1920x1080, 1280x720), or whose format
 //!   is not block-compressed (RGBA8, sRGB or not), keeps every level. The
-//!   world's large textures are BC and powers of two. Decided when the
+//!   world's large textures are BC and powers of two. Rule D: one with its
+//!   whole mip chain down to 1x1 (levels = floor(log2(max side)) + 1) keeps
+//!   every level too: the loading screen's five layers of art and the UI
+//!   atlas have it, the world's chains end at 4x4 (1024: 9 levels, 2048: 10;
+//!   0-3 shapes of the world have it, census of runs n1_B/n1_TD 15.12,
+//!   report_timur_mipcensus.md). Decided when the
 //!   texture is made, from its description: nothing made is rebound. (Making
 //!   a texture whole later, at its first draw into a screen-sized pass, would
 //!   need its descriptor slots rewritten to the new texture, and the promote
@@ -23,7 +28,8 @@
 //!   again with every level, instead of being dropped.
 //! - The census, with `VICTORY_METAL_TEX_MIP_CENSUS=1` or either switch above
 //!   (and `MIP_DROP` set): an info line at most every 5 s with the textures
-//!   cut and kept whole, by reason and by phase, and one line for each new
+//!   cut and kept whole, by reason and by phase, those with a whole chain
+//!   among them (whatever became of them), and one line for each new
 //!   shape (size, format, levels, reason, phase). The phase is the frame's:
 //!   `loading` until the first frame of the world (a frame of
 //!   [`WORLD_DRAWS`] draws or more: the loading screen draws 4-16 a frame,
@@ -80,6 +86,8 @@ pub(crate) enum Keep {
     NotPow2,
     /// A format that is not block-compressed.
     Uncompressed,
+    /// Rule D: the whole mip chain, down to 1x1.
+    FullChain,
 }
 
 impl Keep {
@@ -87,17 +95,29 @@ impl Keep {
         match self {
             Keep::NotPow2 => "not_pow2",
             Keep::Uncompressed => "uncompressed",
+            Keep::FullChain => "full_chain",
         }
     }
 }
 
+/// Whether `mips` levels are the whole chain of a `width` x `height`
+/// texture, down to 1x1.
+pub(crate) fn full_chain(width: u64, height: u32, mips: u32) -> bool {
+    let side = width.max(u64::from(height)).max(1);
+    mips == side.ilog2() + 1
+}
+
 /// The screen rule: why a texture of `width` x `height` in Metal format
-/// `compressed` (block-compressed or not) is kept whole, none if it is cut.
-pub(crate) fn screen_rule(width: u64, height: u32, compressed: bool) -> Option<Keep> {
+/// `compressed` (block-compressed or not) with `mips` levels is kept whole,
+/// none if it is cut. Rule A (a side not a power of two, a plain format)
+/// first, then rule D (the whole chain).
+pub(crate) fn screen_rule(width: u64, height: u32, compressed: bool, mips: u32) -> Option<Keep> {
     if !width.is_power_of_two() || !height.is_power_of_two() {
         Some(Keep::NotPow2)
     } else if !compressed {
         Some(Keep::Uncompressed)
+    } else if full_chain(width, height, mips) {
+        Some(Keep::FullChain)
     } else {
         None
     }
@@ -182,6 +202,7 @@ impl Fate {
             Fate::Kept(Keep::NotPow2) => 1,
             Fate::Kept(Keep::Uncompressed) => 2,
             Fate::Copied => 3,
+            Fate::Kept(Keep::FullChain) => 4,
         }
     }
 }
@@ -206,15 +227,20 @@ pub(crate) struct Made {
 #[derive(Default)]
 struct Census {
     phase: PhaseTrack,
-    /// Per fate and phase: textures and bytes (with every level) since the last line.
-    n: [[u64; 3]; 4],
-    bytes: [[u64; 3]; 4],
+    /// Per fate and phase: textures and bytes (with every level) since the
+    /// last line; the last row, those with a whole chain, whatever their fate.
+    n: [[u64; 3]; ROWS],
+    bytes: [[u64; 3]; ROWS],
     /// The same since the start.
-    total_n: [[u64; 3]; 4],
-    total_bytes: [[u64; 3]; 4],
+    total_n: [[u64; 3]; ROWS],
+    total_bytes: [[u64; 3]; ROWS],
     shapes: BTreeSet<(u64, u32, u32, u32, Fate, Phase)>,
     last: Option<Instant>,
 }
+
+/// The census's rows: the five fates, then the whole chains.
+const ROWS: usize = 6;
+const ROW_NAMES: [&str; ROWS] = ["cut", "not_pow2", "uncompressed", "copied", "full_chain", "whole chains of all"];
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 /// Copies sent to a texture made again with every level, so far
@@ -244,6 +270,12 @@ pub(crate) fn note(made: Made) {
     c.bytes[f][p] += made.bytes;
     c.total_n[f][p] += 1;
     c.total_bytes[f][p] += made.bytes;
+    if full_chain(made.width, made.height, made.mips) {
+        c.n[ROWS - 1][p] += 1;
+        c.bytes[ROWS - 1][p] += made.bytes;
+        c.total_n[ROWS - 1][p] += 1;
+        c.total_bytes[ROWS - 1][p] += made.bytes;
+    }
     if c.shapes.len() < SHAPES && c.shapes.insert((made.width, made.height, made.format, made.mips, made.fate, phase)) {
         tracing::info!(
             memory = format_args!("{:#x}", made.memory),
@@ -264,9 +296,9 @@ pub(crate) fn note(made: Made) {
     let due = c.last.is_none_or(|l| now.duration_since(l).as_secs() >= 5);
     if due {
         c.last = Some(now);
-        let line = |n: &[[u64; 3]; 4], b: &[[u64; 3]; 4]| {
+        let line = |n: &[[u64; 3]; ROWS], b: &[[u64; 3]; ROWS]| {
             let mut s = String::new();
-            for (i, fate) in ["cut", "not_pow2", "uncompressed", "copied"].iter().enumerate() {
+            for (i, fate) in ROW_NAMES.iter().enumerate() {
                 use std::fmt::Write;
                 let mib = |p: usize| b[i][p] as f64 / 1048576.0;
                 let _ = write!(s, "{fate} {}/{}/{} ({:.0}/{:.0}/{:.0} MiB) ", n[i][0], n[i][1], n[i][2], mib(0), mib(1), mib(2));
@@ -293,17 +325,32 @@ mod tests {
 
     #[test]
     fn the_screen_rule_keeps_art_sizes_and_plain_formats_and_cuts_the_world() {
-        // The world: BC, powers of two, square or not.
-        assert_eq!(screen_rule(1024, 1024, true), None);
-        assert_eq!(screen_rule(2048, 1024, true), None);
-        assert_eq!(screen_rule(4096, 4096, true), None);
+        // The world: BC, powers of two, square or not, its chain ending at 4x4.
+        assert_eq!(screen_rule(1024, 1024, true, 9), None);
+        assert_eq!(screen_rule(2048, 1024, true, 10), None);
+        assert_eq!(screen_rule(4096, 4096, true, 11), None);
         // Screens and art: not powers of two.
-        assert_eq!(screen_rule(1920, 1080, true), Some(Keep::NotPow2));
-        assert_eq!(screen_rule(1920, 1080, false), Some(Keep::NotPow2));
-        assert_eq!(screen_rule(1280, 720, true), Some(Keep::NotPow2));
-        assert_eq!(screen_rule(1024, 1536, true), Some(Keep::NotPow2));
+        assert_eq!(screen_rule(1920, 1080, true, 11), Some(Keep::NotPow2));
+        assert_eq!(screen_rule(1920, 1080, false, 11), Some(Keep::NotPow2));
+        assert_eq!(screen_rule(1280, 720, true, 1), Some(Keep::NotPow2));
+        assert_eq!(screen_rule(1024, 1536, true, 11), Some(Keep::NotPow2));
         // Plain formats (RGBA8 and the like) at powers of two.
-        assert_eq!(screen_rule(2048, 2048, false), Some(Keep::Uncompressed));
+        assert_eq!(screen_rule(2048, 2048, false, 10), Some(Keep::Uncompressed));
+        // Rule D: the whole chain down to 1x1, BC at powers of two.
+        assert_eq!(screen_rule(2048, 2048, true, 12), Some(Keep::FullChain));
+        assert_eq!(screen_rule(2048, 2048, true, 10), None);
+        assert_eq!(screen_rule(1024, 1024, true, 11), Some(Keep::FullChain));
+        assert_eq!(screen_rule(2048, 512, true, 12), Some(Keep::FullChain), "by the longer side");
+        assert_eq!(screen_rule(2048, 512, true, 10), None);
+    }
+
+    #[test]
+    fn a_whole_chain_goes_down_to_one_texel_on_the_longer_side() {
+        assert!(full_chain(2048, 2048, 12));
+        assert!(!full_chain(2048, 2048, 11));
+        assert!(!full_chain(2048, 2048, 10));
+        assert!(full_chain(1024, 512, 11));
+        assert!(full_chain(1, 1, 1));
     }
 
     #[test]
