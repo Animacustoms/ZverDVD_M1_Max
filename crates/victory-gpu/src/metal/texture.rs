@@ -2151,7 +2151,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
 /// Each level dropped takes 3/4 of its memory. mac
 /// (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN=1`, `super::mip_keep`): 0 too for one
 /// of a size or a Metal `pixel_format` that is the screen's art rather than the
-/// world's; and with the census on, each texture it would cut is counted
+/// world's, or with its whole chain of `mips` down to 1x1 (rule D); and with the census on, each texture it would cut is counted
 /// (`bytes`: with every level).
 #[allow(clippy::too_many_arguments)]
 fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32, pixel_format: u64, bytes: u64) -> u32 {
@@ -2172,7 +2172,7 @@ fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u
     }
     let fate = if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
         Fate::Copied
-    } else if let Some(keep) = mip_keep::keep_screen().then(|| mip_keep::screen_rule(desc.width, desc.height, format::compressed(pixel_format))).flatten() {
+    } else if let Some(keep) = mip_keep::keep_screen().then(|| mip_keep::screen_rule(desc.width, desc.height, format::compressed(pixel_format), mips)).flatten() {
         Fate::Kept(keep)
     } else {
         Fate::Cut
@@ -3863,14 +3863,20 @@ mod tests {
             d.mip_levels = 11;
             d
         };
-        let drop = |w: u64, h: u32, f: u64, keep: bool| {
+        let drop_mips = |w: u64, h: u32, f: u64, keep: bool, mips: u32| {
             TEST_DROP.with(|c| c.set(2));
             super::super::mip_keep::TEST_KEEP.with(|c| c.set(Some(keep)));
-            let d = mip_drop(0x7000_0000, &desc(w, h), kind::TWO, 1, 0, false, 11, f, 1 << 20);
+            let d = mip_drop(0x7000_0000, &desc(w, h), kind::TWO, 1, 0, false, mips, f, 1 << 20);
             TEST_DROP.with(|c| c.set(0));
             super::super::mip_keep::TEST_KEEP.with(|c| c.set(None));
             d
         };
+        let drop = |w: u64, h: u32, f: u64, keep: bool| drop_mips(w, h, f, keep, 11);
+        // Rule D: 2048² BC with 12 levels (down to 1x1) is kept whole, with
+        // 10 (down to 4x4, as the world's) it is cut; without the switch both are cut.
+        assert_eq!(drop_mips(2048, 2048, mtl::BC3_RGBA, true, 12), 0, "a whole chain is kept");
+        assert_eq!(drop_mips(2048, 2048, mtl::BC3_RGBA, true, 10), 2, "a chain to 4x4 is cut");
+        assert_eq!(drop_mips(2048, 2048, mtl::BC3_RGBA, false, 12), 2, "no switch: cut as before");
         for keep in [false, true] {
             assert_eq!(drop(2048, 2048, mtl::BC3_RGBA, keep), 2, "the world is cut (switch {keep})");
             assert_eq!(drop(2048, 1024, mtl::BC7_RGBA_UNORM, keep), 2, "the world is cut (switch {keep})");
