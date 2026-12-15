@@ -164,6 +164,18 @@ pub(crate) fn marked(tracker: usize, page: usize, shared: bool) {
     *w = merged(*w, page, why, range, aliased, shared);
 }
 
+/// What marked a page, as `crate::delivery_log` counts it.
+pub(crate) fn marked_as(w: Option<PageWhy>) -> crate::delivery_log::Marked {
+    use crate::delivery_log::Marked;
+    match w {
+        None => Marked::Unknown,
+        Some(w) if w.bits & (FAULT | WRITE | REMAP | MAPPING | SHADERS | OTHER) == 0 => Marked::Unknown,
+        Some(w) if w.bits & FAULT != 0 => Marked::Title,
+        Some(w) if w.bits & (REMAP | MAPPING | SHADERS | OTHER) == 0 => Marked::Said,
+        Some(_) => Marked::Other,
+    }
+}
+
 /// The tracker at `tracker` is gone: what it held goes.
 pub(crate) fn forget(tracker: usize) {
     if let Some(m) = pages().as_mut() {
@@ -321,6 +333,18 @@ mod tests {
         // A fault keeps no span.
         let f = merged(PageWhy::NONE, 2, Why::Fault, None, false, false);
         assert_eq!((f.bits, f.lo > f.hi), (FAULT, true));
+    }
+
+    #[test]
+    fn a_page_is_counted_by_what_marked_it() {
+        use crate::delivery_log::Marked;
+        let m = |w| marked_as(w) as usize;
+        assert_eq!(m(None), Marked::Unknown as usize);
+        assert_eq!(m(why(0, 0, 0)), Marked::Unknown as usize);
+        assert_eq!(m(why(WRITE | SHARED | VIA_ALIAS, 0, 16)), Marked::Said as usize);
+        assert_eq!(m(why(WRITE | FAULT, 0, 16)), Marked::Title as usize);
+        assert_eq!(m(why(WRITE | REMAP, 0, 16)), Marked::Other as usize);
+        assert_eq!(m(why(SHADERS, 1, 0)), Marked::Other as usize);
     }
 
     #[test]

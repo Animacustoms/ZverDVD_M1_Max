@@ -203,6 +203,8 @@ mod marks;
 // mac: `VICTORY_METAL_DIRTY_WHY=1`, what marked the pages of texture looks (log only).
 #[cfg(windows)]
 mod dirty_why;
+// mac: `VICTORY_METAL_DELIVERY_LOG=1`, log only.
+mod delivery_log;
 mod memory_kinds;
 mod sync_census;
 mod switch;
