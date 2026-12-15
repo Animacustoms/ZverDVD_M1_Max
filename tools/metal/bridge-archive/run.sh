@@ -2,7 +2,7 @@
 # The bridge's pipeline archive (VICTORY_METAL_CACHE) without the game: builds the bridge into
 # target/bridge-archive, compiles N compute programs with D3DMetal's DXC (dxc-d3dmetal), and runs
 # archive_test twice on a new cache folder. The first run must add N and save at exit; the second must
-# find all N ("hits N, misses 0"). Needs this checkout's target/wine-cx (CrossOver's wine) and
+# find all N ("hits N, misses 0"). Then the same after a failed save. Needs this checkout's target/wine-cx (CrossOver's wine) and
 # target/dxc-d3dmetal (tools/macos/dxc-d3dmetal.sh builds it).
 # Usage: tools/metal/bridge-archive/run.sh [N]   (default 6; ARCHIVE_TEST_THREADS, default 4, makes them side by side)
 set -eu
@@ -27,4 +27,13 @@ for run in 1 2; do
     echo "== run $run"
     "$OUT/archive_test" "$OUT/bridge/x86_64-unix/victory_metal.so" "$abi" "$OUT"/dxil/cs_*.dxil 2>&1 | grep -E 'pipeline archive|made|FAILED|device'
 done
-ls -l "$OUT"/cache/*/pipelines.metallib
+ls -l "$OUT"/cache/*/pipelines*.metallib
+# A failed save (the first, VICTORY_METAL_ARCHIVE_FAIL=1) on a new folder: its adds go to a new segment, saved at
+# exit; the run after it must find all N.
+rm -rf "$OUT/cache"
+mkdir -p "$OUT/cache"
+for run in failed after; do
+    echo "== $run"
+    [ $run = failed ] && export VICTORY_METAL_ARCHIVE_FAIL=1 || unset VICTORY_METAL_ARCHIVE_FAIL
+    "$OUT/archive_test" "$OUT/bridge/x86_64-unix/victory_metal.so" "$abi" "$OUT"/dxil/cs_*.dxil 2>&1 | grep 'pipeline archive' | tail -1
+done

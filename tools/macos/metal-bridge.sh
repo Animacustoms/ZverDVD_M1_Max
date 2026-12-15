@@ -188,8 +188,12 @@ static uint64_t msc_compat_flags(void)
     return flags;
 }
 
-static u64 arc_loaded, arc_size;
-static u64 arc_file_size(void);
+static u64 arc_loaded, arc_size, arc_run_done;
+static int arc_segs, arc_loaded_n, arc_kept;
+static NSArray *arc_all;
+static NSString *arc_root;
+static NSMutableArray *arc_pending;
+static int arc_new_segment(void);
 static void arc_say(int now);
 static void save_archive_at_exit(void);
 static void init_cache(void)
@@ -214,29 +218,33 @@ static void init_cache(void)
     if (msc_stage_flags()) tag = [tag stringByAppendingString:@"-s1"];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
-    archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
     NSError *err = nil;
     if (![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
         ir_cache_dir = nil;
-        archive_path = nil;
         return;
     }
     archive_save_queue = dispatch_queue_create("victory.metal.archive_save", DISPATCH_QUEUE_SERIAL);
-    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
-        bd.url = [NSURL fileURLWithPath:archive_path];
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!binary_archive) {
-            fprintf(stderr, "victory_metal: binary archive reload failed (%s), starting fresh\n",
-                    err.localizedDescription.UTF8String ?: "?");
-            bd.url = nil;
-            binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    // Segments: every pipelines*.metallib of the folder is looked in, none is written again; this run's adds
+    // go to new ones (arc_new_segment). One archive saved over and over lost all it held at a failed save
+    // ("cannot pack", 15 December) and the next save wrote a small file over the large one.
+    NSMutableArray *all = [NSMutableArray new];
+    for (NSString *f in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![f hasPrefix:@"pipelines"] || ![f hasSuffix:@".metallib"]) continue;
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        bd.url = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:f]];
+        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!a) {
+            fprintf(stderr, "victory_metal: pipeline archive %s not loaded (%s)\n", f.UTF8String, err.localizedDescription.UTF8String ?: "?");
+            continue;
         }
-    } else {
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        [all addObject:a];
+        arc_loaded_n++;
+        arc_loaded += [[[NSFileManager defaultManager] attributesOfItemAtPath:bd.url.path error:nil] fileSize];
     }
-    if (binary_archive) {
-        arc_loaded = arc_size = bd.url ? arc_file_size() : 0;
+    arc_all = all;
+    arc_root = root;
+    arc_pending = [NSMutableArray new];
+    if (arc_new_segment()) {
         atexit(save_archive_at_exit);
         arc_say(1);
     }
@@ -247,11 +255,19 @@ static void init_cache(void)
 static u64 now_ns(void);
 static _Atomic u64 arc_n[6], arc_said; // hits, misses, added, add failed, saved, save failed
 static int arc_exiting;
-static char arc_add_err[160], arc_save_err[160];
+static char arc_add_err[400], arc_save_err[400];
 static os_unfair_lock arc_err_lock = OS_UNFAIR_LOCK_INIT;
-static u64 arc_file_size(void)
+// A new archive for the adds from here on (under the archive's lock, or at the start), with a file of its own.
+static int arc_new_segment(void)
 {
-    return [[[NSFileManager defaultManager] attributesOfItemAtPath:archive_path error:nil] fileSize];
+    id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
+    if (!a) return 0;
+    binary_archive = a;
+    archive_path = [arc_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%llx-%d-%d.metallib",
+                    (unsigned long long)time(NULL), (int)getpid(), arc_segs++]];
+    arc_all = [arc_all arrayByAddingObject:a];
+    arc_size = 0;
+    return 1;
 }
 static void arc_say(int now)
 {
@@ -259,19 +275,20 @@ static void arc_say(int now)
     if (!now && (t - l < 5000000000ull || !atomic_compare_exchange_strong(&arc_said, &l, t))) return;
     if (now) atomic_store(&arc_said, t);
     os_unfair_lock_lock(&arc_err_lock);
-    fprintf(stderr, "victory_metal: pipeline archive: loaded %.1f MB; hits %llu, misses %llu; added %llu, add failed %llu (first: %s); "
-            "saves %llu, failed %llu (first: %s); %.1f MB after the last save\n",
-            arc_loaded / 1e6, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
-            arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_size / 1e6);
+    fprintf(stderr, "victory_metal: pipeline archive: loaded %d (%.1f MB), this run's %d; hits %llu, misses %llu; added %llu, add failed %llu (first: %s); "
+            "saves %llu, failed %llu (first: %s), smaller than the file %d; %.1f MB saved in this run's\n",
+            arc_loaded_n, arc_loaded / 1e6, arc_segs, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
+            arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_kept,
+            (arc_run_done + arc_size) / 1e6);
     os_unfair_lock_unlock(&arc_err_lock);
 }
 static void arc_note(int i, NSError *e)
 {
     atomic_fetch_add(&arc_n[i], 1);
     char *to = i == 3 ? arc_add_err : i == 5 ? arc_save_err : NULL;
-    if (to) {
+    if (to && e) {
         os_unfair_lock_lock(&arc_err_lock);
-        if (!to[0]) snprintf(to, 160, "%s (%s %ld)", e.localizedDescription.UTF8String ?: "?", e.domain.UTF8String ?: "?", (long)e.code);
+        if (!to[0]) snprintf(to, 400, "%s (%s %ld)", e.localizedDescription.UTF8String ?: "?", e.domain.UTF8String ?: "?", (long)e.code);
         os_unfair_lock_unlock(&arc_err_lock);
     }
     if (i < 4) arc_say(0);
@@ -282,40 +299,71 @@ static void save_archive_now(void)
     if (!binary_archive || !archive_path) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
-    // Its own name: a save at exit may run beside one of the queue's.
-    static _Atomic u64 seq;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", archive_path, (int)getpid(), atomic_fetch_add(&seq, 1)];
-    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    NSError *err = nil;
     // At exit a thread may hold the lock in a build that will not end: 2 s at most, else nothing is saved.
     int k = 0;
     if (!arc_exiting) pthread_rwlock_wrlock(&archive_lock);
     else while (pthread_rwlock_trywrlock(&archive_lock) && k++ < 200) usleep(10000);
     if (k > 200) return;
-    BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
-    pthread_rwlock_unlock(&archive_lock);
+    // Its own name: a save at exit may run beside one of the queue's.
+    static _Atomic u64 seq;
+    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", archive_path, (int)getpid(), atomic_fetch_add(&seq, 1)];
+    NSError *err = nil;
+    BOOL ok = [binary_archive serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
+    // VICTORY_METAL_ARCHIVE_FAIL=<n>: the n-th save taken as failed (tools/metal/bridge-archive).
+    static int fails, failn = -1;
+    if (failn < 0) failn = getenv("VICTORY_METAL_ARCHIVE_FAIL") ? atoi(getenv("VICTORY_METAL_ARCHIVE_FAIL")) : 0;
+    if (failn && ++fails == failn) ok = 0;
+    u64 size = ok ? [[[NSFileManager defaultManager] attributesOfItemAtPath:tmp error:nil] fileSize] : 0;
+    // Smaller than the segment's file: the archive lost what it held; that file stays as it is.
+    if (ok && size < arc_size) {
+        ok = 0;
+        arc_kept++;
+    }
     if (ok) {
         rename(tmp.UTF8String, archive_path.UTF8String);
-        arc_size = arc_file_size();
+        arc_size = size;
+        [arc_pending removeAllObjects];
+        // 128 MB a segment: a save stops the builds (the lock) for as long as it writes.
+        if (size >= 128000000ull) {
+            arc_run_done += size;
+            arc_new_segment();
+        }
     } else {
         unlink(tmp.UTF8String);
+        // A failed save leaves the archive without what it held: the adds since the last good save go
+        // again into a new segment, to be saved at the next save.
+        arc_run_done += arc_size;
+        if (arc_new_segment() && arc_pending.count) {
+            for (id d in arc_pending) {
+                if ([d isKindOfClass:[MTLComputePipelineDescriptor class]]) [binary_archive addComputePipelineFunctionsWithDescriptor:d error:nil];
+                else if ([d isKindOfClass:[MTLRenderPipelineDescriptor class]]) [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                else [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+            }
+            atomic_fetch_add(&archive_dirty_count, arc_pending.count);
+        }
     }
+    pthread_rwlock_unlock(&archive_lock);
     arc_note(ok ? 4 : 5, err);
     arc_say(1);
 }
-// At exit: what is not saved yet (an add less than 8 s before, or fewer than 128 since the last save).
+// At exit: what is not saved yet (an add less than 8 s before, or fewer than 128 since the last save); twice,
+// for the adds a failed save moved to a new segment.
 static void save_archive_at_exit(void)
 {
     arc_exiting = 1;
     save_archive_now();
+    save_archive_now();
     arc_say(1);
 }
-// After an add (`ok` its result, `e` its error): counted, and the archive to be saved.
+// After an add, under the archive's lock (`ok` its result, `e` its error, `d` its descriptor): counted, kept
+// until the next good save, and the archive to be saved.
 static void mark_archive_dirty(void);
-static void arc_added(BOOL ok, NSError *e)
+static void arc_added(BOOL ok, NSError *e, id d)
 {
     arc_note(ok ? 2 : 3, e);
-    if (ok) mark_archive_dirty();
+    if (!ok) return;
+    [arc_pending addObject:d];
+    mark_archive_dirty();
 }
 
 static void mark_archive_dirty(void)
@@ -3408,8 +3456,8 @@ static NTSTATUS make_pipeline(void *p)
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (label) cd.label = label;
-            cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
+            cd.binaryArchives = arc_all;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
             arc_note(pipeline ? 0 : 1, nil);
@@ -3420,8 +3468,8 @@ static NTSTATUS make_pipeline(void *p)
                     NSError *ae = nil;
                     pthread_rwlock_wrlock(&archive_lock);
                     BOOL added = [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:&ae];
+                    arc_added(added, ae, cd);
                     pthread_rwlock_unlock(&archive_lock);
-                    arc_added(added, ae);
                 }
             }
         } else {
@@ -3580,8 +3628,8 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     arc_note(pipeline ? 0 : 1, nil);
@@ -3592,8 +3640,8 @@ static NTSTATUS make_graphics(void *p)
                             NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&ae];
+                            arc_added(added, ae, d);
                             pthread_rwlock_unlock(&archive_lock);
-                            arc_added(added, ae);
                         }
                     }
                 } else {
@@ -3612,8 +3660,8 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     arc_note(pipeline ? 0 : 1, nil);
@@ -3624,8 +3672,8 @@ static NTSTATUS make_graphics(void *p)
                             NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
+                            arc_added(added, ae, d);
                             pthread_rwlock_unlock(&archive_lock);
-                            arc_added(added, ae);
                         }
                     }
                 } else {
@@ -3648,8 +3696,8 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
                     pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     arc_note(pipeline ? 0 : 1, nil);
@@ -3660,8 +3708,8 @@ static NTSTATUS make_graphics(void *p)
                             NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
+                            arc_added(added, ae, d);
                             pthread_rwlock_unlock(&archive_lock);
-                            arc_added(added, ae);
                         }
                     }
                 } else {
