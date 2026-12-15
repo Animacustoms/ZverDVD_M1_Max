@@ -188,6 +188,10 @@ static uint64_t msc_compat_flags(void)
     return flags;
 }
 
+static u64 arc_loaded, arc_size;
+static u64 arc_file_size(void);
+static void arc_say(int now);
+static void save_archive_at_exit(void);
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -231,6 +235,46 @@ static void init_cache(void)
     } else {
         binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
+    if (binary_archive) {
+        arc_loaded = arc_size = bd.url ? arc_file_size() : 0;
+        atexit(save_archive_at_exit);
+        arc_say(1);
+    }
+}
+
+// The archive's line (VICTORY_METAL_CACHE, the archive only): lookups found or not, adds and the first
+// failed add's NSError, saves and the first failed one's, the file's size; at most every 5 s, at a save, at exit.
+static u64 now_ns(void);
+static _Atomic u64 arc_n[6], arc_said; // hits, misses, added, add failed, saved, save failed
+static int arc_exiting;
+static char arc_add_err[160], arc_save_err[160];
+static os_unfair_lock arc_err_lock = OS_UNFAIR_LOCK_INIT;
+static u64 arc_file_size(void)
+{
+    return [[[NSFileManager defaultManager] attributesOfItemAtPath:archive_path error:nil] fileSize];
+}
+static void arc_say(int now)
+{
+    u64 t = now_ns(), l = atomic_load(&arc_said);
+    if (!now && (t - l < 5000000000ull || !atomic_compare_exchange_strong(&arc_said, &l, t))) return;
+    if (now) atomic_store(&arc_said, t);
+    os_unfair_lock_lock(&arc_err_lock);
+    fprintf(stderr, "victory_metal: pipeline archive: loaded %.1f MB; hits %llu, misses %llu; added %llu, add failed %llu (first: %s); "
+            "saves %llu, failed %llu (first: %s); %.1f MB after the last save\n",
+            arc_loaded / 1e6, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
+            arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_size / 1e6);
+    os_unfair_lock_unlock(&arc_err_lock);
+}
+static void arc_note(int i, NSError *e)
+{
+    atomic_fetch_add(&arc_n[i], 1);
+    char *to = i == 3 ? arc_add_err : i == 5 ? arc_save_err : NULL;
+    if (to) {
+        os_unfair_lock_lock(&arc_err_lock);
+        if (!to[0]) snprintf(to, 160, "%s (%s %ld)", e.localizedDescription.UTF8String ?: "?", e.domain.UTF8String ?: "?", (long)e.code);
+        os_unfair_lock_unlock(&arc_err_lock);
+    }
+    if (i < 4) arc_say(0);
 }
 
 static void save_archive_now(void)
@@ -238,17 +282,40 @@ static void save_archive_now(void)
     if (!binary_archive || !archive_path) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
+    // Its own name: a save at exit may run beside one of the queue's.
+    static _Atomic u64 seq;
+    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", archive_path, (int)getpid(), atomic_fetch_add(&seq, 1)];
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    pthread_rwlock_wrlock(&archive_lock);
+    // At exit a thread may hold the lock in a build that will not end: 2 s at most, else nothing is saved.
+    int k = 0;
+    if (!arc_exiting) pthread_rwlock_wrlock(&archive_lock);
+    else while (pthread_rwlock_trywrlock(&archive_lock) && k++ < 200) usleep(10000);
+    if (k > 200) return;
     BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
     pthread_rwlock_unlock(&archive_lock);
     if (ok) {
         rename(tmp.UTF8String, archive_path.UTF8String);
+        arc_size = arc_file_size();
     } else {
         unlink(tmp.UTF8String);
     }
+    arc_note(ok ? 4 : 5, err);
+    arc_say(1);
+}
+// At exit: what is not saved yet (an add less than 8 s before, or fewer than 128 since the last save).
+static void save_archive_at_exit(void)
+{
+    arc_exiting = 1;
+    save_archive_now();
+    arc_say(1);
+}
+// After an add (`ok` its result, `e` its error): counted, and the archive to be saved.
+static void mark_archive_dirty(void);
+static void arc_added(BOOL ok, NSError *e)
+{
+    arc_note(ok ? 2 : 3, e);
+    if (ok) mark_archive_dirty();
 }
 
 static void mark_archive_dirty(void)
@@ -3345,14 +3412,16 @@ static NTSTATUS make_pipeline(void *p)
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
+            arc_note(pipeline ? 0 : 1, nil);
             if (!pipeline) {
                 cd.binaryArchives = nil;
                 pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
                 if (pipeline) {
+                    NSError *ae = nil;
                     pthread_rwlock_wrlock(&archive_lock);
-                    [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                    BOOL added = [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:&ae];
                     pthread_rwlock_unlock(&archive_lock);
-                    mark_archive_dirty();
+                    arc_added(added, ae);
                 }
             }
         } else {
@@ -3515,14 +3584,16 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
                         if (pipeline) {
+                            NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            BOOL added = [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&ae];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            arc_added(added, ae);
                         }
                     }
                 } else {
@@ -3545,14 +3616,16 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                         if (pipeline) {
+                            NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            arc_added(added, ae);
                         }
                     }
                 } else {
@@ -3579,14 +3652,16 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                         if (pipeline) {
+                            NSError *ae = nil;
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            arc_added(added, ae);
                         }
                     }
                 } else {
