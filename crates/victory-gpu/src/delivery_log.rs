@@ -18,7 +18,14 @@
 //!   other copies' takes), a write said beforehand (`writing`, as it begins
 //!   and as it ends), a texture worker (rayon), other. For each: takes, the
 //!   time waited for the lock when it was held, the time it was held, the
-//!   longest hold.
+//!   longest hold. The write faults' waits again by the thread they stop:
+//!   the one that presents (the title's frame thread: `PresentX`), one that
+//!   submits command lists and never presented, the others (the title's
+//!   workers). A thread is known by what it called last on the queue
+//!   ([`role`], set in `crate::queue`): whether the frame's own thread waits
+//!   for the lock, or only those around it.
+//! - With the switch on, the "metal guards per frame" line too
+//!   (`crate::watch::frame_line`: faults on blocks found open and the like).
 //!
 //! The cost when on: two clock reads per hold of the guard lock and per step
 //! of a texture's second phase, a few atomic adds. Nothing acts on it.
@@ -111,6 +118,31 @@ impl Drop for As {
     }
 }
 
+/// What a title thread did on the queue, for the write faults' waits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum Role {
+    Other,
+    Submits,
+    Presents,
+}
+const ROLES: usize = 3;
+const ROLE_NAMES: [&str; ROLES] = ["other threads", "submitting", "presenting"];
+/// Per role: write faults that took the lock, ns waited, longest wait (ns).
+static FAULT_BY: [[AtomicU64; 3]; ROLES] = [const { [const { AtomicU64::new(0) }; 3] }; ROLES];
+
+thread_local! {
+    static ROLE: Cell<Role> = const { Cell::new(Role::Other) };
+}
+
+/// This thread did `role` on the queue (presenting outranks submitting).
+#[inline]
+pub(crate) fn role(role: Role) {
+    if on() {
+        ROLE.with(|r| r.set(r.get().max(role)));
+    }
+}
+
 /// Who this thread is for the guard lock; `in_fault`: in the title's write fault.
 pub(crate) fn who(in_fault: bool) -> Who {
     if in_fault {
@@ -126,6 +158,12 @@ pub(crate) fn guard_held(who: Who, waited_ns: u64, held_ns: u64) {
     g[1].fetch_add(waited_ns, Relaxed);
     g[2].fetch_add(held_ns, Relaxed);
     g[3].fetch_max(held_ns, Relaxed);
+    if who == Who::Fault {
+        let f = &FAULT_BY[ROLE.with(Cell::get) as usize];
+        f[0].fetch_add(1, Relaxed);
+        f[1].fetch_add(waited_ns, Relaxed);
+        f[2].fetch_max(waited_ns, Relaxed);
+    }
 }
 
 /// A step timed from `started`, over `bytes`.
@@ -176,12 +214,21 @@ pub(crate) fn log(frames: f64) {
             format!("{} {:.1} takes, waited {:.2} ms, held {:.2} ms, longest {:.2} ms", WHO_NAMES[i], n as f64 / f, ms(w), ms(h), m as f64 / 1e6)
         })
         .collect();
+    let faults: Vec<String> = (0..ROLES)
+        .rev()
+        .map(|i| {
+            let g = &FAULT_BY[i];
+            let (n, w, m) = (g[0].swap(0, Relaxed), g[1].swap(0, Relaxed), g[2].swap(0, Relaxed));
+            format!("{} {:.1} faults, waited {:.2} ms, longest wait {:.2} ms", ROLE_NAMES[i], n as f64 / f, ms(w), m as f64 / 1e6)
+        })
+        .collect();
     tracing::info!(
         "metal delivery split (per frame): second phase, thread time: {}; written pages hashed by what marked them \
-         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}",
+         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; write faults' waits by thread: {}",
         steps.join(", "),
         marks.join(", "),
-        guards.join("; ")
+        guards.join("; "),
+        faults.join("; ")
     );
 }
 
@@ -215,6 +262,24 @@ mod tests {
             assert!(who(false) == Who::Writing);
         }
         assert!(who(false) == Who::Other);
+    }
+
+    #[test]
+    fn a_fault_waits_by_the_thread_role_and_presenting_outranks_submitting() {
+        let n = |r: Role| FAULT_BY[r as usize][0].load(Relaxed);
+        let before = [n(Role::Other), n(Role::Submits), n(Role::Presents)];
+        ROLE.with(|r| r.set(Role::Other));
+        guard_held(Who::Fault, 5, 1);
+        ROLE.with(|r| r.set(Role::Submits));
+        guard_held(Who::Fault, 7, 1);
+        guard_held(Who::Take, 7, 1);
+        ROLE.with(|r| r.set(r.get().max(Role::Presents)));
+        ROLE.with(|r| r.set(r.get().max(Role::Submits)));
+        assert!(ROLE.with(Cell::get) == Role::Presents, "a presenting thread stays one");
+        guard_held(Who::Fault, 9, 1);
+        assert_eq!([n(Role::Other), n(Role::Submits), n(Role::Presents)], [before[0] + 1, before[1] + 1, before[2] + 1]);
+        assert!(FAULT_BY[Role::Presents as usize][2].load(Relaxed) >= 9);
+        ROLE.with(|r| r.set(Role::Other));
     }
 
     #[test]
