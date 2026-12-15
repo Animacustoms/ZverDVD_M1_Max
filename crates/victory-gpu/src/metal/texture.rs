@@ -2067,7 +2067,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
                 .saturating_mul(4)
         })
         .max(4096);
-    let drop = mip_drop(memory, desc, kind, samples, more, target, mips);
+    let drop = mip_drop(memory, desc, kind, samples, more, target, mips, format, est_bytes);
     let est_bytes = est_bytes >> (2 * drop);
     let watched = match layout.as_ref() {
         Some(l) if drop > 0 && super::streaming::on(super::streaming::Switch::DetileFast) => {
@@ -2148,8 +2148,14 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
 /// How many of the finest mip levels a new texture leaves out: 0 unless
 /// `VICTORY_METAL_TEX_MIP_DROP=<n>` is set and the texture is a plain sampled
 /// 2D one of at least 1024 texels with at least 4 levels left after the drop.
-/// Each level dropped takes 3/4 of its memory.
-fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32) -> u32 {
+/// Each level dropped takes 3/4 of its memory. mac
+/// (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN=1`, `super::mip_keep`): 0 too for one
+/// of a size or a Metal `pixel_format` that is the screen's art rather than the
+/// world's; and with the census on, each texture it would cut is counted
+/// (`bytes`: with every level).
+#[allow(clippy::too_many_arguments)]
+fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32, pixel_format: u64, bytes: u64) -> u32 {
+    use super::mip_keep::{self, Fate};
     static N: OnceLock<u32> = OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3));
     #[cfg(test)]
@@ -2160,10 +2166,32 @@ fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u
     if desc.width.max(u64::from(desc.height)) < 1024 {
         return 0;
     }
-    if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
+    let would = n.min(mips.saturating_sub(4));
+    if would == 0 {
         return 0;
     }
-    n.min(mips.saturating_sub(4))
+    let fate = if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
+        Fate::Copied
+    } else if let Some(keep) = mip_keep::keep_screen().then(|| mip_keep::screen_rule(desc.width, desc.height, format::compressed(pixel_format))).flatten() {
+        Fate::Kept(keep)
+    } else {
+        Fate::Cut
+    };
+    let drop = if fate == Fate::Cut { would } else { 0 };
+    if mip_keep::census() {
+        mip_keep::note(mip_keep::Made {
+            memory,
+            width: desc.width,
+            height: desc.height,
+            format: crate::resource::pc_format(desc.format),
+            mips,
+            drop,
+            would,
+            bytes,
+            fate,
+        });
+    }
+    drop
 }
 
 /// Memory whose texture a GPU copy named a level of that `MIP_DROP` left out
@@ -3822,6 +3850,38 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN`, `super::mip_keep`): with the
+    /// switch, a texture of a screen's size or a plain format keeps every
+    /// level and one of the world's is cut as before; without it, all are
+    /// cut as before.
+    #[test]
+    fn the_screen_rule_only_changes_mip_drop_with_its_switch() {
+        const BC3_UNORM: u32 = 77;
+        let desc = |w: u64, h: u32| {
+            let (_, mut d) = crate::resource::texture_memory(crate::resource::test_texture(w, h, BC3_UNORM, 1)).expect("desc");
+            d.mip_levels = 11;
+            d
+        };
+        let drop = |w: u64, h: u32, f: u64, keep: bool| {
+            TEST_DROP.with(|c| c.set(2));
+            super::super::mip_keep::TEST_KEEP.with(|c| c.set(Some(keep)));
+            let d = mip_drop(0x7000_0000, &desc(w, h), kind::TWO, 1, 0, false, 11, f, 1 << 20);
+            TEST_DROP.with(|c| c.set(0));
+            super::super::mip_keep::TEST_KEEP.with(|c| c.set(None));
+            d
+        };
+        for keep in [false, true] {
+            assert_eq!(drop(2048, 2048, mtl::BC3_RGBA, keep), 2, "the world is cut (switch {keep})");
+            assert_eq!(drop(2048, 1024, mtl::BC7_RGBA_UNORM, keep), 2, "the world is cut (switch {keep})");
+        }
+        assert_eq!(drop(1920, 1080, mtl::BC3_RGBA_SRGB, false), 2, "no switch: cut as before");
+        assert_eq!(drop(2048, 2048, mtl::RGBA8_UNORM, false), 2, "no switch: cut as before");
+        assert_eq!(drop(1920, 1080, mtl::BC3_RGBA_SRGB, true), 0, "a screen's size is kept");
+        assert_eq!(drop(2048, 2048, mtl::RGBA8_UNORM, true), 0, "a plain format is kept");
+        // Small textures and short chains are left alone either way.
+        assert_eq!(drop(512, 512, mtl::RGBA8_UNORM, false), 0);
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {

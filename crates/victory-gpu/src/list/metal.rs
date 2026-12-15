@@ -3469,13 +3469,26 @@ fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32
     // A level the texture leaves out (`MetalTexture::drop`) cannot be copied.
     if plane == 0 && level < t.drop {
         crate::metal::texture::keep_all_mips(&t);
+        // mac (`VICTORY_METAL_TEX_MIP_COPY_REMADE=1`, `crate::metal::mip_keep`):
+        // the copy goes to (or from) the texture made again with every level.
+        let remade = crate::metal::mip_keep::copy_remade().then(|| remade_whole(resource, &t)).flatten();
+        crate::metal::mip_keep::note_copy(remade.is_some());
         static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 16 || n % 1024 == 0 {
-            tracing::warn!(n, level, drop = t.drop, width = t.width, height = t.height, format = desc.format, "metal: a copy names a mip level that MIP_DROP left out");
+            tracing::warn!(n, level, drop = t.drop, width = t.width, height = t.height, format = desc.format, remade = remade.is_some(), "metal: a copy names a mip level that MIP_DROP left out");
         }
+        return remade.map(|w| (w, level, slice, desc.format));
     }
     (plane == 0 && level >= t.drop).then_some((t.clone(), level - t.drop, slice, desc.format))
+}
+
+/// mac: the texture of `resource` made again with every level after
+/// `keep_all_mips` forgot `cut`, none if it is not one (made with levels
+/// left out, by another thread before the forgetting, or not made).
+fn remade_whole(resource: This, cut: &Arc<MetalTexture>) -> Option<Arc<MetalTexture>> {
+    let t = crate::metal::texture::texture(resource)?;
+    (t.drop == 0 && !Arc::ptr_eq(&t, cut) && t.mips == cut.mips).then_some(t)
 }
 
 /// A level's size in texels (and depth, for a 3D texture).

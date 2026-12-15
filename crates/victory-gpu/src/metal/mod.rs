@@ -13,6 +13,7 @@ pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod memory;
+pub(crate) mod mip_keep;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod barrier_stats;
