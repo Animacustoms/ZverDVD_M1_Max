@@ -806,10 +806,11 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
-        // mac: `VICTORY_MEMORY_FAST`.
-        memory_quiet: crate::mac_switches::memory_fast()[0],
-        memory_reuse: crate::mac_switches::memory_fast()[1],
-        memory_guard: crate::mac_switches::memory_fast()[2],
+        // mac: (`VICTORY_MEMORY_FAST`, which turned these on, is gone: 1376 ms a
+        // frame and GPU errors; back from fbb7e8c7.)
+        memory_quiet: false,
+        memory_reuse: false,
+        memory_guard: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
