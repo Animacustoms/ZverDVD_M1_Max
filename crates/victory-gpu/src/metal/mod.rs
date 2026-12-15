@@ -535,8 +535,12 @@ impl Metal {
             // mac: with `VICTORY_MEMORY_KINDS=1`, the costs per kind of
             // title memory and the guards' counts, which only the D3D12
             // path's frame line wrote (host.rs).
+            // And the guards' line with `VICTORY_METAL_DELIVERY_LOG=1` too
+            // (the faults on blocks found open, `VICTORY_OPENED_FAULTS`).
             if crate::memory_kinds::on() {
                 crate::memory_kinds::log(frames);
+            }
+            if crate::memory_kinds::on() || crate::delivery_log::on() {
                 tracing::info!("metal guards per frame{}", crate::watch::frame_line(frames));
             }
             if discards::on() {

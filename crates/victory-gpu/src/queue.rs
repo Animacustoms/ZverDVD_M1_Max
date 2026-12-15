@@ -116,6 +116,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // mac (`VICTORY_METAL_DELIVERY_LOG=1`): a submitting thread, for the write faults' waits.
+    crate::delivery_log::role(crate::delivery_log::Role::Submits);
     #[cfg(windows)]
     if crate::metal::on() {
         // SAFETY: the title passes `count` lists.
@@ -811,6 +813,8 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
+    crate::delivery_log::role(crate::delivery_log::Role::Presents);
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
