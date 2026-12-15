@@ -140,11 +140,8 @@ static int apple10_flags(void) { static int on = -1; if (on < 0) { const char *v
 // hand data to each other through device memory may read stale values. Its own cache folder (`-c0`) and its own
 // IR cache keys, so programs converted either way never mix; the default keeps today's folder.
 static int msc_coherent(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_MSC_COHERENT"); on = !(v && strcmp(v, "0") == 0); } return on; }
-// VICTORY_METAL_FAST_IR=1 (a probe, default 0): the converter's bounds checks (1) and sample NaN to zero (32)
-// are left out, as macbox's MACBOX_METAL_FAST_IR=1 does. VICTORY_METAL_MSC_FLAGS=<value> (a probe, strtoull
-// base 0) sets the whole mask instead, over VICTORY_METAL_MSC_APPLE10_FLAGS and VICTORY_METAL_FAST_IR. Either
-// one gives its own cache folder (`-m<mask>`) and IR cache keys; with neither, the mask and keys are today's.
-static int fast_ir(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_FAST_IR"); on = v && strcmp(v, "1") == 0; } return on; }
+// VICTORY_METAL_MSC_FLAGS=<value> (strtoull base 0) sets the whole mask, over VICTORY_METAL_MSC_APPLE10_FLAGS: its
+// own cache folder (`-m<mask>`) and IR cache keys; without it, the mask and keys are today's.
 static int msc_flags_set(uint64_t *mask)
 {
     static int set = -1;
@@ -161,7 +158,7 @@ static int msc_flags_set(uint64_t *mask)
     if (set && mask) *mask = value;
     return set;
 }
-static int msc_flags_custom(void) { return fast_ir() || msc_flags_set(NULL); }
+static int msc_flags_custom(void) { return msc_flags_set(NULL); }
 // VICTORY_MSC_STAGE_FLAGS=1 (off by default until it is measured; from the macbox-gdk fork: 4f37e27, 69f8ec3,
 // 7bf7c24 and the converter part of a7b3583): the converter is set up for the program's stage, read from its
 // DXIL container (`configure`), not the same for every program. A compute program: no float-to-unorm patch,
@@ -179,12 +176,11 @@ static uint64_t msc_compat_flags(void)
 {
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (gpu_family < 1010 && !apple10_flags()) flags |= 8 | 32 | 0x100;
-    if (fast_ir()) flags &= ~0x21ULL;
     msc_flags_set(&flags);
     static _Atomic int told;
     if (!atomic_exchange(&told, 1))
-        fprintf(stderr, "victory_metal: msc_flags=0x%llx (family %d, VICTORY_METAL_FAST_IR %d, VICTORY_METAL_MSC_FLAGS %s)\n",
-                (unsigned long long)flags, gpu_family, fast_ir(), msc_flags_set(NULL) ? "set" : "unset");
+        fprintf(stderr, "victory_metal: msc_flags=0x%llx (family %d, VICTORY_METAL_MSC_FLAGS %s)\n",
+                (unsigned long long)flags, gpu_family, msc_flags_set(NULL) ? "set" : "unset");
     return flags;
 }
 
@@ -3136,7 +3132,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
         static const char probe[] = "msc coherent 0";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
     }
-    // VICTORY_METAL_FAST_IR / VICTORY_METAL_MSC_FLAGS: the mask in the key too; without them, nothing is added.
+    // VICTORY_METAL_MSC_FLAGS: the mask in the key too; without them, nothing is added.
     if (msc_flags_custom()) {
         static const char probe[] = "msc flags ";
         uint64_t mask = msc_compat_flags();
