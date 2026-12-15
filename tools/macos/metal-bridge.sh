@@ -127,7 +127,7 @@ static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBinaryArchive> binary_archive;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_save_soon;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
@@ -189,10 +189,10 @@ static uint64_t msc_compat_flags(void)
 }
 
 static u64 arc_loaded, arc_size, arc_run_done;
-static int arc_segs, arc_loaded_n, arc_kept;
+static int arc_segs, arc_loaded_n, arc_kept, arc_seg_adds;
 static NSArray *arc_all;
 static NSString *arc_root;
-static NSMutableArray *arc_pending;
+static NSMutableArray *arc_pending, *arc_seg_list;
 static int arc_new_segment(void);
 static void arc_say(int now);
 static void save_archive_at_exit(void);
@@ -253,7 +253,7 @@ static void init_cache(void)
 // The archive's line (VICTORY_METAL_CACHE, the archive only): lookups found or not, adds and the first
 // failed add's NSError, saves and the first failed one's, the file's size; at most every 5 s, at a save, at exit.
 static u64 now_ns(void);
-static _Atomic u64 arc_n[6], arc_said; // hits, misses, added, add failed, saved, save failed
+static _Atomic u64 arc_n[7], arc_said; // hits, misses, added, add failed, saved, save failed, no fragment stage
 static int arc_exiting;
 static char arc_add_err[400], arc_save_err[400];
 static os_unfair_lock arc_err_lock = OS_UNFAIR_LOCK_INIT;
@@ -267,6 +267,8 @@ static int arc_new_segment(void)
                     (unsigned long long)time(NULL), (int)getpid(), arc_segs++]];
     arc_all = [arc_all arrayByAddingObject:a];
     arc_size = 0;
+    arc_seg_adds = 0;
+    arc_seg_list = [NSMutableArray new];
     return 1;
 }
 static void arc_say(int now)
@@ -276,10 +278,10 @@ static void arc_say(int now)
     if (now) atomic_store(&arc_said, t);
     os_unfair_lock_lock(&arc_err_lock);
     fprintf(stderr, "victory_metal: pipeline archive: loaded %d (%.1f MB), this run's %d; hits %llu, misses %llu; added %llu, add failed %llu (first: %s); "
-            "saves %llu, failed %llu (first: %s), smaller than the file %d; %.1f MB saved in this run's\n",
+            "saves %llu, failed %llu (first: %s), smaller than the file %d; %.1f MB saved in this run's; depth only, not in it %llu\n",
             arc_loaded_n, arc_loaded / 1e6, arc_segs, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
             arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_kept,
-            (arc_run_done + arc_size) / 1e6);
+            (arc_run_done + arc_size) / 1e6, atomic_load(&arc_n[6]));
     os_unfair_lock_unlock(&arc_err_lock);
 }
 static void arc_note(int i, NSError *e)
@@ -323,13 +325,24 @@ static void save_archive_now(void)
         rename(tmp.UTF8String, archive_path.UTF8String);
         arc_size = size;
         [arc_pending removeAllObjects];
-        // 128 MB a segment: a save stops the builds (the lock) for as long as it writes.
-        if (size >= 128000000ull) {
+        // 512 adds (about 120 MB of the game's) or 128 MB a segment: a save stops the builds (the lock) for as
+        // long as it writes the segment.
+        if (arc_seg_adds >= 512 || size >= 128000000ull) {
             arc_run_done += size;
             arc_new_segment();
         }
     } else {
         unlink(tmp.UTF8String);
+        // The pipeline the error names ("pipeline no. 'N'"), as added to this segment (N and N + 1, which of
+        // them it counts from is not known).
+        NSRange at = [err.localizedDescription rangeOfString:@"pipeline no. '"];
+        for (int j = 0; at.location != NSNotFound && j < 2; j++) {
+            NSUInteger n = (NSUInteger)[[err.localizedDescription substringFromIndex:NSMaxRange(at)] integerValue] + j;
+            if (n >= arc_seg_list.count) break;
+            NSString *t = [[arc_seg_list[n] description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            fprintf(stderr, "victory_metal: pipeline archive: add %lu of the segment of %lu: %.1500s\n", (unsigned long)n,
+                    (unsigned long)arc_seg_list.count, t.UTF8String);
+        }
         // A failed save leaves the archive without what it held: the adds since the last good save go
         // again into a new segment, to be saved at the next save.
         arc_run_done += arc_size;
@@ -340,6 +353,8 @@ static void save_archive_now(void)
                 else [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
             }
             atomic_fetch_add(&archive_dirty_count, arc_pending.count);
+            arc_seg_adds = (int)arc_pending.count;
+            [arc_seg_list addObjectsFromArray:arc_pending];
         }
     }
     pthread_rwlock_unlock(&archive_lock);
@@ -363,6 +378,8 @@ static void arc_added(BOOL ok, NSError *e, id d)
     arc_note(ok ? 2 : 3, e);
     if (!ok) return;
     [arc_pending addObject:d];
+    [arc_seg_list addObject:d];
+    arc_seg_adds++;
     mark_archive_dirty();
 }
 
@@ -370,10 +387,12 @@ static void mark_archive_dirty(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 128 && atomic_exchange(&archive_save_scheduled, 1) == 0) {
+    // 128 adds since the last save: one now, even while the one 8 s after an add waits (it held 2422 adds back,
+    // 538 MB in one save, 15 December); the queue runs them one after the other.
+    if (n >= 128 && atomic_exchange(&archive_save_soon, 1) == 0) {
         dispatch_async(archive_save_queue, ^{
             save_archive_now();
-            atomic_store(&archive_save_scheduled, 0);
+            atomic_store(&archive_save_soon, 0);
         });
     } else if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC), archive_save_queue, ^{
@@ -3353,6 +3372,15 @@ static void on_big_stack(void (^body)(void))
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
+static int use_binary_archive(void);
+// A render or mesh pipeline with no fragment stage (depth only) is neither looked up in the archive nor added:
+// added, it fails the archive's next save ("expecting 'fragment' stage in pipeline no. ...", 15 December).
+static int arc_with(id<MTLFunction> fragment)
+{
+    if (!use_binary_archive()) return 0;
+    if (!fragment) atomic_fetch_add(&arc_n[6], 1);
+    return fragment != nil;
+}
 static int use_binary_archive(void)
 {
     static int on = -1;
@@ -3627,7 +3655,7 @@ static NTSTATUS make_graphics(void *p)
                     }
                     d.vertexDescriptor = v;
                 }
-                if (use_binary_archive()) {
+                if (arc_with(fragment)) {
                     pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -3659,7 +3687,7 @@ static NTSTATUS make_graphics(void *p)
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
-                if (use_binary_archive()) {
+                if (arc_with(fragment)) {
                     pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -3695,7 +3723,7 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (use_binary_archive()) {
+                if (arc_with(fragment)) {
                     pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = arc_all;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
