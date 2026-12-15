@@ -508,13 +508,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        // `VICTORY_DSTORAGE_WORKERS`: more reads in flight for storage
-        // with a long wait per read (a network share), else one per core.
-        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| (1..=256).contains(&n))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        // One worker per core.
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

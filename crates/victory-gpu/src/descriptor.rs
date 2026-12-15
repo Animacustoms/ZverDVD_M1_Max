@@ -571,7 +571,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         // mac: shared out by slots, not by ranges: the title's tables are told as a few
                         // long runs, and a share of ranges gave one worker most of the slots (or, with
                         // fewer than four ranges, this thread all of them).
-                        // mac: at most `VICTORY_MIRROR_SYNC_WORKERS` of them (`crate::sync_workers`).
+                        // mac: at most `crate::sync_workers::MOST` of them.
                         let workers = crate::sync_workers::workers();
                         // mac: from `VICTORY_HEAP_SYNC_PAR_MIN` slots on (4,096 without it).
                         let (par_min, least) = sync_par_now();
@@ -625,8 +625,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    // mac: at most `VICTORY_MIRROR_SYNC_WORKERS` workers (`crate::sync_workers`); with
-                    // one, on this thread alone.
+                    // mac: at most `crate::sync_workers::MOST` workers; with one, on this thread alone.
                     let workers = crate::sync_workers::workers();
                     if ranges.len() >= 4 && workers > 1 {
                         use rayon::prelude::*;
