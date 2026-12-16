@@ -795,6 +795,19 @@ impl Stream {
     }
 
     /// Commands recorded.
+    /// Tests: the kinds of the commands recorded, in order.
+    #[cfg(test)]
+    pub(crate) fn kinds(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.words.len() {
+            let w = self.words[at];
+            out.push(w & 0xffff);
+            at += ((w >> 16) & 0xffff).max(1) as usize;
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
         self.commands

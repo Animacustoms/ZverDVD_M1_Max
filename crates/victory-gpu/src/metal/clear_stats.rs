@@ -6,6 +6,10 @@
 //! For telling what keeps clears from reaching their pass. (Leaving clears
 //! deferred across compute dispatches, tried on 9 December, saved next to
 //! nothing: a barrier with no resource flushes most of them.)
+//! With `VICTORY_METAL_CLEAR_PAST_BARRIER=1` such a barrier keeps them
+//! (`crate::list::metal`, `Recording::barrier_recorded`): "kept past a
+//! barrier" counts them, `past_barrier` those the next work other than
+//! their pass then flushed, before the barrier.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -34,8 +38,12 @@ pub(crate) enum Why {
     Sync,
     /// A pass began that does not draw to the cleared target.
     OtherPass,
+    /// Kept past a barrier with no resource
+    /// (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`), then flushed, before that
+    /// barrier, by the next work other than their pass.
+    PastBarrier,
 }
-const WHYS: usize = 10;
+const WHYS: usize = 11;
 const NAMES: [&str; WHYS] = [
     "close",
     "dispatch",
@@ -47,11 +55,13 @@ const NAMES: [&str; WHYS] = [
     "uav_clear",
     "sync",
     "other_pass",
+    "past_barrier",
 ];
 
 static CLEARS: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 static PASSES: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 static TAKEN: AtomicU64 = AtomicU64::new(0);
+static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the counts are kept and logged.
 pub(crate) fn on() -> bool {
@@ -76,6 +86,14 @@ pub(crate) fn taken() {
     }
 }
 
+/// `clears` deferred clears kept past a barrier with no resource
+/// (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`).
+pub(crate) fn kept(clears: u64) {
+    if on() {
+        KEPT.fetch_add(clears, Ordering::Relaxed);
+    }
+}
+
 fn maybe_log() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let Ok(mut last) = LAST.try_lock() else { return };
@@ -96,8 +114,9 @@ fn maybe_log() {
         }
     }
     tracing::info!(
-        "metal clear flushes (5 s; clears/passes by reason):{}; taken by a draw's pass {}",
+        "metal clear flushes (5 s; clears/passes by reason):{}; taken by a draw's pass {}; kept past a barrier {}",
         if line.is_empty() { " none" } else { &line },
         TAKEN.swap(0, Ordering::Relaxed),
+        KEPT.swap(0, Ordering::Relaxed),
     );
 }

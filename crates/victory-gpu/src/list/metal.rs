@@ -342,6 +342,47 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only): the compute waves a planner
     /// would form ([`Recording::wave_dry_dispatch`]).
     wave_dry: crate::metal::barrier_stats::DryRun,
+    /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
+    /// resource is owed. The clears pending were recorded before it and are
+    /// not emitted yet; nothing was recorded since. The next pass takes
+    /// those of its targets as its load action and the barrier goes before
+    /// it; any other work emits them, then the barrier, as without the
+    /// switch ([`Recording::settle_owed`]).
+    clears_owed: bool,
+    /// Tests: the switch for this recording alone.
+    #[cfg(test)]
+    past_barrier_test: Option<bool>,
+}
+
+/// mac: `VICTORY_METAL_CLEAR_PAST_BARRIER=1` (off by default; R2 of the
+/// 16 December GPU plan): a barrier with no resource no longer flushes the
+/// deferred full-target clears into passes of their own. They wait for the
+/// next render pass, which takes those of its targets as its load action
+/// (the barrier is recorded before it); any other work first.
+///
+/// Why the order holds: nothing is recorded between the clears and the
+/// barrier they cross (the barrier is owed, [`Recording::clears_owed`]).
+/// A pass that draws to a cleared target clears it at its load, after the
+/// barrier, as a clear recorded after the barrier would. The clears it
+/// does not take are emitted before the barrier, then the barrier, then
+/// the pass. A dispatch, copy, unordered clear, sync, wait or the close
+/// (all end the open pass first: [`Recording::end_pass`]) emit them all and
+/// then the barrier: what the call without the switch records, one step
+/// later. A barrier with resources does the same first; another barrier
+/// with none keeps them. A barrier that syncs a depth twin flushes them as
+/// before, and so does a barrier that names a cleared resource (for it).
+fn clear_past_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_CLEAR_PAST_BARRIER");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_CLEAR_PAST_BARRIER=1: a barrier with no resource keeps deferred clears for their pass \
+                 (\"metal clear flushes\" with VICTORY_METAL_GPU_TIMES: kept past a barrier, past_barrier)"
+            );
+        }
+        on
+    })
 }
 
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
@@ -552,7 +593,182 @@ impl Recording {
         Some(p)
     }
 
+    /// A barrier the title records: `global` (for no resource, or one that
+    /// must be: aliasing, a depth twin sync), `need` (else for the resources
+    /// `touched`), `syncs` (depth twins to bring up to date after it).
+    fn barrier_recorded(
+        &mut self,
+        global_barrier: bool,
+        need_barrier: bool,
+        touched: &[This],
+        syncs: Vec<(Arc<MetalTexture>, bool)>,
+    ) {
+        if global_barrier && syncs.is_empty() && !self.pending_clears.is_empty() && self.clears_past_barriers() {
+            // VICTORY_METAL_CLEAR_PAST_BARRIER: those of resources it names
+            // as before; the others wait for their pass, the barrier owed.
+            for &res in touched {
+                self.flush_clears_for(res, ClearWhy::ResourceBarrier);
+            }
+            self.end_pass_only();
+            if !self.pending_clears.is_empty() {
+                if !self.clears_owed {
+                    crate::metal::clear_stats::kept(self.pending_clears.len() as u64);
+                }
+                self.clears_owed = true;
+                return;
+            }
+        }
+        if !global_barrier {
+            self.settle_owed();
+        }
+        if global_barrier {
+            self.flush_pending_clears(ClearWhy::GlobalBarrier);
+            self.end_pass();
+        } else {
+            let hits_target = self.pass.is_some()
+                && touched.iter().any(|&res| {
+                    let direct = self.colors.iter().flatten().any(|c| c.resource == res)
+                        || self.depth.is_some_and(|d| d.resource == res);
+                    if direct {
+                        return true;
+                    }
+                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                        return false;
+                    };
+                    self.colors
+                        .iter()
+                        .flatten()
+                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        || self.depth.is_some_and(|d| {
+                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                        })
+                });
+            for &res in touched {
+                self.flush_clears_for(res, ClearWhy::ResourceBarrier);
+            }
+            if hits_target {
+                self.end_pass();
+            }
+        }
+        if need_barrier {
+            self.current.stream.barrier();
+        }
+        for (t, to_depth) in syncs {
+            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
+            self.use_depth_twin(&t, side, !to_depth);
+        }
+    }
+
+    /// The title's clear of render target view `record` to `colour`, of
+    /// `rects` (none: all of it). A full clear waits for the next render
+    /// pass ([`Recording::pending_clears`]).
+    fn clear_target(&mut self, record: &RtvRecord, colour: [f32; 4], rects: &[super::Rect]) {
+        self.end_pass();
+        if let Some((a, t, size, slice_count, view_format)) = attachment(record, false) {
+            let full_clear = rects.is_empty()
+                || (rects.len() == 1
+                    && rects[0].left <= 0
+                    && rects[0].top <= 0
+                    && rects[0].right >= size.0 as i32
+                    && rects[0].bottom >= size.1 as i32);
+            let first = a.slice;
+            // mac: a target made without shader write is promoted for it
+            // (`VICTORY_METAL_RT_LAZY_USAGE`).
+            let t = if !full_clear && format::shader_writable(view_format) {
+                crate::metal::texture::with_shader_write(t)
+            } else {
+                t
+            };
+            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                self.flush_clears_for(record.resource, ClearWhy::PartialClear);
+                let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
+                    crate::metal::texture::kind::TWO_ARRAY
+                } else if t.kind == crate::metal::texture::kind::THREE {
+                    crate::metal::texture::kind::THREE
+                } else {
+                    crate::metal::texture::kind::TWO
+                };
+                let (v_slice, v_slices) = if kind == crate::metal::texture::kind::THREE { (0, 1) } else { (u32::from(first), slice_count) };
+                if let Some(v) = t.view((view_format, kind, u32::from(a.level), 1, v_slice, v_slices, 0)) {
+                    let base = match kind {
+                        crate::metal::texture::kind::TWO_ARRAY => 4,
+                        crate::metal::texture::kind::THREE => 7,
+                        _ => 1,
+                    };
+                    let vals = colour.map(f32::to_bits);
+                    for rc in rects {
+                        let x0 = rc.left.max(0) as u32;
+                        let y0 = rc.top.max(0) as u32;
+                        let x1 = (rc.right.max(0) as u32).min(size.0);
+                        let y1 = (rc.bottom.max(0) as u32).min(size.1);
+                        if x1 > x0 && y1 > y0 {
+                            self.current.stream.clear_uav(
+                                base,
+                                v.handle,
+                                u64::from(x0) | (u64::from(y0) << 32),
+                                u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
+                                u64::from(slice_count),
+                                vals,
+                            );
+                        }
+                    }
+                    self.current.keep.push(t);
+                    return;
+                }
+            }
+            // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
+            self.pending_clears.retain(|c| {
+                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
+            });
+            self.pending_clears.push(PendingClear {
+                resource: record.resource,
+                a,
+                tex: t,
+                size,
+                slice_count,
+                view_format,
+                depth: false,
+                flags: 0,
+                color: colour,
+                dval: 1.0,
+                sval: 0,
+            });
+        }
+    }
+
+    /// Ends the open pass, if any; first the barrier owed and the clears
+    /// before it ([`Recording::settle_owed`]).
     fn end_pass(&mut self) {
+        self.settle_owed();
+        self.end_pass_only();
+    }
+
+    /// `VICTORY_METAL_CLEAR_PAST_BARRIER=1`: whether a barrier with no
+    /// resource keeps the clears pending.
+    fn clears_past_barriers(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = self.past_barrier_test {
+            return on;
+        }
+        clear_past_barrier()
+    }
+
+    /// The barrier owed ([`Recording::clears_owed`]): the clears pending,
+    /// which were recorded before it, then the barrier.
+    fn settle_owed(&mut self) {
+        if !std::mem::take(&mut self.clears_owed) {
+            return;
+        }
+        self.end_pass_only();
+        let pending = std::mem::take(&mut self.pending_clears);
+        if !pending.is_empty() {
+            self.emit_clears(pending, ClearWhy::PastBarrier);
+        }
+        self.current.stream.barrier();
+    }
+
+    /// Ends the open pass, if any, and nothing else.
+    fn end_pass_only(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
             self.reset_pass_state();
@@ -891,6 +1107,7 @@ impl Recording {
     }
 
     fn flush_pending_clears(&mut self, why: ClearWhy) {
+        self.settle_owed();
         if self.pending_clears.is_empty() {
             return;
         }
@@ -907,6 +1124,10 @@ impl Recording {
             return;
         }
         self.end_pass();
+        if self.pending_clears.is_empty() {
+            // The barrier owed took them ([`Recording::settle_owed`]).
+            return;
+        }
         let pending = std::mem::take(&mut self.pending_clears);
         let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|c| c.resource == resource);
         self.pending_clears = keep;
@@ -1406,7 +1627,8 @@ impl Recording {
         if self.pass == Some(key) {
             return true;
         }
-        self.end_pass();
+        // (A barrier owed waits for the clears this pass may take.)
+        self.end_pass_only();
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
@@ -1536,6 +1758,11 @@ impl Recording {
         if !self.pending_clears.is_empty() {
             let rest = std::mem::take(&mut self.pending_clears);
             self.emit_clears(rest, ClearWhy::OtherPass);
+        }
+        // VICTORY_METAL_CLEAR_PAST_BARRIER: the barrier owed, after the
+        // clears it follows and before this pass, which took its own.
+        if std::mem::take(&mut self.clears_owed) {
+            self.current.stream.barrier();
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
@@ -2533,44 +2760,7 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
-    with_state(this, |r| {
-        if global_barrier {
-            r.flush_pending_clears(ClearWhy::GlobalBarrier);
-            r.end_pass();
-        } else {
-            let hits_target = r.pass.is_some()
-                && touched.iter().any(|&res| {
-                    let direct = r.colors.iter().flatten().any(|c| c.resource == res)
-                        || r.depth.is_some_and(|d| d.resource == res);
-                    if direct {
-                        return true;
-                    }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
-                        return false;
-                    };
-                    r.colors
-                        .iter()
-                        .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
-                        || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
-                        })
-                });
-            for &res in &touched {
-                r.flush_clears_for(res, ClearWhy::ResourceBarrier);
-            }
-            if hits_target {
-                r.end_pass();
-            }
-        }
-        if need_barrier {
-            r.current.stream.barrier();
-        }
-        for (t, to_depth) in syncs {
-            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
-            r.use_depth_twin(&t, side, !to_depth);
-        }
-    });
+    with_state(this, |r| r.barrier_recorded(global_barrier, need_barrier, &touched, syncs));
     0
 }
 
@@ -2588,79 +2778,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    with_state(this, |r| {
-        r.end_pass();
-        if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
-            let full_clear = rects.is_empty()
-                || (rects.len() == 1
-                    && rects[0].left <= 0
-                    && rects[0].top <= 0
-                    && rects[0].right >= size.0 as i32
-                    && rects[0].bottom >= size.1 as i32);
-            let first = a.slice;
-            // mac: a target made without shader write is promoted for it
-            // (`VICTORY_METAL_RT_LAZY_USAGE`).
-            let t = if !full_clear && format::shader_writable(view_format) {
-                crate::metal::texture::with_shader_write(t)
-            } else {
-                t
-            };
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                r.flush_clears_for(record.resource, ClearWhy::PartialClear);
-                let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
-                    crate::metal::texture::kind::TWO_ARRAY
-                } else if t.kind == crate::metal::texture::kind::THREE {
-                    crate::metal::texture::kind::THREE
-                } else {
-                    crate::metal::texture::kind::TWO
-                };
-                let (v_slice, v_slices) = if kind == crate::metal::texture::kind::THREE { (0, 1) } else { (u32::from(first), slice_count) };
-                if let Some(v) = t.view((view_format, kind, u32::from(a.level), 1, v_slice, v_slices, 0)) {
-                    let base = match kind {
-                        crate::metal::texture::kind::TWO_ARRAY => 4,
-                        crate::metal::texture::kind::THREE => 7,
-                        _ => 1,
-                    };
-                    let vals = colour.map(f32::to_bits);
-                    for rc in rects {
-                        let x0 = rc.left.max(0) as u32;
-                        let y0 = rc.top.max(0) as u32;
-                        let x1 = (rc.right.max(0) as u32).min(size.0);
-                        let y1 = (rc.bottom.max(0) as u32).min(size.1);
-                        if x1 > x0 && y1 > y0 {
-                            r.current.stream.clear_uav(
-                                base,
-                                v.handle,
-                                u64::from(x0) | (u64::from(y0) << 32),
-                                u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
-                                u64::from(slice_count),
-                                vals,
-                            );
-                        }
-                    }
-                    r.current.keep.push(t);
-                    return;
-                }
-            }
-            // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
-            r.pending_clears.retain(|c| {
-                !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
-            });
-            r.pending_clears.push(PendingClear {
-                resource: record.resource,
-                a,
-                tex: t,
-                size,
-                slice_count,
-                view_format,
-                depth: false,
-                flags: 0,
-                color: colour,
-                dval: 1.0,
-                sval: 0,
-            });
-        }
-    });
+    with_state(this, |r| r.clear_target(&record, colour, rects));
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
@@ -3676,7 +3794,8 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        // (A barrier owed: its clears and it go before the wait.)
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || r.clears_owed {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
@@ -3948,6 +4067,79 @@ mod tests {
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for
     /// both `Depth16Unorm` and `Depth32Float_Stencil8`, plus `K_CLEAR_UAV` for
     /// buffers and partial-rect 2D textures on real Apple Silicon Metal hardware.
+    /// `VICTORY_METAL_CLEAR_PAST_BARRIER`: what a full clear, barriers and
+    /// the next work record, with the switch and without (B a barrier, P a
+    /// pass, E its end); with it a pass to the cleared target takes the
+    /// clear after the barrier, and on the GPU the target is cleared.
+    #[test]
+    fn clears_wait_past_a_barrier_for_their_pass() {
+        let name = "clears_wait_past_a_barrier_for_their_pass";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::stream::Kind;
+        let (a, b) = (crate::resource::test_target(64, 64, 28), crate::resource::test_target(64, 64, 28));
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let clear = |r: &mut Recording, res| r.clear_target(&RtvRecord::whole(res), red, &[]);
+        let global = |r: &mut Recording| r.barrier_recorded(true, true, &[], Vec::new());
+        let pass = |r: &mut Recording, res| {
+            r.colors = vec![Some(RtvRecord::whole(res))];
+            assert!(r.pass());
+        };
+        let run = |on: bool, f: &dyn Fn(&mut Recording)| {
+            let mut r = Recording { past_barrier_test: Some(on), ..Recording::default() };
+            f(&mut r);
+            let k = r.current.stream.kinds();
+            let named: String = k
+                .iter()
+                .filter_map(|&k| match k {
+                    k if k == Kind::Barrier as u64 => Some('B'),
+                    k if k == Kind::Pass as u64 => Some('P'),
+                    k if k == Kind::EndPass as u64 => Some('E'),
+                    _ => None,
+                })
+                .collect();
+            (named, r)
+        };
+        let both = |f: &dyn Fn(&mut Recording)| (run(true, f).0, run(false, f).0);
+        // The pass to the cleared target takes it, after the barrier.
+        assert_eq!(both(&|r| { clear(r, a); global(r); pass(r, a); }), ("BP".into(), "PEBP".into()));
+        // A second barrier with no resource keeps it.
+        assert_eq!(both(&|r| { clear(r, a); global(r); global(r); pass(r, a); }), ("BP".into(), "PEBP".into()));
+        // A pass to another target: the clear, the barrier, the pass.
+        assert_eq!(both(&|r| { clear(r, a); global(r); pass(r, b); }), ("PEBP".into(), "PEBP".into()));
+        // Other work (a dispatch's flush) first: as without the switch.
+        assert_eq!(both(&|r| { clear(r, a); global(r); r.flush_pending_clears(ClearWhy::Dispatch); }), ("PEB".into(), "PEB".into()));
+        // A barrier that names the cleared resource flushes it.
+        let named = |r: &mut Recording| r.barrier_recorded(true, true, &[a], Vec::new());
+        assert_eq!(both(&|r| { clear(r, a); named(r); pass(r, a); }), ("PEBP".into(), "PEBP".into()));
+        // A barrier with resources settles the one owed first.
+        let other = |r: &mut Recording| r.barrier_recorded(false, true, &[b], Vec::new());
+        assert_eq!(both(&|r| { clear(r, a); global(r); other(r); pass(r, a); }), ("PEBP".into(), "PEBP".into()));
+        // Two targets cleared, one pass draws to one: the other's clear
+        // goes before the barrier.
+        assert_eq!(both(&|r| { clear(r, a); clear(r, b); global(r); pass(r, a); }).0, "PEBP");
+
+        // On the GPU: the target is red after the pass that took its clear.
+        let (_, mut r) = run(true, &|r| { clear(r, a); global(r); pass(r, a); });
+        r.end_pass();
+        let t = crate::metal::texture::texture(a).expect("target");
+        let out = m.new_buffer(65536).expect("readback");
+        r.current.stream.barrier();
+        r.current.stream.download(t.handle, 0, 0, [0, 0, 0], [64, 64, 1], out.handle, 0, 256, 256 * 64);
+        let serial = m.submit(&mut r.current.stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0, "{name}: GPU errors");
+        // SAFETY: the GPU finished; 64 rows of 256 bytes.
+        let px = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 256 * 64) };
+        for (x, y) in [(0, 0), (63, 0), (17, 40), (63, 63)] {
+            let at = y * 256 + x * 4;
+            assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
+        }
+        m.release(out.handle);
+    }
+
     #[test]
     fn depth_twin_sync_and_clear_uav_work_on_metal() {
         let name = "depth_twin_sync_and_clear_uav_work_on_metal";

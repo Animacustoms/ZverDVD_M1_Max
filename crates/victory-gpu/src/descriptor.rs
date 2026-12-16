@@ -1157,6 +1157,14 @@ pub(crate) struct RtvRecord {
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
+#[cfg(test)]
+impl RtvRecord {
+    /// Tests: a view of all of `resource` with no description.
+    pub(crate) fn whole(resource: This) -> Self {
+        RtvRecord { tag: RTV_TAG, described: 0, resource, desc: [0; 6] }
+    }
+}
+
 impl RtvRecord {
     /// The subresources the view shows of its texture, as `(mip, first
     /// slice, slice count)`; a count of `u32::MAX` is every slice from the
