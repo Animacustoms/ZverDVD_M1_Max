@@ -2358,6 +2358,11 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let stage_args = std::mem::take(&mut r.stage_args);
         *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::new_list() };
     });
+    // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
+    // full again, as the D3D12 host's reset says (the WinMac port's #77).
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     drop(old);
     crate::object::S_OK
 }
@@ -2368,6 +2373,9 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     with_state(this, |r| r.pipeline = pipeline as usize);
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -2569,6 +2577,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2596,6 +2605,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         let Ok(geometry) = r.geometry_draw() else {
             return;
@@ -2630,6 +2640,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1 && x <= 65535).filter(|(p, _)| p.mesh) {
             // mac: a direct draw gets its merged arguments too, so the bridge
@@ -3255,6 +3266,15 @@ fn merged_layout(p: &crate::pipeline::metal::MetalPipeline, stage: usize) -> (u6
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
+    // mac: `VICTORY_MASK_COUNT=1`: an execution of a draw, indexed draw or
+    // mesh signature is one draw, however many records it runs (as the
+    // D3D12 host counts it).
+    if crate::mask_count::on()
+        && let Some((_, [[kind, ..]])) = crate::signature::layout(signature)
+        && matches!(*kind, 0 | 1 | 10)
+    {
+        super::count_masked(this);
+    }
     with(this, |r| {
         let _ = r.indirect(signature, max, records, offset, count, count_offset);
     });

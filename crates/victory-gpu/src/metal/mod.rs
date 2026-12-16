@@ -543,6 +543,9 @@ impl Metal {
             if view_log() {
                 crate::descriptor::log_views(frames);
             }
+            // mac: `VICTORY_MASK_COUNT=1`'s line, which only the D3D12
+            // path's frame line wrote (host.rs); nothing without it.
+            crate::mask_count::log(frames);
             crate::texback::log(frames);
             upload_stats::log(frames);
             upload_repeats::log(frames);

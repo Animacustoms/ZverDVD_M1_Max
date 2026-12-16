@@ -568,12 +568,14 @@ fn new_list(
     });
     #[cfg(windows)]
     take_side(&list);
-    // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`).
-    if crate::mask_count::on() {
-        crate::mask_count::reset(std::ptr::from_ref::<List>(&*list).cast(), pipeline);
-    }
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
+        // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list handed
+        // out (only a list that was), as its methods will name it.
+        if crate::mask_count::on() {
+            // SAFETY: `hand_out` wrote the new list to `out` on S_OK.
+            crate::mask_count::reset(unsafe { *out }, pipeline);
+        }
         crate::pipeline::bound(pipeline);
     }
     hr
