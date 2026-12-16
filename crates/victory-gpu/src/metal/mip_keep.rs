@@ -16,7 +16,13 @@
 //!   every level too: the loading screen's five layers of art and the UI
 //!   atlas have it, the world's chains end at 4x4 (1024: 9 levels, 2048: 10;
 //!   0-3 shapes of the world have it, census of runs n1_B/n1_TD 15.12,
-//!   report_timur_mipcensus.md). Decided when the
+//!   report_timur_mipcensus.md). Rule E: in the loading phase, the textures
+//!   made while those it would cut made so far in that phase come to less
+//!   than `VICTORY_METAL_TEX_MIP_KEEP_FIRST_MIB` (64 by default, 0 off; MiB
+//!   with every level) keep every level too: the first screen's art is a
+//!   material set of 1024² with 9 levels, shaped as the world's, made in the
+//!   first batch (19 textures, about 20 MiB, frames 73-92, then nothing till
+//!   frame ~685; report_timur_arts.md). Decided when the
 //!   texture is made, from its description: nothing made is rebound. (Making
 //!   a texture whole later, at its first draw into a screen-sized pass, would
 //!   need its descriptor slots rewritten to the new texture, and the promote
@@ -30,6 +36,9 @@
 //!   (and `MIP_DROP` set): an info line at most every 5 s with the textures
 //!   cut and kept whole, by reason and by phase, those with a whole chain
 //!   among them (whatever became of them), and one line for each new
+//!   shape (with how its resource was made: heap kind and flags, committed,
+//!   placed or at a title address, its flags and alignment, to find what
+//!   marks a later loading screen's art), and one line for each new
 //!   shape (size, format, levels, reason, phase). The phase is the frame's:
 //!   `loading` until the first frame of the world (a frame of
 //!   [`WORLD_DRAWS`] draws or more: the loading screen draws 4-16 a frame,
@@ -62,6 +71,18 @@ pub(crate) fn keep_screen() -> bool {
     *ON.get_or_init(|| env_on("VICTORY_METAL_TEX_MIP_KEEP_SCREEN"))
 }
 
+/// `VICTORY_METAL_TEX_MIP_KEEP_FIRST_MIB` (rule E, with KEEP_SCREEN): MiB, 64 unset, 0 off.
+pub(crate) fn keep_first_mib() -> u64 {
+    static MIB: OnceLock<u64> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(mib) = TEST_FIRST_MIB.with(|c| c.get()) {
+        return mib;
+    }
+    *MIB.get_or_init(|| {
+        std::env::var("VICTORY_METAL_TEX_MIP_KEEP_FIRST_MIB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)
+    })
+}
+
 /// `VICTORY_METAL_TEX_MIP_COPY_REMADE=1`.
 pub(crate) fn copy_remade() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -77,6 +98,32 @@ pub(crate) fn census() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_KEEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_FIRST_MIB: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// The title resource whose texture this thread makes ([`making`]).
+    static MAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread makes the texture of title resource `resource` while this lives.
+pub(crate) struct Making(usize);
+
+pub(crate) fn making(resource: crate::object::This) -> Making {
+    Making(MAKING.with(|m| m.replace(resource as usize)))
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        MAKING.with(|m| m.set(self.0));
+    }
+}
+
+/// How the resource of the texture this thread makes was made
+/// (`crate::resource::made_how`), with the census on.
+pub(crate) fn how() -> Option<(u32, u32, char, u32, u64)> {
+    let r = MAKING.with(|m| m.get());
+    (r != 0).then(|| crate::resource::made_how(r as crate::object::This)).flatten()
 }
 
 /// Why a texture `MIP_DROP` would cut keeps every level.
@@ -88,6 +135,8 @@ pub(crate) enum Keep {
     Uncompressed,
     /// Rule D: the whole mip chain, down to 1x1.
     FullChain,
+    /// Rule E: among the first MiB made in the loading phase.
+    First,
 }
 
 impl Keep {
@@ -96,6 +145,7 @@ impl Keep {
             Keep::NotPow2 => "not_pow2",
             Keep::Uncompressed => "uncompressed",
             Keep::FullChain => "full_chain",
+            Keep::First => "first",
         }
     }
 }
@@ -203,6 +253,7 @@ impl Fate {
             Fate::Kept(Keep::Uncompressed) => 2,
             Fate::Copied => 3,
             Fate::Kept(Keep::FullChain) => 4,
+            Fate::Kept(Keep::First) => 5,
         }
     }
 }
@@ -222,6 +273,8 @@ pub(crate) struct Made {
     /// Its bytes with every level.
     pub(crate) bytes: u64,
     pub(crate) fate: Fate,
+    /// How its resource was made ([`how`]).
+    pub(crate) how: Option<(u32, u32, char, u32, u64)>,
 }
 
 #[derive(Default)]
@@ -234,13 +287,43 @@ struct Census {
     /// The same since the start.
     total_n: [[u64; 3]; ROWS],
     total_bytes: [[u64; 3]; ROWS],
-    shapes: BTreeSet<(u64, u32, u32, u32, Fate, Phase)>,
+    shapes: BTreeSet<(u64, u32, u32, u32, Fate, Phase, Option<(u32, u32, char, u32, u64)>)>,
     last: Option<Instant>,
+    /// Bytes (with every level) of the textures `MIP_DROP` would cut made in the loading phase (rule E).
+    loading_bytes: u64,
 }
 
-/// The census's rows: the five fates, then the whole chains.
-const ROWS: usize = 6;
-const ROW_NAMES: [&str; ROWS] = ["cut", "not_pow2", "uncompressed", "copied", "full_chain", "whole chains of all"];
+impl Census {
+    /// Rule E for a texture of `bytes` made in `phase`, with a limit of
+    /// `mib`: kept if those made before it in the loading phase come to less.
+    fn first(&mut self, phase: Phase, bytes: u64, mib: u64) -> bool {
+        if phase != Phase::Loading {
+            return false;
+        }
+        let before = self.loading_bytes;
+        self.loading_bytes += bytes;
+        before < mib << 20
+    }
+}
+
+/// Rule E (`VICTORY_METAL_TEX_MIP_KEEP_FIRST_MIB`) for a texture of `bytes`
+/// (with every level) `MIP_DROP` would cut, made now; counted whatever
+/// becomes of it.
+pub(crate) fn first(bytes: u64) -> bool {
+    let mib = keep_first_mib();
+    if mib == 0 {
+        return false;
+    }
+    let (frame, draws) = (crate::frame::current(), draws_so_far());
+    let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let c = guard.get_or_insert_with(Census::default);
+    let phase = c.phase.at(frame, draws);
+    c.first(phase, bytes, mib)
+}
+
+/// The census's rows: the six fates, then the whole chains.
+const ROWS: usize = 7;
+const ROW_NAMES: [&str; ROWS] = ["cut", "not_pow2", "uncompressed", "copied", "full_chain", "first", "whole chains of all"];
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 /// Copies sent to a texture made again with every level, so far
@@ -276,7 +359,8 @@ pub(crate) fn note(made: Made) {
         c.total_n[ROWS - 1][p] += 1;
         c.total_bytes[ROWS - 1][p] += made.bytes;
     }
-    if c.shapes.len() < SHAPES && c.shapes.insert((made.width, made.height, made.format, made.mips, made.fate, phase)) {
+    if c.shapes.len() < SHAPES && c.shapes.insert((made.width, made.height, made.format, made.mips, made.fate, phase, made.how)) {
+        let (heap_kind, heap_flags, backing, flags, alignment) = made.how.unwrap_or((0, 0, '-', 0, 0));
         tracing::info!(
             memory = format_args!("{:#x}", made.memory),
             width = made.width,
@@ -288,6 +372,11 @@ pub(crate) fn note(made: Made) {
             mib = made.bytes as f64 / 1048576.0,
             fate = made.fate.name(),
             phase = phase.name(),
+            heap_kind,
+            heap_flags = format_args!("{heap_flags:#x}"),
+            backing = format_args!("{backing}"),
+            flags = format_args!("{flags:#x}"),
+            alignment,
             frame,
             "metal: mip census: a new shape"
         );
@@ -370,6 +459,24 @@ mod tests {
         // And the world again.
         let d = d + 40 * 10;
         assert_eq!(t.at(451, d + 1800), Phase::World);
+    }
+
+    #[test]
+    fn rule_e_keeps_what_the_loading_phase_makes_until_the_limit_and_nothing_after() {
+        let mut c = Census::default();
+        let mib = |n: u64| n << 20;
+        // 19 textures of 1 MiB under a limit of 20: all kept.
+        assert!((0..19).all(|_| c.first(Phase::Loading, mib(1), 20)));
+        // The one that crosses the limit is kept (less before it), not the next.
+        assert!(c.first(Phase::Loading, mib(4), 20));
+        assert!(!c.first(Phase::Loading, mib(1), 20));
+        // The world's and a later loading screen's (light) never.
+        let mut c = Census::default();
+        assert!(!c.first(Phase::World, mib(1), 64));
+        assert!(!c.first(Phase::Light, mib(1), 64));
+        assert!(c.first(Phase::Loading, mib(1), 64));
+        // A limit of 0: nothing.
+        assert!(!Census::default().first(Phase::Loading, 1, 0));
     }
 
     #[test]
