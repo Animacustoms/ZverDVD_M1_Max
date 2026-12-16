@@ -385,6 +385,33 @@ fn clear_past_barrier() -> bool {
     })
 }
 
+/// mac (`VICTORY_METAL_BLEND_ONES=1`, off by default): a new or reset list's
+/// blend factor is ones, as D3D12's, until the title sets one; without it,
+/// zeros (`derive(Default)`). From the WinMac port's #234 (GPL-3.0).
+fn blend_ones() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_BLEND_ONES");
+        if on {
+            tracing::info!("VICTORY_METAL_BLEND_ONES=1: a list's blend factor is ones until the title sets one");
+        }
+        on
+    })
+}
+
+/// The blend factor a new or reset list starts with ([`blend_ones`]).
+fn first_blend(ones: bool) -> [f32; 4] {
+    if ones { [1.0; 4] } else { [0.0; 4] }
+}
+
+impl Recording {
+    /// A new or reset list's recording: `Default`, but for the blend factor
+    /// with `VICTORY_METAL_BLEND_ONES=1`.
+    fn fresh() -> Recording {
+        Recording { blend: first_blend(blend_ones()), ..Recording::default() }
+    }
+}
+
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
 /// before the view's range does, a null view), and the shaders of the
 /// first few: what the GPU would fault on (a root view has no bounds).
@@ -404,7 +431,7 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
+    let r = r.get_or_insert_with(Recording::fresh);
     f(&mut *r);
 }
 
@@ -414,7 +441,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
+    let r = r.get_or_insert_with(Recording::fresh);
     let epoch = crate::metal::memory::move_epoch();
     if r.current.move_epoch == 0 {
         r.current.move_epoch = epoch;
@@ -2269,7 +2296,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Default::default() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::fresh() };
     });
     drop(old);
     crate::object::S_OK
@@ -3918,6 +3945,13 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn a_fresh_list_blends_with_ones_only_under_the_switch() {
+        assert_eq!(first_blend(true), [1.0; 4]);
+        assert_eq!(first_blend(false), [0.0; 4]);
+        assert_eq!(Recording::default().blend, [0.0; 4], "without the switch, as before");
+    }
 
     /// Texture copies as the recorder records them, run on the GPU (under
     /// Wine with the bridge; else SKIPPED): a box of title texture A into B
