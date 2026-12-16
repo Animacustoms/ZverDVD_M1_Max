@@ -4883,6 +4883,45 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
+// VICTORY_METAL_PAD=<N> (a measure, off by default: 0; PAD of the 16 December GPU plan): about N empty mesh pull
+// kernels a present more, each the one just encoded again with zero groups (an indirect dispatch from a buffer of
+// zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
+// present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them: the line
+// says "ab A" (without) or "ab B" (with) for the window it closes. The picture does not change.
+static u64 pad_n(void)
+{
+    static long long n = -1;
+    if (n < 0) {
+        const char *v = getenv("VICTORY_METAL_PAD");
+        n = v ? atoll(v) : 0;
+        if (n < 0) n = 0;
+        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present (the mesh pull line counts them)\n", n);
+    }
+    return (u64)n;
+}
+static int ab_pad(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_AB"); on = v && strcmp(v, "pad") == 0; }
+    return on;
+}
+static _Atomic int ab_b;                 // VICTORY_METAL_AB: this window is B (the switch on)
+static _Atomic u64 pad_rate;             // empty kernels a kernel, 16.16 (0: none yet)
+static _Atomic u64 pad_kernels, pad_done; // in the window: pull kernels encoded, empty ones added
+static u64 pad_acc;                      // under the submit lock, as the encoding
+static id<MTLBuffer> pad_zero;           // 16 zero bytes: the indirect groups of an empty kernel
+// Whether the kernel just encoded gets empty ones after it, and how many.
+static u64 pad_after(void)
+{
+    const u64 n = pad_n();
+    if (!n || (ab_pad() && !atomic_load(&ab_b))) return 0;
+    u64 rate = atomic_load(&pad_rate);
+    if (!rate) rate = (n << 16) / 3000; // before the first window: about 3000 kernels a present
+    pad_acc += rate;
+    const u64 k = pad_acc >> 16;
+    pad_acc &= 0xffff;
+    return k;
+}
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_WORDS = 16 };
@@ -5971,6 +6010,18 @@ static void pull_say(void)
     if (gt_enabled())
         n += snprintf(line + n, sizeof line - n, "; gpu: kernels %.1f ms in %llu encoders, passes with pull draws %.1f ms in %llu (vertex stage %.1f "
                       "ms, fragment stage %.1f ms)", kms, kn, pms, pn, vms, fms);
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (pad_n()) {
+        // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
+        // this window's half, then the other.
+        const u64 kernels = atomic_exchange(&pad_kernels, 0), pads = atomic_exchange(&pad_done, 0);
+        if (kernels && presents) atomic_store(&pad_rate, (pad_n() * presents << 16) / kernels);
+        const int b = atomic_load(&ab_b);
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PAD %llu: empty kernels added %llu (%.0f a present) to %llu "
+                      "(%.0f a present)%s", pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
+                      presents ? (double)kernels / (double)presents : 0.0, ab_pad() ? (b ? ", ab B" : ", ab A") : "");
+        if (ab_pad()) atomic_store(&ab_b, !b);
+    }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     // The runs ended in the window (one still open is counted when it ends).
     n += snprintf(line + n, sizeof line - n, "; runs of pulled passes in a command buffer with no compute or copy of the title's between, by length (runs/passes):");
@@ -7288,7 +7339,10 @@ static NTSTATUS submit(void *p)
                     // One signpost an encoder (VICTORY_METAL_ERROR_DETAIL), not one a pipeline set.
                     if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull kernels of ours, %llu draws", (unsigned long long)(pull_n - pull_first)]];
                     ED_POST(compute, "mesh pull kernel (the first)", pull_draws[pull_first].pa[6]);
-                    u64 psets = 0;
+                    u64 psets = 0, pads = 0;
+                    // VICTORY_METAL_PAD: the buffer of zeros, once.
+                    const int pad_on = pad_n() != 0;
+                    if (pad_on && !pad_zero) pad_zero = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
                     #define PULL_KERNEL(q_) do { \
                         const struct pull_draw *pd = &pull_draws[(q_)]; \
                         const u64 *pa = pd->pa; \
@@ -7299,6 +7353,11 @@ static NTSTATUS submit(void *p)
                         else [compute setBufferOffset:pd->toff atIndex:2]; \
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:pd->out_off + 16 \
                                                  threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
+                        if (pad_on) { \
+                            for (u64 e = pad_after(); e && pad_zero; e--, pads++) \
+                                [compute dispatchThreadgroupsWithIndirectBuffer:pad_zero indirectBufferOffset:0 \
+                                                         threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
+                        } \
                     } while (0)
                     // VICTORY_METAL_MESH_PULL_SORT: the draws by compute pipeline, the pipelines in the order they
                     // first come and a pipeline's draws in theirs (`pull_next` chains them). A dispatch's record,
@@ -7336,6 +7395,10 @@ static NTSTATUS submit(void *p)
                     }
                     #undef PULL_KERNEL
                     atomic_fetch_add(&pull_psets, psets);
+                    if (pad_on) {
+                        atomic_fetch_add(&pad_kernels, pull_n - pull_first);
+                        atomic_fetch_add(&pad_done, pads);
+                    }
                     if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
                         gt_cur->pull = (uint32_t)(pull_n - pull_first);
