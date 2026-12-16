@@ -30,6 +30,8 @@ pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pull_merge_tests;
 pub(crate) mod waits;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -611,6 +613,7 @@ impl Metal {
                     crate::pipeline::metal::pull_none();
                 tracing::info!(
                     pull_pipelines = ?crate::pipeline::metal::pull_made(),
+                    pull_merged = ?crate::pipeline::metal::pull_merged_made(),
                     geometry_emulation,
                     linked_pair,
                     primitive_outputs,

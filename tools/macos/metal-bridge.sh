@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3856,7 +3856,9 @@ enum {
     K_PARGS = 28,    // the next mesh draw is a pulled one (VICTORY_METAL_MESH_PULL; the render pipeline set is its pull
                      // variant's, not a mesh pipeline): the compute form's arguments' address, bytes, resource heap,
                      // sampler heap, the byte offsets of the record's and of the scratch ring's address, the compute
-                     // pipeline, the bytes of a vertex in the ring, threads x y z
+                     // pipeline, the bytes of a vertex in the ring, threads x y z, the compute pipeline for a run of
+                     // such draws (VICTORY_METAL_PULL_MERGE; 0: none), where the arguments hold the user data (bytes
+                     // in, dwords)
     K_UPSCALE = 29,  // one upscaling by MetalFX (VICTORY_METAL_UPSCALER=metalfx): colour, depth, motion vector,
                      // exposure (0: none) and output textures, const_ptr, const_len (16 dwords: render w h,
                      // output w h, jitter x y, motion-vector scale x y, flags, pre-exposure, sharpening, the
@@ -5012,7 +5014,7 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
-// VICTORY_METAL_AB=<pad|tile16> (a measure, off by default): the switch named works only in every other mesh pull
+// VICTORY_METAL_AB=<pad|tile16|merge> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void)
@@ -5022,6 +5024,7 @@ static const char *ab_name(void)
     return v;
 }
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
+static _Atomic u64 ab_gpu_ns; // the GPU time of the command buffers done in the mesh pull window (as `gpu_word` sums them)
 // Whether switch `name` works now: always, unless VICTORY_METAL_AB names it.
 static int ab_for(const char *name)
 {
@@ -5114,7 +5117,49 @@ struct pull_params { uint32_t jobs, ring_bytes, ahead, n00; };
 _Static_assert(sizeof(struct pull_params) == 16, "pull_params must match MSL PullParams (16 bytes)");
 // A pulled draw of the command buffer: its K_PARGS operands, its 64 bytes in the scratch, its arguments in the
 // argument ring, and its groups (an indirect draw's at `args_gpu`).
-struct pull_draw { const u64 *pa; u64 out_off, toff, args_gpu, groups; };
+// VICTORY_METAL_PULL_MERGE: `run` is 0 for a draw with a kernel of its own, the draws of the run it begins, or
+// PULL_IN_RUN for one after that (the run's kernel does its work); `run_off` the run's groups in the scratch.
+struct pull_draw { const u64 *pa; u64 out_off, toff, args_gpu, groups, run_off; uint32_t run; };
+#define PULL_IN_RUN (~0u)
+// VICTORY_METAL_PULL_MERGE=1 (victory-gpu `pipeline::pull_merge`; off until measured): neighbouring pulled draws of a
+// pass that run one compute pipeline with the same heaps and the same arguments but for their user data run as one
+// dispatch of its merged form (victory-shader `Options::mesh_pull_merged`), 2 to 128 draws a run. Only the kernels
+// are merged: each draw keeps its record, its place in the ring and its indexed draw in the pass, and the ring's
+// contents are the same. A draw of no group takes none of the run's. After `pull_prep` has written each record's
+// groups, `pull_runs` sums them to each draw's first group in the run and the run's groups; the first record's dword
+// 13 (PULL_TABLE_DWORD) says where the run's table is. With VICTORY_METAL_AB=merge only every other mesh pull window
+// merges. The mesh pull line counts the runs, their draws, the kernels run and what ended runs.
+#define PULL_TABLE_DWORD 13
+#define PULL_RUN_MAX 128
+static int pull_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_PULL_MERGE");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_MERGE=1: runs of pulled draws of one pipeline run as one kernel (the mesh pull line counts them)\n");
+    }
+    return on;
+}
+enum { PM_RUNS, PM_DRAWS, PM_KERNELS, PM_PIPELINE, PM_HEAPS, PM_ARGS, PM_NO_FORM, PM_SPLIT, PM_NO_ROOM, PM_COUNTERS };
+static _Atomic u64 pull_merge_n[PM_COUNTERS];
+struct pull_run_job { uint32_t rec_off, table_off, args_off, n; };
+_Static_assert(sizeof(struct pull_run_job) == 16, "pull_run_job must match MSL PullRun (16 bytes)");
+// Why pulled draw `b` cannot go on the run draw `a` begins (their K_PARGS operands): a PM_* counter, -1 if it can.
+// The arguments are compared as recorded, before the addresses of the record and the ring are written into them.
+static int pull_run_breaks(const u64 *a, const u64 *b)
+{
+    if (a[6] != b[6] || a[11] != b[11]) return PM_PIPELINE;
+    if (!a[11]) return PM_NO_FORM;
+    if (a[2] != b[2] || a[3] != b[3]) return PM_HEAPS;
+    if (a[1] != b[1] || a[4] != b[4] || a[5] != b[5]) return PM_ARGS;
+    for (int i = 7; i < 14; i++) if (a[i] != b[i]) return PM_ARGS;
+    const uint8_t *x = (const uint8_t *)(uintptr_t)a[0], *y = (const uint8_t *)(uintptr_t)b[0];
+    const u64 len = a[1], u0 = a[12], u1 = a[12] + 4 * a[13];
+    if (u1 > len || u0 > u1) return PM_ARGS;
+    if (memcmp(x, y, u0) || memcmp(x + u1, y + u1, len - u1)) return PM_ARGS;
+    return -1;
+}
 static const char *PULL_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -5244,6 +5289,33 @@ static const char *PULL_SOURCE =
     "        out[4] = groups; out[5] = groups != 0u ? 1u : 0u; out[6] = out[5]; out[7] = 0u;\n"
     "        out[8] = slots * 3u; out[9] = out[5]; out[10] = indices_at / 4u; out[11] = 0u; out[12] = 0u;\n"
     "    }\n"
+    "}\n"
+    // VICTORY_METAL_PULL_MERGE, a thread group a run and a thread a draw: each draw's first group in the run's grid
+    // and then the grid's end (from dword 8 of the run's table), and the run's groups, {all, 1, 1} or zeros. A
+    // draw's groups are the first of the three `pull_prep` wrote in its record (dword 4). Their sum is not cut at
+    // 65535 as a merged mesh draw's is (`merge_runs`): a compute grid has no such limit.
+    "struct PullRun { uint rec_off, table_off, args_off, n; };\n"
+    "kernel void pull_runs(device const PullRun *runs [[buffer(0)]], device uchar *base [[buffer(1)]],\n"
+    "                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {\n"
+    "    threadgroup uint sums[128];\n"
+    "    PullRun r = runs[tg];\n"
+    "    device uint *table = (device uint *)(base + r.table_off);\n"
+    "    uint groups = lane < r.n ? *(device const uint *)(base + r.rec_off + 64u * lane + 16u) : 0u;\n"
+    "    sums[lane] = groups;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint step = 1u; step < 128u; step <<= 1u) {\n"
+    "        uint add = lane >= step ? sums[lane - step] : 0u;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        sums[lane] += add;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    if (lane < r.n) table[8u + lane] = sums[lane] - groups;\n"
+    "    if (lane == 0u) {\n"
+    "        uint end = sums[r.n - 1u];\n"
+    "        table[8u + r.n] = end;\n"
+    "        device uint *g = (device uint *)(base + r.args_off);\n"
+    "        g[0] = end; g[1] = end != 0u ? 1u : 0u; g[2] = g[1]; g[3] = 0u;\n"
+    "    }\n"
     "}\n";
 static id<MTLComputePipelineState> pull_prep_pipeline(void)
 {
@@ -5255,6 +5327,21 @@ static id<MTLComputePipelineState> pull_prep_pipeline(void)
         id<MTLFunction> f = [l newFunctionWithName:@"pull_prep"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: mesh pull: the prep compute did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+// VICTORY_METAL_PULL_MERGE's sums; nil where they do not build (then no run is merged).
+static id<MTLComputePipelineState> pull_runs_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"pull_runs"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (made && made.maxTotalThreadsPerThreadgroup < PULL_RUN_MAX) made = nil;
+        if (!made) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_MERGE: the runs' sums did not build; no run is merged: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;
 }
@@ -6148,7 +6235,7 @@ static void pull_say(void)
 {
     u64 now = now_ns(), last = atomic_load(&pull_said_ns);
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&pull_said_ns, &last, now)) return;
-    if (!last || !pull_head_buf) return; // the first window starts here
+    if (!last || !pull_head_buf) { atomic_store(&ab_gpu_ns, 0); return; } // the first window starts here
     uint32_t cur[PH_WORDS], d[PH_WORDS];
     memcpy(cur, pull_head_buf.contents, sizeof cur);
     os_unfair_lock_lock(&pull_lock);
@@ -6162,7 +6249,7 @@ static void pull_say(void)
     os_unfair_lock_unlock(&pull_lock);
     u64 presents = atomic_exchange(&pull_presents, 0);
     double mib = (double)d[PH_UNITS] * 64.0 / 1048576.0;
-    char line[1500];
+    char line[2400];
     int n = snprintf(line, sizeof line, "victory_metal: mesh pull (5 s, %llu presents): pull draws %u, groups %u, overflows %u (draws left out: "
                      "their pass past the room of the %llu MiB scratch ring), draws with no group %u (and %llu direct ones left out when encoding); "
                      "scratch taken %.0f MiB (%.1f MiB a present), max MiB a pass %.1f, ring wraps %u; encoded: draw commands %llu in "
@@ -6198,9 +6285,20 @@ static void pull_say(void)
                       tile16_max(), t16, presents ? (double)t16 / (double)presents : 0.0);
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (pull_merge_on()) {
+        u64 pm[PM_COUNTERS];
+        for (int q = 0; q < PM_COUNTERS; q++) pm[q] = atomic_exchange(&pull_merge_n[q], 0);
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PULL_MERGE: dispatches %llu (%.0f a present), runs %llu of %llu draws; runs "
+                      "ended by: another pipeline %llu, heaps %llu, arguments %llu, %d draws %llu; no merged form %llu, no scratch room %llu",
+                      pm[PM_KERNELS], presents ? (double)pm[PM_KERNELS] / (double)presents : 0.0, pm[PM_RUNS], pm[PM_DRAWS],
+                      pm[PM_PIPELINE], pm[PM_HEAPS], pm[PM_ARGS], PULL_RUN_MAX, pm[PM_SPLIT], pm[PM_NO_FORM], pm[PM_NO_ROOM]);
+    }
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (ab_name()) {
         // VICTORY_METAL_AB: this window's half, then the other.
         const int b = atomic_load(&ab_b);
+        n += snprintf(line + n, sizeof line - n, "; window gpu %.1f ms", (double)atomic_exchange(&ab_gpu_ns, 0) * 1e-6);
+        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_AB %s: ab %s", ab_name(), b ? "B" : "A");
         atomic_store(&ab_b, !b);
     }
@@ -6408,11 +6506,14 @@ static NTSTATUS submit(void *p)
                 // The merged draw's arguments and the restored ones after it; its table rows.
                 tlab_bytes += 2 * ((w[i + 3] + 15) & ~15ull);
                 scratch_bytes += 4 * w[i + 7] + 16;
-            } else if (k == K_PARGS && l == 12) {
+            } else if (k == K_PARGS && l == 15) {
                 // A pulled draw's arguments; its record, groups and indexed draw (64 bytes) and its prep job.
                 pargs++;
                 tlab_bytes += (w[i + 2] + 15) & ~15ull;
                 scratch_bytes += 112;
+                // VICTORY_METAL_PULL_MERGE: its share of a run: its first group and user data, and (a run has two
+                // draws or more) the run's header, grid end, merged groups and job.
+                if (pull_merge_on()) scratch_bytes += 128 + 4 * w[i + 14];
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
@@ -7265,7 +7366,7 @@ static NTSTATUS submit(void *p)
                             memcpy(tlab_ptr + t_off + pp[5], &ring, 8); \
                             tlab_used += (plen + 15) & ~15ull; \
                             scratch_used = o_off + 64; \
-                            pull_draws[pull_n] = (struct pull_draw){ pp, o_off, t_off, (gpu), (n_groups) }; \
+                            pull_draws[pull_n] = (struct pull_draw){ pp, o_off, t_off, (gpu), (n_groups), 0, 0 }; \
                             (role) = (int32_t)++pull_n; \
                         } \
                     } while (0)
@@ -7273,7 +7374,7 @@ static NTSTATUS submit(void *p)
                         u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
                         if (l == 0 || hk == K_END_PASS || hk == K_PASS) break;
                         const u64 *c = w + i + 1;
-                        if (hk == K_PARGS && l == 12) pp = c;
+                        if (hk == K_PARGS && l == 15) pp = c;
                         else if (hk == K_INDIRECT && l == 17) {
                             if (pp && c[0] == 3 && c[4] == 1 && !c[5] && c[1] && pull_ind && !(merge_role && merge_role[k])) {
                                 __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
@@ -7310,6 +7411,52 @@ static NTSTATUS submit(void *p)
                             jobs[q] = (struct pull_job){ pd->args_gpu, (uint32_t)pd->groups, (uint32_t)(pd->pa[8] * pd->pa[9] * pd->pa[10]), (uint32_t)pd->pa[7],
                                                          (uint32_t)pd->out_off };
                         }
+                        // VICTORY_METAL_PULL_MERGE: the pass's runs and their tables. Whether this window merges
+                        // (VICTORY_METAL_AB) is read here alone: the kernels go by the draws' `run`.
+                        u64 run_jobs_off = 0, run_jobs = 0;
+                        if (pull_merge_on() && ab_for("merge") && pull_runs_pipeline()) {
+                            // Half as many runs as draws at most. No room for the jobs or a run's table: its draws
+                            // run one by one.
+                            run_jobs_off = (scratch_used + 15) & ~15ull;
+                            const u64 most = pulled / 2;
+                            struct pull_run_job *rj = NULL;
+                            if (most && run_jobs_off + most * sizeof *rj <= scratch.length) {
+                                rj = (struct pull_run_job *)((uint8_t *)scratch.contents + run_jobs_off);
+                                scratch_used = run_jobs_off + most * sizeof *rj;
+                            } else if (most) atomic_fetch_add(&pull_merge_n[PM_NO_ROOM], 1);
+                            for (u64 q = pull_first; rj && q < pull_n;) {
+                                const u64 *p0 = pull_draws[q].pa;
+                                u64 n = 1;
+                                int why = -1;
+                                for (; q + n < pull_n; n++) {
+                                    if (n == PULL_RUN_MAX) { why = PM_SPLIT; break; }
+                                    if (pull_draws[q + n].out_off != pull_draws[q].out_off + 64 * n) { why = PM_ARGS; break; }
+                                    if ((why = pull_run_breaks(p0, pull_draws[q + n].pa)) >= 0) break;
+                                }
+                                if (why >= 0) atomic_fetch_add(&pull_merge_n[why], 1);
+                                if (n >= 2) {
+                                    const u64 words = p0[13], rows = (8 + n + 1 + 3) & ~3ull;
+                                    const u64 t_off = (scratch_used + 15) & ~15ull;
+                                    const u64 g_off = (t_off + 4 * (rows + n * words) + 15) & ~15ull;
+                                    if (g_off + 16 <= scratch.length && g_off + 16 <= 0xffffffffull) {
+                                        scratch_used = g_off + 16;
+                                        uint32_t *t = (uint32_t *)((uint8_t *)scratch.contents + t_off);
+                                        memset(t, 0, 32);
+                                        t[0] = (uint32_t)n; t[1] = (uint32_t)words; t[2] = (uint32_t)rows;
+                                        for (u64 d = 0; d < n; d++)
+                                            memcpy(t + rows + d * words, (const uint8_t *)(uintptr_t)pull_draws[q + d].pa[0] + p0[12], 4 * words);
+                                        ((uint32_t *)((uint8_t *)scratch.contents + pull_draws[q].out_off))[PULL_TABLE_DWORD] = (uint32_t)(t_off - pull_draws[q].out_off);
+                                        rj[run_jobs++] = (struct pull_run_job){ (uint32_t)pull_draws[q].out_off, (uint32_t)t_off, (uint32_t)g_off, (uint32_t)n };
+                                        pull_draws[q].run = (uint32_t)n;
+                                        pull_draws[q].run_off = g_off;
+                                        for (u64 d = 1; d < n; d++) pull_draws[q + d].run = PULL_IN_RUN;
+                                        atomic_fetch_add(&pull_merge_n[PM_RUNS], 1);
+                                        atomic_fetch_add(&pull_merge_n[PM_DRAWS], n);
+                                    } else atomic_fetch_add(&pull_merge_n[PM_NO_ROOM], 1);
+                                }
+                                q += n;
+                            }
+                        }
                         struct pull_params prm = { (uint32_t)pulled, (uint32_t)PULL_RING_BYTES, (uint32_t)pull_ahead(), (uint32_t)n00_count() };
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
@@ -7325,6 +7472,14 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:&prm length:sizeof prm atIndex:3];
                         // One thread group: it takes the pass's place in the ring, then each draw's by prefix sums.
                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        if (run_jobs) {
+                            // The runs' sums read the groups the prep just wrote.
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            [compute setComputePipelineState:pull_runs_pipeline()];
+                            [compute setBuffer:scratch offset:run_jobs_off atIndex:0];
+                            [compute setBuffer:scratch offset:0 atIndex:1];
+                            [compute dispatchThreadgroups:MTLSizeMake(run_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(PULL_RUN_MAX, 1, 1)];
+                        }
                         compute_dirty = 3;
                         RESET_COMPUTE_CACHE();
                         prep_jobs += pulled;
@@ -7522,20 +7677,24 @@ static NTSTATUS submit(void *p)
                     [compute useResource:scratch usage:MTLResourceUsageRead];
                     // One signpost an encoder (VICTORY_METAL_ERROR_DETAIL), not one a pipeline set.
                     if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull kernels of ours, %llu draws", (unsigned long long)(pull_n - pull_first)]];
-                    ED_POST(compute, "mesh pull kernel (the first)", pull_draws[pull_first].pa[6]);
-                    u64 psets = 0, pads = 0;
+                    ED_POST(compute, "mesh pull kernel (the first)", pull_draws[pull_first].run ? pull_draws[pull_first].pa[11] : pull_draws[pull_first].pa[6]);
+                    u64 psets = 0, pads = 0, kernels = 0;
+                    #define PULL_PIPE(pd_) ((pd_)->run ? (pd_)->pa[11] : (pd_)->pa[6])
                     // VICTORY_METAL_PAD: the buffer of zeros, once.
                     const int pad_on = pad_n() != 0;
                     if (pad_on && !pad_zero) pad_zero = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
                     #define PULL_KERNEL(q_) do { \
                         const struct pull_draw *pd = &pull_draws[(q_)]; \
+                        if (pd->run == PULL_IN_RUN) break; /* its run's kernel writes its vertices */ \
                         const u64 *pa = pd->pa; \
-                        if (cur_cpipe != pa[6]) { [compute setComputePipelineState:OBJ(pa[6])]; cur_cpipe = pa[6]; psets++; } \
+                        const u64 pipe_ = PULL_PIPE(pd); \
+                        kernels++; \
+                        if (cur_cpipe != pipe_) { [compute setComputePipelineState:OBJ(pipe_)]; cur_cpipe = pipe_; psets++; } \
                         if (pa[2] && cur_ch0 != pa[2]) { [compute setBuffer:OBJ(pa[2]) offset:0 atIndex:0]; cur_ch0 = pa[2]; } \
                         if (pa[3] && cur_ch1 != pa[3]) { [compute setBuffer:OBJ(pa[3]) offset:0 atIndex:1]; cur_ch1 = pa[3]; } \
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:pd->toff atIndex:2]; cur_ctlab = 1; } \
                         else [compute setBufferOffset:pd->toff atIndex:2]; \
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:pd->out_off + 16 \
+                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:(pd->run ? pd->run_off : pd->out_off + 16) \
                                                  threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
                         if (pad_on) { \
                             for (u64 e = pad_after(); e && pad_zero; e--, pads++) \
@@ -7556,7 +7715,8 @@ static NTSTATUS submit(void *p)
                         int16_t pg_at[PG_HASH];
                         memset(pg_at, 0xff, sizeof pg_at);
                         for (u64 q = pull_first; q < pull_n; q++) {
-                            const u64 pipe = pull_draws[q].pa[6];
+                            if (pull_draws[q].run == PULL_IN_RUN) continue;
+                            const u64 pipe = PULL_PIPE(&pull_draws[q]);
                             uint32_t h = (uint32_t)((pipe * 0x9e3779b97f4a7c15ull) >> 54);
                             int g;
                             while ((g = pg_at[h]) >= 0 && pg_pipe[g] != pipe) h = (h + 1) & (PG_HASH - 1);
@@ -7579,18 +7739,20 @@ static NTSTATUS submit(void *p)
                     }
                     #undef PULL_KERNEL
                     atomic_fetch_add(&pull_psets, psets);
+                    atomic_fetch_add(&pull_merge_n[PM_KERNELS], kernels);
                     if (pad_on) {
-                        atomic_fetch_add(&pad_kernels, pull_n - pull_first);
+                        atomic_fetch_add(&pad_kernels, kernels);
                         atomic_fetch_add(&pad_done, pads);
                     }
                     if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
                         gt_cur->pull = (uint32_t)(pull_n - pull_first);
-                        gt_cur->calls = gt_cur->pull;
-                        gt_cur->pipe = pull_draws[pull_first].pa[6];
+                        gt_cur->calls = (uint32_t)kernels;
+                        gt_cur->pipe = PULL_PIPE(&pull_draws[pull_first]);
                         gt_cur->tx = (uint32_t)pull_draws[pull_first].pa[8]; gt_cur->ty = (uint32_t)pull_draws[pull_first].pa[9];
                         gt_cur->tz = (uint32_t)pull_draws[pull_first].pa[10];
                     }
+                    #undef PULL_PIPE
                     compute_dirty = 3;
                 }
                 END_COMPUTE
@@ -7782,7 +7944,7 @@ static NTSTATUS submit(void *p)
                 if (len != 10) ok = 0;
                 break;
             case K_PARGS:
-                if (len != 12) ok = 0;
+                if (len != 15) ok = 0;
                 pargs_pending = 1;
                 break;
             case K_ARGS: {
@@ -8359,8 +8521,10 @@ static NTSTATUS submit(void *p)
                 report_error(done, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+                atomic_fetch_add(&ab_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            }
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);

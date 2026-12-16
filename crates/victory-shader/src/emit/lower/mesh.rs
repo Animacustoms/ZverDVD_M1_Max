@@ -3,7 +3,7 @@
 use super::{Attr, Bin, HashMap, Lower, SigElement, V, Val, Why, pred};
 use crate::emit::mesh_size;
 use crate::emit::bitcode::Term;
-use crate::emit::shader::{Mesh, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, Shader};
+use crate::emit::shader::{Mesh, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RECORD_BYTES, PULL_RING, Shader};
 
 /// Semantic key `(UPPERCASE_NAME, index)` -> 4-bit absolute channel mask of
 /// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
@@ -856,11 +856,20 @@ impl Lower<'_> {
         let c = self.cur;
         let record = self.s.root_srv_handle(PULL_RECORD);
         let ring = self.s.root_uav_handle(PULL_RING, false);
-        let zero = self.s.m.i32(0);
-        let (vertices_at, indices_at) = self.raw_pair(record, zero);
-        let eight = self.s.m.i32(8);
-        let draw_first = self.raw_dword(record, eight);
-        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        // A run's program (`Mac::mesh_pull_merged`): its own draw's record,
+        // and its thread group in that draw.
+        let (at, first_at, group) = if self.x.mac.mesh_pull_merged {
+            let (draw, group) = self.merged_draw();
+            let bytes = self.s.m.i32(PULL_RECORD_BYTES);
+            let at = self.s.m.bin(c, Bin::Mul, draw, bytes);
+            let eight = self.s.m.i32(8);
+            (at, self.s.m.bin(c, Bin::Add, at, eight), group)
+        } else {
+            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+            (self.s.m.i32(0), self.s.m.i32(8), group)
+        };
+        let (vertices_at, indices_at) = self.raw_pair(record, at);
+        let draw_first = self.raw_dword(record, first_at);
         let threads = self.s.m.i32(self.s.threads.expect("mesh")[0]);
         let in_draw = self.s.m.bin(c, Bin::Mul, group, threads);
         let thread = self.mesh_thread();

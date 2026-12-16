@@ -900,6 +900,25 @@ pub(crate) fn pull_more() -> (bool, bool) {
     })
 }
 
+/// `VICTORY_METAL_PULL_MERGE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
+/// default until measured): each pull variant also gets its compute form for
+/// a run of draws (`victory_shader::emit::Options::mesh_pull_merged`), and
+/// the bridge runs neighbouring pulled draws of one pipeline, whose root
+/// arguments differ in their user data alone, as one dispatch. The draws in
+/// the pass stay as they are, each with its own place in the ring. Made for
+/// every window of `VICTORY_METAL_AB=merge`, also those without merging.
+#[cfg(windows)]
+pub(crate) fn pull_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mesh_pull() && std::env::var("VICTORY_METAL_PULL_MERGE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_MERGE=1: runs of pulled draws of one pipeline run as one dispatch of its merged compute form");
+        }
+        on
+    })
+}
+
 /// `VICTORY_METAL_MESH_PULL`: whether the bridge converts mesh and vertex
 /// programs with position invariance (its compatibility flag 16, set unless
 /// `VICTORY_METAL_MSC_FLAGS` gives a mask without it; `metal-bridge.sh`
@@ -951,11 +970,14 @@ pub(crate) struct Pulled {
 
 /// `VICTORY_METAL_MESH_PULL`: mesh shader `ms` translated as a compute
 /// program with its vertex program; `None` where its outputs have no such
-/// form yet, its container is gone or that fails.
+/// form yet, its container is gone or that fails. `merged`: the form for a
+/// run of draws ([`pull_merge`]).
 #[cfg(windows)]
-pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
-    static PULL: Mutex<Option<HashMap<[u8; 32], Option<Arc<Pulled>>>>> = Mutex::new(None);
-    if let Some(hit) = PULL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&ms.full_hash)) {
+pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
+    type Forms = HashMap<([u8; 32], bool), Option<Arc<Pulled>>>;
+    static PULL: Mutex<Option<Forms>> = Mutex::new(None);
+    let key = (ms.full_hash, merged);
+    if let Some(hit) = PULL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
         return hit.clone();
     }
     let base = ms.translated()?;
@@ -979,6 +1001,7 @@ pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
         let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
+        options.mesh_pull_merged = merged;
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None
@@ -1002,7 +1025,7 @@ pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
             }
         }
     };
-    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(ms.full_hash, result.clone());
+    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result.clone());
     result
 }
 

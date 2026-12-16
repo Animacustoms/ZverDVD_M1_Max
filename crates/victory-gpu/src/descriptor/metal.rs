@@ -3617,7 +3617,8 @@ mod tests {
         assert_eq!(null_view(Some(&srv(42, 4)), true).view, ids[0], "made once");
         // A null typed buffer view: no range, a texture buffer.
         let b = null_view(Some(&srv(42, 1)), false);
-        assert_eq!((b.gpu, b.metadata), (0, 0));
+        // (`null_gpu`: 0, or memory of ours with `VICTORY_METAL_NULL_GUARD=1`.)
+        assert_eq!((b.gpu, b.metadata), (crate::metal::pages::null_gpu(false), 0));
         assert_ne!(b.view, 0);
     }
 
@@ -3923,7 +3924,7 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.
         let after = unsafe { h.entries.add(3).read() };
-        assert_eq!((after.gpu, after.view, after.metadata), (0, 5, 0), "the slot is null, with its stand-in");
+        assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 5, 0), "the slot is null, with its stand-in");
         assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "marked forgotten and made again when next named");
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
@@ -3962,7 +3963,7 @@ mod tests {
         assert_ne!(before.gpu, 0, "live entry found before unwrap");
         crate::metal::memory::unwrap(at as usize, 0);
         let after = unsafe { placed.entries.add(2).read() };
-        assert_eq!((after.gpu, after.view, after.metadata), (0, 7, 0), "slot forgotten after moving twin");
+        assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 7, 0), "slot forgotten after moving twin");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -3997,10 +3998,10 @@ mod tests {
         assert_eq!(stride(0), 0, "an empty title slot");
         assert_eq!(stride(8), 4, "the first pair: a raw view");
         assert_eq!(stride(NULL_BUFFER_VIEW as usize), 0);
-        for i in [NULL_BUFFER_VIEW - 1, NULL_BUFFER_VIEW] {
+        for (i, unordered) in [(NULL_BUFFER_VIEW - 1, true), (NULL_BUFFER_VIEW, false)] {
             // SAFETY: inside the entries.
             let e = unsafe { h.entries.add(i as usize).read() };
-            assert_eq!((e.gpu, e.metadata), (0, 0), "the null raw views");
+            assert_eq!((e.gpu, e.metadata), (crate::metal::pages::null_gpu(unordered), 0), "the null raw views");
             assert_ne!(e.view, 0, "a stand-in texture buffer for typed accesses");
         }
         let samplers = MetalHeap::new(true, 4).expect("a sampler heap twin");

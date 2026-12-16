@@ -329,6 +329,8 @@ mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
+#[cfg(feature = "test-programs")]
+pub mod test_programs;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
@@ -372,7 +374,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RECORD_BYTES, PULL_RING, PULL_TABLE_DWORD, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -1089,6 +1091,22 @@ pub struct Options {
     /// Cull distances and the other system values are refused as before.
     /// The shader cache keys on it.
     pub mesh_pull_clip: bool,
+    /// Mac (`VICTORY_METAL_PULL_MERGE=1`), with `mesh_pull`: the compute form
+    /// runs once for a run of 2 to 128 draws whose root arguments differ in
+    /// their user data alone; each draw's place in the ring, and so what is
+    /// written there, is as without. The root arguments are the first
+    /// draw's, with the same layout (`b0` is declared and not read). The
+    /// draws' records follow one another, [`PULL_RECORD_BYTES`] apart, from
+    /// root SRV `t`[`PULL_RECORD`]; the first one's dword
+    /// [`PULL_TABLE_DWORD`] is where the run's table begins, in bytes from
+    /// that record. The table, in dwords: 0 the draws, 1 and 2 the
+    /// user-data stride and the first draw's first dword, from 8 each draw's
+    /// first thread group in the run's grid and then the grid's end. The
+    /// program finds its draw by the search of `merged_draws` (which is
+    /// another variant: it passes the draw to the pixel program), and
+    /// counts its thread group from that draw's first. The shader cache
+    /// keys on it.
+    pub mesh_pull_merged: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1774,6 +1792,7 @@ fn emit_form_with(
             merged_draws: options.merged_draws,
             mesh_pull: options.mesh_pull,
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
+            mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,
@@ -2676,6 +2695,29 @@ mod tests {
         assert!(mesh_pullable(&mesh.dxil));
         assert_eq!(stride, 32);
         assert_eq!(names(&vertex), names(&mesh.dxil));
+    }
+
+    /// `Options::mesh_pull_merged`: a run's compute form binds what the plain
+    /// one does (the first draw's arguments fit it), has the same vertex
+    /// program and thread group, and is another program; without
+    /// `mesh_pull` the option does nothing.
+    #[test]
+    fn a_pulled_runs_program_binds_as_the_plain_one() {
+        let plain = Options { mesh_pull: true, ..Default::default() };
+        let run = Options { mesh_pull_merged: true, ..plain };
+        for make in [
+            (|o| triangle_mesh_with(TRIANGLE, 128, o)) as fn(Options) -> Result<HostShader, ShaderError>,
+            half_output_mesh_with,
+        ] {
+            let (a, b) = (make(plain).unwrap(), make(run).unwrap());
+            assert_eq!(a.user_data, b.user_data);
+            assert_eq!((&a.root_srvs, &a.root_uavs, &a.root_cbvs), (&b.root_srvs, &b.root_uavs, &b.root_cbvs));
+            let ((s, v, c), (rs, rv, rc)) = (pull_parts(&a.dxil).unwrap(), pull_parts(&b.dxil).unwrap());
+            assert_eq!((s, v), (rs, rv), "one vertex program reads both");
+            assert_ne!(c, rc);
+            let off = Options { mesh_pull_merged: true, ..Default::default() };
+            assert_eq!(make(off).unwrap().dxil, make(Options::default()).unwrap().dxil);
+        }
     }
 
     /// The scratch ring's vertex: the elements with a register one after

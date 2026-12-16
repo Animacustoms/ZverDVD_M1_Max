@@ -12,7 +12,7 @@ use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{
-    DRAW_SEMANTIC, DRAW_TABLE, Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED,
+    DRAW_SEMANTIC, DRAW_TABLE, PULL_RECORD, PULL_TABLE_DWORD, Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
 };
 use crate::ShaderError;
@@ -423,6 +423,9 @@ struct Lower<'a> {
     merged: Option<(V, V)>,
     /// And the first table dword of its user data ([`Lower::merged_user`]).
     merged_row: Option<V>,
+    /// And, of a pulled run (`Mac::mesh_pull_merged`), the byte its table
+    /// begins at from the first draw's record ([`Lower::run_table`]).
+    run_table_at: Option<V>,
     /// Mac (`Mac::mesh_pull`): the scratch ring's handle, the bytes there of
     /// this thread's vertex and of its primitive's indices, and the group's
     /// first vertex in the draw; made in the entry block on first use
@@ -1131,6 +1134,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             merged: None,
             merged_row: None,
+            run_table_at: None,
             pull: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
@@ -2250,13 +2254,13 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) if self.x.mac.merged_draws && self.x.native.stage == HwStage::Ms => {
+            Input::GroupId(c) if self.run_of_draws() && self.x.native.stage == HwStage::Ms => {
                 return Val::I32(if c == 0 { self.merged_draw().1 } else { self.s.m.i32(0) });
             }
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let g = if self.x.mac.merged_draws {
+                let g = if self.run_of_draws() {
                     self.merged_draw().1
                 } else {
                     let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
@@ -2516,7 +2520,7 @@ impl<'a> Lower<'a> {
         let index = u.index;
         self.user_reads.insert(index, u);
         self.s.user_data = self.s.user_data.max(index + 1);
-        if self.x.mac.merged_draws {
+        if self.run_of_draws() {
             return self.merged_user(index);
         }
         let h = match self.user_data {
@@ -2555,7 +2559,7 @@ impl<'a> Lower<'a> {
         // One base per root parameter where lookups are shared, so that
         // reads through one root view are of one base ([`Mac::memory_reuse`]).
         // (Not in a merged run's variant, whose user data is per draw.)
-        let share = self.x.mac.memory_reuse && !self.x.mac.merged_draws;
+        let share = self.x.mac.memory_reuse && !self.run_of_draws();
         if share && let Some(&known) = self.memory_root_addresses.get(&address.param) {
             return Some(known);
         }
@@ -11181,7 +11185,42 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A merged run of draws (`Mac::merged_draws`): this program's draw and,
+    /// Whether the program runs once for a run of draws, each with user data
+    /// of its own in a table (`Mac::merged_draws`, `Mac::mesh_pull_merged`).
+    fn run_of_draws(&self) -> bool {
+        self.x.mac.merged_draws || self.x.mac.mesh_pull_merged
+    }
+
+    /// The run's table ([`Lower::run_of_draws`]): its buffer, and the byte
+    /// there it begins at, in the entry block (the caller is there). A
+    /// pulled run's is found from its first draw's record
+    /// (`emit::Options::mesh_pull_merged`).
+    fn run_table(&mut self) -> (V, Option<V>) {
+        if !self.x.mac.mesh_pull_merged {
+            return (self.s.root_srv_handle(DRAW_TABLE), None);
+        }
+        let record = self.s.root_srv_handle(PULL_RECORD);
+        if let Some(at) = self.run_table_at {
+            return (record, Some(at));
+        }
+        let at = self.s.m.i32(4 * PULL_TABLE_DWORD);
+        let at = self.raw_dword(record, at);
+        self.run_table_at = Some(at);
+        (record, Some(at))
+    }
+
+    /// Dword `word` of the run's table, in the entry block.
+    fn run_dword(&mut self, (table, base): (V, Option<V>), word: V) -> V {
+        let (c, four) = (self.cur, self.s.m.i32(4));
+        let byte = self.s.m.bin(c, Bin::Mul, word, four);
+        let byte = match base {
+            Some(base) => self.s.m.bin(c, Bin::Add, base, byte),
+            None => byte,
+        };
+        self.raw_dword(table, byte)
+    }
+
+    /// A run of draws ([`Lower::run_of_draws`]): this program's draw and,
     /// in a mesh program, its thread group in that draw, made in the entry
     /// block. A mesh program finds the last draw whose first group in the
     /// merged grid is at or before its own (the table holds the grid's end
@@ -11194,13 +11233,14 @@ impl<'a> Lower<'a> {
         let saved = self.cur;
         self.cur = self.s.entry;
         let c = self.cur;
-        let table = self.s.root_srv_handle(DRAW_TABLE);
+        // (Declared in a pixel program that reads no user data too.)
+        let table = self.run_table();
         let m = if self.x.native.stage == HwStage::Ms {
             let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
             let zero = self.s.m.i32(0);
-            let draws = self.raw_dword(table, zero);
+            let draws = self.run_dword(table, zero);
             let mut draw = zero;
-            let (four, first) = (self.s.m.i32(4), self.s.m.i32(8));
+            let first = self.s.m.i32(8);
             // A run has 128 draws at most (the bridge's limit): seven steps.
             for k in (0..7).rev() {
                 let step = self.s.m.i32(1 << k);
@@ -11208,15 +11248,13 @@ impl<'a> Lower<'a> {
                 let fits = self.s.m.cmp(c, pred::IULT, at, draws);
                 let clamped = self.s.m.select(c, fits, at, draws);
                 let word = self.s.m.bin(c, Bin::Add, first, clamped);
-                let byte = self.s.m.bin(c, Bin::Mul, word, four);
-                let start = self.raw_dword(table, byte);
+                let start = self.run_dword(table, word);
                 let at_or_before = self.s.m.cmp(c, pred::IULE, start, group);
                 let take = self.s.m.bin(c, Bin::And, fits, at_or_before);
                 draw = self.s.m.select(c, take, at, draw);
             }
             let word = self.s.m.bin(c, Bin::Add, first, draw);
-            let byte = self.s.m.bin(c, Bin::Mul, word, four);
-            let start = self.raw_dword(table, byte);
+            let start = self.run_dword(table, word);
             let local = self.s.m.bin(c, Bin::Sub, group, start);
             (draw, local)
         } else {
@@ -11243,15 +11281,15 @@ impl<'a> Lower<'a> {
         let saved = self.cur;
         self.cur = self.s.entry;
         let c = self.cur;
-        let table = self.s.root_srv_handle(DRAW_TABLE);
+        let table = self.run_table();
         let word = match self.merged_row {
             Some(w) => w,
             None => {
                 let mesh = self.x.native.stage == HwStage::Ms;
-                let (stride_at, first_at) = if mesh { (4, 8) } else { (12, 16) };
+                let (stride_at, first_at) = if mesh { (1, 2) } else { (3, 4) };
                 let (stride_at, first_at) = (self.s.m.i32(stride_at), self.s.m.i32(first_at));
-                let stride = self.raw_dword(table, stride_at);
-                let first = self.raw_dword(table, first_at);
+                let stride = self.run_dword(table, stride_at);
+                let first = self.run_dword(table, first_at);
                 let row = self.s.m.bin(c, Bin::Mul, draw, stride);
                 let w = self.s.m.bin(c, Bin::Add, first, row);
                 self.merged_row = Some(w);
@@ -11260,9 +11298,7 @@ impl<'a> Lower<'a> {
         };
         let index = self.s.m.i32(index);
         let word = self.s.m.bin(c, Bin::Add, word, index);
-        let four = self.s.m.i32(4);
-        let byte = self.s.m.bin(c, Bin::Mul, word, four);
-        let v = self.raw_dword(table, byte);
+        let v = self.run_dword(table, word);
         self.cur = saved;
         v
     }

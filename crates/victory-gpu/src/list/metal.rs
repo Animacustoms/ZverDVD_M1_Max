@@ -2043,7 +2043,8 @@ impl Recording {
         for (stage, args, fixes) in &stages[..n_stages] {
             match pull {
                 Some(q) if *stage == RenderStage::Mesh => {
-                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads)
+                    let merged = q.merged.as_ref().map_or(0, |m| m.handle);
+                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads, merged, q.user)
                 }
                 _ => s.args(*stage, heaps, args),
             }

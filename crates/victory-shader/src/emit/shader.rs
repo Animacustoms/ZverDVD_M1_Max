@@ -81,6 +81,12 @@ pub const DRAW_SEMANTIC: &str = "VICTORYDRAW";
 /// of its first primitive's indices, dword 2 the draw's first vertex
 /// counted in vertices from the ring's start.
 pub const PULL_RECORD: u8 = 253;
+/// Mac (`emit::Options::mesh_pull_merged`): the bytes from a draw's record to
+/// the next one's in a run.
+pub const PULL_RECORD_BYTES: u32 = 64;
+/// Mac (`emit::Options::mesh_pull_merged`): the dword of a run's first record
+/// with the place of the run's table, in bytes from that record.
+pub const PULL_TABLE_DWORD: u32 = 13;
 /// Mac (`emit::Options::mesh_pull`): the scratch ring, in
 /// [`ROOT_CBV_SPACE`]: the root UAV the compute form writes its vertices
 /// and indices to, and the root SRV its vertex program reads them from.

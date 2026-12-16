@@ -458,6 +458,14 @@ pub(crate) struct PullPipeline {
     pub(crate) ring_at: u64,
     /// The bytes of a vertex in the ring.
     pub(crate) stride: u64,
+    /// `VICTORY_METAL_PULL_MERGE` (`super::pull_merge`): the compute form
+    /// for a run of draws; `None` with the switch off, or where it is
+    /// refused or does not bind just as `compute` (draws then run one by
+    /// one, as without).
+    pub(crate) merged: Option<MetalPipeline>,
+    /// Where `compute`'s root arguments hold the draw's user data (bytes
+    /// in, dwords): all that may differ between the draws of a run.
+    pub(crate) user: (u64, u64),
 }
 
 impl Drop for PullPipeline {
@@ -530,6 +538,20 @@ fn pull_reason(dxil: &[u8]) -> usize {
     }
 }
 
+/// Whether two translated programs bind the same: root arguments made for
+/// one are the other's.
+fn binds_alike(a: &victory_shader::emit::HostShader, b: &victory_shader::emit::HostShader) -> bool {
+    a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_srv_bytes == b.root_srv_bytes
+        && (a.memory, a.memory_writes, a.view_addresses, a.heap, a.heap_writes, a.view_marks)
+            == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
+}
+
 /// `VICTORY_METAL_MESH_PULL_MORE=linked`: the pixel shader of `shaders` (the
 /// title's own, translated on its own; `Some(None)` for a pipeline without
 /// one) where it can take the place of the linked pair's in the pull variant
@@ -545,24 +567,13 @@ fn pull_reason(dxil: &[u8]) -> usize {
 /// bind alike: the same layout from the title's two programs as the pair
 /// gave, and the same bindings in the pixel program itself.
 fn unlinked_pixel<'a>(shaders: &'a [Arc<Shader>], ms: &Arc<Shader>, base: &MetalPipeline) -> Option<Option<&'a Arc<Shader>>> {
-    let alike = |a: &victory_shader::emit::HostShader, b: &victory_shader::emit::HostShader| {
-        a.user_data == b.user_data
-            && a.samplers == b.samplers
-            && a.static_samplers == b.static_samplers
-            && a.root_cbvs == b.root_cbvs
-            && a.root_srvs == b.root_srvs
-            && a.root_uavs == b.root_uavs
-            && a.root_srv_bytes == b.root_srv_bytes
-            && (a.memory, a.memory_writes, a.view_addresses, a.heap, a.heap_writes, a.view_marks)
-                == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
-    };
     let ps = shaders.iter().find(|s| s.stage == "pixel");
     let theirs = base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(s, _)| s);
     let mut hosts = vec![(&ms.translated()?.host, Visibility::Mesh)];
     match (ps, theirs) {
         (Some(ps), Some(theirs)) => {
             let own = &ps.translated()?.host;
-            if !alike(own, &theirs.translated()?.host) {
+            if !binds_alike(own, &theirs.translated()?.host) {
                 return None;
             }
             hosts.push((own, Visibility::Pixel));
@@ -608,17 +619,22 @@ impl PullPipeline {
         } else {
             None
         };
-        let Some(pulled) = super::translate_pull(ms) else {
+        let Some(pulled) = super::translate_pull(ms, false) else {
             return none(ms.translated().map_or(NONE_OTHER, |t| pull_reason(&t.host.dxil)));
         };
         let pull = pulled.compute.clone();
         let host = &pull.translated()?.host;
         let layout = layout(&[(host, Visibility::All)], true, true);
-        let (mut off, mut record_at, mut ring_at) = (0u64, None, None);
+        let (mut off, mut record_at, mut ring_at, mut user) = (0u64, None, None, (0u64, 0u64));
         for (index, param) in layout.root.params.iter().enumerate() {
             let index = index as u32;
             match param.kind {
-                victory_shader::emit::root::ParamKind::Constants { dwords } => off += u64::from(dwords) * 4,
+                victory_shader::emit::root::ParamKind::Constants { dwords } => {
+                    if layout.stages[0].user_data.is_some_and(|(at, _)| at == index) {
+                        user = (off, u64::from(dwords));
+                    }
+                    off += u64::from(dwords) * 4;
+                }
                 kind => {
                     off = off.next_multiple_of(8);
                     let binding = &layout.stages[0];
@@ -672,6 +688,7 @@ impl PullPipeline {
             rect_inputs: Vec::new(),
             static_samplers,
         };
+        let merged = if super::pull_merge() { merged_pull(ms, &pulled, &compute, m) } else { None };
         // The title pipeline's pixel program as that pipeline has it; of a
         // linked pair, the title's own instead, with the pipeline's root
         // signature (the two bind alike: `unlinked_pixel`).
@@ -711,7 +728,73 @@ impl PullPipeline {
         };
         PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
         note_graphics(shaders, render, "mesh pull", false);
-        Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride) })
+        Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user })
+    }
+}
+
+/// `VICTORY_METAL_PULL_MERGE`: (merged compute forms made, refused).
+static PULL_MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (merged compute forms made, refused) so far.
+pub(crate) fn pull_merged_made() -> [u64; 2] {
+    PULL_MERGED.each_ref().map(|r| r.load(Ordering::Relaxed))
+}
+
+/// The compute pipeline of `pulled`'s compute form, as [`PullPipeline::new`]
+/// makes the plain one; `name` is for the log.
+fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> Result<MetalPipeline, String> {
+    let host = &pulled.compute.translated().ok_or("not translated")?.host;
+    let layout = layout(&[(host, Visibility::All)], true, true);
+    let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).map_err(|e| e.to_string())?;
+    let p = m.compute_pipeline(&container)?;
+    note_compute(name, p.handle, &container, p.threads);
+    Ok(MetalPipeline {
+        compute: true,
+        mesh: false,
+        handle: p.handle,
+        threads: p.threads,
+        depth: 0,
+        raster: Raster::default(),
+        layout,
+        stages: vec![(pulled.compute.clone(), Visibility::All)],
+        geometry: None,
+        vertex_slots: 0,
+        rect_inputs: Vec::new(),
+        static_samplers: vec![0],
+    })
+}
+
+/// `VICTORY_METAL_PULL_MERGE`: the compute form for a run of draws of mesh
+/// program `ms`, whose plain form is `pulled` and runs as `plain`. It takes
+/// the plain one's root arguments, so it is refused unless it binds the
+/// same, with the same layout, thread group and vertex in the ring.
+fn merged_pull(ms: &Shader, pulled: &super::Pulled, plain: &MetalPipeline, m: &crate::metal::Metal) -> Option<MetalPipeline> {
+    let made = || -> Result<MetalPipeline, String> {
+        let run = super::translate_pull(ms, true).ok_or("not translated")?;
+        let alike = match (run.compute.translated(), pulled.compute.translated()) {
+            (Some(a), Some(b)) => binds_alike(&a.host, &b.host) && run.stride == pulled.stride,
+            _ => false,
+        };
+        if !alike {
+            return Err("it does not bind as the plain form".into());
+        }
+        let mut made = pull_compute(&format!("{} (runs of draws)", ms.hash), &run, m)?;
+        if made.layout != plain.layout || made.threads != plain.threads {
+            return Err(format!("another layout or thread group ({:?}, the plain form's {:?})", made.threads, plain.threads));
+        }
+        made.static_samplers = plain.static_samplers.clone();
+        Ok(made)
+    };
+    match made() {
+        Ok(p) => {
+            PULL_MERGED[0].fetch_add(1, Ordering::Relaxed);
+            Some(p)
+        }
+        Err(e) => {
+            PULL_MERGED[1].fetch_add(1, Ordering::Relaxed);
+            tracing::info!(mesh = %ms.hash, error = %e, "VICTORY_METAL_PULL_MERGE: no merged compute form; its draws run one by one");
+            None
+        }
     }
 }
 
@@ -769,6 +852,48 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_METAL_PULL_MERGE` on a folder of the title's mesh programs
+    /// (`VICTORY_TEST_MESH_DIR`, files `*.mesh.cdxil`): each that has a
+    /// compute form has the merged one too, which binds as the plain one
+    /// and builds. Says how many, and the thread groups' limits' least.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR"]
+    fn the_titles_mesh_programs_have_merged_forms() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_MESH_DIR") else { return };
+        let m = crate::metal::metal().expect("the Metal bridge");
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .expect("the folder")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.to_string_lossy().ends_with(".mesh.cdxil"))
+            .collect();
+        files.sort();
+        let (mut no_form, mut merged, mut refused, mut user_most) = (0, 0, Vec::new(), 0);
+        for path in &files {
+            let bytes = std::fs::read(path).expect("a program");
+            let ms = Shader::new("mesh", &bytes);
+            let Some(pulled) = super::super::translate_pull(&ms, false) else {
+                no_form += 1;
+                continue;
+            };
+            let plain = match pull_compute("test", &pulled, m) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{}: the plain form does not build: {e}", path.display());
+                    no_form += 1;
+                    continue;
+                }
+            };
+            user_most = user_most.max(plain.layout.stages[0].user_data.map_or(0, |(_, n)| n));
+            match merged_pull(&ms, &pulled, &plain, m) {
+                Some(_) => merged += 1,
+                None => refused.push(path.display().to_string()),
+            }
+        }
+        println!("mesh programs {}: no compute form {no_form}, merged forms {merged}, refused {}; most user data {user_most} dwords", files.len(), refused.len());
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(merged > 0);
+    }
 
     #[test]
     fn fnv_is_the_bridges() {

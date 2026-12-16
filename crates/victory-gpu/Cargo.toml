@@ -22,6 +22,7 @@ tempfile.workspace = true
 # Itself, with what its own tests of the frame recorder need
 # (`tests/replay.rs` runs a made-up frame through the host layer).
 victory-gpu = { path = ".", features = ["replay-testing"] }
+victory-shader = { workspace = true, features = ["test-programs"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

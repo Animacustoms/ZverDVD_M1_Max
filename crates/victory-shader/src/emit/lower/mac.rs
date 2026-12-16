@@ -278,6 +278,8 @@ pub(crate) struct Mac {
     pub mesh_pull: bool,
     /// And one with clip distances too (`emit::Options::mesh_pull_clip`).
     pub mesh_pull_clip: bool,
+    /// And one that runs once for a run of draws (`emit::Options::mesh_pull_merged`).
+    pub mesh_pull_merged: bool,
     /// A legacy multiply is the plain product (`emit::Options::plain_legacy_mul`,
     /// a measurement: not exact for zero times infinity or NaN).
     pub plain_legacy_mul: bool,

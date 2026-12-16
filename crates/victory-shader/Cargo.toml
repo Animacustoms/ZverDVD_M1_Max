@@ -16,6 +16,9 @@ miniz_oxide.workspace = true
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+# Hand-assembled programs for other crates' tests (`emit::test_programs`).
+# Not in any build of the runtime.
+test-programs = []
 
 [[bench]]
 name = "guard_runs"

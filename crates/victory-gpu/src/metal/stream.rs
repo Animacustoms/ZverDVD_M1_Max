@@ -551,7 +551,10 @@ impl Stream {
     /// variant's, not a mesh pipeline). `arguments` are the compute
     /// program's root arguments, where the bridge writes the address of the
     /// draw's record (`record_at` bytes in) and of its scratch ring
-    /// (`ring_at`); `stride` is the bytes of a vertex there.
+    /// (`ring_at`); `stride` is the bytes of a vertex there. `merged` is the
+    /// compute pipeline for a run of such draws (0: none), which takes the
+    /// same arguments, and `user` where they hold the user data (bytes in,
+    /// dwords), all that may differ in a run (`VICTORY_METAL_PULL_MERGE`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pull_args(
         &mut self,
@@ -562,12 +565,14 @@ impl Stream {
         compute: Handle,
         stride: u64,
         threads: [u64; 3],
+        merged: Handle,
+        user: (u64, u64),
     ) {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 1, at));
         self.push(
             Kind::PullArgs,
-            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1], threads[2]],
+            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1], threads[2], merged, user.0, user.1],
         );
     }
 
