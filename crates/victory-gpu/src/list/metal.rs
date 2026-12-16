@@ -407,7 +407,7 @@ fn first_blend(ones: bool) -> [f32; 4] {
 impl Recording {
     /// A new or reset list's recording: `Default`, but for the blend factor
     /// with `VICTORY_METAL_BLEND_ONES=1`.
-    fn fresh() -> Recording {
+    fn new_list() -> Recording {
         Recording { blend: first_blend(blend_ones()), ..Recording::default() }
     }
 }
@@ -431,7 +431,7 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::fresh);
+    let r = r.get_or_insert_with(Recording::new_list);
     f(&mut *r);
 }
 
@@ -441,7 +441,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::fresh);
+    let r = r.get_or_insert_with(Recording::new_list);
     let epoch = crate::metal::memory::move_epoch();
     if r.current.move_epoch == 0 {
         r.current.move_epoch = epoch;
@@ -2356,7 +2356,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::fresh() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::new_list() };
     });
     drop(old);
     crate::object::S_OK
