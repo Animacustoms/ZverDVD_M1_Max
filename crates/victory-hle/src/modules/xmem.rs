@@ -1899,8 +1899,12 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses
-/// ([`told_used`]). No tools memory: a retail console.
+/// The title's budget and what it is told it uses ([`told_used`]: by
+/// default our process's `PagefileUsage`, which this Wine gives as the
+/// process's whole virtual size, reservations and all: 41 GiB for a bare
+/// test process, 105 after reserving 64 GiB, unchanged by commits and
+/// touches; so the title has been told its memory is many times over its
+/// limit). No tools memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1908,8 +1912,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let commit = our_commit();
-    let (used, limit) = (told_used(commit, told_rule()), title_limit());
+    let (commit, resident) = our_memory();
+    let (used, limit) = (told_used(commit, resident, told_rule()), title_limit());
     let stats = WorkingSet {
         title_limit: limit,
         title_used: used,
@@ -1918,20 +1922,21 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
-    told::note(told::WORKING_SET, [commit as u64, used as u64, limit as u64]);
+    told::note(told::WORKING_SET, [commit as u64, used as u64, limit as u64, resident as u64]);
     1
 }
 
-/// Our process's commit (`PagefileUsage`): the title's memory and ours (the
-/// translator, the mirrors, Metal's), all of it.
-fn our_commit() -> usize {
+/// Our process's `PagefileUsage` (this Wine: its virtual size) and
+/// `WorkingSetSize` (resident: the title's memory and ours, the translator,
+/// the mirrors, what of Metal's the process holds).
+fn our_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    counters.PagefileUsage
+    (counters.PagefileUsage, counters.WorkingSetSize)
 }
 
 /// The title's budget: its console's title memory, less what it handed to the system.
@@ -1941,21 +1946,21 @@ fn title_limit() -> usize {
 }
 
 /// mac: `VICTORY_XMEM_TITLE_USED=<MiB>[,<cap MiB>]` (off by default): the
-/// title is told it uses our commit less `<MiB>`, the part of it that is
-/// ours, not the title's; and all of it once our commit is over the cap
-/// (14,336 MiB unless given), so that a title told it has room does not
-/// take us over what the Mac gives (16 GiB at the peak, code 8). As
-/// (offset, cap) in bytes.
+/// title is told it uses `<MiB>`; and its whole limit once our process's
+/// resident memory is over the cap (14,336 MiB unless given), so that a
+/// title told it has room does not take us over what the Mac gives (16 GiB
+/// at the peak, code 8): the guard goes by what the process holds, not by
+/// what the title is told. As (told, cap) in bytes.
 ///
-/// Why an offset and not the title's own memory: what the title commits
-/// goes through XMemAlloc, its own VirtualAlloc, physical pages mapped and
-/// unmapped, placeholders and file views; none of it is counted apart here,
-/// and a count that misses a path tells it less than it uses with no bound.
-/// Ours on top of the title's is mostly steady (the translator's tables,
-/// the mirrors, Metal's heaps): taken off as one figure, what the title
-/// allocates still shows one for one, as on the console. The figure is
-/// read from the "xmem title memory" line (our commit at the loading
-/// screen, against what the title is known to hold there).
+/// Why a set figure: `PagefileUsage` is the virtual size here (see
+/// [`XMemGetWorkingSetStatistics`]), nothing to take an offset from; the
+/// resident size is the title's and ours together (the translator's
+/// tables, the mirrors), with no steady share of ours to take off; and the
+/// title's own commit goes through XMemAlloc, its VirtualAlloc, physical
+/// pages, placeholders and views, none counted apart (a count that misses
+/// a path tells it less than it uses, with no bound). A set figure under
+/// the limit says "room, but not much"; the cap answers for the real
+/// memory. Both sizes are in the "xmem title memory" line to set it by.
 fn told_rule() -> Option<(usize, usize)> {
     static RULE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     *RULE.get_or_init(|| {
@@ -1975,19 +1980,22 @@ fn told_rule() -> Option<(usize, usize)> {
 
 fn parse_told_rule(value: &str) -> Option<(usize, usize)> {
     let mut parts = value.split(',').map(str::trim);
-    let offset: usize = parts.next()?.parse().ok()?;
+    let told: usize = parts.next()?.parse().ok()?;
     let cap: usize = match parts.next() {
         Some(cap) => cap.parse().ok()?,
         None => 14_336,
     };
-    (offset > 0 && parts.next().is_none()).then_some((offset << 20, cap << 20))
+    (told > 0 && parts.next().is_none()).then_some((told << 20, cap << 20))
 }
 
-/// What the title is told it uses of our commit `commit` ([`told_rule`]).
-fn told_used(commit: usize, rule: Option<(usize, usize)>) -> usize {
+/// What the title is told it uses ([`told_rule`]): without the switch our
+/// `PagefileUsage` (`commit`) as before; with it the set figure, or the
+/// whole limit (at least) once our resident size is over the cap.
+fn told_used(commit: usize, resident: usize, rule: Option<(usize, usize)>) -> usize {
     match rule {
-        Some((offset, cap)) if commit <= cap => commit.saturating_sub(offset),
-        _ => commit,
+        None => commit,
+        Some((told, cap)) if resident <= cap => told,
+        Some(_) => title_limit().max(commit.min(resident)),
     }
 }
 
@@ -2014,7 +2022,8 @@ extern "system" fn title_global_memory_status(status: *mut MEMORYSTATUSEX) -> BO
     let s = unsafe { &mut *status };
     if console_status() {
         let total = victory_gpu::console::current().total_memory() as u64;
-        let used = told_used(our_commit(), told_rule()) as u64;
+        let (commit, resident) = our_memory();
+        let used = told_used(commit, resident, told_rule()) as u64;
         let avail = (title_limit() as u64).saturating_sub(used).min(total);
         s.ullTotalPhys = total;
         s.ullAvailPhys = avail;
@@ -2022,7 +2031,7 @@ extern "system" fn title_global_memory_status(status: *mut MEMORYSTATUSEX) -> BO
         s.ullAvailPageFile = avail;
         s.dwMemoryLoad = ((total - avail) * 100 / total) as u32;
     }
-    told::note(told::STATUS, [s.ullTotalPhys, s.ullAvailPhys, u64::from(s.dwMemoryLoad)]);
+    told::note(told::STATUS, [s.ullTotalPhys, s.ullAvailPhys, u64::from(s.dwMemoryLoad), 0]);
     ok
 }
 
@@ -2048,8 +2057,8 @@ mod told {
     pub(super) const WORKING_SET: usize = 0;
     pub(super) const STATUS: usize = 1;
     static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    /// The last answer: our commit, told used, limit; total, available, load.
-    static LAST: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+    /// The last answer: our PagefileUsage, told used, limit, resident; total, available, load.
+    static LAST: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
     static FIRST: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
 
     /// The return addresses above this, as `module+rva`: ours first (how many
@@ -2063,7 +2072,7 @@ mod told {
         names.join(" < ")
     }
 
-    pub(super) fn note(which: usize, answer: [u64; 3]) {
+    pub(super) fn note(which: usize, answer: [u64; 4]) {
         CALLS[which].fetch_add(1, Relaxed);
         for (to, v) in LAST[which].iter().zip(answer) {
             to.store(v, Relaxed);
@@ -2079,12 +2088,14 @@ mod told {
         drop(at);
         let mib = |v: &AtomicU64| v.load(Relaxed) as f64 / 1048576.0;
         let [ws, st] = [&CALLS[0], &CALLS[1]].map(|c| c.swap(0, Relaxed) as f64 / secs);
-        let rule = super::told_rule().map_or("off".to_owned(), |(o, c)| format!("offset {} MiB, cap {} MiB", o >> 20, c >> 20));
+        let rule = super::told_rule().map_or("off".to_owned(), |(t, c)| format!("{} MiB, cap {} MiB resident", t >> 20, c >> 20));
         tracing::info!(
-            "xmem title memory: XMemGetWorkingSetStatistics {ws:.1}/s, our commit {:.0} MiB, told used {:.0} MiB of limit {:.0} MiB \
+            "xmem title memory: XMemGetWorkingSetStatistics {ws:.1}/s, our PagefileUsage (virtual size here) {:.0} MiB, resident {:.0} MiB, \
+             told used {:.0} MiB of limit {:.0} MiB \
              (VICTORY_XMEM_TITLE_USED {rule}); GlobalMemoryStatusEx {st:.1}/s, told total {:.0} MiB, available {:.0} MiB, load {}% \
              ({}, VICTORY_XMEM_CONSOLE_STATUS); first called from: working set {}, status {}",
             mib(&LAST[0][0]),
+            mib(&LAST[0][3]),
             mib(&LAST[0][1]),
             mib(&LAST[0][2]),
             mib(&LAST[1][0]),
@@ -2424,19 +2435,31 @@ mod tests {
     }
 
     #[test]
-    fn the_title_is_told_our_commit_less_the_offset_and_all_of_it_over_the_cap() {
+    fn the_title_is_told_the_set_figure_and_its_whole_limit_over_the_cap() {
         const MIB: usize = 1 << 20;
-        assert_eq!(parse_told_rule("3000"), Some((3000 * MIB, 14_336 * MIB)));
-        assert_eq!(parse_told_rule(" 3000 , 12000 "), Some((3000 * MIB, 12_000 * MIB)));
-        for bad in ["", "0", "x", "3000,y", "1,2,3"] {
+        assert_eq!(parse_told_rule("5500"), Some((5500 * MIB, 14_336 * MIB)));
+        assert_eq!(parse_told_rule(" 5500 , 12000 "), Some((5500 * MIB, 12_000 * MIB)));
+        for bad in ["", "0", "x", "5500,y", "1,2,3"] {
             assert_eq!(parse_told_rule(bad), None, "{bad:?}");
         }
-        assert_eq!(told_used(9000 * MIB, None), 9000 * MIB, "off: our commit as before");
-        let rule = parse_told_rule("3000,12000");
-        assert_eq!(told_used(9000 * MIB, rule), 6000 * MIB);
-        assert_eq!(told_used(2000 * MIB, rule), 0);
-        assert_eq!(told_used(12_000 * MIB, rule), 9000 * MIB, "at the cap: still less the offset");
-        assert_eq!(told_used(12_001 * MIB, rule), 12_001 * MIB, "over the cap: all of it");
+        let (virtual_size, resident) = (100_000 * MIB, 9000 * MIB);
+        assert_eq!(told_used(virtual_size, resident, None), virtual_size, "off: PagefileUsage as before");
+        let rule = parse_told_rule("5500,12000");
+        assert_eq!(told_used(virtual_size, resident, rule), 5500 * MIB);
+        assert_eq!(told_used(virtual_size, 12_000 * MIB, rule), 5500 * MIB, "at the cap: still the figure");
+        let over = told_used(virtual_size, 12_001 * MIB, rule);
+        assert_eq!(over, title_limit().max(12_001 * MIB), "over the cap: full, by the resident size");
+    }
+
+    #[test]
+    fn this_wine_gives_the_virtual_size_as_pagefile_usage() {
+        // What XMemGetWorkingSetStatistics told the title: a bare test
+        // process's virtual size (41 GiB, 16 December; a reservation of 64
+        // GiB took it to 105, a commit and touches did not move it) is over
+        // any title limit, its resident size far under.
+        let (pagefile, resident) = our_memory();
+        assert!(pagefile > title_limit(), "a bare process is told it is over its limit: {pagefile}");
+        assert!(resident < pagefile / 4, "{resident} of {pagefile}");
     }
 
     #[test]
