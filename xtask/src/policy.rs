@@ -11,6 +11,11 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 const MAX_FILE_SIZE: usize = 512 * 1024;
+/// Files the size limit does not apply to, by exact path; every other check
+/// still does. The Metal bridge: the owner's decision of 16 December 2026,
+/// the bridge grows with the GPU work (moving the frame generator out of it
+/// to stay under the limit is not done).
+const SIZE_EXEMPT: &[&str] = &["tools/macos/metal-bridge.sh"];
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -167,7 +172,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    if content.len() > MAX_FILE_SIZE && !SIZE_EXEMPT.contains(&path) {
         problems.push(format!(
             "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
             content.len()
@@ -264,6 +269,20 @@ mod tests {
             return;
         }
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    /// The bridge alone is exempt from the size limit, by its exact path,
+    /// and still gets every other check.
+    #[test]
+    fn the_bridge_alone_may_exceed_the_size_limit() {
+        let big = "echo x\n".repeat(600 * 1024 / 7).into_bytes();
+        assert!(big.len() > super::MAX_FILE_SIZE);
+        assert!(check("tools/macos/metal-bridge.sh", &big).is_empty());
+        assert!(!check("tools/macos/other.sh", &big).is_empty(), "another script");
+        assert!(!check("x/tools/macos/metal-bridge.sh", &big).is_empty(), "the same name elsewhere");
+        let mut nul = big.clone();
+        nul.push(0);
+        assert!(!check("tools/macos/metal-bridge.sh", &nul).is_empty(), "NUL byte");
     }
 
     #[test]
