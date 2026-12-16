@@ -530,11 +530,56 @@ fn pull_reason(dxil: &[u8]) -> usize {
     }
 }
 
+/// `VICTORY_METAL_MESH_PULL_MORE=linked`: the pixel shader of `shaders` (the
+/// title's own, translated on its own; `Some(None)` for a pipeline without
+/// one) where it can take the place of the linked pair's in the pull variant
+/// of `base`; `None` where it cannot.
+///
+/// A pair is linked only to bring the mesh program's outputs under Metal's
+/// limit on a mesh stage's outputs: the mesh program keeps the outputs the
+/// pixel program reads, and both declare them in the pair's own shape. A
+/// pull variant has no mesh stage: its vertex program declares the title's
+/// mesh outputs as they are (`victory_shader::emit::Options::mesh_pull`),
+/// which is what the title's own pixel program reads. The draw binds the
+/// pixel stage as the pipeline's pixel program has it, so the stand-in must
+/// bind alike: the same layout from the title's two programs as the pair
+/// gave, and the same bindings in the pixel program itself.
+fn unlinked_pixel<'a>(shaders: &'a [Arc<Shader>], ms: &Arc<Shader>, base: &MetalPipeline) -> Option<Option<&'a Arc<Shader>>> {
+    let alike = |a: &victory_shader::emit::HostShader, b: &victory_shader::emit::HostShader| {
+        a.user_data == b.user_data
+            && a.samplers == b.samplers
+            && a.static_samplers == b.static_samplers
+            && a.root_cbvs == b.root_cbvs
+            && a.root_srvs == b.root_srvs
+            && a.root_uavs == b.root_uavs
+            && a.root_srv_bytes == b.root_srv_bytes
+            && (a.memory, a.memory_writes, a.view_addresses, a.heap, a.heap_writes, a.view_marks)
+                == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
+    };
+    let ps = shaders.iter().find(|s| s.stage == "pixel");
+    let theirs = base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(s, _)| s);
+    let mut hosts = vec![(&ms.translated()?.host, Visibility::Mesh)];
+    match (ps, theirs) {
+        (Some(ps), Some(theirs)) => {
+            let own = &ps.translated()?.host;
+            if !alike(own, &theirs.translated()?.host) {
+                return None;
+            }
+            hosts.push((own, Visibility::Pixel));
+        }
+        (None, None) => {}
+        _ => return None,
+    }
+    (layout(&hosts, false, true) == base.layout).then_some(ps)
+}
+
 impl PullPipeline {
     /// The pull variant of mesh pipeline `base` (made from `shaders` and
     /// `g`); `None` for a mesh program whose outputs have no compute form
-    /// (clip distances among them), for a pipeline made of a linked pair (its
-    /// pixel program reads pruned outputs), and where a pipeline is refused.
+    /// (clip distances without `VICTORY_METAL_MESH_PULL_MORE=clip`), for a
+    /// pipeline made of a linked pair (its pixel program reads pruned
+    /// outputs) without `VICTORY_METAL_MESH_PULL_MORE=linked`, and where a
+    /// pipeline is refused.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, base: &MetalPipeline) -> Option<PullPipeline> {
         let m = crate::metal::metal()?;
         let g = g?;
@@ -549,13 +594,20 @@ impl PullPipeline {
             return none(NONE_GEOMETRY);
         }
         let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") else { return none(NONE_OTHER) };
-        // A pipeline made of a linked pair has none: its pixel program
-        // reads pruned outputs. (`VICTORY_METAL_MESH_PULL_MORE=linked`, which
-        // made one of the title's two programs each translated on its own,
-        // is gone: no gain at equal draws, 15 December; back from fbb7e8c7.)
-        if !base.stages.first().is_some_and(|(s, _)| Arc::ptr_eq(s, ms)) {
-            return none(NONE_LINKED);
-        }
+        // A pipeline made of a linked pair: with
+        // `VICTORY_METAL_MESH_PULL_MORE=linked` its variant is made of the
+        // title's two programs as they are translated each on its own
+        // ([`unlinked_pixel`]); without, or where that pixel program cannot
+        // stand in, it has none.
+        let linked = !base.stages.first().is_some_and(|(s, _)| Arc::ptr_eq(s, ms));
+        let own_pixel = if linked {
+            match super::pull_more().1.then(|| unlinked_pixel(shaders, ms, base)).flatten() {
+                Some(ps) => ps,
+                None => return none(NONE_LINKED),
+            }
+        } else {
+            None
+        };
         let Some(pulled) = super::translate_pull(ms) else {
             return none(ms.translated().map_or(NONE_OTHER, |t| pull_reason(&t.host.dxil)));
         };
@@ -620,9 +672,10 @@ impl PullPipeline {
             rect_inputs: Vec::new(),
             static_samplers,
         };
-        // The title pipeline's pixel program as that pipeline has it, with
-        // the pipeline's root signature.
-        let pixel = base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps);
+        // The title pipeline's pixel program as that pipeline has it; of a
+        // linked pair, the title's own instead, with the pipeline's root
+        // signature (the two bind alike: `unlinked_pixel`).
+        let pixel = if linked { own_pixel } else { base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps) };
         let fragment = match pixel {
             Some(ps) => Some(
                 with_root_signature(&ps.translated()?.host.dxil, &base.layout.root.for_stage(Visibility::Pixel).serialize()).ok()?,
