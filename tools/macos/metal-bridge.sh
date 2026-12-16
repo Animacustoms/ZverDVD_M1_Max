@@ -3535,6 +3535,16 @@ static NTSTATUS make_pipeline(void *p)
     const int nobounds = a->kind == 0x100;
     const u64 plain = a->handle, title = a->threads_y;
     if (nobounds) nb_listed = (int)a->threads_x;
+    // A mask without the checks (VICTORY_METAL_MSC_FLAGS=0x486) builds both alike, under two keys and at two
+    // addresses: a comparison of the two would say 0. No program is swapped then.
+    if (nobounds && !(msc_compat_flags() & 1)) {
+        static _Atomic int told;
+        if (!atomic_exchange(&told, 1))
+            fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS: NO PROGRAM IS SWAPPED: the mask 0x%llx (VICTORY_METAL_MSC_FLAGS) leaves "
+                    "out the bounds checks of every program already; set its bit 1 (0x487)\n", (unsigned long long)msc_compat_flags());
+        SAY(a->err, "the converter's mask has no bounds checks to leave out");
+        return 0;
+    }
     if (a->kind != 0 && !nobounds) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -5885,7 +5895,7 @@ static void nb_say(int half)
 {
     char line[512];
     os_unfair_lock_lock(&gt_lock);
-    nb_ab_cbs[half - 1]++;
+    if (half) nb_ab_cbs[half - 1]++;
     const u64 now = now_ns();
     if (!nb_said_ns) nb_said_ns = now;
     const int due = now - nb_said_ns >= 5000000000ull;
@@ -5900,7 +5910,11 @@ static void nb_say(int half)
         }
         const int built = atomic_load(&nb_n);
         os_unfair_lock_unlock(&nb_lock);
-        snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
+        // (Without VICTORY_METAL_AB=bounds no halves: that the programs run so, alone.)
+        if (!half)
+            snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu\n",
+                     used, nb_listed, built, atomic_exchange(&nb_runs, 0));
+        else snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],
                  nb_ab_n[1][1], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0));
@@ -8660,7 +8674,7 @@ static NTSTATUS submit(void *p)
                     gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half);
                 free(gt_copy);
             }
-            if (nb_half) nb_say(nb_half);
+            if (nb_half || nb_listed) nb_say(nb_half);
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);

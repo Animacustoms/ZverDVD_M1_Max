@@ -3356,7 +3356,16 @@ mod tests {
         let (guarded, _, swapped, container) = past_views_program(m, true);
         let (.., checked, again) = past_views_program(m, true);
         assert!(container == again && swapped.handle != checked.handle);
-        m.without_bounds(&container, swapped.handle, 2, 0xA).expect("a pipeline without bounds checks");
+        match m.without_bounds(&container, swapped.handle, 2, 0xA) {
+            Ok(()) => {}
+            // VICTORY_METAL_MSC_FLAGS without bit 1: both would be built alike, so there is no second one.
+            Err(e) if e.contains("no bounds checks to leave out") => {
+                assert_eq!(views.run(swapped.handle, 64, 0), views.run(checked.handle, 64, 0));
+                println!("{name}: refused: {e}");
+                return;
+            }
+            Err(e) => panic!("a pipeline without bounds checks: {e}"),
+        }
         let (open, layout, bare, container) = past_views_program(m, false);
         assert!(guarded.dxil != open.dxil && layout == views.layout);
         m.without_bounds(&container, bare.handle, 2, 0xB).expect("a pipeline without bounds checks");
