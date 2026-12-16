@@ -443,6 +443,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the minimum gathers of one program (`conservative_hiz`); off, nothing.
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`VICTORY_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -791,6 +800,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        // Per program (`host_shader_with`, `VICTORY_CONSERVATIVE_HIZ`).
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -844,6 +855,32 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
     }
 }
 
+/// mac (`VICTORY_CONSERVATIVE_HIZ=1`, off by default): the program that
+/// makes the first level of the occlusion depth pyramid
+/// (CS_InitDepthPyramid3x3, 2dc602192abf6288) takes 3x3 point taps of the
+/// depth a texel, which cover a texel's footprint only when the depth is 3
+/// times the pyramid (1536 wide for its 512). At 1280x720 a texel misses
+/// up to a column and a row of the pixels it covers and can hold a nearer
+/// depth than they do, so objects behind thin gaps (far trees, poles) are
+/// culled on some frames and not on others as the jitter moves them. With
+/// the switch each tap reads the minimum of the 2x2 texels around it
+/// (`Options::min_gather_samples`): the taps cover every pixel of the
+/// footprint, and a few beyond, which only keeps more objects. (A minimum
+/// reduction sampler would do it, but D3DMetal ignores this static
+/// sampler's reduction, the WinMac port measured.) From the WinMac port
+/// (GPL-3.0).
+fn conservative_hiz(container: &[u8]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CONSERVATIVE_HIZ");
+        if on {
+            tracing::info!("VICTORY_CONSERVATIVE_HIZ=1: the depth pyramid's first level takes the minimum of 2x2 texels a tap");
+        }
+        on
+    });
+    on && blake3::hash(container).to_hex().starts_with("2dc602192abf6288")
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -862,6 +899,8 @@ pub(crate) fn host_shader_with(
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
+    // The depth pyramid's first level from minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
+    options.min_gather_samples = conservative_hiz(container);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {

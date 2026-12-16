@@ -832,6 +832,12 @@ pub struct Options {
     /// writable view has one level, so it is the same query. The shader
     /// cache keys on it.
     pub uav_size_level0: bool,
+    /// mac: a point sample at level 0 of one channel of a 2D image
+    /// (`image_sample_lz`) reads the minimum of the 2x2 texels a bilinear
+    /// sample there weighs: one gather and three minimums (`lower::Mac`).
+    /// Set per program by the caller (the depth pyramid's first level,
+    /// `VICTORY_CONSERVATIVE_HIZ`); the shader cache keys on it.
+    pub min_gather_samples: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -1742,6 +1748,7 @@ fn emit_form_with(
             lds_order: options.lds_order,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
+            min_gather: options.min_gather_samples,
             typed_gap: options.typed_gap,
             walk: options.halves_walk,
             across: options.halves_across,

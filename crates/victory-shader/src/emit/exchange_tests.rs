@@ -28,6 +28,7 @@ fn exchange() -> Mac {
     Mac {
         exchange: true,
         uav_level0: false,
+        min_gather: false,
         ..Mac::default()
     }
 }

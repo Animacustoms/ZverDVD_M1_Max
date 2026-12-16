@@ -151,6 +151,7 @@ fn lowered_with(writes: bool, numbers: bool, level0: bool) -> lower::Lowered {
         halves_local: Default::default(),
         mac: Mac {
             uav_level0: level0,
+            min_gather: false,
             ..Mac::default()
         },
         host_wave32: false,
