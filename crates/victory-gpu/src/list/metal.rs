@@ -2112,6 +2112,66 @@ impl Recording {
 
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// `CS_SpatialFilterAlpha` (`VICTORY_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
+    /// mac (`VICTORY_METAL_INIT_PROBE_RAYS=1`, off by default): before the
+    /// screen probes' EvaluateRayRequests, on a frame whose ActivateRays is
+    /// left out (`VICTORY_RAY_SKIP` with activate) and whose builder does not
+    /// run, its direction buffer (table 1, byte 416, a uint a ray) is zeroed,
+    /// as ActivateRays would leave it: else it holds what the memory last
+    /// held (hits of another pass), which it takes for rays, and reflections
+    /// get coloured specks. From the WinMac port's #202 (GPL-3.0).
+    fn init_probe_rays(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        // CS_ScreenProbes_EvaluateRayRequests, without and with ray binning.
+        if !matches!(shader.hash.as_str(), "aff1236477734c5c" | "cb6adcc6da2613ff") {
+            return;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_METAL_INIT_PROBE_RAYS");
+            if on {
+                tracing::info!(
+                    "VICTORY_METAL_INIT_PROBE_RAYS=1: with ActivateRays left out, EvaluateRayRequests' directions are zeroed first"
+                );
+            }
+            on
+        });
+        if !on
+            || crate::ray_skip::parts_at(false) & crate::ray_skip::ACTIVATE == 0
+            || crate::pipeline::builder_runs()
+        {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some(view) = crate::descriptor::view(table + 416) else { return };
+        if !matches!(&*view, View::Unordered(..) | View::Placed(true, ..)) {
+            return;
+        }
+        let Some((va, size)) = crate::descriptor::host::buffer_range(&view) else { return };
+        self.clear_probe_directions(va, size);
+    }
+
+    /// Zeroes `size` bytes of title memory at `va` on the GPU, between
+    /// barriers: 128 directions of 4 bytes a probe, at most 16 MiB, all in
+    /// one wrap; else nothing.
+    fn clear_probe_directions(&mut self, va: u64, size: u64) {
+        if size == 0 || !size.is_multiple_of(128 * 4) || size > 16 << 20 {
+            return;
+        }
+        let Some(place) = self.translate_cached(va, size) else { return };
+        if (place.left as u64) < size {
+            return;
+        }
+        let stream = &mut self.current.stream;
+        stream.barrier();
+        stream.fill(place.handle, place.offset, size, 0);
+        stream.fix_place(0, 1, va, size);
+        stream.barrier();
+        self.current.gpu_writes.push((va as usize, size as usize));
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
+    }
+
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use victory_shader::native::ResourceType;
@@ -2683,6 +2743,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
+        r.init_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
@@ -2974,6 +3035,7 @@ impl Recording {
             // (Log only: the dispatch reads its records and its count.)
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
+            self.init_probe_rays(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
@@ -4172,6 +4234,38 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// `VICTORY_METAL_INIT_PROBE_RAYS`: the zeroing of the probe directions
+    /// takes whole probes only, and on the GPU zeroes its range and nothing
+    /// beside it (under Wine with the bridge; else SKIPPED).
+    #[test]
+    fn probe_directions_are_zeroed_in_their_range_alone() {
+        let name = "probe_directions_are_zeroed_in_their_range_alone";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let buffer = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        // SAFETY: the test buffer is idle until the submission.
+        unsafe { std::ptr::write_bytes(at, 0x5a, len as usize) };
+        let mut r = Recording::default();
+        let start = at as u64 + 512;
+        r.clear_probe_directions(start, 508);
+        assert!(r.current.gpu_writes.is_empty(), "{name}: not whole probes, nothing");
+        r.clear_probe_directions(start, 1024);
+        assert_eq!(r.current.gpu_writes, [(start as usize, 1024)]);
+        let serial = m.submit(&mut r.current.stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+        assert_eq!(m.errors(), 0, "{name}: GPU errors");
+        // SAFETY: the GPU finished and the wrap is live.
+        let bytes = unsafe { std::slice::from_raw_parts(at, len as usize) };
+        assert!(bytes[..512].iter().all(|&v| v == 0x5a), "{name}: before the range");
+        assert!(bytes[512..1536].iter().all(|&v| v == 0), "{name}: the range");
+        assert!(bytes[1536..].iter().all(|&v| v == 0x5a), "{name}: after the range");
+        crate::metal::memory::unwrap(at as usize, 0);
     }
 
     #[test]
