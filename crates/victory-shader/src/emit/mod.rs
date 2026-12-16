@@ -1107,6 +1107,14 @@ pub struct Options {
     /// counts its thread group from that draw's first. The shader cache
     /// keys on it.
     pub mesh_pull_merged: bool,
+    /// Mac (`VICTORY_METAL_NOBOUNDS`, for the programs it lists, which the
+    /// converter builds without bounds checks): a store to a buffer view of
+    /// the heap is made only where it lies inside the view (its length from
+    /// `getDimensions`; a condition, not a clamped index, which would write
+    /// over the last element). Not guarded: atomics, byte and half stores,
+    /// and stores through root views and title memory. The shader cache
+    /// keys on it.
+    pub store_guard: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1793,6 +1801,7 @@ fn emit_form_with(
             mesh_pull: options.mesh_pull,
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
+            store_guard: options.store_guard,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,

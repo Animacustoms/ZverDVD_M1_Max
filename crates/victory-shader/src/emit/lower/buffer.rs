@@ -6,6 +6,35 @@
 use super::*;
 
 impl Lower<'_> {
+    /// Mac (`Mac::store_guard`): the lanes whose store of `width` at `at`
+    /// lies inside buffer view `h` of the heap, among those of `guard`: in
+    /// elements of a typed or structured view, in bytes of a raw one, as
+    /// the view's length is counted. `guard` itself without the option, and
+    /// for a buffer that is no heap view (a root view has no length).
+    fn store_inside(&mut self, h: V, at: V, width: u32, guard: Option<V>) -> Option<V> {
+        if !self.x.mac.store_guard || !self.s.view_index.contains_key(&h) {
+            return guard;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let len = self.s.m.extract(c, d, 0);
+        let mut inside = self.s.m.cmp(c, pred::IULT, at, len);
+        if width > 1 {
+            // at < len, and what is left from there holds the store.
+            let left = self.s.m.bin(c, Bin::Sub, len, at);
+            let w = self.s.m.i32(width);
+            let fits = self.s.m.cmp(c, pred::IULE, w, left);
+            inside = self.s.m.bin(c, Bin::And, inside, fits);
+        }
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        })
+    }
+
     /// A 32-bit typed load through independently annotated float and integer
     /// handles. The view's format is dynamic, so the overloads must be in
     /// mutually exclusive branches: executing `bufferLoad.i32` on a float view
@@ -573,6 +602,7 @@ impl Lower<'_> {
                 } else {
                     None
                 };
+                let guard = self.store_inside(h, at_element, 1, guard);
                 let outer = self.begin_guarded(guard);
                 self.mark_view_write(h, byte, bytes, None);
                 if let (Some(integer), Some(integer_h)) = (integer, integer_h) {
@@ -692,6 +722,9 @@ impl Lower<'_> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            // (A raw view's place and length are bytes, the others' elements.)
+            let width = if typed || index.is_some() { 1 } else { 4 * count };
+            let guard = self.store_inside(args[0], args[1], width, guard);
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);

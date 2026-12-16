@@ -6,7 +6,7 @@ use super::container::{self, SigElement};
 use super::shader::Shader;
 use super::{HostShader, Options, emit_with};
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, MeshIo, NativeProgram, RootParam, RootType, StageIo, Usage, VsOutput};
+use crate::native::{ComputeIo, HwStage, MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource, VsOutput};
 use crate::{ShaderError, io, ir, resource, structure};
 
 /// The threads of [`mesh`]'s group, each with a vertex and a primitive.
@@ -72,6 +72,67 @@ pub fn mesh(z: f32, options: Options) -> Result<HostShader, ShaderError> {
     let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
     let c = Container::parse(&bytes)?;
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// The threads of [`read_and_store`]'s group.
+pub const STORE_THREADS: u32 = 32;
+
+/// A compute program of one group of [`STORE_THREADS`]. Its user data are the
+/// table of a typed unordered buffer view, the table of a raw buffer view, a
+/// byte `at` and an element `to`: thread `t` reads the dword at byte `at + 4
+/// t` of the second and stores it, four times, as element `to + t` of the
+/// first.
+pub fn read_and_store(options: Options) -> Result<HostShader, ShaderError> {
+    let words = [
+        0xBE86_0300u32, // s_mov_b32 s6, s0
+        0xBE87_0380,    // s_mov_b32 s7, 0
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+        0xBE8C_0301, // s_mov_b32 s12, s1
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A02_0202, // v_add_nc_u32 v1, s2, v1
+        0x4A0C_0003, // v_add_nc_u32 v6, s3, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8004_0201, // buffer_load_dword v2, v1, s[16:19], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x7E08_0302, // v_mov_b32 v4, v2
+        0x7E0A_0302, // v_mov_b32 v5, v2
+        0xE01C_2000,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
+    let view = |slot: u8, kind| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: slot,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![param(0, RootType::Table), param(1, RootType::Table), param(2, RootType::Constants), param(3, RootType::Constants)],
+        used: vec![view(0, ResourceType::Uav), view(1, ResourceType::Srv)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [STORE_THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let bytes = crate::dxbc::build(&[]);
+    let c = Container::parse(&bytes)?;
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;

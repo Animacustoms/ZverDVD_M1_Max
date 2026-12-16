@@ -31,7 +31,7 @@ pub(crate) mod upload_stats;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod pull_merge_tests;
+pub(crate) mod pull_merge_tests;
 pub(crate) mod waits;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -240,16 +240,38 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// `VICTORY_METAL_NOBOUNDS`: builds `dxil`, the container `plain` was made
+    /// from, once more without the converter's bounds checks, for the bridge
+    /// to run in `plain`'s place (it owns the second pipeline, which goes with
+    /// the first). `listed`: how many programs the switch lists, for its line,
+    /// and `title` this one's hash.
+    pub(crate) fn without_bounds(&self, dxil: &[u8], plain: Handle, listed: usize, title: u64) -> Result<(), String> {
+        self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title]).map(|_| ())
+    }
+
+    /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
+    /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
+    pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
+        let _ = self.pipeline_of_kind(0x200 + (chain << 8), &[], pipeline, [0; 2]);
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.pipeline_of_kind(0, dxil, 0, [0; 2])
+    }
+
+    /// The bridge's compute pipeline entry: kind 0 makes one; 0x100, 0x200
+    /// and 0x300 are about the one at `plain` ([`Metal::without_bounds`],
+    /// [`Metal::time_chain`]), with `more` in the first two thread words.
+    fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 2]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
-            handle: 0,
-            threads: [0; 3],
+            handle: plain,
+            threads: [more[0], more[1], 0],
             convert_us: 0,
             build_us: 0,
             err: [0; 256],

@@ -332,6 +332,7 @@ impl MetalPipeline {
             let made = m.compute_pipeline(&c);
             if let (Ok(p), Some(cs)) = (&made, compute) {
                 note_compute(&cs.hash, p.handle, &c, p.threads);
+                no_bounds(m, &cs.hash, p.handle, &c);
             }
             return match made {
                 Ok(p) => Some(count_made(0, MetalPipeline {
@@ -798,6 +799,29 @@ fn merged_pull(ms: &Shader, pulled: &super::Pulled, plain: &MetalPipeline, m: &c
     }
 }
 
+/// `VICTORY_METAL_NOBOUNDS`: for compute program `hash` just made as `plain`
+/// from `container`, its second pipeline without bounds checks if the switch
+/// lists it, and what the "ab bounds" line needs of the two programs whose
+/// encoders it times (the first of the sun shadow chain and of the
+/// volumetric light's). Without the switch nothing.
+fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8]) {
+    let listed = crate::mac_switches::nobounds_count();
+    if listed == 0 {
+        return;
+    }
+    match hash {
+        "28153514665eb0ad" => m.time_chain(plain, 0),
+        "4e65e4280be47b4b" => m.time_chain(plain, 1),
+        _ => {}
+    }
+    if crate::mac_switches::nobounds_hash(hash) {
+        match m.without_bounds(container, plain, listed, u64::from_str_radix(hash, 16).unwrap_or(0)) {
+            Ok(()) => tracing::info!(hash, plain = format_args!("{plain:#x}"), "VICTORY_METAL_NOBOUNDS: also built without bounds checks"),
+            Err(e) => tracing::warn!(hash, error = %e, "VICTORY_METAL_NOBOUNDS: not built without bounds checks; it runs with them"),
+        }
+    }
+}
+
 /// mac: with `VICTORY_METAL_GPU_TIMES` set, a line per compute pipeline made
 /// naming its shader: the console hash (as "shader translated" gives it), the
 /// handle and the hash of the container the bridge's lines give ("compute
@@ -852,6 +876,25 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_METAL_NOBOUNDS` on the title's own programs: each it lists, and
+    /// the two whose encoders are timed, made from a folder of them
+    /// (`VICTORY_TEST_MESH_DIR`, files `<hash>.compute.cdxil`) as the title's
+    /// pipelines are. The bridge says each one's two pipelines.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR and VICTORY_METAL_NOBOUNDS"]
+    fn the_listed_programs_are_built_both_ways() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_MESH_DIR") else { return };
+        let list = std::env::var("VICTORY_METAL_NOBOUNDS").expect("a list");
+        let mut kept = Vec::new();
+        for hash in list.split(',').chain(["28153514665eb0ad", "4e65e4280be47b4b"]) {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            let shader = Arc::new(Shader::new("compute", &bytes));
+            assert_eq!(shader.hash, hash);
+            kept.push(MetalPipeline::new(&[shader], None).expect(hash));
+        }
+        println!("{} pipelines of the title's made", kept.len());
+    }
 
     /// `VICTORY_METAL_PULL_MERGE` on a folder of the title's mesh programs
     /// (`VICTORY_TEST_MESH_DIR`, files `*.mesh.cdxil`): each that has a

@@ -579,6 +579,68 @@ fn whole_wave_lds(value: Option<&str>) -> Option<Vec<String>> {
         .then_some(hashes)
 }
 
+/// `VICTORY_METAL_NOBOUNDS=<hash,hash,...>` (unset: none): the title's
+/// compute programs, by their hash (16 digits, as `shader translated` lines
+/// print it), that are also built without the converter's bounds checks
+/// (its compatibility flag 1); the bridge runs that pipeline in place of the
+/// checked one (with `VICTORY_METAL_AB=bounds`, in every other window).
+/// Their stores to buffer views stay inside the view
+/// (`victory_shader::emit::Options::store_guard`), in both pipelines; their
+/// reads past a view's end are not checked any more
+/// (`VICTORY_METAL_NULL_GUARD=1` gives null views memory to read). An
+/// unreadable list is none. Read once; said once.
+fn nobounds_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_METAL_NOBOUNDS").unwrap_or_default();
+        match nobounds(&value) {
+            Ok(list) => {
+                if !list.is_empty() {
+                    tracing::info!(programs = ?list, "VICTORY_METAL_NOBOUNDS: these compute programs are also built without bounds checks, their stores kept inside their views");
+                }
+                list
+            }
+            Err(bad) => {
+                tracing::warn!(bad, "VICTORY_METAL_NOBOUNDS: not a list of 16-digit hashes; no program loses its bounds checks");
+                Vec::new()
+            }
+        }
+    })
+}
+
+/// `VICTORY_METAL_NOBOUNDS`'s list, each program once, or its first part
+/// that is no hash.
+fn nobounds(value: &str) -> Result<Vec<String>, String> {
+    let mut list: Vec<String> = Vec::new();
+    if value.trim().is_empty() {
+        return Ok(list);
+    }
+    for h in value.split(',').map(|h| h.trim().to_ascii_lowercase()) {
+        if h.len() != 16 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(h);
+        }
+        if !list.contains(&h) {
+            list.push(h);
+        }
+    }
+    Ok(list)
+}
+
+/// How many programs `VICTORY_METAL_NOBOUNDS` lists.
+pub(crate) fn nobounds_count() -> usize {
+    nobounds_list().len()
+}
+
+/// Whether `VICTORY_METAL_NOBOUNDS` lists the program of hash `hash`.
+pub(crate) fn nobounds_hash(hash: &str) -> bool {
+    nobounds_list().iter().any(|h| h == hash)
+}
+
+/// [`nobounds_hash`] of the program in `container`.
+pub(crate) fn nobounds_for(container: &[u8]) -> bool {
+    !nobounds_list().is_empty() && nobounds_hash(&blake3::hash(container).to_hex()[..16])
+}
+
 /// Whether typed buffer views whose start is off Metal's 16-byte grid get
 /// native entries, their shaders adding the view's gap to every typed index
 /// (`victory_shader::emit::Options::typed_gap`): `VICTORY_METAL_TYPED_FOLD=1`
@@ -2456,5 +2518,22 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod nobounds_tests {
+    use super::nobounds;
+
+    /// `VICTORY_METAL_NOBOUNDS`: a list of hashes, each once; anything else
+    /// in it and nobody is listed.
+    #[test]
+    fn the_nobounds_list_is_whole_or_none() {
+        let (a, b) = ("922e1d0ee1e19a85", "be6ce5d849d51127");
+        assert_eq!(nobounds(""), Ok(vec![]));
+        assert_eq!(nobounds(" 922E1D0EE1E19A85 ,be6ce5d849d51127,922e1d0ee1e19a85"), Ok(vec![a.into(), b.into()]));
+        for bad in ["1", "0", "922e1d0ee1e19a85,", "922e1d0ee1e19a85,be6c", "922e1d0ee1e19a8g", "922e1d0ee1e19a85 be6ce5d849d51127"] {
+            assert!(nobounds(bad).is_err(), "{bad:?}");
+        }
     }
 }

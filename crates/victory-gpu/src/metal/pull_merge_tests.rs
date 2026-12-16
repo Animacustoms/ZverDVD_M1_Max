@@ -413,6 +413,20 @@ fn the_halves_of_an_ab_run_take_turns() {
     assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
 }
 
+/// A pulled draw a step, for other tests that need the bridge's mesh pull
+/// windows to go on (`pull_say`).
+pub(crate) struct Pulled(Bench);
+
+impl Pulled {
+    pub(crate) fn new(m: &'static Metal) -> Pulled {
+        Pulled(Bench::new(m))
+    }
+
+    pub(crate) fn step(&mut self) {
+        self.0.run(&[d(1)], 0, false);
+    }
+}
+
 /// What the runs save out of the game: a frame's worth of passes (40 of 110
 /// draws, a third of them of no group, the pipeline changing every few
 /// draws), one by one and in runs in turn. Says the medians of the time from

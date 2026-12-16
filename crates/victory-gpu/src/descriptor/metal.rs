@@ -3206,6 +3206,211 @@ mod tests {
         }
     }
 
+    /// What the tests of `VICTORY_METAL_NOBOUNDS` run: programs of
+    /// `test_programs::read_and_store` over a raw view of 16 dwords (100 and
+    /// on, as floats; as many again and more lie past it) and a typed view
+    /// of 16 elements, the fifth to the twentieth of `out`.
+    struct PastViews {
+        m: &'static crate::metal::Metal,
+        memory: [u64; 4],
+        heap: crate::metal::Wrapped,
+        strides: crate::metal::Wrapped,
+        layout: crate::pipeline::layout::Layout,
+        user: Vec<victory_shader::emit::UserData>,
+        threads: [u64; 3],
+    }
+
+    /// A pipeline of [`PastViews`]'s program, and the container it is of.
+    fn past_views_program(m: &crate::metal::Metal, store_guard: bool) -> (victory_shader::emit::HostShader, crate::pipeline::layout::Layout, crate::metal::ComputePipeline, Vec<u8>) {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs};
+        let host = test_programs::read_and_store(Options { store_guard, ..Options::default() }).expect("translated");
+        let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+        let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+        let pipeline = m.compute_pipeline(&container).expect("pipeline");
+        (host, layout, pipeline, container)
+    }
+
+    impl PastViews {
+        fn new(m: &'static crate::metal::Metal) -> PastViews {
+            // SAFETY: fresh allocations of ours.
+            let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let memory @ [data, out, strides, heap] = [alloc(), alloc(), alloc(), alloc()];
+            for at in [data, out] {
+                crate::metal::memory::wrap(at as usize, 1 << 16);
+                pages::name_buffer(at, 1 << 16);
+            }
+            for k in 0..64u64 {
+                // SAFETY: inside `data`.
+                unsafe { ((data + 4 * k) as *mut f32).write(100.0 + k as f32) };
+            }
+            // R32_TYPELESS, raw; R32G32B32A32_FLOAT.
+            let (mut srv, mut uav) = ([0u32; 10], [0u32; 10]);
+            (srv[0], srv[1], srv[6], srv[8]) = (39, 1, 16, 1);
+            (uav[0], uav[1], uav[2], uav[4]) = (2, 1, 4, 16);
+            let entries = [
+                Entry::default(),
+                buffer_view(out, 1 << 16, Some(&uav), true, &mut SlotMeta::default()),
+                buffer_view(data, 1 << 16, Some(&srv), false, &mut SlotMeta::default()),
+            ];
+            assert_eq!((entries[1].metadata, entries[2].metadata), (256, 64));
+            // SAFETY: the heap's first entries, and the view-stride table's.
+            unsafe {
+                std::ptr::copy_nonoverlapping(entries.as_ptr(), heap as *mut Entry, entries.len());
+                (strides as *mut [u32; 3]).write([0, 16, 4]);
+            }
+            let (host, layout, pipeline, _) = past_views_program(m, true);
+            m.release(pipeline.handle);
+            PastViews {
+                m,
+                memory,
+                heap: m.wrap(heap as *const u8, 1 << 16).expect("wrap the heap"),
+                strides: m.wrap(strides as *const u8, 1 << 16).expect("wrap the strides"),
+                layout,
+                user: host.user_data,
+                threads: pipeline.threads,
+            }
+        }
+
+        /// The 48 elements of `out` from the typed view's first (its 16, then
+        /// 32 past its end; -1 where nothing was stored), after a dispatch
+        /// that reads from byte `at` and stores from element `to`.
+        fn run(&self, pipeline: Handle, at: u32, to: u32) -> Vec<[f32; 4]> {
+            use victory_shader::emit::root::ParamKind;
+            use victory_shader::native::RootType;
+            let mut arguments = Vec::new();
+            for param in &self.layout.root.params {
+                match param.kind {
+                    ParamKind::Constants { dwords } => {
+                        let mut user = vec![0u32; dwords as usize];
+                        for u in &self.user {
+                            // (A table is its place in the title's heap: 32 bytes a slot.)
+                            user[u.index as usize] = match (u.root, u.slot) {
+                                (RootType::Table, 0) => 32,
+                                (RootType::Table, 1) => 2 * 32,
+                                (RootType::Constants, 2) => at,
+                                (RootType::Constants, 3) => to,
+                                other => panic!("{other:?}"),
+                            };
+                        }
+                        arguments.extend(user.iter().flat_map(|v| v.to_le_bytes()));
+                    }
+                    _ => {
+                        arguments.resize(arguments.len().next_multiple_of(8), 0);
+                        arguments.extend(self.strides.gpu.to_le_bytes());
+                    }
+                }
+            }
+            let out = self.memory[1];
+            // SAFETY: the GPU is idle; `out`'s 64 KiB.
+            unsafe { std::slice::from_raw_parts_mut(out as *mut f32, 1 << 14) }.fill(-1.0);
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(pipeline, self.threads, (self.heap.handle, 0), &arguments, [1, 1, 1]);
+            let serial = self.m.submit(&mut s).expect("submit");
+            assert!(self.m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(self.m.errors(), 0);
+            // SAFETY: the GPU is done; inside `out`.
+            let all = unsafe { std::slice::from_raw_parts(out as *const [f32; 4], 1 << 12) };
+            assert!(all[..4].iter().chain(&all[52..]).all(|e| *e == [-1.0; 4]), "stored before the view or far past it");
+            all[4..52].to_vec()
+        }
+
+        /// What [`PastViews::run`] is to give with its stores kept inside the
+        /// view: 16 elements counted up from `from`, or of 0.
+        fn want(from: Option<f32>) -> Vec<[f32; 4]> {
+            (0..48).map(|k| if k < 16 { [from.map_or(0.0, |f| f + k as f32); 4] } else { [-1.0; 4] }).collect()
+        }
+    }
+
+    impl Drop for PastViews {
+        fn drop(&mut self) {
+            for at in &self.memory[..2] {
+                pages::buffer_released(*at, 1 << 16);
+                crate::metal::memory::unwrap(*at as usize, 0);
+            }
+            self.m.release(self.heap.handle);
+            self.m.release(self.strides.handle);
+            for at in self.memory {
+                // SAFETY: ours, no longer used.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// `VICTORY_METAL_NOBOUNDS`: a pipeline's second one, of the same container
+    /// without bounds checks, is another program (it reads past a view's end
+    /// where the first reads 0), runs in the first one's place, and leaves
+    /// other pipelines of that container as they are; and with
+    /// `Options::store_guard` neither stores past a typed view's end, and both
+    /// store all of it. (With `VICTORY_METAL_AB=bounds` in the shell: the
+    /// first half, where the first runs.)
+    #[test]
+    fn a_pipeline_without_bounds_checks_reads_past_a_view_and_stores_inside_it() {
+        let name = "a_pipeline_without_bounds_checks_reads_past_a_view_and_stores_inside_it";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        // Two pipelines of one container; the first gets one without checks.
+        let (guarded, _, swapped, container) = past_views_program(m, true);
+        let (.., checked, again) = past_views_program(m, true);
+        assert!(container == again && swapped.handle != checked.handle);
+        m.without_bounds(&container, swapped.handle, 2, 0xA).expect("a pipeline without bounds checks");
+        let (open, layout, bare, container) = past_views_program(m, false);
+        assert!(guarded.dxil != open.dxil && layout == views.layout);
+        m.without_bounds(&container, bare.handle, 2, 0xB).expect("a pipeline without bounds checks");
+        for (label, pipeline) in [("with checks", checked.handle), ("without checks", swapped.handle)] {
+            assert_eq!(views.run(pipeline, 0, 0), PastViews::want(Some(100.0)), "{label}: the whole view, and 16 stores past its end dropped");
+            for far in [16, 1 << 20, u32::MAX - 31] {
+                assert!(views.run(pipeline, 0, far).iter().all(|e| *e == [-1.0; 4]), "{label}: stores from element {far}");
+            }
+        }
+        assert_eq!(views.run(checked.handle, 64, 0), PastViews::want(None), "with checks, reads past the end are 0");
+        let half_a = std::env::var("VICTORY_METAL_AB").is_ok_and(|v| v == "bounds");
+        assert_eq!(views.run(swapped.handle, 64, 0), PastViews::want((!half_a).then_some(116.0)), "without, what lies there");
+        let past = views.run(bare.handle, 0, 0)[16..].iter().filter(|e| **e != [-1.0; 4]).count();
+        println!("{name}: with neither checks nor the guard, {past} of 16 stores past the typed view's end were made");
+        for p in [swapped.handle, checked.handle, bare.handle] {
+            m.release(p);
+        }
+    }
+
+    /// `VICTORY_METAL_AB=bounds` over its windows (`pull_say`'s, five seconds
+    /// each, which want a pulled draw now and then): a listed program's
+    /// dispatch runs with bounds checks or without, the halves in turn, and
+    /// the bridge says both halves' times ("ab bounds").
+    #[test]
+    #[ignore = "22 seconds; needs VICTORY_METAL_AB=bounds VICTORY_METAL_GPU_TIMES=1"]
+    fn the_halves_of_a_bounds_run_take_turns() {
+        let m = crate::metal::metal().expect("the bridge");
+        let views = PastViews::new(m);
+        let (.., swapped, container) = past_views_program(m, true);
+        m.time_chain(swapped.handle, 0);
+        m.without_bounds(&container, swapped.handle, 1, 0xA).expect("a pipeline without bounds checks");
+        let mut pulled = crate::metal::pull_merge_tests::Pulled::new(m);
+        let (mut halves, mut steps) = (Vec::new(), 0u32);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(22) {
+            pulled.step();
+            let got = views.run(swapped.handle, 64, 0);
+            let half = if got == PastViews::want(None) {
+                'A'
+            } else {
+                assert_eq!(got, PastViews::want(Some(116.0)), "step {steps}: neither half's");
+                'B'
+            };
+            if halves.last().is_none_or(|&(h, _)| h != half) {
+                halves.push((half, start.elapsed().as_millis()));
+            }
+            steps += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("{steps} steps; halves from (ms): {halves:?}");
+        assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
+        m.release(swapped.handle);
+    }
+
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`): a heap sync writes a slot from what
     /// its view record was made before (told apart here by a mark put on
     /// what is kept), with the slot's key, wrap, address words and stride as

@@ -3057,7 +3057,8 @@ static int dxil_has_fp64(u64 dxil, u64 len)
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10). `plain`: the
 // program is converted by itself (not a half of the geometry emulation).
-static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain)
+// `nobounds`: without the bounds checks, whatever the mask says (VICTORY_METAL_NOBOUNDS).
+static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain, int nobounds)
 {
     int family = gpu_family;
     int yield = (family == 1009 || family == 1010);
@@ -3080,6 +3081,7 @@ static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain)
                     "latter, FP64 emulation only for programs with doubles; first program: kind %d, flags 0x%llx, fp64 %d)\n",
                     kind, (unsigned long long)flags, fp64);
     }
+    if (nobounds) flags &= ~(uint64_t)1;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -3124,7 +3126,7 @@ static long number(NSString *json, const char *name, long otherwise)
     return at && sscanf(at + strlen(key), "%ld", &value) == 1 ? value : otherwise;
 }
 
-static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
+static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, int nobounds)
 {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -3148,6 +3150,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
         static const char probe[] = "msc stage flags 1";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
     }
+    // VICTORY_METAL_NOBOUNDS: the same container converted without bounds checks is another program.
+    if (nobounds) {
+        static const char probe[] = "msc nobounds 1";
+        CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+    }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -3168,12 +3175,12 @@ static void on_big_stack(void (^body)(void));
 // programs are specialized with the vertex program's output size,
 // `*vertex_output` (the vertex program sets it). A pixel program for
 // dual-source blending (`dual`) writes its second target as the first
-// target's second source. Uses an in-memory and on-disk IR cache; only
+// target's second source. `nobounds`: without bounds checks (VICTORY_METAL_NOBOUNDS). Uses an in-memory and on-disk IR cache; only
 // cache misses invoke `libmetalirconverter` (on a big stack).
-static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json)
+static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, int nobounds, char *err, size_t errlen, NSString **json)
 {
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
-    NSString *key = ir_cache_key(dxil, len, mode, dual);
+    NSString *key = ir_cache_key(dxil, len, mode, dual, nobounds);
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
 
@@ -3218,7 +3225,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler, dxil, len, mode == PLAIN);
+        configure(compiler, dxil, len, mode == PLAIN, nobounds);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -3332,9 +3339,9 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     return function;
 }
 
-static id<MTLFunction> convert(u64 dxil, u64 len, char *err, size_t errlen, NSString **json)
+static id<MTLFunction> convert(u64 dxil, u64 len, int nobounds, char *err, size_t errlen, NSString **json)
 {
-    return convert_as(dxil, len, PLAIN, NULL, 0, err, errlen, json);
+    return convert_as(dxil, len, PLAIN, NULL, 0, nobounds, err, errlen, json);
 }
 
 // "name":[x,y,z] in a reflection's text, into `out`.
@@ -3420,13 +3427,76 @@ static int split_pipe(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
     return found;
 }
+static void nb_drop(u64 handle);
 static void conc_drop(u64 handle)
 {
+    nb_drop(handle);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
     for (int i = 0; i < split_n; i++) if (split_handles[i] == handle) { split_handles[i] = split_handles[--split_n]; break; }
     os_unfair_lock_unlock(&conc_lock);
+}
+// VICTORY_METAL_NOBOUNDS=<title hashes> (victory-gpu `mac_switches::nobounds_list`): each listed compute program's
+// pipeline has a second one, of the same container converted without bounds checks, which a dispatch runs in its
+// place: always, or with VICTORY_METAL_AB=bounds only in the command buffers begun in a B window (the half is read
+// once a command buffer, and its encoders are timed under it). The container is the same, so everything that keeps
+// programs by its hash must tell the two apart: the IR cache by its key; the binary archive by the converted
+// function. The lists by FNV (VICTORY_METAL_CONCURRENT_PIPES, VICTORY_METAL_SPLIT_FNV, pf_note) hold handles, and only
+// the first pipeline has one. Under nb_lock. `nb_chain`: the pipelines whose encoders the "ab bounds" line times.
+#define NB_MAX 64
+static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used; } nb[NB_MAX];
+static _Atomic int nb_n;
+static int nb_listed;
+static u64 nb_chain[2][8];
+static int nb_chain_n[2];
+static NSMutableArray *nb_gone; // of released pipelines: kept, a command buffer in flight may still run one
+static _Atomic u64 nb_runs;     // dispatches run without bounds checks, since the last line
+static os_unfair_lock nb_lock = OS_UNFAIR_LOCK_INIT;
+// The pipeline to run for `handle`: its second one if it has one.
+static u64 nb_swap(u64 handle)
+{
+    u64 to = handle;
+    os_unfair_lock_lock(&nb_lock);
+    for (int i = 0, n = atomic_load(&nb_n); i < n; i++)
+        if (nb[i].plain == handle) { to = (u64)(uintptr_t)(__bridge void *)nb[i].pipe; nb[i].used = 1; break; }
+    os_unfair_lock_unlock(&nb_lock);
+    if (to != handle) atomic_fetch_add(&nb_runs, 1);
+    return to;
+}
+static void nb_drop(u64 handle)
+{
+    if (!atomic_load(&nb_n) && !nb_chain_n[0] && !nb_chain_n[1]) return;
+    os_unfair_lock_lock(&nb_lock);
+    for (int i = 0, n = atomic_load(&nb_n); i < n; i++)
+        if (nb[i].plain == handle) {
+            if (!nb_gone) nb_gone = [NSMutableArray new];
+            [nb_gone addObject:nb[i].pipe];
+            nb[i] = nb[n - 1];
+            nb[n - 1].pipe = nil;
+            atomic_store(&nb_n, n - 1);
+            break;
+        }
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < nb_chain_n[c]; i++)
+            if (nb_chain[c][i] == handle) { nb_chain[c][i] = nb_chain[c][--nb_chain_n[c]]; break; }
+    os_unfair_lock_unlock(&nb_lock);
+}
+// The chain (0 or 1) compute encoders beginning with `handle` are timed as, or -1.
+static int nb_chain_of(u64 handle)
+{
+    int chain = -1;
+    os_unfair_lock_lock(&nb_lock);
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < nb_chain_n[c]; i++) if (nb_chain[c][i] == handle) chain = c;
+    os_unfair_lock_unlock(&nb_lock);
+    return chain;
+}
+static void nb_chain_add(u64 handle, int chain)
+{
+    os_unfair_lock_lock(&nb_lock);
+    if (nb_chain_n[chain] < 8) nb_chain[chain][nb_chain_n[chain]++] = handle;
+    os_unfair_lock_unlock(&nb_lock);
 }
 // VICTORY_METAL_GPU_TIMES=1: each compute pipeline's FNV by handle, for the chain's lines (a handle made again
 // takes its new hash).
@@ -3454,14 +3524,25 @@ static u64 pf_find(u64 handle)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
-    if (a->kind != 0) {
+    // About the pipeline at `handle`, made before: 0x200 and 0x300, its encoders are a chain the "ab bounds" line
+    // times; 0x100, its second pipeline, of the same container, without bounds checks (`threads_x` the programs
+    // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
+    if (a->kind == 0x200 || a->kind == 0x300) {
+        nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    const int nobounds = a->kind == 0x100;
+    const u64 plain = a->handle, title = a->threads_y;
+    if (nobounds) nb_listed = (int)a->threads_x;
+    if (a->kind != 0 && !nobounds) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
     }
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
-        id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+        id<MTLFunction> function = convert(a->dxil, a->len, nobounds, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
         three(json, "tg_size", &a->threads_x);
@@ -3506,6 +3587,26 @@ static NTSTATUS make_pipeline(void *p)
         a->build_us = (now_ns() - t) / 1000;
         if (!pipeline) {
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+            return 0;
+        }
+        if (nobounds) {
+            // Never the checked one again, from whatever cache: that would measure nothing.
+            if ((u64)(uintptr_t)(__bridge void *)pipeline == plain || pipeline == nil) {
+                SAY(a->err, "the pipeline with bounds checks came back");
+                return 0;
+            }
+            os_unfair_lock_lock(&nb_lock);
+            const int at = atomic_load(&nb_n);
+            if (at < NB_MAX) {
+                nb[at].plain = plain; nb[at].title = title; nb[at].pipe = pipeline; nb[at].used = 0;
+                atomic_store(&nb_n, at + 1);
+            }
+            os_unfair_lock_unlock(&nb_lock);
+            if (at >= NB_MAX) { SAY(a->err, "more than %d pipelines without bounds checks", NB_MAX); return 0; }
+            fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS: program %016llx: pipeline %#llx with bounds checks, %#llx without (different); "
+                    "IR cache keys %.12s and %.12s\n", title, plain, (u64)(uintptr_t)(__bridge void *)pipeline,
+                    ir_cache_key(a->dxil, a->len, PLAIN, 0, 0).UTF8String, ir_cache_key(a->dxil, a->len, PLAIN, 0, 1).UTF8String);
+            a->ok = 1;
             return 0;
         }
         a->handle = hand_out(pipeline);
@@ -3578,10 +3679,10 @@ static NTSTATUS make_graphics(void *p)
         NSString *json = nil;
         long vertex_output = 0;
         id<MTLFunction> first = a->kind == 3
-            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
-            : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
+            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, 0, a->err, sizeof(a->err), NULL)
+            : convert(a->first, a->first_len, 0, a->err, sizeof(a->err), &json);
         id<MTLFunction> geometry = first && a->kind == 3
-            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
+            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, 0, a->err, sizeof(a->err), &json)
             : nil;
         // Dual-source blending: the first target's blending reads the
         // second source (MTLBlendFactorSource1Color to
@@ -3593,7 +3694,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, 0, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
@@ -5014,7 +5115,7 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
-// VICTORY_METAL_AB=<pad|tile16|merge> (a measure, off by default): the switch named works only in every other mesh pull
+// VICTORY_METAL_AB=<pad|tile16|merge|bounds> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void)
@@ -5776,7 +5877,40 @@ static struct { uint32_t w, h; u64 passes, sets, distinct, returns; } pp_sz[PPZ]
 static struct { uint32_t place, how, gx, gy, gz, tx, ty, tz; u64 pipe, ipipe, enc, calls, ind, groups, root; double ms; } swt[SWT_MAX];
 static int swt_n;
 static u64 swt_chains;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms)
+// VICTORY_METAL_AB=bounds: the GPU time of the two chains' compute encoders (by their first pipeline, as the "gpu by
+// compute pipeline" lines) by the half their command buffer ran in, and the command buffers; under gt_lock.
+static double nb_ab_ms[2][2];
+static u64 nb_ab_n[2][2], nb_ab_cbs[2], nb_said_ns;
+static void nb_say(int half)
+{
+    char line[512];
+    os_unfair_lock_lock(&gt_lock);
+    nb_ab_cbs[half - 1]++;
+    const u64 now = now_ns();
+    if (!nb_said_ns) nb_said_ns = now;
+    const int due = now - nb_said_ns >= 5000000000ull;
+    if (due) {
+        // The listed programs (by the title's hash) a dispatch has run without bounds checks so far.
+        int used = 0;
+        os_unfair_lock_lock(&nb_lock);
+        for (int i = 0, n = atomic_load(&nb_n); i < n; i++) {
+            int seen = !nb[i].used;
+            for (int j = 0; j < i; j++) if (nb[j].used && nb[j].title == nb[i].title) seen = 1;
+            used += !seen;
+        }
+        const int built = atomic_load(&nb_n);
+        os_unfair_lock_unlock(&nb_lock);
+        snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
+                 "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
+                 nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],
+                 nb_ab_n[1][1], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0));
+        memset(nb_ab_ms, 0, sizeof nb_ab_ms); memset(nb_ab_n, 0, sizeof nb_ab_n); memset(nb_ab_cbs, 0, sizeof nb_ab_cbs);
+        nb_said_ns = now;
+    }
+    os_unfair_lock_unlock(&gt_lock);
+    if (due) fputs(line, stderr);
+}
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half)
 {
     const u64 own0 = now_ns();
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
@@ -5815,6 +5949,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 for (int j = 0; j < gr_n; j++) if (gr_h[j] == rec[i].pipe) { g = j; break; }
                 if (g < 0 && gr_n < GR_MAX) { g = gr_n++; gr_h[g] = rec[i].pipe; gr_ms[g] = 0; gr_vms[g] = 0; gr_fms[g] = 0; gr_enc[g] = 0; gr_calls[g] = 0; gr_pchg[g] = 0; gr_w[g] = rec[i].w; gr_h_px[g] = rec[i].h; }
                 if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; gr_pchg[g] += rec[i].pchg; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
+            }
+            if (nb_half && k == 0 && rec[i].pipe) {
+                const int chain = nb_chain_of(rec[i].pipe);
+                if (chain >= 0) { nb_ab_ms[nb_half - 1][chain] += ms; nb_ab_n[nb_half - 1][chain]++; }
             }
             if (k == 0 && rec[i].pipe) {
                 int g = -1;
@@ -6343,6 +6481,10 @@ static NTSTATUS submit(void *p)
         id<MTLCounterSampleBuffer> gt_sb = nil;
         int gt_q = 4; // samples an encoder in `gt_sb` (GT_AT)
         struct gt_rec gt_rec[GT_MAX];
+        // VICTORY_METAL_NOBOUNDS: whether this command buffer's dispatches of the listed programs run without bounds
+        // checks; with VICTORY_METAL_AB=bounds also its half (1 A, 2 B; else 0), read here once for both.
+        const int nb_b = ab_for("bounds"), nb_on = nb_b && atomic_load(&nb_n);
+        const int nb_half = ab_name() && strcmp(ab_name(), "bounds") == 0 ? 1 + (nb_b != 0) : 0;
         int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
@@ -6853,7 +6995,8 @@ static NTSTATUS submit(void *p)
                             if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
                         }
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; ED_POST(compute, "indirect dispatch", o[8]); LAB_POST(o[8]); }
+                    const u64 run_ = nb_on ? nb_swap(o[8]) : o[8];
+                    if (cur_cpipe != run_) { [compute setComputePipelineState:OBJ(run_)]; cur_cpipe = run_; ED_POST(compute, "indirect dispatch", o[8]); LAB_POST(o[8]); }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -7010,7 +7153,8 @@ static NTSTATUS submit(void *p)
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                     if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; ED_POST(compute, "dispatch", o[0]); LAB_POST(o[0]); }
+                const u64 run_ = nb_on ? nb_swap(o[0]) : o[0];
+                if (cur_cpipe != run_) { [compute setComputePipelineState:OBJ(run_)]; cur_cpipe = run_; ED_POST(compute, "dispatch", o[0]); LAB_POST(o[0]); }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -8513,9 +8657,10 @@ static NTSTATUS submit(void *p)
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
-                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3);
+                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half);
                 free(gt_copy);
             }
+            if (nb_half) nb_say(nb_half);
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);

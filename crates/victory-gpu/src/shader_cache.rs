@@ -735,6 +735,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And stores kept inside their buffer views (`VICTORY_METAL_NOBOUNDS`,
+    // the programs it lists); off, nothing.
+    let key = if options.store_guard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"store guard");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -849,6 +859,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         mesh_pull: false,
         mesh_pull_clip: false,
         mesh_pull_merged: false,
+        // Per program (`host_shader_with`, `VICTORY_METAL_NOBOUNDS`).
+        store_guard: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),
@@ -912,6 +924,8 @@ pub(crate) fn host_shader_with(
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
     // The depth pyramid's first level from minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
+    // Stores kept inside their views in the programs built without bounds checks.
+    options.store_guard = crate::mac_switches::nobounds_for(container);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {
@@ -1407,6 +1421,25 @@ fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>)
 mod tests {
     use super::*;
 
+    /// Writes the translations (this run's settings) of the programs
+    /// `VICTORY_TEST_DUMP_LIST` names (16-digit hashes, commas), from
+    /// `VICTORY_TEST_DUMP_DIR` (`<hash>.compute.cdxil`), to
+    /// `VICTORY_TEST_DUMP_OUT` as bitcode for `llvm-dis`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_LIST, _DIR, _OUT"]
+    fn dump_translations() {
+        let Ok(list) = std::env::var("VICTORY_TEST_DUMP_LIST") else { return };
+        let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        for hash in list.split(',') {
+            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            assert_eq!(&blake3::hash(&c).to_hex()[..16], hash, "the title's hash");
+            let host = host_shader_with(&c, runtime_options()).0.expect(hash);
+            let at = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE").expect("bitcode");
+            std::fs::write(std::path::Path::new(&to).join(format!("{hash}.bc")), &host.dxil[at..]).expect("written");
+        }
+    }
+
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
     /// turns them off, and without the locks there are none (#240).
     #[test]
@@ -1500,6 +1533,16 @@ mod tests {
         let on = victory_shader::emit::Options { code_table_loads: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { code_table_loads: false, ..off }));
+    }
+
+    /// `VICTORY_METAL_NOBOUNDS`'s store guard changes the translation, so the
+    /// cache keys on it; off, nothing changes.
+    #[test]
+    fn the_cache_keys_on_the_store_guard() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { store_guard: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { store_guard: false, ..off }));
     }
 
     /// Title-memory reads across a page (`Options::cross_page_reads`) change
