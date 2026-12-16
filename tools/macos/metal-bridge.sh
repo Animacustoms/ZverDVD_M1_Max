@@ -4877,6 +4877,19 @@ static int pull_ahead(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_AHEAD"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
+// VICTORY_METAL_N00_COUNT=1 (a measure, off by default; the picture is the same): the mesh pull kernel counts the
+// indirect draws it gives no group whose arguments have x above 0 and y or z 0, e.g. (n, 0, 0), which the clamp
+// (`min(y,1)*min(z,1)`) turns into nothing; the mesh pull line says how many a present and their x.
+static int n00_count(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_N00_COUNT");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_N00_COUNT=1: the mesh pull line counts indirect draws of (x, 0, 0) and the like\n");
+    }
+    return on;
+}
 static int pull_sort(void)
 {
     static int on = -1;
@@ -4952,7 +4965,8 @@ static u64 pad_after(void)
 }
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
-enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_WORDS = 16 };
+enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_N00, PH_N00_X,
+       PH_WORDS = 16 };
 static id<MTLBuffer> pull_ring_buf, pull_head_buf;
 static _Atomic u64 pull_passes, pull_cmds, pull_encs, pull_unplaced, pull_said_ns, pull_none, pull_waits, pull_psets;
 // Log only: runs of pulled passes one after another in a command buffer with no compute encoder of the title's
@@ -4980,7 +4994,7 @@ static double pull_kernel_ms, pull_pass_ms, pull_pass_vms, pull_pass_fms;
 static u64 pull_kernel_n, pull_pass_n;
 struct pull_job { u64 args_gpu; uint32_t groups, threads, vertex_bytes, out_off; };
 _Static_assert(sizeof(struct pull_job) == 24, "pull_job must match MSL PullJob (24 bytes)");
-struct pull_params { uint32_t jobs, ring_bytes, ahead, _pad; };
+struct pull_params { uint32_t jobs, ring_bytes, ahead, n00; };
 _Static_assert(sizeof(struct pull_params) == 16, "pull_params must match MSL PullParams (16 bytes)");
 // A pulled draw of the command buffer: its K_PARGS operands, its 64 bytes in the scratch, its arguments in the
 // argument ring, and its groups (an indirect draw's at `args_gpu`).
@@ -4989,12 +5003,13 @@ static const char *PULL_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct PullJob { ulong args_gpu; uint groups, threads, vertex_bytes, out_off; };\n"
-    "struct PullParams { uint jobs, ring_bytes, ahead, pad; };\n"
+    "struct PullParams { uint jobs, ring_bytes, ahead, n00; };\n"
     // The place to take next (bytes) and counters: 64-byte units taken, wraps, overflows, draws, groups, empty draws,
     // the most bytes a pass took. One prep runs at a time (encoders are in fence order): the first four and the last
     // are its first thread's alone, and so are the last two: the place of the pass before
-    // (VICTORY_METAL_MESH_PULL_AHEAD).
-    "struct PullHead { atomic_uint cursor, units, wraps, overflows, draws, groups, empty, pass_most, prev_start, prev_end; };\n"
+    // (VICTORY_METAL_MESH_PULL_AHEAD). With VICTORY_METAL_N00_COUNT (`p.n00`): the indirect draws of no group whose
+    // arguments are (x, 0, 0) or (x, 0, 1) or (x, 1, 0) with x above 0, and their x in all.
+    "struct PullHead { atomic_uint cursor, units, wraps, overflows, draws, groups, empty, pass_most, prev_start, prev_end, n00, n00_x; };\n"
     "static uint groups_of(PullJob j) {\n"
     "    if (j.args_gpu == 0ul) return j.groups;\n"
     "    device const uint *a = (device const uint *)j.args_gpu;\n"
@@ -5087,6 +5102,13 @@ static const char *PULL_SOURCE =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (!has) continue;\n"
     "        bool placed = groups != 0u && end <= run[2];\n"
+    "        if (groups == 0u && p.n00 != 0u && j.args_gpu != 0ul) {\n"
+    "            device const uint *a = (device const uint *)j.args_gpu;\n"
+    "            if (a[0] != 0u && (a[1] == 0u || a[2] == 0u)) {\n"
+    "                atomic_fetch_add_explicit(&head.n00, 1u, memory_order_relaxed);\n"
+    "                atomic_fetch_add_explicit(&head.n00_x, min(a[0], 65535u), memory_order_relaxed);\n"
+    "            }\n"
+    "        }\n"
     "        if (groups == 0u) atomic_fetch_add_explicit(&head.empty, 1u, memory_order_relaxed);\n"
     "        else if (!placed) {\n"
     "            atomic_fetch_add_explicit(&head.overflows, 1u, memory_order_relaxed);\n"
@@ -6038,6 +6060,11 @@ static void pull_say(void)
     if (gt_enabled())
         n += snprintf(line + n, sizeof line - n, "; gpu: kernels %.1f ms in %llu encoders, passes with pull draws %.1f ms in %llu (vertex stage %.1f "
                       "ms, fragment stage %.1f ms)", kms, kn, pms, pn, vms, fms);
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (n00_count() && n < (int)sizeof line - 1)
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_N00_COUNT: draws of no group with x above 0 and y or z 0 %u "
+                      "(%.1f a present), their x %u (%.1f a present)", d[PH_N00], presents ? (double)d[PH_N00] / (double)presents : 0.0,
+                      d[PH_N00_X], presents ? (double)d[PH_N00_X] / (double)presents : 0.0);
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pad_n()) {
         // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
@@ -7165,7 +7192,7 @@ static NTSTATUS submit(void *p)
                             jobs[q] = (struct pull_job){ pd->args_gpu, (uint32_t)pd->groups, (uint32_t)(pd->pa[8] * pd->pa[9] * pd->pa[10]), (uint32_t)pd->pa[7],
                                                          (uint32_t)pd->out_off };
                         }
-                        struct pull_params prm = { (uint32_t)pulled, (uint32_t)PULL_RING_BYTES, (uint32_t)pull_ahead(), 0 };
+                        struct pull_params prm = { (uint32_t)pulled, (uint32_t)PULL_RING_BYTES, (uint32_t)pull_ahead(), (uint32_t)n00_count() };
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
