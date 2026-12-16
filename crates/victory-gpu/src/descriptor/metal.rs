@@ -695,6 +695,8 @@ pub(crate) struct MetalHeap {
     /// Slots with an entry the GPU has yet to write ([`MetalHeap::set`]), a
     /// bit each: every later entry of such a slot goes the same way.
     late_bits: Box<[AtomicU64]>,
+    /// Its late entries no submission wrote, which the CPU did ([`written`]).
+    late_missed: AtomicU64,
 }
 
 /// mac (`crate::put_off`): what a draw needs at once of a slot put off: the
@@ -775,6 +777,7 @@ impl MetalHeap {
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            late_missed: AtomicU64::new(0),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -1507,17 +1510,19 @@ impl MetalHeap {
         let me = self as *const MetalHeap as usize;
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         let turn = LATE_TURN.fetch_add(1, Ordering::Relaxed);
-        slots.get_or_insert_with(HashMap::new).entry((me, index)).or_default().push(Waiting { turn, entry, staged: 0 });
+        let waits = slots.get_or_insert_with(HashMap::new).entry((me, index)).or_default();
+        waits.waiting.push(Waiting { turn, entry, staged: 0 });
+        waits.last = (turn, entry);
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         LATE_PENDING.fetch_add(1, Ordering::Release);
         LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, old: old.cloned() });
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The entries slot `index` still waits for, oldest first, given to
-    /// `look` under their lock; nothing for a slot written at once. Read it
-    /// before the slot's own entry: one the GPU wrote meanwhile is there.
-    fn waiting(&self, index: usize, look: impl FnOnce(&mut Vec<Waiting>)) {
+    /// The entries slot `index` still waits for, given to `look` under their
+    /// lock; nothing for a slot written at once. Read it before the slot's
+    /// own entry: one the GPU wrote meanwhile is there.
+    fn waiting(&self, index: usize, look: impl FnOnce(&mut SlotWaits)) {
         if self.late_bits[index >> 6].load(Ordering::Acquire) & 1u64 << (index & 63) == 0 {
             return;
         }
@@ -1908,9 +1913,12 @@ pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
             let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             for idx in first..end {
                 let mut again = None;
-                heap.waiting(idx, |waiting| {
-                    let last = waiting.len().wrapping_sub(1);
-                    for (k, w) in waiting.iter_mut().enumerate() {
+                heap.waiting(idx, |waits| {
+                    let last = &mut waits.last;
+                    if let Some(&new) = ids.get(&last.1.view) {
+                        last.1.view = new;
+                    }
+                    for w in waits.waiting.iter_mut() {
                         let Some(&new) = ids.get(&w.entry.view) else { continue };
                         w.entry.view = new;
                         rewritten += 1;
@@ -1918,7 +1926,10 @@ pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
                             // SAFETY: an entry in staging memory of ours, kept (with this record of it,
                             // which goes first) until the GPU has copied it; 8-byte aligned.
                             unsafe { &*((w.staged + std::mem::offset_of!(Entry, view)) as *const AtomicU64) }.store(new, Ordering::Release);
-                            again = (k == last).then_some(w.entry);
+                            // (Not for one before the slot's last: that one is to stay, also where it is written already.)
+                            if w.turn == last.0 {
+                                again = Some(w.entry);
+                            }
                         }
                     }
                 });
@@ -2098,11 +2109,21 @@ struct Waiting {
     staged: usize,
 }
 
+/// What a slot waits for.
+#[derive(Default, Debug)]
+struct SlotWaits {
+    /// The entries the GPU has yet to write, oldest first.
+    waiting: Vec<Waiting>,
+    /// The last one made (its turn), also once it is no longer among those:
+    /// submissions are not settled in their order, and one may fail.
+    last: (u64, Entry),
+}
+
 /// The late entries no stream has yet, in their order.
 static LATE: Mutex<Vec<Late>> = Mutex::new(Vec::new());
-/// Per (heap, slot): the entries the GPU has yet to write, oldest first.
-/// Taken after a slot's stripe and before [`LATE`].
-static LATE_SLOTS: Mutex<Option<HashMap<(usize, u32), Vec<Waiting>>>> = Mutex::new(None);
+/// Per (heap, slot) with an entry the GPU has yet to write. Taken after a
+/// slot's stripe and before [`LATE`].
+static LATE_SLOTS: Mutex<Option<HashMap<(usize, u32), SlotWaits>>> = Mutex::new(None);
 static LATE_TURN: AtomicU64 = AtomicU64::new(0);
 /// Late entries whose stream is not queued for submission yet
 /// ([`late_queued`]).
@@ -2151,25 +2172,28 @@ impl Drop for Published {
     }
 }
 
-/// A late entry was written (or its heap went: no `h`). After a slot's last
-/// one its entry is as it says, or the CPU makes it so: its stream stopped.
-fn written(slots: &mut Option<HashMap<(usize, u32), Vec<Waiting>>>, late: &Late, h: Option<&MetalHeap>) {
+/// A late entry was written (or its heap went: no `h`). Once a slot waits for
+/// none its entry is the last one made, or the CPU makes it so: that one's
+/// stream stopped. (The last made, not the last to be settled: several
+/// threads pay submissions, and a later one may be paid first.)
+fn written(slots: &mut Option<HashMap<(usize, u32), SlotWaits>>, late: &Late, h: Option<&MetalHeap>) {
     let Some(map) = slots.as_mut() else { return };
     let key = (late.heap, late.index);
-    let Some(waiting) = map.get_mut(&key) else { return };
-    let last = waiting.last().copied();
-    waiting.retain(|w| w.turn != late.turn);
-    if !waiting.is_empty() {
+    let Some(waits) = map.get_mut(&key) else { return };
+    waits.waiting.retain(|w| w.turn != late.turn);
+    if !waits.waiting.is_empty() {
         return;
     }
+    let (_, last) = waits.last;
     map.remove(&key);
-    if let (Some(h), Some(last)) = (h, last) {
+    if let Some(h) = h {
         let i = late.index as usize;
         // SAFETY: inside a live heap's entries.
         unsafe {
-            if h.entries.add(i).read_volatile() != last.entry {
+            if h.entries.add(i).read_volatile() != last {
+                h.late_missed.fetch_add(1, Ordering::Relaxed);
                 LATE_MISSED.fetch_add(1, Ordering::Relaxed);
-                write_entry(h.entries.add(i), last.entry);
+                write_entry(h.entries.add(i), last);
             }
         }
         h.late_bits[i >> 6].fetch_and(!(1u64 << (i & 63)), Ordering::Release);
@@ -2219,7 +2243,7 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
     let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, at, _)) = &staged {
         for (k, (&(heap, index), &turn)) in last.iter().enumerate() {
-            let waiting = slots.as_mut().and_then(|m| m.get_mut(&(heap, index))).and_then(|w| w.iter_mut().find(|w| w.turn == turn));
+            let waiting = slots.as_mut().and_then(|m| m.get_mut(&(heap, index))).and_then(|w| w.waiting.iter_mut().find(|w| w.turn == turn));
             let Some(w) = waiting else { unreachable!("a late entry without its slot's record") };
             // SAFETY: inside the staging memory, page-aligned.
             let to = unsafe { at.cast::<Entry>().add(k) };
@@ -2923,8 +2947,9 @@ fn sweep_shadows() -> usize {
             for idx in first..end {
                 // (And what the GPU is yet to write there, every entry of it: work submitted between
                 // two of them reads the first.)
-                heap.waiting(idx, |waiting| {
-                    for w in waiting.iter() {
+                heap.waiting(idx, |waits| {
+                    unnamed.remove(&waits.last.1.view);
+                    for w in waits.waiting.iter() {
                         unnamed.remove(&w.entry.view);
                     }
                 });
@@ -3499,7 +3524,7 @@ mod tests {
         assert_eq!(read(5), numbered(30), "the GPU wrote the slot's last entry");
         h.set(5, numbered(50), false, None);
         assert_eq!(read(5), numbered(50));
-        assert_eq!(late_writes().1, 0, "none the GPU left out");
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0, "none the GPU left out");
     }
 
     /// From the WinMac port (GPL-3.0).
@@ -3557,7 +3582,7 @@ mod tests {
         assert_eq!(read(3), Entry { gpu: pages::null_gpu(false), view: 9, metadata: 0 }, "its wrap gone");
         assert_eq!((read(2).gpu, read(2).metadata), (pages::null_gpu(false), 0), "made, and its wrap gone");
         assert_eq!(h.keys[2].load(Ordering::Acquire), FORGOTTEN_KEY);
-        assert_eq!(late_writes().1, 0);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(data as *mut _, 0, MEM_RELEASE) };
     }
@@ -3582,7 +3607,7 @@ mod tests {
         h.set(2, entry(other), false, None);
         let waits = |i: usize| {
             let mut views = Vec::new();
-            h.waiting(i, |w| views.extend(w.iter().map(|w| w.entry.view)));
+            h.waiting(i, |w| views.extend(w.waiting.iter().map(|w| w.entry.view)));
             views
         };
         assert_eq!((waits(1), waits(2), waits(3)), (vec![old], vec![old, other], vec![]));
@@ -3606,7 +3631,68 @@ mod tests {
         submit_late();
         assert!((1..4).all(|i| settled(&h, i)));
         assert_eq!(read(3), entry(new));
-        assert_eq!(late_writes().1, 0);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
+    }
+
+    /// Submissions settled out of their order, or never sent: a slot ends with
+    /// the last entry made, not with that of the last submission settled
+    /// (found by review: the CPU wrote that one back).
+    #[test]
+    fn a_slot_keeps_its_last_entry_however_submissions_are_settled() {
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED a_slot_keeps_its_last_entry_however_submissions_are_settled: no Metal bridge");
+            return;
+        };
+        let _alone = crate::metal::queue::hold_late();
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        let missed = || h.late_missed.load(Ordering::Relaxed);
+        // `entry` in a submission of its own, run if `sent`; what keeps its staging memory.
+        let submitted = |i: u32, entry: Entry, sent: bool| {
+            h.set(i, entry, true, None);
+            let mut stream = crate::metal::Stream::default();
+            let (staging, taken) = take_late(&mut stream);
+            if sent {
+                let serial = m.submit(&mut stream).expect("submitted");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            }
+            late_queued(taken);
+            staging.expect("staging memory")
+        };
+        let clear = |i: usize| h.late_bits[0].load(Ordering::Acquire) & 1 << i == 0;
+
+        // Both run; the second's is settled first.
+        let (first, second) = (submitted(1, numbered(10), true), submitted(1, numbered(20), true));
+        drop(second);
+        assert!(!clear(1), "the first is still to be settled");
+        drop(first);
+        assert!(clear(1));
+        assert_eq!((read(1), missed()), (numbered(20), 0), "the last entry stays, and none was missed");
+
+        // The second never runs, and goes before the first is settled; then after.
+        let (first, second) = (submitted(2, numbered(10), true), submitted(2, numbered(20), false));
+        drop(second);
+        assert_eq!(read(2), numbered(10));
+        drop(first);
+        assert_eq!((read(2), missed()), (numbered(20), 1), "the CPU wrote what the GPU did not");
+        let (first, second) = (submitted(3, numbered(10), true), submitted(3, numbered(20), false));
+        drop(first);
+        drop(second);
+        assert_eq!((read(3), missed()), (numbered(20), 2));
+
+        // As the first, its texture promoted between the two.
+        let (old, new) = (0xdead_0000_0011u64, 0xdead_0000_0012u64);
+        let view = |view: u64| Entry { gpu: 0, view, metadata: 0 };
+        let (first, second) = (submitted(4, numbered(10), true), submitted(4, view(old), true));
+        drop(second);
+        repoint(&HashMap::from([(old, new)]));
+        assert_eq!(read(4), view(new), "changed in the slot");
+        let mut waits = 0;
+        h.waiting(4, |w| waits = w.waiting.len());
+        assert_eq!(waits, 1, "no copy of the first made to run after the second");
+        drop(first);
+        assert!(clear(4));
+        assert_eq!((read(4), missed()), (view(new), 2), "the new id stays");
     }
 
     /// The order on the GPU: work submitted before a slot's late entry reads
@@ -3675,7 +3761,7 @@ mod tests {
             }
             assert!(settled(&h, 2));
         }
-        assert_eq!(late_writes().1, 0);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
         m.release(pipeline.handle);
     }
 
@@ -3726,7 +3812,7 @@ mod tests {
             assert!(ended);
         });
         assert_eq!(read(9), numbered(1600), "the last one stays");
-        assert_eq!(late_writes().1, 0);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
     }
 
     /// What the tests of `VICTORY_METAL_NOBOUNDS` run: programs of
