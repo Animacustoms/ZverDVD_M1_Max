@@ -645,16 +645,15 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
 }
 
 /// mac: whether entries that name no memory carry the GPU address of memory
-/// of ours instead of 0 (`VICTORY_METAL_NULL_GUARD`; unset, it follows
-/// `VICTORY_METAL_FAST_IR=1`, the converter without bounds checks, where a
-/// buffer access through address 0 faults the GPU and the system stops the
-/// queue). Their length stays 0, so with bounds checks they read 0 and drop
-/// writes as before.
+/// of ours instead of 0 (`VICTORY_METAL_NULL_GUARD=1`, off by default; it
+/// was for the converter without bounds checks, `VICTORY_METAL_FAST_IR=1`,
+/// gone from the bridge: back from fbb7e8c7). Their length stays 0, so with
+/// bounds checks they read 0 and drop writes as before.
 pub(crate) fn null_guard() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let set = |name: &str| std::env::var(name).ok().map(|v| v.trim() == "1");
-        let on = set("VICTORY_METAL_NULL_GUARD").unwrap_or_else(|| set("VICTORY_METAL_FAST_IR") == Some(true));
+        let on = set("VICTORY_METAL_NULL_GUARD") == Some(true);
         if on {
             tracing::info!(
                 "metal null guard: view entries with no memory (unwritten slots, null views, buffers no wrap holds, \

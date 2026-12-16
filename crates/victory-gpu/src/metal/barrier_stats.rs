@@ -69,14 +69,8 @@ pub(crate) mod why {
     pub(crate) const TRANSITION_NULL: u32 = 1 << 4;
     /// A depth texture going to or from unordered access: its twin is synced.
     pub(crate) const DEPTH_TWIN: u32 = 1 << 5;
-    /// `VICTORY_METAL_ENHANCED_BARRIERS`: a global barrier of a group that is not a no-op.
-    pub(crate) const GROUP_GLOBAL: u32 = 1 << 6;
-    /// A texture barrier of a group that names no texture.
-    pub(crate) const GROUP_NO_TEXTURE: u32 = 1 << 7;
-    /// A group of a kind not known.
-    pub(crate) const GROUP_UNKNOWN: u32 = 1 << 8;
 }
-const WHYS: usize = 9;
+const WHYS: usize = 6;
 const WHY_NAMES: [&str; WHYS] = [
     "count 0",
     "barrier groups unread",
@@ -84,62 +78,7 @@ const WHY_NAMES: [&str; WHYS] = [
     "unordered access of no resource",
     "transition of no resource",
     "depth twin sync",
-    "a group's global barrier",
-    "a group's texture barrier of no texture",
-    "a group of unknown kind",
 ];
-
-/// What a call with barrier groups recorded (`VICTORY_METAL_ENHANCED_BARRIERS`).
-#[derive(Clone, Copy)]
-pub(crate) enum Outcome {
-    /// Every barrier in it a no-op.
-    Nothing,
-    /// A barrier for no resource, as without the switch.
-    Global,
-    /// One of buffers alone or textures alone, or with a hint for compute encoders or render passes.
-    Scoped,
-    /// One for the Metal textures it names.
-    Resources,
-    /// One not for resources and with no hint (buffers and textures, compute and render), but no flush of every clear.
-    Plain,
-}
-const OUTCOME_NAMES: [&str; 5] = ["nothing", "a barrier for no resource", "a scoped one", "one for its textures", "a plain one"];
-const GROUP_NAMES: [&str; 3] = ["global", "texture", "buffer"];
-const HINT_NAMES: [&str; 5] = ["textures only", "buffers only", "none in compute", "none in render", "fragment stage only"];
-
-/// Barriers in groups by kind (global, texture, buffer): given, and left out
-/// as no-ops (no sync before or after, or reads on both sides).
-static GROUP_GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static GROUP_NOOP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static GROUP_OUTCOME: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static GROUP_HINTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// A call with barrier groups read (`crate::list::metal::barrier_groups`):
-/// its barriers by kind, those left out as no-ops, what it recorded, and
-/// the recorded barrier's hints (`Stream::BARRIER_*_BIT`).
-pub(crate) fn groups(given: [u32; 3], noop: [u32; 3], outcome: Outcome, hints: u64) {
-    if !on() {
-        return;
-    }
-    for i in 0..3 {
-        GROUP_GIVEN[i].fetch_add(u64::from(given[i]), Ordering::Relaxed);
-        GROUP_NOOP[i].fetch_add(u64::from(noop[i]), Ordering::Relaxed);
-    }
-    GROUP_OUTCOME[outcome as usize].fetch_add(1, Ordering::Relaxed);
-    use super::Stream;
-    let bits = [
-        Stream::BARRIER_TEXTURES_BIT,
-        Stream::BARRIER_BUFFERS_BIT,
-        Stream::BARRIER_NO_COMPUTE_BIT,
-        Stream::BARRIER_NO_RENDER_BIT,
-        Stream::BARRIER_FRAGMENT_BIT,
-    ];
-    for (n, bit) in GROUP_HINTS.iter().zip(bits) {
-        if hints & bit != 0 {
-            n.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
 
 /// A barrier recorded for a command other than the title's barrier call.
 #[derive(Clone, Copy)]
@@ -515,28 +454,9 @@ fn maybe_log() {
         others.push_str(&format!(" {name} {};", take(n)));
     }
     let (asked, recorded) = (take(&ASKED), take(&RECORDED));
-    // With VICTORY_METAL_ENHANCED_BARRIERS: the calls with groups that were read.
-    let mut groups = String::new();
-    let outcomes = GROUP_OUTCOME.each_ref().map(take);
-    if outcomes.iter().any(|&n| n != 0) {
-        groups.push_str(&format!(" barrier groups read (VICTORY_METAL_ENHANCED_BARRIERS) in {} calls, barriers given/left out as no-ops:", outcomes.iter().sum::<u64>()));
-        for i in 0..3 {
-            groups.push_str(&format!(" {} {}/{}{}", GROUP_NAMES[i], take(&GROUP_GIVEN[i]), take(&GROUP_NOOP[i]), if i < 2 { "," } else { ";" }));
-        }
-        groups.push_str(" the calls recorded:");
-        for (name, n) in OUTCOME_NAMES.iter().zip(outcomes) {
-            groups.push_str(&format!(" {name} {n},"));
-        }
-        groups.push_str(" with hints:");
-        for (name, n) in HINT_NAMES.iter().zip(&GROUP_HINTS) {
-            groups.push_str(&format!(" {name} {},", take(n)));
-        }
-        groups.pop();
-        groups.push(';');
-    }
     tracing::info!(
         "metal barriers (5 s): barrier calls {}: recorded nothing {none}, a barrier for resources or with hints {resource}, one for no resource {global}; \
-         of the last, by reason (a call may have several):{reasons}{groups} barriers for other commands:{others} barrier commands asked for {asked}, recorded {recorded}",
+         of the last, by reason (a call may have several):{reasons} barriers for other commands:{others} barrier commands asked for {asked}, recorded {recorded}",
         none + resource + global,
     );
     if !wave_dry() {
