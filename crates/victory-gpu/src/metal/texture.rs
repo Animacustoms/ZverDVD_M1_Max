@@ -119,6 +119,8 @@ pub(crate) struct MetalTexture {
     last_used: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
     est_bytes: u64,
+    /// The same with every level (`VICTORY_METAL_TEX_MIP_DROP` leaves some out).
+    full_bytes: u64,
     /// The write watch on its memory, attached lazily while viewed (detached
     /// when `live_slots == 0` or `gpu_written` so dead textures leave `GUARDS`).
     tracked: Mutex<Option<crate::watch::Tracked>>,
@@ -160,6 +162,9 @@ pub(crate) struct MetalTexture {
     lazy: Option<Lazy>,
     /// The texture it was promoted to: its views are that one's from then on.
     successor: OnceLock<Arc<MetalTexture>>,
+    /// `VICTORY_MIPS_ON_CARD`: a mip handle's texture ([`for_handle`]), fed by
+    /// the handles' uploads alone.
+    pub(crate) card: bool,
 }
 
 #[cfg(test)]
@@ -582,7 +587,7 @@ fn list_new_viewed(viewed: &mut Vec<ViewedEntry>) {
 /// and coarser on `t`. If a previously uploaded texture gains a finer viewed
 /// mip, queues it for immediate upload before the next submission.
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
-    if t.target || t.gpu_written.load(Ordering::Relaxed) {
+    if t.target || t.card || t.gpu_written.load(Ordering::Relaxed) {
         return;
     }
     let lvl = level.min(255) as u8;
@@ -597,7 +602,7 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
 /// Records that a live descriptor-heap slot now views `t` (and lists `t` in
 /// [`VIEWED`] once if it is CPU-fed).
 pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
-    if !t.target {
+    if !t.target && !t.card {
         let f = crate::frame::current();
         if t.last_used.load(Ordering::Relaxed) != f {
             t.last_used.store(f, Ordering::Relaxed);
@@ -628,7 +633,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
 pub(crate) fn remove_slot(t: &MetalTexture) {
-    if !t.target {
+    if !t.target && !t.card {
         let f = crate::frame::current();
         if t.last_used.load(Ordering::Relaxed) != f {
             t.last_used.store(f, Ordering::Relaxed);
@@ -1809,6 +1814,20 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 /// `super::rt_usage` and `VICTORY_METAL_RT_LAZY_USAGE` is on, when its place
 /// in `TEXTURES` (`key`) is given.
 fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u64)>) -> Option<MetalTexture> {
+    make_as(memory, desc, more, key, None)
+}
+
+/// `VICTORY_MIPS_ON_CARD`: a mip handle's texture (`super::mipcard`), of the
+/// levels of `desc` from `first` on. It has no title memory: nothing is
+/// tracked, checked or uploaded from memory for it,
+/// `VICTORY_METAL_TEX_MIP_DROP` changes none of its levels, and it is in no
+/// table; its bytes come by the handles' uploads and card copies alone.
+pub(crate) fn for_handle(desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+    make_as(0, desc, 0, None, Some(first))
+}
+
+/// [`make`]; `card`: a mip handle's texture from that level ([`for_handle`]).
+fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u64)>, card: Option<u32>) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -1859,7 +1878,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
     if lazy.is_some() {
         usage &= !(2 | 0x10);
     }
-    let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
+    let layout =
+        if target || card.is_some() { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { layers };
@@ -1877,7 +1897,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
                 .saturating_mul(4)
         })
         .max(4096);
-    let drop = mip_drop(memory, desc, kind, samples, more, target, mips, format, est_bytes);
+    let drop = match card {
+        Some(first) => first.min(mips.saturating_sub(1)),
+        None => mip_drop(memory, desc, kind, samples, more, target, mips, format, est_bytes),
+    };
+    let full_bytes = est_bytes;
     let est_bytes = est_bytes >> (2 * drop);
     let watched = match layout.as_ref() {
         Some(l) if drop > 0 && super::streaming::on(super::streaming::Switch::DetileFast) => {
@@ -1891,7 +1915,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         format,
         width: (desc.width >> drop).max(1),
         height: u64::from(desc.height.max(1) >> drop).max(1),
-        depth: u64::from(depth),
+        // (A volume of a handle's starts at a lower level: as deep as that one.)
+        depth: u64::from(if card.is_some() { (depth >> drop).max(1) } else { depth }),
         layers: u64::from(layers),
         levels: u64::from(mips - drop),
         samples: u64::from(samples),
@@ -1944,6 +1969,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
+        full_bytes,
         views: RwLock::new(HashMap::new()),
         drop,
         twin: OnceLock::new(),
@@ -1952,6 +1978,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
         census: AtomicU8::new(census),
         lazy,
         successor: OnceLock::new(),
+        card: card.is_some(),
     })
 }
 
@@ -2890,6 +2917,7 @@ impl MetalTexture {
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
+                        full_bytes: 0,
                         views: RwLock::new(HashMap::new()),
                         drop: 0,
                         twin: OnceLock::new(),
@@ -2898,6 +2926,7 @@ impl MetalTexture {
                         census: AtomicU8::new(0),
                         lazy: None,
                         successor: OnceLock::new(),
+                        card: false,
                     }));
                 }
                 tracing::info!(
@@ -3681,10 +3710,39 @@ impl MetalTexture {
                 *slot = tiled_vec;
             }
         });
-        self.tried.store(true, Ordering::Relaxed);
+        if !self.tried.swap(true, Ordering::Relaxed) {
+            for (count, n) in FIRST_UPLOADS.iter().zip([1, self.est_bytes, self.full_bytes]) {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
     }
+}
+
+/// First uploads of textures from title memory: how many, their bytes as made
+/// and with the levels `VICTORY_METAL_TEX_MIP_DROP` left out.
+static FIRST_UPLOADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`FIRST_UPLOADS`] since the last call.
+pub(crate) fn take_first_uploads() -> [u64; 3] {
+    FIRST_UPLOADS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// The textures uploaded from title memory that stand now (no targets; mip
+/// handles' are in no table): how many, their bytes as made, and as they
+/// would be with every level.
+pub(crate) fn from_memory() -> [u64; 3] {
+    let mut all = [0; 3];
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        for t in map.iter().flat_map(|m| m.values()).filter(|t| !t.target) {
+            for (sum, n) in all.iter_mut().zip([1, t.est_bytes, t.full_bytes]) {
+                *sum += n;
+            }
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -3878,6 +3936,7 @@ mod tests {
             live_slots: AtomicUsize::new(0),
             last_used: AtomicU64::new(0),
             est_bytes: 0,
+            full_bytes: 0,
             tracked: Mutex::new(None),
             tracked_state: AtomicU8::new(2),
             tracked_bit: AtomicU32::new(u32::MAX),
@@ -3892,6 +3951,7 @@ mod tests {
             census: AtomicU8::new(0),
             lazy: None,
             successor: OnceLock::new(),
+            card: false,
         })
     }
 

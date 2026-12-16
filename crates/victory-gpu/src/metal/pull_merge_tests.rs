@@ -16,7 +16,7 @@ const THREADS: u64 = test_programs::MESH_THREADS as u64;
 /// [`test_programs::mesh`]'s vertex in the ring: a position and an attribute.
 const STRIDE: u64 = 32;
 /// The bytes a draw of `groups` takes of the ring (`pull_prep`'s `need_of`).
-fn need(groups: u64) -> u64 {
+pub(crate) fn need(groups: u64) -> u64 {
     if groups == 0 { 0 } else { groups * THREADS * (STRIDE + 12) + STRIDE }
 }
 
@@ -114,7 +114,14 @@ struct Bench {
     target: Object,
     texels: SharedBuffer,
     /// Where the ring is taken next.
-    cursor: u64,
+    cursor: std::sync::MutexGuard<'static, u64>,
+}
+
+/// Where the bridge's scratch ring is taken next, for who pulls draws in a
+/// test: held while it does, and moved on by [`need`] of each draw.
+pub(crate) fn ring_cursor() -> std::sync::MutexGuard<'static, u64> {
+    static CURSOR: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    CURSOR.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 const RING: u64 = 448 << 20;
@@ -168,7 +175,7 @@ impl Bench {
             args: m.new_buffer(1 << 16).expect("arguments"),
             target,
             texels: m.new_buffer(1 << 16).expect("texels"),
-            cursor: 0,
+            cursor: ring_cursor(),
         }
     }
 
@@ -227,9 +234,9 @@ impl Bench {
             u64::from(SIDE * SIDE) * 16,
         );
         let total = draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
-        let from = self.cursor;
+        let from = *self.cursor;
         assert!(from + total <= RING, "the test's draws fit the ring without starting again");
-        self.cursor += total;
+        *self.cursor += total;
         // SAFETY: the GPU is idle; the range is the buffer's.
         unsafe { std::ptr::write_bytes((self.ring.cpu + from as usize) as *mut u8, 0x5a, total as usize) };
         let serial = self.m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));

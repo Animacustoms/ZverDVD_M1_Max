@@ -117,6 +117,8 @@ mod native_format_reads;
 #[cfg(any(windows, test))]
 mod native_write_dests;
 pub(crate) mod metal;
+// Streamed mip levels on the card only, under handles (`VICTORY_MIPS_ON_CARD`).
+pub mod mips;
 // mac: quicker keys on the recording path (`VICTORY_FAST_KEYS=1`); plain std.
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.

@@ -139,6 +139,107 @@ pub fn read_and_store(options: Options) -> Result<HostShader, ShaderError> {
     emit_with(&c, &native, &p, &st, &io, &res, options)
 }
 
+/// A mesh program of a group of [`MESH_THREADS`], one triangle over the whole
+/// target, whose attribute is the first texel of the finest level its view
+/// shows. Its user data are the table of a 2D texture view.
+pub fn textured_mesh(options: Options) -> Result<HostShader, ShaderError> {
+    let words = [
+        0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x0001_00C1,
+        0x3604_0281, // v_and_b32 v2, 1, v1
+        0x3606_0282, // v_and_b32 v3, 2, v1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+        0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+        0x1008_04F6, // v_mul_f32 v4, 4.0, v2
+        0x0608_08F3, // v_add_f32 v4, -1.0, v4
+        0x1010_06F4, // v_mul_f32 v8, 2.0, v3
+        0x0610_10F3, // v_add_f32 v8, -1.0, v8
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xBE8C_0308, // s_mov_b32 s12, s8
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xF40C_0406,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0x0
+        0x7E1C_0280, // v_mov_b32 v14, 0
+        0x7E1E_0280, // v_mov_b32 v15, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF000_1F08,
+        0x0004_0A0E, // image_load v[10:13], v[14:15], s[16:23] dmask:0xf dim:2D unorm
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E12_02FF, // v_mov_b32 v9, 0 | 1 << 10 | 2 << 20
+        0x0020_0400,
+        0xF800_020F, // exp param0 v10, v11, v12, v13
+        0x0D0C_0B0A,
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v8, v6, v7 done
+        0x0706_0804,
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: false, pack2: false }],
+            clip_cntl: 0,
+            threads: MESH_THREADS,
+            max_vertices: MESH_THREADS,
+            max_primitives: MESH_THREADS,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let osg1 = container::signature(&[element("SV_Position", 3, 0, 0), element("TEXCOORD", 0, 0, 1)], false);
+    let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes)?;
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// The container of a pixel program whose first colour is a mesh program's
+/// attribute and whose second is the first texel of the finest level that
+/// the 2D texture view at resource heap index `index` shows.
+pub fn texture_pixel(index: u32) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.push(element("TEXCOORD", 0, 2, 1));
+    s.outputs.push(element("SV_Target", 16, 0, 0));
+    s.outputs.push(SigElement { index: 1, ..element("SV_Target", 16, 0, 1) });
+    let b = s.entry;
+    let at = s.m.i32(index);
+    // (Kind 2, a 2D texture; four float channels.)
+    let h = s.heap_handle(b, at, false, false, (2, 0x409));
+    let (zero, iu) = (s.m.i32(0), s.m.undef(s.t.i32));
+    let ret = s.t.res_ret;
+    let r = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &[h, zero, zero, zero, iu, iu, iu, iu]);
+    for c in 0..4u8 {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+        let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        let texel = s.m.extract(b, r, u32::from(c));
+        let args = [s.m.i32(1), s.m.i32(0), s.m.i8(c), texel];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 /// The container of a pixel program whose colour is [`mesh`]'s attribute.
 pub fn pixel() -> Vec<u8> {
     let mut s = Shader::new(true);

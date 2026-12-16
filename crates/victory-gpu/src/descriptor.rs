@@ -1446,7 +1446,9 @@ fn record(handle: u64, view: View) {
 /// view (and with `all` a view of placed memory) is named whole in its
 /// record where it fits: no table entry and no table lock (`inline`).
 fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
-    if inline != crate::mac_switches::ViewInline::Off
+    // (A view of a mip handle is named whole whatever the switch says: `inline::MIP`.)
+    let mip = matches!(&view, View::Placed(_, _, desc) if crate::mips::is_handle(u64::from(desc[11]) << 32));
+    if (inline != crate::mac_switches::ViewInline::Off || mip)
         && let Some([i, generation]) = inline::words(&view, inline == crate::mac_switches::ViewInline::All)
     {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -1791,8 +1793,21 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        // `VICTORY_MIPS_ON_CARD`: the method called with a mip handle, by a
+        // view writer the front end does not replace (counted).
+        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+            return crate::mips::view_of(&resource, &desc, handle, true);
+        }
         record(handle, View::Placed(false, resource, desc));
     }
+}
+
+/// `VICTORY_MIPS_ON_CARD`: the record of a view of a mip handle
+/// (`crate::mips::view_of`) at the title slot `slot`: the placed view with
+/// the handle where its address was. Its heap slot's entry is the handle's
+/// texture's (`metal::entry`), written again when that changes.
+pub(crate) fn write_mip_view(slot: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+    record(slot, View::Placed(false, *resource, *desc));
 }
 
 pub(crate) extern "system" fn create_placed_uav(

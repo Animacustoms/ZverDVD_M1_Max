@@ -626,7 +626,13 @@ fn upload_viewed() {
     let full = full && !taken;
     // Slots' late entries (`crate::descriptor::metal::take_late`) go in front
     // of this submission's lists.
-    let late = crate::descriptor::metal::late_pending().then(hold_late);
+    // So do the mip handles' uploads, copies and exchanges
+    // (`super::mipcard::drain`), whose order and place in a stream are the
+    // same question: held from taking them to queueing them.
+    if crate::mips::on() {
+        super::mipcard::tick();
+    }
+    let late = (crate::descriptor::metal::late_pending() || super::mipcard::pending()).then(hold_late);
     if !full && late.is_none() && !super::texture::has_untried() {
         return;
     }
@@ -656,14 +662,17 @@ fn upload_viewed() {
     }
     let mut staging = staging;
     let taken = late.as_ref().map(|_| {
+        let (handles, drained) = super::mipcard::drain(&mut uploads);
+        staging.extend(handles);
         let (entries, taken) = crate::descriptor::metal::take_late(&mut uploads);
         staging.extend(entries);
-        taken
+        (drained, taken)
     });
     if !uploads.is_empty() {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     }
-    if let Some(taken) = taken {
+    if let Some((drained, taken)) = taken {
+        super::mipcard::drained(drained);
         crate::descriptor::metal::late_queued(taken);
     }
 }

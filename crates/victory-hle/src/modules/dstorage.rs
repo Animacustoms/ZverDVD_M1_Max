@@ -546,7 +546,18 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request, &mut input);
+        // `VICTORY_MIPS_ON_CARD`: a mip handle is no memory to write; a request
+        // that names one fails.
+        let result = if names_handle(&job.request) { Err(E_INVALIDARG) } else { execute(&job.request, &mut input) };
+        // A read into a mip handle's transient buffer: its bytes are in (or
+        // failed), and the buffer it completes is detiled and its upload
+        // queued here, before the status entry after it is written
+        // (`Lanes::finish`): a view the title writes after the status never
+        // names a level whose upload is not queued. Its hold on the buffer's
+        // memory goes with it.
+        if let Some(into) = take_hold(&job.request) {
+            victory_gpu::mips::landed(into, result.is_ok());
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -831,6 +842,17 @@ fn staging_bytes(request: &Request) -> u64 {
     input + intermediate
 }
 
+/// Tells `victory_gpu::mips` that a read into a mip handle's transient buffer
+/// was dropped unrun, as failed: its change does not wait for it any more
+/// ([`take_hold`]). Not under the scheduler's lock: it may complete a buffer.
+fn drop_unrun(command: &Command) {
+    if let Command::Read(request) = command
+        && let Some(into) = take_hold(request)
+    {
+        victory_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
@@ -848,9 +870,9 @@ fn close_lane(id: u64) {
         stats.dropped(lane.reads.keys().copied());
     }
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.held.clear();
-    lane.reads.clear();
+    let mut dropped = std::mem::take(&mut lane.unsubmitted);
+    dropped.extend(lane.held.drain(..).map(|(_, command)| command));
+    dropped.extend(std::mem::take(&mut lane.reads).into_values().map(Command::Read));
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -859,7 +881,9 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    drop(lanes);
     scheduler.finished.notify_all();
+    dropped.iter().for_each(drop_unrun);
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -926,7 +950,67 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    hold(&request);
     queue(this, Command::Read(request));
+}
+
+/// `VICTORY_MIPS_ON_CARD` (a table beside the queue, so that a request stays
+/// the title's plain 0x48 bytes): the holds of the requests whose address
+/// destination lies in a mip handle's transient buffer
+/// (`victory_gpu::mips::destination`), from their enqueue to their end, by
+/// destination and size. Two requests of one destination and size hold the
+/// same bytes, so either's hold serves either. From the WinMac port
+/// (GPL-3.0), as what uses it is.
+type Holds = HashMap<(usize, u32), Vec<victory_gpu::mips::Destination>>;
+static HOLDS: Mutex<Option<Holds>> = Mutex::new(None);
+/// Holds in [`HOLDS`]: with none a request's end takes no lock.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `request` has an address destination the mip handles may know.
+fn address_destination(request: &Request) -> bool {
+    // In tests the mip handles are asked without the switch (it is read once
+    // per process): a destination none of them knows is title memory.
+    (cfg!(test) || victory_gpu::mips::on()) && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null()
+}
+
+/// Asks where `request`'s destination lies, at its enqueue: one in a mip
+/// handle's transient buffer holds the buffer's memory from here until the
+/// request has run ([`take_hold`]) or is dropped unrun ([`drop_unrun`]).
+fn hold(request: &Request) {
+    if !address_destination(request) {
+        return;
+    }
+    let at = request.destination as usize;
+    let into = victory_gpu::mips::destination(at, request.destination_size as usize);
+    if matches!(into, victory_gpu::mips::Destination::Buffer(_)) {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.get_or_insert_with(HashMap::new).entry((at, request.destination_size)).or_default().push(into);
+        HELD.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The hold `request` took at its enqueue, if any.
+fn take_hold(request: &Request) -> Option<victory_gpu::mips::Destination> {
+    if HELD.load(Ordering::Acquire) == 0 || !address_destination(request) {
+        return None;
+    }
+    let key = (request.destination as usize, request.destination_size);
+    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = holds.as_mut()?;
+    let list = map.get_mut(&key)?;
+    let into = list.pop();
+    if list.is_empty() {
+        map.remove(&key);
+    }
+    if into.is_some() {
+        HELD.fetch_sub(1, Ordering::Release);
+    }
+    into
+}
+
+/// Whether `request`'s address destination is a mip handle itself.
+fn names_handle(request: &Request) -> bool {
+    address_destination(request) && victory_gpu::mips::is_handle(request.destination as u64)
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -949,12 +1033,13 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
-        return;
+        return drop_unrun(&command);
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            return drop_unrun(&command); // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -985,7 +1070,8 @@ fn queue(this: QueueRef, command: Command) {
             .unwrap_or_else(|e| e.into_inner());
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
-        return;
+        drop(lanes);
+        return drop_unrun(&command);
     };
     lane.unsubmitted.push(command);
     if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
@@ -2542,5 +2628,134 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// A mip handle over 64 KiB of tiled bytes whose level 0 the CPU reads
+    /// (256x256 BC1, 4 KiB tiles), with one read asked for.
+    fn mip_handle(size: u64) -> (u64, *mut u8) {
+        use victory_gpu::mips;
+        let handle = mips::hand_out(&mips::Range {
+            kind: mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [3, 0, 0, 0, 256, 0, 256, 1 | 1 << 16, 71, 1, 0, 0, 0, 0],
+            first: 0,
+            size,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let at = mips::read_into(handle, 0, size);
+        mips::issued(handle);
+        assert!(mips::reads_pending(handle));
+        (handle, at)
+    }
+
+    fn assert_dropped(handle: u64, at: *mut u8, how: &str) {
+        use victory_gpu::mips;
+        assert!(!mips::reads_pending(handle), "{how}: the read lands, failed");
+        assert!(mips::cpu_image(handle).is_none(), "{how}: nothing of it is there");
+        assert!(matches!(mips::destination(at as usize, 64), mips::Destination::Title), "{how}: its buffer is gone");
+        assert!(take_hold(&request(MEMORY_SOURCE, at.cast(), 64, std::ptr::null(), 0, 64)).is_none(), "{how}: its hold is taken");
+        mips::release(handle);
+    }
+
+    /// Reads into a mip handle's buffer, raw and inflated (a file's twice: the
+    /// second time from the inflate cache where `VICTORY_DSTORAGE_INFLATE_CACHE`
+    /// is set), in pieces of several requests: by the time the status after
+    /// them is written the level is detiled, the image's.
+    #[test]
+    fn a_read_into_a_mip_handle_is_detiled_before_its_status() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let desc = TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth_or_array: 1,
+            mips: 1,
+            format: 71,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        };
+        let layout = Texture::new(&desc).unwrap().planes[0].layout.clone();
+        let tiled = pattern(layout.size as usize);
+        let mut want = vec![0u8; 512 * 64];
+        layout.detile(&tiled, 0, 0, &mut want, 512, 512 * 64).unwrap();
+        let half = tiled.len() / 2;
+        let packed = [&tiled[..half], &tiled[half..]].map(|part| miniz_oxide::deflate::compress_to_vec_zlib(part, 6));
+        let whole = [&packed[0][..], &packed[1][..]].concat();
+        let (_dir, file) = file_with(&whole);
+        let (from_memory, from_file, array) = (new_queue(1), new_queue(0), status_array(1));
+        for how in ["raw", "inflated", "inflated again"] {
+            let (handle, at) = mip_handle(layout.size);
+            let queue = if how == "raw" { from_memory } else { from_file };
+            for k in 0..2 {
+                // SAFETY: inside the handle's buffer.
+                let to = unsafe { at.add(k * half) }.cast();
+                let r = if how == "raw" {
+                    request(MEMORY_SOURCE, to, half, tiled[k * half..].as_ptr().cast(), 0, half)
+                } else {
+                    request(ZLIB, to, half, file, if k == 0 { 0 } else { packed[0].len() as u64 }, packed[k].len())
+                };
+                enqueue(queue, &r);
+            }
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK, "{how}");
+            assert!(!victory_gpu::mips::reads_pending(handle), "{how}: landed before the status");
+            let image = victory_gpu::mips::cpu_image(handle).unwrap_or_else(|| panic!("{how}: no image"));
+            assert!(image.bytes[..] == want[..], "{how}: the level's texels");
+            victory_gpu::mips::release(handle);
+        }
+        // A request that names a handle itself is refused, and writes nothing.
+        let (handle, at) = mip_handle(layout.size);
+        enqueue(from_memory, &request(MEMORY_SOURCE, handle as *mut c_void, 64, tiled.as_ptr().cast(), 0, 64));
+        enqueue_status(from_memory, array, 0);
+        void(from_memory, 0x30);
+        assert_eq!(wait(array, 0), E_INVALIDARG);
+        assert!(victory_gpu::mips::reads_pending(handle));
+        enqueue(from_memory, &request(MEMORY_SOURCE, at.cast(), tiled.len(), tiled.as_ptr().cast(), 0, tiled.len()));
+        enqueue_status(from_memory, array, 0);
+        void(from_memory, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(victory_gpu::mips::cpu_image(handle).is_some());
+        victory_gpu::mips::release(handle);
+    }
+
+    /// From the WinMac port (GPL-3.0): a read dropped unrun lands failed.
+    #[test]
+    fn closing_a_queue_lands_its_unrun_mip_reads_failed() {
+        let q: QueueRef = new_queue(1).cast();
+        let (handle, at) = mip_handle(1 << 15);
+        enqueue_request(q, &request(MEMORY_SOURCE, at.cast(), 1 << 15, std::ptr::null(), 0, 1 << 15));
+        // SAFETY: the test holds the queue.
+        close_lane(unsafe { &*q }.state.id);
+        assert_dropped(handle, at, "closing a queue with an unsubmitted read");
+
+        let (handle, at) = mip_handle(1 << 15);
+        enqueue_request(q, &request(MEMORY_SOURCE, at.cast(), 1 << 15, std::ptr::null(), 0, 1 << 15));
+        assert_dropped(handle, at, "enqueueing onto a closed queue");
+
+        // Submitted, and not started: the staging buffer is another's until the queue is closed.
+        let q: QueueRef = new_queue(0).cast();
+        // SAFETY: as above.
+        let id = unsafe { &*q }.state.id;
+        let scheduler = scheduler().unwrap();
+        let (handle, at) = mip_handle(1 << 15);
+        let all = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+        enqueue_request(q, &request(ZLIB, at.cast(), 1 << 15, std::ptr::null(), 0, all as usize));
+        {
+            let mut lanes = scheduler.lock();
+            lanes.submit(id);
+            assert_eq!(lanes.lanes[&id].reads.len(), 1);
+        }
+        close_lane(id);
+        scheduler.lock().staged -= 1;
+        scheduler.work.notify_all();
+        assert_dropped(handle, at, "closing a queue with a submitted read");
     }
 }

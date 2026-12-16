@@ -30,6 +30,12 @@ pub(super) const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 pub(super) const CONSTANT: u32 = 1;
 /// A view of placed memory: its address and shape number.
 pub(super) const PLACED: u32 = 2;
+/// `VICTORY_MIPS_ON_CARD`: a view of a mip handle (`crate::mips`), whose bit
+/// 62 a placed record's 40 address bits cannot hold: the handle's generation
+/// and index where a placed view has its address (`crate::mips::to_record`),
+/// and the shape number. Named whole whatever `VICTORY_VIEW_INLINE` says:
+/// nothing would release its table entry, and every handle is another view.
+pub(super) const MIP: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -255,6 +261,11 @@ fn shape_number_in(shape: Shape, fast: bool) -> Option<u32> {
 pub(super) fn words(view: &View, placed: bool) -> Option<[u32; 2]> {
     match view {
         View::Constant(address, size) => constant_words(*address, *size),
+        View::Placed(unordered, resource, desc) if crate::mips::is_handle(u64::from(desc[11]) << 32) => {
+            let (shape, handle) = shape_of(*unordered, resource, desc);
+            let shape = shape_number(shape)?;
+            Some(kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle)))
+        }
         View::Placed(unordered, resource, desc) if placed => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             if address >> PLACED_ADDRESS_BITS != 0 {
@@ -267,14 +278,15 @@ pub(super) fn words(view: &View, placed: bool) -> Option<[u32; 2]> {
     }
 }
 
-/// The view the record words `i` and `generation` of kind [`CONSTANT`] or
-/// [`PLACED`] name; `None` for another kind, or a shape not made here.
+/// The view the record words `i` and `generation` of kind [`CONSTANT`],
+/// [`PLACED`] or [`MIP`] name; `None` for another kind, or a shape not made here.
 pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
     match kind(generation) {
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => {
+        kind @ (PLACED | MIP) => {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let address = if kind == MIP { crate::mips::from_record(address) } else { address };
             let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
             let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
             let mut desc = [0u32; 16];
@@ -293,7 +305,7 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
 pub(super) fn current(i: u32, generation: u32) -> bool {
     match kind(generation) {
         CONSTANT => true,
-        PLACED => {
+        PLACED | MIP => {
             let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
             shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
         }
@@ -342,6 +354,41 @@ mod tests {
         let mut other = texture;
         other[9] = 7;
         assert_ne!(shape_of_as(false, &resource, &texture, 1).0, shape_of_as(false, &resource, &other, 1).0);
+    }
+
+    /// `VICTORY_MIPS_ON_CARD`: a view of a mip handle is named whole whatever
+    /// `VICTORY_VIEW_INLINE` says, and gives the handle back with its words, at
+    /// every `VICTORY_VIEW_SHAPE_PADDING` (the handle is no word of the shape);
+    /// two handles' views are of one shape, and no placed memory's.
+    #[test]
+    fn a_view_of_a_mip_handle_is_named_whole() {
+        let resource: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 1 | 9 << 16, 71, 1, 0, 0, 0, 0];
+        let handle = |index: u64| crate::mips::HANDLE | 0xBEEF << 24 | index;
+        let view = |address: u64| {
+            let mut desc: [u32; 16] = [71, 4, 0x1688, 0, 3, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let mut shapes = Vec::new();
+        for index in [0, 0x12_3456, (1 << 24) - 1] {
+            for placed in [false, true] {
+                let [i, generation] = words(&view(handle(index)), placed).expect("named whole");
+                assert_eq!(kind(generation), MIP);
+                assert!(current(i, generation));
+                assert_eq!(view_of(i, generation), Some(view(handle(index))));
+                shapes.push(payload(i, generation) >> PLACED_ADDRESS_BITS);
+            }
+        }
+        assert!(shapes.iter().all(|&s| s == shapes[0]));
+        for level in 0..3 {
+            let View::Placed(_, _, desc) = view(handle(7)) else { unreachable!() };
+            let ((_, _, rest), at) = shape_of_as(false, &resource, &desc, level);
+            assert_eq!((at, rest[..8].to_vec()), (handle(7), desc[..8].to_vec()), "level {level}");
+        }
+        // Memory of the same shape is another kind, and only where placed views are named whole.
+        assert!(words(&view(0xd_4950_0000), false).is_none());
+        let [_, generation] = words(&view(0xd_4950_0000), true).expect("named whole");
+        assert_eq!(kind(generation), PLACED);
     }
 
     /// `VICTORY_VIEW_SHAPE_PADDING=2`: the words nothing reads make no new
@@ -434,6 +481,8 @@ mod tests {
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
         desc[3] = 0;
         desc[12..16].fill(0);
+        // (An address of title memory: the made-up word 11 had bit 62, a mip handle's.)
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         assert_eq!(words(&view(false, desc), false), None, "not without =all");
         let mut seen = None;

@@ -14,6 +14,7 @@ pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
+pub(crate) mod mipcard;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod barrier_stats;
@@ -573,6 +574,7 @@ impl Metal {
             crate::texback::log(frames);
             upload_stats::log(frames);
             upload_repeats::log(frames);
+            mipcard::cover_log();
             streaming::log(frames);
             crate::delivery_log::log(frames);
             #[cfg(windows)]

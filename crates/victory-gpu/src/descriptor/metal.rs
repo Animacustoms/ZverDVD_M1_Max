@@ -99,6 +99,11 @@ struct SlotMeta {
     /// mac (`made`, log only): why a buffer or constant buffer view's entry
     /// may not be kept ([`unkept`]; 0: it may, or it is no such view).
     unkept: u8,
+    /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
+    /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
+    /// none yet (the entry made is null).
+    mip_ident: u64,
+    mip_null: bool,
 }
 
 /// Why a buffer or constant buffer view is not kept by its view record
@@ -697,6 +702,10 @@ pub(crate) struct MetalHeap {
     late_bits: Box<[AtomicU64]>,
     /// Its late entries no submission wrote, which the CPU did ([`written`]).
     late_missed: AtomicU64,
+    /// `VICTORY_MIPS_ON_CARD`: the [`SlotMeta::mip_ident`] of the mip handle's
+    /// texture each slot shows (0: none, or another view); empty for samplers
+    /// and without the switch.
+    slot_mip_idents: Box<[AtomicU64]>,
 }
 
 /// mac (`crate::put_off`): what a draw needs at once of a slot put off: the
@@ -778,6 +787,7 @@ impl MetalHeap {
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_missed: AtomicU64::new(0),
+            slot_mip_idents: if sampler || !crate::mips::on() { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -1073,7 +1083,8 @@ impl MetalHeap {
                 // the title texture at that memory (`host::placed_texture`).
                 View::Placed(unordered, resource, desc) => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    if resource[0] == 1 || address == 0 {
+                    // (A mip handle's texture is no depth one, and has no copy back.)
+                    if resource[0] == 1 || address == 0 || crate::mips::is_handle(address) {
                         out.push((None, None));
                         continue;
                     }
@@ -1501,6 +1512,9 @@ impl MetalHeap {
     /// not here.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
         let i = index as usize;
+        if let Some(s) = self.slot_mip_idents.get(i) {
+            s.store(0, Ordering::Relaxed);
+        }
         let bit = 1u64 << (i & 63);
         if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
             // SAFETY: inside our entries.
@@ -1515,8 +1529,52 @@ impl MetalHeap {
         waits.last = (turn, entry);
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         LATE_PENDING.fetch_add(1, Ordering::Release);
-        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, old: old.cloned() });
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, _old: old.cloned() });
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `VICTORY_MIPS_ON_CARD`, [`remake_mip`]: slot `index`, if it is still made
+    /// from record `key`, takes the entry of `view` (a view of a mip handle
+    /// whose texture changed) late: written by the GPU after the uploads
+    /// recorded before the next [`take_late`]. The slot holds the new texture
+    /// from here; the old one is held by the late entry until the GPU has run
+    /// it. False: the slot was written since.
+    fn remake(&self, index: u32, key: u64, view: &View) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let i = index as usize;
+        let bit = 1u64 << (i & 63);
+        let old = {
+            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let mut stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            if self.keys[i].load(Ordering::Acquire) != key {
+                return false;
+            }
+            let mut meta = SlotMeta::default();
+            let entry = entry(view, self.sampler, &mut meta);
+            let ident = if meta.mip_null { 0 } else { meta.mip_ident };
+            let old = match meta.texture {
+                Some(t) => {
+                    self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
+                    stripe.insert(index, t)
+                }
+                None => {
+                    self.tex_bits[i >> 6].fetch_and(!bit, Ordering::Release);
+                    stripe.remove(&index)
+                }
+            };
+            if let Some(old) = &old {
+                crate::metal::texture::remove_slot(old);
+            }
+            self.set(index, entry, true, old.as_ref());
+            if let Some(s) = self.slot_mip_idents.get(i) {
+                s.store(ident, Ordering::Relaxed);
+            }
+            old
+        };
+        drop(old);
+        true
     }
 
     /// The entries slot `index` still waits for, given to `look` under their
@@ -1560,6 +1618,17 @@ impl MetalHeap {
         // before the entry is made from one.
         let keeping = self.keeps_made();
         let released = if keeping { made::released() } else { 0 };
+        // `VICTORY_MIPS_ON_CARD`: a view of a mip handle is noted before its
+        // entry is made, under the stripe's lock: an exchange of the handle's
+        // texture that runs meanwhile finds the slot and writes it again when
+        // this is done ([`remake_mip`]).
+        if let Some(View::Placed(_, resource, desc)) = view.as_deref()
+            && resource[0] != 1
+            && crate::mips::is_handle(u64::from(desc[11]) << 32)
+        {
+            let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, resource, desc);
+        }
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
@@ -1672,7 +1741,29 @@ impl MetalHeap {
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let MadeSlot { entry, meta, words, stride: stride_val, has_view, epoch_before } = slot;
+        let MadeSlot { entry, mut meta, words, stride: stride_val, has_view, epoch_before } = slot;
+        // A view of a mip handle that shows no texture yet, in a slot showing
+        // another level set of the same texture, keeps that one until the
+        // handle's exchange writes the slot again ([`remake_mip`]) instead of
+        // reading zeros meanwhile ([`mip_keep_on`]).
+        let keep = meta.mip_null
+            && mip_keep_on()
+            && keeps_level_set(
+                meta.mip_null,
+                meta.mip_ident,
+                had_tex,
+                self.slot_mip_idents.get(idx_u).map_or(0, |s| s.load(Ordering::Relaxed)),
+                self.late_bits[idx_u >> 6].load(Ordering::Acquire) & bit != 0,
+            )
+            && match stripe.get(&index) {
+                Some(old) => {
+                    meta.texture = Some(old.clone());
+                    true
+                }
+                None => false,
+            };
+        MIP_KEPT.fetch_add(u64::from(keep), Ordering::Relaxed);
+        let mip_ident = if keep || !meta.mip_null { meta.mip_ident } else { 0 };
         // mac: by what it was made, for the heap sync split's line (log only).
         kinds[usize::from(meta.kind)] += 1;
         let new_tex = meta.texture;
@@ -1725,7 +1816,13 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        self.set(index, entry, false, old_tex.as_ref());
+        // (A kept slot's entry is the one it holds: not written again.)
+        if !keep {
+            self.set(index, entry, false, old_tex.as_ref());
+            if let Some(s) = self.slot_mip_idents.get(idx_u) {
+                s.store(mip_ident, Ordering::Relaxed);
+            }
+        }
         #[cfg(test)]
         stall_point();
         if let Some((_, addresses, _)) = &self.memory {
@@ -2090,13 +2187,23 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// `VICTORY_MIPS_ON_CARD`: slot `index` of the heap at `heap`, made from
+/// record `key` as the view `(resource, desc)` of a mip handle, is written
+/// again for the texture the handle shows now, late ([`MetalHeap::remake`]).
+/// False: the heap is gone or the slot was written since, and the handle
+/// forgets it.
+pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(&heap)?.upgrade());
+    live.is_some_and(|h| h.remake(index, key, &View::Placed(false, *resource, *desc)))
+}
+
 /// An entry for the GPU to write ([`MetalHeap::set`]): its slot, its turn
 /// (what it is, is in [`LATE_SLOTS`]) and the texture the slot viewed.
 struct Late {
     heap: usize,
     index: u32,
     turn: u64,
-    old: Option<Arc<crate::metal::texture::MetalTexture>>,
+    _old: Option<Arc<crate::metal::texture::MetalTexture>>,
 }
 
 /// An entry a slot waits for.
@@ -2374,6 +2481,31 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 e
             } else if address == 0 {
                 null_view(desc[..10].try_into().ok(), *unordered)
+            } else if crate::mips::is_handle(address) {
+                // `VICTORY_MIPS_ON_CARD`: a view of a mip handle is a view of
+                // the texture the handle shows now (`crate::metal::mipcard`),
+                // the view's levels the title's (`MetalTexture::view` takes the
+                // texture's first level off); null while it shows none, and
+                // written again when its texture changes ([`remake_mip`]).
+                let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
+                let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on());
+                meta.mip_ident = ident;
+                MIP_STOOD_IN.fetch_add(u64::from(stood), Ordering::Relaxed);
+                let made = shown.and_then(|t| texture_entry_of(t, std::ptr::null(), words, *unordered, meta));
+                match made {
+                    Some(e) => {
+                        meta.kind = kind::TEXTURE;
+                        e
+                    }
+                    None => {
+                        MIP_NULLS.fetch_add(1, Ordering::Relaxed);
+                        meta.mip_null = true;
+                        crate::metal::mipcard::note_null(address);
+                        meta.texture = None;
+                        meta.depth = None;
+                        null_view(words, *unordered)
+                    }
+                }
             } else {
                 match super::host::placed_texture(view) {
                     Some(v) => entry(&v, sampler, meta),
@@ -2515,6 +2647,40 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
 /// (`host::placed_texture`): counted, the first few logged.
 static PLACED_MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Slots made null because the mip handle they view showed no texture yet
+/// (they read zeros, black, until the handle's first change completes and
+/// [`remake_mip`] writes them again); of them, those that kept the other
+/// level set of the same texture they showed instead; and views that took the
+/// texture another handle of the same texture shows (both
+/// `VICTORY_METAL_MIP_KEEP`).
+static MIP_NULLS: AtomicU64 = AtomicU64::new(0);
+static MIP_KEPT: AtomicU64 = AtomicU64::new(0);
+static MIP_STOOD_IN: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_METAL_MIP_KEEP` (on; `0` off): a slot made at a mip handle with no
+/// texture yet shows another level set of the same texture, the one another
+/// handle shows or the one the slot showed.
+fn mip_keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_MIP_KEEP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a slot keeps the texture it shows for a view of a mip handle
+/// ([`mip_keep_on`]): the view's handle shows none yet (`null`), its texture
+/// is known (`ident`, 0: not), the slot shows a texture, the texture of the
+/// same `ident` (`slot_ident`), and has no late entry still to write (whose
+/// order a kept entry would break).
+fn keeps_level_set(null: bool, ident: u64, had_tex: bool, slot_ident: u64, late: bool) -> bool {
+    null && ident != 0 && had_tex && slot_ident == ident && !late
+}
+
+/// `VICTORY_MIPS_ON_CARD`: for the handles' line, since the last call: slots
+/// made null at a handle showing nothing, those that kept another level set,
+/// and views another handle's texture stood in for.
+pub(crate) fn take_mip_slots() -> [u64; 3] {
+    [&MIP_NULLS, &MIP_KEPT, &MIP_STOOD_IN].map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     if PLACED_MISSES.fetch_add(1, Ordering::Relaxed) < 6 {
         tracing::warn!(?resource, ?desc, "metal: a placed texture view with no title texture at its memory");
@@ -2561,14 +2727,26 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
 /// in its own format): its Metal view's id. The texture is listed for the
 /// uploads before submissions (`crate::metal::texture::refresh_viewed`).
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
-    use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
     // memory's texture in that format.
-    let mut t = match desc.map(|d| d[0]) {
+    let t = match desc.map(|d| d[0]) {
         Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
         _ => crate::metal::texture::texture(resource)?,
     };
     meta.tex_root = resource as u64;
+    texture_entry_of(t, resource, desc, unordered, meta)
+}
+
+/// [`texture_entry`] of the texture `t` found for `resource` (null: a mip
+/// handle's texture, which has no resource object).
+fn texture_entry_of(
+    mut t: Arc<crate::metal::texture::MetalTexture>,
+    resource: This,
+    desc: Option<&[u32; 10]>,
+    unordered: bool,
+    meta: &mut SlotMeta,
+) -> Option<Entry> {
+    use crate::metal::format;
     // mac: an unordered view of a render target made without shader write
     // promotes it first (`VICTORY_METAL_RT_LAZY_USAGE`); the entry names the
     // promoted texture.
@@ -2586,7 +2764,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     }
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
-        if crate::texback::wanted(resource) {
+        if !resource.is_null() && crate::texback::wanted(resource) {
             meta.texback = Some(resource as usize);
         }
         // Depth/stencil textures written via compute UAV route to their writable
@@ -2642,6 +2820,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     let rgb9e5_default = |res: This| -> bool {
         !unordered
             && t.format == format::mtl::R32_UINT
+            && !res.is_null()
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
     let Some(d) = desc else {
@@ -2749,6 +2928,8 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             _ => 0,
         };
         let clamp = f32::from_bits(raw);
+        // (A handle's texture starts at a title level of its own, which the view's first may lie below.)
+        let level = if t.card { level.max(t.drop) } else { level };
         if clamp.is_finite() && clamp > 0.0 {
             (clamp - level as f32).max(0.0).to_bits()
         } else {

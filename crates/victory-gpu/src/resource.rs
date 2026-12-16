@@ -2890,6 +2890,21 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    // `VICTORY_MIPS_ON_CARD`: at a mip handle there is no memory to make an
+    // object over; the title gets none, counted.
+    if crate::mips::is_handle(address) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        match crate::mips::object_asked(address, &words) {
+            crate::mips::AtHandle::Mip => {
+                if !out.is_null() {
+                    // SAFETY: the title's out pointer.
+                    unsafe { out.write(std::ptr::null()) };
+                }
+                return S_OK;
+            }
+        }
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
@@ -3035,6 +3050,11 @@ pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
 /// the title resource it gives, `Some(None)` none (a buffer), `None` where
 /// it would make one (mac: `VICTORY_MIRROR_PUT_OFF=1`, `crate::put_off`).
 pub(crate) fn texture_found_at(address: u64, desc: &[u32; 14]) -> Option<Option<This>> {
+    // A mip handle (`VICTORY_MIPS_ON_CARD`) is no memory: its views are the
+    // handles' own (`crate::metal::mipcard`), and there is no resource.
+    if crate::mips::is_handle(address) {
+        return Some(None);
+    }
     // Words 1 and 13 are padding (stack bytes in the title's records).
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
@@ -3060,6 +3080,10 @@ pub(crate) fn texture_found_at(address: u64, desc: &[u32; 14]) -> Option<Option<
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // (Nor is one made at a mip handle.)
+    if crate::mips::is_handle(address) {
+        return None;
+    }
     if let Some(Some(r)) = texture_found_at(address, desc) {
         return Some(r);
     }
