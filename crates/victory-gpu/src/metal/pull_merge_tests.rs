@@ -382,6 +382,37 @@ fn pulled_draws_in_runs_write_what_they_write_one_by_one() {
     cases(merging);
 }
 
+/// `VICTORY_METAL_AB=merge` over its windows (`pull_say`, five seconds
+/// each): every pass runs wholly one by one or wholly in runs, with the
+/// right bytes in the ring, and both halves come, A first, in turn.
+#[test]
+#[ignore = "22 seconds; needs VICTORY_METAL_PULL_MERGE=1 VICTORY_METAL_AB=merge"]
+fn the_halves_of_an_ab_run_take_turns() {
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let draws = [d(0), d(2), direct(1), d(0), d(3), d(1), direct(2), d(0)];
+    let [alone, runs] = [PLAIN_Z, MARK_Z].map(|z| Bench::model(&draws, |_| z));
+    let (mut halves, mut steps) = (Vec::new(), 0u32);
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(22) {
+        let from = b.run(&draws, b.marked.pipeline, false);
+        let took = b.taken(&draws, from);
+        let half = if took == alone {
+            'A'
+        } else {
+            assert!(took == runs, "step {steps}: neither half's bytes");
+            'B'
+        };
+        if halves.last().is_none_or(|&(h, _)| h != half) {
+            halves.push((half, start.elapsed().as_millis()));
+        }
+        steps += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("{steps} steps; halves from (ms): {halves:?}");
+    assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
+}
+
 /// What the runs save out of the game: a frame's worth of passes (40 of 110
 /// draws, a third of them of no group, the pipeline changing every few
 /// draws), one by one and in runs in turn. Says the medians of the time from
