@@ -1793,6 +1793,23 @@ fn desc1_of(p: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> wi
 }
 
 /// A texture's console memory and description; `None` for buffers.
+/// mac (`metal::mip_keep`'s census): how title resource `this` was made:
+/// its heap's kind, the heap flags, its backing (`'c'` committed, `'p'`
+/// placed, `'a'` at an address the title mapped), its description's flags
+/// and alignment.
+pub(crate) fn made_how(this: This) -> Option<(u32, u32, char, u32, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    let backing = match &r.backing {
+        Backing::Committed(_) => 'c',
+        Backing::Placed { .. } => 'p',
+        Backing::Address(_) => 'a',
+    };
+    Some((r.heap.kind, r.heap_flags, backing, r.desc.flags, r.desc.alignment))
+}
+
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;

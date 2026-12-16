@@ -1815,6 +1815,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let _how = super::mip_keep::making(resource);
     texture_of(memory as usize, &desc)
 }
 
@@ -1823,6 +1824,7 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    let _how = super::mip_keep::making(resource);
     let own = texture_of(memory as usize, &desc)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
     if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
@@ -2151,7 +2153,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u
 /// Each level dropped takes 3/4 of its memory. mac
 /// (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN=1`, `super::mip_keep`): 0 too for one
 /// of a size or a Metal `pixel_format` that is the screen's art rather than the
-/// world's, or with its whole chain of `mips` down to 1x1 (rule D); and with the census on, each texture it would cut is counted
+/// world's, or with its whole chain of `mips` down to 1x1 (rule D), or among
+/// the first MiB made while the loading screen shows (rule E); and with the census on, each texture it would cut is counted
 /// (`bytes`: with every level).
 #[allow(clippy::too_many_arguments)]
 fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32, pixel_format: u64, bytes: u64) -> u32 {
@@ -2170,10 +2173,14 @@ fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u
     if would == 0 {
         return 0;
     }
+    // Rule E counts every texture it would cut made in the loading phase, whatever becomes of it.
+    let first = mip_keep::keep_screen() && mip_keep::first(bytes);
     let fate = if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
         Fate::Copied
     } else if let Some(keep) = mip_keep::keep_screen().then(|| mip_keep::screen_rule(desc.width, desc.height, format::compressed(pixel_format), mips)).flatten() {
         Fate::Kept(keep)
+    } else if first {
+        Fate::Kept(mip_keep::Keep::First)
     } else {
         Fate::Cut
     };
@@ -2189,6 +2196,7 @@ fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u
             would,
             bytes,
             fate,
+            how: mip_keep::how(),
         });
     }
     drop
@@ -3866,12 +3874,23 @@ mod tests {
         let drop_mips = |w: u64, h: u32, f: u64, keep: bool, mips: u32| {
             TEST_DROP.with(|c| c.set(2));
             super::super::mip_keep::TEST_KEEP.with(|c| c.set(Some(keep)));
+            // Rule E off here (its count is the process's): `mip_keep`'s own test.
+            super::super::mip_keep::TEST_FIRST_MIB.with(|c| c.set(Some(0)));
             let d = mip_drop(0x7000_0000, &desc(w, h), kind::TWO, 1, 0, false, mips, f, 1 << 20);
             TEST_DROP.with(|c| c.set(0));
             super::super::mip_keep::TEST_KEEP.with(|c| c.set(None));
+            super::super::mip_keep::TEST_FIRST_MIB.with(|c| c.set(None));
             d
         };
         let drop = |w: u64, h: u32, f: u64, keep: bool| drop_mips(w, h, f, keep, 11);
+        // Without the switch rule E is never asked, at its default 64 MiB
+        // too: the loading phase's textures (frame 0 here) are cut as before.
+        TEST_DROP.with(|c| c.set(2));
+        super::super::mip_keep::TEST_KEEP.with(|c| c.set(Some(false)));
+        let before = (0..3).map(|_| mip_drop(0x7000_0000, &desc(1024, 1024), kind::TWO, 1, 0, false, 9, mtl::BC7_RGBA_UNORM, 1 << 20)).collect::<Vec<_>>();
+        TEST_DROP.with(|c| c.set(0));
+        super::super::mip_keep::TEST_KEEP.with(|c| c.set(None));
+        assert_eq!(before, [2, 2, 2], "no switch: the first screen's 1024² with 9 levels cut as before");
         // Rule D: 2048² BC with 12 levels (down to 1x1) is kept whole, with
         // 10 (down to 4x4, as the world's) it is cut; without the switch both are cut.
         assert_eq!(drop_mips(2048, 2048, mtl::BC3_RGBA, true, 12), 0, "a whole chain is kept");
