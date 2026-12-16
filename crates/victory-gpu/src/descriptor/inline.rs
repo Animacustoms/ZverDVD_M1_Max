@@ -322,8 +322,11 @@ mod tests {
     /// another; memory past 1 TiB is a table entry.
     #[test]
     fn placed_views_share_a_shape() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        // (Padding 0, as `VICTORY_VIEW_SHAPE_PADDING=1` reads it back: the test holds with it or without.)
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
+        desc[3] = 0;
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         assert_eq!(words(&view(false, desc), false), None, "not without =all");
         let mut seen = None;
