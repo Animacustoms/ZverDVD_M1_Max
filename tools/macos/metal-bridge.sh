@@ -130,6 +130,10 @@ static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_save_soon;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+// VICTORY_METAL_AMBIENT_OPT (`ambient_opt`): the depth cache's pipelines and buffer, the shading pass's groups 32x32.
+static id<MTLBuffer> ambient_depth;
+static id<MTLComputePipelineState> ambient_cached_gather, ambient_cached_raise;
+static int ambient_large_groups;
 
 // VICTORY_METAL_MSC_APPLE10_FLAGS=1 (a probe, off by default): the converter's compatibility
 // flags below Apple 10 (LOD bias 8, sample NaN to zero 32, 0x100) are left out, as on an
@@ -4377,22 +4381,40 @@ static const char *AMBIENT_SOURCE =
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
     "    cells[CELLS + 1u + at.y * CX + at.x] = float4(p, p.z * p.z);\n"
     "}\n"
+    // VICTORY_METAL_AMBIENT_OPT (macros; none without it: the code as before): AMBIENT_DEPTH_CACHE, the gather keeps
+    // its points' depth for the shading pass; AMBIENT_UNROLL, the cells' loop unrolled by 6 (2,304 = 6 x 384, same
+    // order); AMBIENT_RECIP, its two divides as a reciprocal and a reciprocal square root; AMBIENT_SHADE, the same
+    // in the shading pass. From the WinMac port (GPL-3.0).
     "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "                           device float *sample_z [[buffer(3)]],\n"
+    "#endif\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "    sample_z[at.y * PX + at.x] = p.z;\n"
+    "#endif\n"
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
+    "#if AMBIENT_UNROLL\n"
+    "#pragma clang loop unroll_count(6)\n"
+    "#endif\n"
     "    for (uint i = 0; i < CELLS; i++) {\n"
     "        float4 c = cells[CELLS + 1u + i];\n"
     "        float3 L = cells[i].xyz;\n"
     "        float3 d = c.xyz - p;\n"
     "        float dd = dot(d, d);\n"
+    "#if AMBIENT_RECIP\n"
+    "        float w = c.w * fast::divide(1.0f, dd + r2);\n"
+    "        float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
+    "#else\n"
     "        float w = c.w / (dd + r2);\n"
     "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
+    "#endif\n"
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
@@ -4403,6 +4425,9 @@ static const char *AMBIENT_SOURCE =
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "                          device const float *sample_z [[buffer(3)]],\n"
+    "#endif\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
@@ -4425,14 +4450,31 @@ static const char *AMBIENT_SOURCE =
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
     "            float shut = 0.0f;\n"
+    "#if AMBIENT_SHADE\n"
+    "            float2 invSize = 1.0f / size;\n"
+    "            float xScale = s.tan_y * size.x / size.y;\n"
+    "            float invRadius2 = 1.0f / (s.radius * s.radius);\n"
+    "#endif\n"
     "            const int N = 12;\n"
     "            for (int i = 0; i < N; i++) {\n"
     "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
     "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
+    "#if AMBIENT_SHADE\n"
+    "                int2 q = p + int2(round(o));\n"
+    "                float raw = depth.read(uint2(clamp(q, int2(0), int2(size) - 1))).x;\n"
+    "                float z = min(fast::divide(s.near_z, max(raw, 1e-7f)), 1000.0f);\n"
+    "                float2 ndc = (float2(q) + 0.5f) * invSize * 2.0f - 1.0f;\n"
+    "                float3 v = float3(ndc.x * xScale * z, -ndc.y * s.tan_y * z, z) - c;\n"
+    "#else\n"
     "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
+    "#endif\n"
     "                float vv = dot(v, v);\n"
     "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
+    "#if AMBIENT_SHADE\n"
+    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv * invRadius2);\n"
+    "#else\n"
     "                shut += max(over, 0.0f) / sqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
+    "#endif\n"
     "            }\n"
     "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
     "        }\n"
@@ -4440,18 +4482,35 @@ static const char *AMBIENT_SOURCE =
     "        int2 g0 = int2(floor(g));\n"
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
+    "#if AMBIENT_SHADE\n"
+    "        float invZ = 1.0f / c.z;\n"
+    "#endif\n"
     "        float sum = 0.0f;\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "            float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
+    "#else\n"
     "            float z = seen(depth, int2((float2(q) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y).z;\n"
+    "#endif\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "#if AMBIENT_SHADE\n"
+    "            float w = fast::divide(bx * by + 1e-3f, 0.02f + abs(z - c.z) * invZ);\n"
+    "#else\n"
     "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
+    "#endif\n"
     "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "        }\n"
+    "#if AMBIENT_SHADE\n"
+    "        float invSum = 1.0f / sum;\n"
+    "        float3 all = float3(sr.w, sg.w, sb.w) * invSum;\n"
+    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * invSum;\n"
+    "#else\n"
     "        float3 all = float3(sr.w, sg.w, sb.w) / sum;\n"
     "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
+    "#endif\n"
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
     "    }\n"
@@ -4500,6 +4559,32 @@ static const char *AMBIENT_SOURCE =
     "    }\n"
     "}\n";
 
+// VICTORY_METAL_AMBIENT_OPT=<recip,shade,unroll,large,depth,g84 or all> (off by default; VICTORY_AMBIENT=estimate's
+// kernels): recip, shade, unroll, depth: the macros of AMBIENT_SOURCE (depth: the gather keeps its points' depth in
+// `ambient_depth` and the shading pass right after it reads them there); large: the shading pass in 32x32 groups
+// (where the pipeline allows 1024 threads); g84: the gather in 8x4 groups, not 8x2 (16 threads: half a SIMD). The
+// first five from the WinMac port (GPL-3.0); g84 ours. Read once.
+enum { AO_RECIP = 1, AO_SHADE = 2, AO_UNROLL = 4, AO_LARGE = 8, AO_DEPTH = 16, AO_G84 = 32 };
+static unsigned ambient_opt(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_AMBIENT_OPT");
+        unsigned bits = 0;
+        if (e && *e) {
+            static const char *const names[] = {"recip", "shade", "unroll", "large", "depth", "g84"};
+            if (strcmp(e, "all") == 0) bits = 63;
+            else
+                for (int i = 0; i < 6; i++) {
+                    const char *at = strstr(e, names[i]);
+                    const size_t n = strlen(names[i]);
+                    if (at && (at == e || at[-1] == ',') && (at[n] == 0 || at[n] == ',')) bits |= 1u << i;
+                }
+        }
+        v = (int)bits;
+    }
+    return (unsigned)v;
+}
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
     static id<MTLComputePipelineState> made[7];
@@ -4510,7 +4595,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:nil error:&e];
+        // VICTORY_METAL_AMBIENT_OPT: the macros (options of the default math mode, as nil gives); without it nil.
+        const unsigned opt = ambient_opt();
+        MTLCompileOptions *co = nil;
+        if (opt & (AO_RECIP | AO_SHADE | AO_UNROLL)) {
+            co = [MTLCompileOptions new];
+            co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
+                                      @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0)};
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int i = 0; i < 7; i++) {
@@ -4518,6 +4611,29 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "victory_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
+        if ((opt & AO_LARGE) && made[4]) ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
+        if ((opt & AO_DEPTH) && made[3] && made[4]) {
+            MTLCompileOptions *cc = [MTLCompileOptions new];
+            NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
+            macros[@"AMBIENT_DEPTH_CACHE"] = @1;
+            cc.preprocessorMacros = macros;
+            id<MTLLibrary> cached = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:cc error:&e];
+            id<MTLFunction> gather = [cached newFunctionWithName:names[3]];
+            id<MTLFunction> raise = [cached newFunctionWithName:names[4]];
+            if (gather && raise) {
+                ambient_cached_gather = [device newComputePipelineStateWithFunction:gather error:&e];
+                ambient_cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
+                if (ambient_cached_gather && ambient_cached_raise &&
+                    (!ambient_large_groups || ambient_cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                    ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+            }
+            if (!ambient_depth) fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT: no depth cache, the passes as before\n");
+        }
+        if (opt)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT:%s%s%s%s%s%s\n", (opt & AO_RECIP) ? " recip" : "",
+                    (opt & AO_SHADE) ? " shade" : "", (opt & AO_UNROLL) ? " unroll" : "",
+                    ambient_large_groups ? " large (shading 32x32)" : (opt & AO_LARGE) ? " large refused (8x8)" : "",
+                    ambient_depth ? " depth (cache)" : "", (opt & AO_G84) ? " g84 (gather 8x4)" : "");
     });
     return pass < 7 ? made[pass] : nil;
 }
@@ -6430,6 +6546,8 @@ static NTSTATUS submit(void *p)
         // every further one counts as new).
         int dmr_prev = 0, dmr_args_only = 0, dmr_len = 0, pp_n = 0, pp_sets_here = 0, pp_returns_here = 0;
         u64 dmr_pipe = 0, dmr_breaker = 0, pp_seen[64];
+        // VICTORY_METAL_AMBIENT_OPT=depth: the operands of the ambient gather just encoded that kept its depth.
+        const u64 *ambient_gathered = NULL;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
@@ -7921,6 +8039,27 @@ static NTSTATUS submit(void *p)
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
+                // VICTORY_METAL_AMBIENT_OPT (`ambient_opt`; as before without it). depth: a gather of the whole
+                // 160 x 90 (20 x 45 groups of 8x2) keeps its depth, and the shading pass right after it in the stream,
+                // with the same depth view and constants, reads it there (`ambient_gathered`).
+                MTLSize ag = MTLSizeMake(o[4], o[5], o[6]), at_ = tgs[o[0]];
+                const int store_depth = ambient_depth && o[0] == 3 && o[2] && o[4] == 20 && o[5] == 45 && o[6] == 1;
+                const int use_depth = ambient_depth && o[0] == 4 && ambient_gathered && o == ambient_gathered + 10 &&
+                    o[2] == ambient_gathered[2] && o[8] && o[8] == ambient_gathered[8] &&
+                    !memcmp((const void *)(uintptr_t)o[7], (const void *)(uintptr_t)ambient_gathered[7], o[8]);
+                ambient_gathered = store_depth ? o : NULL;
+                if (store_depth) ap = ambient_cached_gather;
+                if (use_depth) ap = ambient_cached_raise;
+                if (o[0] == 3 && (ambient_opt() & AO_G84)) {
+                    // The stream counts 8x2 groups: the same threads in 8x4 ones (the kernel checks its bounds).
+                    ag.height = (ag.height * 2 + 3) / 4;
+                    at_ = MTLSizeMake(8, 4, 1);
+                } else if (o[0] == 4 && ambient_large_groups) {
+                    // The stream counts 8x8 groups: 4x4 of them a group.
+                    ag.width = (ag.width + 3) / 4;
+                    ag.height = (ag.height + 3) / 4;
+                    at_ = MTLSizeMake(32, 32, 1);
+                }
                 compute_cause = ENC_CLEAR_UAV;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -7932,8 +8071,8 @@ static NTSTATUS submit(void *p)
                 if (o[1]) [compute setTexture:TOBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:TOBJ(o[2]) atIndex:1];
                 if (o[3]) [compute setTexture:TOBJ(o[3]) atIndex:2];
-                [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
-                        threadsPerThreadgroup:tgs[o[0]]];
+                if (store_depth || use_depth) [compute setBuffer:ambient_depth offset:0 atIndex:3];
+                [compute dispatchThreadgroups:ag threadsPerThreadgroup:at_];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 compute_dirty = 0;
                 break;
