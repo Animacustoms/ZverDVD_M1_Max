@@ -111,12 +111,51 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// mac (`VICTORY_VIEW_SHAPE_PADDING=1`, off by default): a placed view's
+/// shape has its padding words 0 ([`shape_of_as`]). Read once; said once.
+fn padding_cleared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_VIEW_SHAPE_PADDING");
+        if on {
+            tracing::info!("VICTORY_VIEW_SHAPE_PADDING=1: the padding words of placed view shapes are 0");
+        }
+        on
+    })
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    shape_of_as(unordered, resource, desc, padding_cleared())
+}
+
+/// [`shape_of`]; with `clear` the words of the two descriptions that are
+/// padding between their fields are 0 in the shape. The title fills its
+/// descriptions field by field on its stack, so those words hold whatever
+/// was there, and nearly every view of a buffer is a shape of its own,
+/// kept for the run (the WinMac port, a96774a, 10 December, GPL-3.0: 2.36
+/// million shapes after six minutes). The padding: word 1 of the resource
+/// description (after its dimension, before the 8-byte alignment) and its
+/// last word (after the flags); word 3 of a shader view's description
+/// (before its union, of 8-byte fields); word 9 of a buffer view's, shader
+/// or unordered (after the buffer member's flags). Nothing reads them: the
+/// first ten words are taken as the D3D12 structure where they are used.
+fn shape_of_as(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], clear: bool) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    let mut resource = *resource;
+    if clear {
+        (resource[1], resource[13]) = (0, 0);
+        if !unordered {
+            rest[3] = 0;
+        }
+        // The view dimension: buffer (1) for shader and unordered views alike.
+        if rest[1] == 1 {
+            rest[9] = 0;
+        }
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -221,6 +260,39 @@ pub(super) fn shapes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_VIEW_SHAPE_PADDING`: views that differ in padding alone are
+    /// one shape with it, two without; the other words and the address stay.
+    #[test]
+    fn padding_alone_makes_no_new_shape_with_the_switch() {
+        let resource: [u32; 14] = std::array::from_fn(|i| 100 + i as u32);
+        let mut buffer: [u32; 16] = std::array::from_fn(|i| 200 + i as u32);
+        buffer[1] = 1; // a buffer view
+        let mut texture = buffer;
+        texture[1] = 4; // a 2D texture view
+        let mut dirty_resource = resource;
+        (dirty_resource[1], dirty_resource[13]) = (0xdead, 0xbeef);
+        let mut dirty_buffer = buffer;
+        (dirty_buffer[3], dirty_buffer[9]) = (0xdead, 0xbeef);
+        for unordered in [false, true] {
+            let (a, at) = shape_of_as(unordered, &resource, &buffer, true);
+            let (b, bt) = shape_of_as(unordered, &dirty_resource, &dirty_buffer, true);
+            assert_eq!(at, bt);
+            assert_eq!(at, 210 | 211 << 32);
+            // Word 3 is padding in a shader view only: an unordered view's
+            // buffer member starts at word 2.
+            assert_eq!(a == b, !unordered, "unordered {unordered}");
+            let clean = shape_of_as(unordered, &resource, &buffer, false).0;
+            assert_ne!(clean, shape_of_as(unordered, &dirty_resource, &dirty_buffer, false).0, "without the switch, as before");
+        }
+        let (a, _) = shape_of_as(false, &resource, &buffer, true);
+        assert_eq!((a.1[1], a.1[13], a.2[3], a.2[9]), (0, 0, 0, 0));
+        assert_eq!((a.1[0], a.1[12], a.2[2], a.2[8]), (100, 112, 202, 208), "the fields stay");
+        // A texture view's word 9 is a field: kept.
+        let mut other = texture;
+        other[9] = 7;
+        assert_ne!(shape_of_as(false, &resource, &texture, true).0, shape_of_as(false, &resource, &other, true).0);
+    }
 
     /// Constant buffer views are named whole in their records: any address
     /// a program can have, any size below 16 KiB, multiples of 256 bytes up

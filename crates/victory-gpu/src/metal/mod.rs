@@ -471,6 +471,15 @@ struct Presenting {
 
 /// How often the frame line is written.
 const REPORT: Duration = Duration::from_secs(5);
+
+/// `VICTORY_METAL_VIEW_LOG=1` (log only, off by default): the frame line
+/// is followed by the view table's (`crate::descriptor::log_views`: its
+/// entries and the placed views' shapes). Read once.
+#[cfg(windows)]
+fn view_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_VIEW_LOG"))
+}
 /// Frames between checks that the drawable still has the window's size.
 pub(crate) const REFIT: u64 = 30;
 /// Tries for a layer before presenting stops for the run.
@@ -526,6 +535,13 @@ impl Metal {
             // Draws and dispatches left out for want of a pipeline: not made yet, refused.
             let [unmade, refused] = crate::pipeline::take_left_out();
             crate::descriptor::reports::log(frames);
+            // mac: the view table's line, which only the D3D12 path's frame
+            // line wrote (host.rs), with `VICTORY_METAL_VIEW_LOG=1` (it walks
+            // the table under its read lock).
+            #[cfg(windows)]
+            if view_log() {
+                crate::descriptor::log_views(frames);
+            }
             crate::texback::log(frames);
             upload_stats::log(frames);
             streaming::log(frames);
