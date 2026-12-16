@@ -692,6 +692,9 @@ pub(crate) struct MetalHeap {
     /// another thread still makes the slots it took (and its submission
     /// goes ahead of them).
     draining: Mutex<()>,
+    /// Slots with an entry the GPU has yet to write ([`MetalHeap::set`]), a
+    /// bit each: every later entry of such a slot goes the same way.
+    late_bits: Box<[AtomicU64]>,
 }
 
 /// mac (`crate::put_off`): what a draw needs at once of a slot put off: the
@@ -771,6 +774,7 @@ impl MetalHeap {
             slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
+            late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -1469,8 +1473,7 @@ impl MetalHeap {
         if let Some(roots) = &self.slot_tex_root {
             roots[idx_u].store(0, Ordering::Relaxed);
         }
-        // SAFETY: inside our entries.
-        unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
+        self.set(index, unwritten(self.sampler), false, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1481,6 +1484,48 @@ impl MetalHeap {
         }
         self.keys[idx_u].store(0, Ordering::Release);
         (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
+    }
+
+    /// Writes slot `index`'s entry, every entry of a title slot's: at once,
+    /// or, when it is `late` or the slot has a late entry still to write, by
+    /// the GPU, after what was submitted before ([`take_late`]). Work
+    /// submitted already reads the old entry until then, and `old`, the
+    /// texture that one views, is kept. The caller holds the slot's stripe
+    /// (or, in [`forget_uses`], `BUILDING.write()`).
+    ///
+    /// From the WinMac port (GPL-3.0), where a general switch sends every
+    /// entry of a texture waiting for its upload this way; that switch is
+    /// not here.
+    fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
+        let i = index as usize;
+        let bit = 1u64 << (i & 63);
+        if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
+            // SAFETY: inside our entries.
+            unsafe { write_entry(self.entries.add(i), entry) };
+            return;
+        }
+        let me = self as *const MetalHeap as usize;
+        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = LATE_TURN.fetch_add(1, Ordering::Relaxed);
+        slots.get_or_insert_with(HashMap::new).entry((me, index)).or_default().push(Waiting { turn, entry, staged: 0 });
+        self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
+        LATE_PENDING.fetch_add(1, Ordering::Release);
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, old: old.cloned() });
+        LATE_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The entries slot `index` still waits for, oldest first, given to
+    /// `look` under their lock; nothing for a slot written at once. Read it
+    /// before the slot's own entry: one the GPU wrote meanwhile is there.
+    fn waiting(&self, index: usize, look: impl FnOnce(&mut Vec<Waiting>)) {
+        if self.late_bits[index >> 6].load(Ordering::Acquire) & 1u64 << (index & 63) == 0 {
+            return;
+        }
+        let me = self as *const MetalHeap as usize;
+        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = slots.as_mut().and_then(|m| m.get_mut(&(me, index as u32))) {
+            look(w);
+        }
     }
 
     /// Writes resolved `view` for `key` into slot `index` while holding
@@ -1675,8 +1720,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        // SAFETY: inside our entries.
-        unsafe { write_entry(self.entries.add(idx_u), entry) };
+        self.set(index, entry, false, old_tex.as_ref());
         #[cfg(test)]
         stall_point();
         if let Some((_, addresses, _)) = &self.memory {
@@ -1844,6 +1888,12 @@ static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
 /// promotion has written it by then, and one after it finds the new one.
 /// Only the view word changes (one atomic store): a shader reading the
 /// entry meanwhile reads the old id or the new one, never a torn entry.
+///
+/// A slot whose late entry ([`MetalHeap::set`]) names an old id would take it
+/// back when the GPU writes it: the entry is changed where it waits, in the
+/// staging memory too if a stream copies it from there already; and as the
+/// GPU may have read that before, the slot gets one more late entry, with
+/// the new id.
 pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1857,6 +1907,24 @@ pub(crate) fn repoint(ids: &HashMap<u64, u64>) -> u64 {
             let end = (first + 256).min(count);
             let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             for idx in first..end {
+                let mut again = None;
+                heap.waiting(idx, |waiting| {
+                    let last = waiting.len().wrapping_sub(1);
+                    for (k, w) in waiting.iter_mut().enumerate() {
+                        let Some(&new) = ids.get(&w.entry.view) else { continue };
+                        w.entry.view = new;
+                        rewritten += 1;
+                        if w.staged != 0 {
+                            // SAFETY: an entry in staging memory of ours, kept (with this record of it,
+                            // which goes first) until the GPU has copied it; 8-byte aligned.
+                            unsafe { &*((w.staged + std::mem::offset_of!(Entry, view)) as *const AtomicU64) }.store(new, Ordering::Release);
+                            again = (k == last).then_some(w.entry);
+                        }
+                    }
+                });
+                if let Some(entry) = again {
+                    heap.set(idx as u32, entry, true, None);
+                }
                 // SAFETY: inside the entries; `Entry` is three `u64`s, 8-byte aligned.
                 let words = unsafe { &*(heap.entries.add(idx).cast::<[AtomicU64; 3]>()) };
                 if let Some(&new) = ids.get(&words[1].load(Ordering::Acquire)) {
@@ -1915,8 +1983,8 @@ fn forget_uses(wrap_id: u64) {
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
-                // SAFETY: inside its entries.
-                unsafe { write_entry(h.entries.add(slot), Entry { gpu: pages::null_gpu(false), view, metadata: 0 }) };
+                // (Under `BUILDING.write()`: no slot's making runs beside it.)
+                h.set(slot as u32, Entry { gpu: pages::null_gpu(false), view, metadata: 0 }, false, None);
                 added.push(slot as u32);
             }
         }
@@ -2011,10 +2079,183 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// An entry for the GPU to write ([`MetalHeap::set`]): its slot, its turn
+/// (what it is, is in [`LATE_SLOTS`]) and the texture the slot viewed.
+struct Late {
+    heap: usize,
+    index: u32,
+    turn: u64,
+    old: Option<Arc<crate::metal::texture::MetalTexture>>,
+}
+
+/// An entry a slot waits for.
+#[derive(Clone, Copy, Debug)]
+struct Waiting {
+    turn: u64,
+    entry: Entry,
+    /// Where a stream copies it from (0: in none yet, or a later entry of the
+    /// slot is copied in its place).
+    staged: usize,
+}
+
+/// The late entries no stream has yet, in their order.
+static LATE: Mutex<Vec<Late>> = Mutex::new(Vec::new());
+/// Per (heap, slot): the entries the GPU has yet to write, oldest first.
+/// Taken after a slot's stripe and before [`LATE`].
+static LATE_SLOTS: Mutex<Option<HashMap<(usize, u32), Vec<Waiting>>>> = Mutex::new(None);
+static LATE_TURN: AtomicU64 = AtomicU64::new(0);
+/// Late entries whose stream is not queued for submission yet
+/// ([`late_queued`]).
+static LATE_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Entries made late so far, and those found not written once their
+/// submission was over, which the CPU wrote then (none, unless a stream
+/// stopped).
+static LATE_WRITES: AtomicU64 = AtomicU64::new(0);
+static LATE_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// (entries made late, those the GPU did not write) so far.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn late_writes() -> (u64, u64) {
+    (LATE_WRITES.load(Ordering::Relaxed), LATE_MISSED.load(Ordering::Relaxed))
+}
+
+/// Whether a submission must take the late entries before its lists, or wait
+/// for another thread's that has taken them and not queued them yet
+/// (`crate::metal::queue`): its lists may read the slots.
+pub(crate) fn late_pending() -> bool {
+    LATE_PENDING.load(Ordering::Acquire) != 0
+}
+
+/// Late entries whose stream is recorded: the `.0` of them are over, as far
+/// as [`late_pending`] goes, once the stream is queued ([`late_queued`]).
+#[must_use]
+pub(crate) struct Taken(u64);
+
+/// The stream that holds what [`take_late`] recorded is queued.
+pub(crate) fn late_queued(taken: Taken) {
+    LATE_PENDING.fetch_sub(taken.0, Ordering::Release);
+}
+
+/// Entries a submission writes: their slots take entries at once again
+/// when it is dropped, once the GPU ran it.
+pub(crate) struct Published(Vec<(Arc<MetalHeap>, Late)>);
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (h, late) in &self.0 {
+            written(&mut slots, late, Some(h));
+        }
+        // (The heaps and textures go after the lock: a heap's end takes it.)
+        drop(slots);
+    }
+}
+
+/// A late entry was written (or its heap went: no `h`). After a slot's last
+/// one its entry is as it says, or the CPU makes it so: its stream stopped.
+fn written(slots: &mut Option<HashMap<(usize, u32), Vec<Waiting>>>, late: &Late, h: Option<&MetalHeap>) {
+    let Some(map) = slots.as_mut() else { return };
+    let key = (late.heap, late.index);
+    let Some(waiting) = map.get_mut(&key) else { return };
+    let last = waiting.last().copied();
+    waiting.retain(|w| w.turn != late.turn);
+    if !waiting.is_empty() {
+        return;
+    }
+    map.remove(&key);
+    if let (Some(h), Some(last)) = (h, last) {
+        let i = late.index as usize;
+        // SAFETY: inside a live heap's entries.
+        unsafe {
+            if h.entries.add(i).read_volatile() != last.entry {
+                LATE_MISSED.fetch_add(1, Ordering::Relaxed);
+                write_entry(h.entries.add(i), last.entry);
+            }
+        }
+        h.late_bits[i >> 6].fetch_and(!(1u64 << (i & 63)), Ordering::Release);
+    }
+}
+
+/// Heap `heap` went: its entries are not written, nor into a heap made at
+/// its address.
+fn forget_late(heap: usize) {
+    if !late_pending() {
+        return;
+    }
+    let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<Late> = LATE.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |e| e.heap == heap).collect();
+    for late in &gone {
+        written(&mut slots, late, None);
+    }
+    drop(slots);
+    LATE_PENDING.fetch_sub(gone.len() as u64, Ordering::Release);
+}
+
+/// Records into `stream`, after the uploads it holds, the GPU's writes of
+/// the late entries: each slot's last. The staging memory to keep until the
+/// GPU ran it, and what to hand to [`late_queued`] once the stream is
+/// queued. One at a time, from here until then (`crate::metal::queue`): two
+/// streams' entries for a slot are written in the order they were made.
+///
+/// From the WinMac port (GPL-3.0).
+pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::metal::texture::Staging>, Taken) {
+    let (late, heaps) = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
+        let heaps: HashMap<usize, Arc<MetalHeap>> =
+            late.iter().filter_map(|l| Some((l.heap, live.as_ref()?.get(&l.heap)?.upgrade()?))).collect();
+        (late, heaps)
+    };
+    let taken = Taken(late.len() as u64);
+    if late.is_empty() {
+        return (None, taken);
+    }
+    // Each slot's last, in slot order.
+    let last: std::collections::BTreeMap<(usize, u32), u64> =
+        late.iter().filter(|l| heaps.contains_key(&l.heap)).map(|l| ((l.heap, l.index), l.turn)).collect();
+    let size = size_of::<Entry>();
+    let staged = (!last.is_empty()).then(|| crate::metal::texture::stage(last.len() * size)).flatten();
+    let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
+    let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, at, _)) = &staged {
+        for (k, (&(heap, index), &turn)) in last.iter().enumerate() {
+            let waiting = slots.as_mut().and_then(|m| m.get_mut(&(heap, index))).and_then(|w| w.iter_mut().find(|w| w.turn == turn));
+            let Some(w) = waiting else { unreachable!("a late entry without its slot's record") };
+            // SAFETY: inside the staging memory, page-aligned.
+            let to = unsafe { at.cast::<Entry>().add(k) };
+            // SAFETY: as above; the GPU reads it once the stream runs.
+            unsafe { to.write(w.entry) };
+            w.staged = to as usize;
+            match runs.last_mut() {
+                Some((h, first, _, n)) if *h == heap && *first + *n == index => *n += 1,
+                _ => runs.push((heap, index, k, 1)),
+            }
+        }
+    }
+    let mut kept = Vec::with_capacity(late.len());
+    for l in late {
+        match heaps.get(&l.heap) {
+            Some(h) => kept.push((h.clone(), l)),
+            None => written(&mut slots, &l, None),
+        }
+    }
+    drop(slots);
+    // Without staging memory the CPU writes them, as this goes ([`written`]).
+    let published = Published(kept);
+    let Some((buffer, _, mut staging)) = staged else { return (None, taken) };
+    for (heap, first, k, n) in runs {
+        let to = u64::from(first) * size as u64;
+        stream.copy((buffer, (k * size) as u64), (heaps[&heap].handle, to), u64::from(n) * size as u64);
+    }
+    staging.keep(published);
+    (Some(staging), taken)
+}
+
 impl Drop for MetalHeap {
     fn drop(&mut self) {
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
+        forget_late(self_addr);
         for stripe in self.slot_locks.iter() {
             let textures = stripe.lock().unwrap_or_else(|e| e.into_inner()).take_all();
             for t in textures {
@@ -2680,6 +2921,13 @@ fn sweep_shadows() -> usize {
             let end = (first + 256).min(count);
             let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             for idx in first..end {
+                // (And what the GPU is yet to write there, every entry of it: work submitted between
+                // two of them reads the first.)
+                heap.waiting(idx, |waiting| {
+                    for w in waiting.iter() {
+                        unnamed.remove(&w.entry.view);
+                    }
+                });
                 // SAFETY: inside the entries; `Entry` is three `u64`s, 8-byte aligned.
                 let words = unsafe { &*(heap.entries.add(idx).cast::<[AtomicU64; 3]>()) };
                 unnamed.remove(&words[1].load(Ordering::Acquire));
@@ -3206,6 +3454,281 @@ mod tests {
         }
     }
 
+    /// Whether slot `index` of `h` takes its entries at once again, waited for:
+    /// another test's submission may have taken the late ones too.
+    fn settled(h: &MetalHeap, index: usize) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.late_bits[index >> 6].load(Ordering::Acquire) & 1 << (index & 63) != 0 {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Submits what is late, as `crate::metal::queue` does.
+    fn submit_late() {
+        crate::metal::queue::execute(std::ptr::null(), &[]);
+    }
+
+    fn numbered(v: u64) -> Entry {
+        Entry { gpu: v, view: v + 1, metadata: v + 2 }
+    }
+
+    /// From the WinMac port (GPL-3.0).
+    #[test]
+    fn late_entries_are_written_by_the_gpu_and_hold_later_ones_back() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED late_entries_are_written_by_the_gpu_and_hold_later_ones_back: no Metal bridge");
+            return;
+        };
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        // (Kept from the other tests' submissions until it goes.)
+        let alone = crate::metal::queue::hold_late();
+        h.set(5, numbered(10), false, None);
+        assert_eq!(read(5), numbered(10), "written at once");
+        h.set(5, numbered(20), true, None);
+        h.set(5, numbered(30), false, None);
+        h.set(6, numbered(40), false, None);
+        assert_eq!(read(6), numbered(40), "other slots are written at once");
+        drop(alone);
+        submit_late();
+        assert!(settled(&h, 5), "the slot takes entries at once again");
+        assert_eq!(read(5), numbered(30), "the GPU wrote the slot's last entry");
+        h.set(5, numbered(50), false, None);
+        assert_eq!(read(5), numbered(50));
+        assert_eq!(late_writes().1, 0, "none the GPU left out");
+    }
+
+    /// From the WinMac port (GPL-3.0).
+    #[test]
+    fn a_heap_that_goes_drops_its_late_entries() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_heap_that_goes_drops_its_late_entries: no Metal bridge");
+            return;
+        };
+        let _alone = crate::metal::queue::hold_late();
+        let at = Arc::as_ptr(&h) as usize;
+        h.set(2, Entry::default(), true, None);
+        drop(h);
+        assert!(!LATE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.heap == at), "no entry is left for a heap made at its address");
+        let slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!slots.iter().flatten().any(|((heap, _), _)| *heap == at));
+    }
+
+    /// A slot with a late entry to come, written again through each of the
+    /// functions that write slots: the last entry is the one that stays.
+    #[test]
+    fn every_writer_of_slots_goes_behind_a_late_entry() {
+        let Some(h) = MetalHeap::new(false, 1 << 11) else {
+            println!("SKIPPED every_writer_of_slots_goes_behind_a_late_entry: no Metal bridge");
+            return;
+        };
+        let alone = crate::metal::queue::hold_late();
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        // SAFETY: a fresh allocation of ours.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        let place = crate::metal::memory::translate(data, 64).expect("wrapped");
+        let first = [read(1), read(2), read(3)];
+        for i in 1..4 {
+            h.set(i, numbered(100), true, None);
+        }
+        // 1: the title clears it. 2: it is made from a view. 3: its wrap goes.
+        h.clear_in_stripe(&mut h.slot_locks[0].lock().unwrap(), 1);
+        let view = View::Constant(data, 256);
+        let [i, generation] = super::super::inline::words(&view, false).expect("a constant buffer view named whole");
+        let records = [[0u32; 4], [0; 4], [VIEW_TAG, i, generation, 0]];
+        h.mirror(2, records[2].as_ptr() as u64);
+        h.keys[3].store(7, Ordering::Release);
+        h.slot_wraps[3].store(place.wrap_id, Ordering::Relaxed);
+        h.slot_nulls[3].store(9, Ordering::Relaxed);
+        h.note_use_chunk(place.wrap_id, 0);
+        // The wrap's end (slot 2's too, so made again after).
+        crate::metal::memory::unwrap(data as usize, 0);
+        assert_eq!([read(1), read(2), read(3)], first, "nothing is written before the GPU writes it");
+        drop(alone);
+        submit_late();
+        assert!((1..4).all(|i| settled(&h, i)));
+        assert_eq!(read(1), unwritten(false), "cleared");
+        assert_eq!(read(3), Entry { gpu: pages::null_gpu(false), view: 9, metadata: 0 }, "its wrap gone");
+        assert_eq!((read(2).gpu, read(2).metadata), (pages::null_gpu(false), 0), "made, and its wrap gone");
+        assert_eq!(h.keys[2].load(Ordering::Acquire), FORGOTTEN_KEY);
+        assert_eq!(late_writes().1, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(data as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// [`repoint`] (a promoted texture's old id) finds an entry wherever it
+    /// waits: before a stream takes it, and in the staging memory of a stream
+    /// not submitted yet; and [`sweep_shadows`]' look counts what waits.
+    #[test]
+    fn a_promoted_id_is_changed_where_it_waits() {
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED a_promoted_id_is_changed_where_it_waits: no Metal bridge");
+            return;
+        };
+        let alone = crate::metal::queue::hold_late();
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        // Ids no texture has.
+        let (old, new, other) = (0xdead_0000_0001u64, 0xdead_0000_0002u64, 0xdead_0000_0003u64);
+        let entry = |view: u64| Entry { gpu: 0, view, metadata: 0 };
+        h.set(1, entry(old), true, None); // waits
+        h.set(2, entry(old), true, None); // behind it another
+        h.set(2, entry(other), false, None);
+        let waits = |i: usize| {
+            let mut views = Vec::new();
+            h.waiting(i, |w| views.extend(w.iter().map(|w| w.entry.view)));
+            views
+        };
+        assert_eq!((waits(1), waits(2), waits(3)), (vec![old], vec![old, other], vec![]));
+        let ids = HashMap::from([(old, new)]);
+        assert_eq!(repoint(&ids), 2);
+        assert_eq!((waits(1), waits(2)), (vec![new], vec![new, other]), "changed before a stream has them, none added");
+        // In a stream, not submitted yet.
+        h.set(3, entry(old), true, None);
+        let mut stream = crate::metal::Stream::default();
+        let (staging, taken) = take_late(&mut stream);
+        let staging = staging.expect("staging memory");
+        assert!(repoint(&ids) >= 1);
+        assert_eq!(waits(3), [new, new], "and one more entry, as the GPU may have read the first");
+        let serial = m.submit(&mut stream).expect("submitted");
+        late_queued(taken);
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!((read(1), read(2), read(3)), (entry(new), entry(other), entry(new)), "the stream's copy was changed too");
+        drop(staging);
+        assert_eq!(waits(3), [new]);
+        drop(alone);
+        submit_late();
+        assert!((1..4).all(|i| settled(&h, i)));
+        assert_eq!(read(3), entry(new));
+        assert_eq!(late_writes().1, 0);
+    }
+
+    /// The order on the GPU: work submitted before a slot's late entry reads
+    /// the old view, though it still runs when the entry is made, and work
+    /// after reads the new one.
+    #[test]
+    fn work_submitted_before_a_late_entry_reads_the_old_one() {
+        let name = "work_submitted_before_a_late_entry_reads_the_old_one";
+        let (Some(m), Some(h)) = (crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let (.., pipeline, _) = past_views_program(m, true);
+        let (data, out) = (views.memory[0], views.memory[1]);
+        // Slots 1 and 3: typed views of 16 elements of `out`, from 0 and from 32. Slot 2: 16 dwords of `data`
+        // from 0 (100 and on), and late from dword 16 (116 and on). (The strides are PastViews's: slot 3's too.)
+        let typed = |first: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[2], d[4]) = (2, 1, first, 16);
+            buffer_view(out, 1 << 16, Some(&d), true, &mut SlotMeta::default())
+        };
+        let raw = |first: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[4], d[6], d[8]) = (39, 1, first, 16, 1);
+            buffer_view(data, 1 << 16, Some(&d), false, &mut SlotMeta::default())
+        };
+        // SAFETY: the strides table's fourth dword; the GPU is idle.
+        unsafe { (views.memory[2] as *mut u32).add(3).write(16) };
+        h.set(1, typed(0), false, None);
+        h.set(3, typed(32), false, None);
+        for round in 0..8 {
+            let alone = crate::metal::queue::hold_late();
+            h.set(2, raw(0), false, None);
+            // SAFETY: the GPU is idle; `out`'s 64 KiB.
+            unsafe { std::slice::from_raw_parts_mut(out as *mut f32, 1 << 14) }.fill(-1.0);
+            let dispatch = |s: &mut crate::metal::Stream, uav: u32| {
+                s.dispatch(pipeline.handle, pipeline.threads, (h.handle(), 0), &views.arguments(uav, 2, 0, 0), [1, 1, 1]);
+            };
+            // Long: thousands of dispatches one after another, the last one's stores stay.
+            let mut before = crate::metal::Stream::default();
+            for _ in 0..4000 {
+                dispatch(&mut before, 1);
+                before.barrier();
+            }
+            let first = m.submit(&mut before).expect("submitted");
+            h.set(2, raw(16), true, None);
+            let running = m.completed() < first;
+            let mut after = crate::metal::Stream::default();
+            let (staging, taken) = take_late(&mut after);
+            dispatch(&mut after, 3);
+            let serial = m.submit(&mut after).expect("submitted");
+            late_queued(taken);
+            drop(alone);
+            assert!(m.wait(serial, std::time::Duration::from_secs(20)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            drop(staging);
+            // SAFETY: the GPU is done; inside `out`.
+            let all = unsafe { std::slice::from_raw_parts(out as *const [f32; 4], 48) };
+            for k in 0..16 {
+                assert_eq!(all[k], [100.0 + k as f32; 4], "round {round}: before, element {k}");
+                assert_eq!(all[32 + k], [116.0 + k as f32; 4], "round {round}: after, element {k}");
+            }
+            if round == 0 {
+                println!("{name}: the first still ran when the entry was made: {running}");
+            }
+            assert!(settled(&h, 2));
+        }
+        assert_eq!(late_writes().1, 0);
+        m.release(pipeline.handle);
+    }
+
+    /// Submissions of several threads at once (`execute`): a slot's late
+    /// entries are written in the order they were made, whoever takes them.
+    #[test]
+    fn threads_submitting_at_once_keep_a_slots_order() {
+        let Some(h) = MetalHeap::new(false, 64) else {
+            println!("SKIPPED threads_submitting_at_once_keep_a_slots_order: no Metal bridge");
+            return;
+        };
+        let next = Mutex::new(1u64);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
+        h.set(9, numbered(0), false, None);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4)
+                .map(|t| {
+                    let (h, next) = (&h, &next);
+                    s.spawn(move || {
+                        for k in 0..400u64 {
+                            {
+                                let mut n = next.lock().unwrap();
+                                h.set(9, numbered(*n), (k + t) % 3 != 0, None);
+                                *n += 1;
+                            }
+                            submit_late();
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                let (mut seen, mut changes) = (0, 0);
+                while !done.load(Ordering::Acquire) {
+                    let now = read(9).gpu;
+                    assert!(now >= seen, "entry {now} after {seen}");
+                    changes += u32::from(now != seen);
+                    seen = now;
+                }
+                println!("threads_submitting_at_once_keep_a_slots_order: {changes} changes seen");
+            });
+            for w in workers {
+                w.join().unwrap();
+            }
+            let ended = settled(&h, 9);
+            done.store(true, Ordering::Release);
+            assert!(ended);
+        });
+        assert_eq!(read(9), numbered(1600), "the last one stays");
+        assert_eq!(late_writes().1, 0);
+    }
+
     /// What the tests of `VICTORY_METAL_NOBOUNDS` run: programs of
     /// `test_programs::read_and_store` over a raw view of 16 dwords (100 and
     /// on, as floats; as many again and more lie past it) and a typed view
@@ -3272,10 +3795,9 @@ mod tests {
             }
         }
 
-        /// The 48 elements of `out` from the typed view's first (its 16, then
-        /// 32 past its end; -1 where nothing was stored), after a dispatch
-        /// that reads from byte `at` and stores from element `to`.
-        fn run(&self, pipeline: Handle, at: u32, to: u32) -> Vec<[f32; 4]> {
+        /// The program's root arguments: its typed view at heap slot `uav`, its
+        /// raw one at `srv`, read from byte `at` and stored from element `to`.
+        fn arguments(&self, uav: u32, srv: u32, at: u32, to: u32) -> Vec<u8> {
             use victory_shader::emit::root::ParamKind;
             use victory_shader::native::RootType;
             let mut arguments = Vec::new();
@@ -3286,8 +3808,8 @@ mod tests {
                         for u in &self.user {
                             // (A table is its place in the title's heap: 32 bytes a slot.)
                             user[u.index as usize] = match (u.root, u.slot) {
-                                (RootType::Table, 0) => 32,
-                                (RootType::Table, 1) => 2 * 32,
+                                (RootType::Table, 0) => uav * 32,
+                                (RootType::Table, 1) => srv * 32,
                                 (RootType::Constants, 2) => at,
                                 (RootType::Constants, 3) => to,
                                 other => panic!("{other:?}"),
@@ -3301,6 +3823,14 @@ mod tests {
                     }
                 }
             }
+            arguments
+        }
+
+        /// The 48 elements of `out` from the typed view's first (its 16, then
+        /// 32 past its end; -1 where nothing was stored), after a dispatch
+        /// that reads from byte `at` and stores from element `to`.
+        fn run(&self, pipeline: Handle, at: u32, to: u32) -> Vec<[f32; 4]> {
+            let arguments = self.arguments(1, 2, at, to);
             let out = self.memory[1];
             // SAFETY: the GPU is idle; `out`'s 64 KiB.
             unsafe { std::slice::from_raw_parts_mut(out as *mut f32, 1 << 14) }.fill(-1.0);
@@ -4104,8 +4634,19 @@ mod tests {
         unsafe { write_entry(h.entries.add(3), Entry { gpu: 0, view: id, metadata: 0 }) };
         sweep_shadows();
         assert!(present(id), "named by a slot: kept");
-        // SAFETY: inside the entries.
-        unsafe { write_entry(h.entries.add(3), Entry::default()) };
+        // Named by an entry the GPU is yet to write alone, then by one before such a slot's last.
+        {
+            let _held = crate::metal::queue::hold_late();
+            h.set(3, Entry::default(), false, None);
+            h.set(3, Entry { gpu: 0, view: id, metadata: 0 }, true, None);
+            sweep_shadows();
+            assert!(present(id), "named by a late entry: kept");
+            h.set(3, Entry::default(), false, None);
+            sweep_shadows();
+            assert!(present(id), "by one work may read before the slot's last is written: kept");
+        }
+        submit_late();
+        assert!(settled(&h, 3));
         sweep_shadows();
         assert!(!present(id), "named by none and not looked up since: gone");
         let again = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()))

@@ -578,6 +578,15 @@ pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)
 }
 
+/// Held from taking the slots' late entries to having their stream queued: a
+/// second submission's entries follow them, and its lists, which may read
+/// those slots, wait while another thread has them. The first lock a
+/// submission takes; nobody who holds another takes it.
+pub(crate) fn hold_late() -> std::sync::MutexGuard<'static, ()> {
+    static LATE: Mutex<()> = Mutex::new(());
+    LATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
@@ -615,7 +624,10 @@ fn upload_viewed() {
     // The background look stands for the frame's whole look; the textures
     // bound since it began are looked at here, as on a later submission.
     let full = full && !taken;
-    if !full && !super::texture::has_untried() {
+    // Slots' late entries (`crate::descriptor::metal::take_late`) go in front
+    // of this submission's lists.
+    let late = crate::descriptor::metal::late_pending().then(hold_late);
+    if !full && late.is_none() && !super::texture::has_untried() {
         return;
     }
     if super::metal().is_none() {
@@ -642,10 +654,18 @@ fn upload_viewed() {
     {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
     }
-    if uploads.is_empty() {
-        return;
+    let mut staging = staging;
+    let taken = late.as_ref().map(|_| {
+        let (entries, taken) = crate::descriptor::metal::take_late(&mut uploads);
+        staging.extend(entries);
+        taken
+    });
+    if !uploads.is_empty() {
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    if let Some(taken) = taken {
+        crate::descriptor::metal::late_queued(taken);
+    }
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was

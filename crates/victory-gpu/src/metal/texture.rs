@@ -2078,6 +2078,20 @@ unsafe impl Send for RawChunk {}
 unsafe impl Sync for RawChunk {}
 
 static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+/// [`stage`]'s chunks: late entries take a few KiB a submission, and an
+/// 8 MiB chunk each would empty the pool into new buffers.
+const SMALL_CHUNK_BYTES: usize = 64 << 10;
+const MAX_POOLED_SMALL: usize = 256;
+static FREE_SMALL: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+
+/// The free pool chunks of `len` bytes return to, and its size limit.
+fn pool(len: usize) -> Option<(&'static Mutex<Vec<RawChunk>>, usize)> {
+    match len {
+        CHUNK_BYTES => Some((&FREE_CHUNKS, MAX_POOLED_CHUNKS)),
+        SMALL_CHUNK_BYTES => Some((&FREE_SMALL, MAX_POOLED_SMALL)),
+        _ => None,
+    }
+}
 
 struct StagingChunk {
     raw: Option<RawChunk>,
@@ -2085,14 +2099,15 @@ struct StagingChunk {
 
 impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
-        let size = if min_bytes <= CHUNK_BYTES {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                return Some(Self { raw: Some(raw) });
-            }
-            CHUNK_BYTES
-        } else {
-            min_bytes.next_multiple_of(1 << 16)
-        };
+        Self::sized(if min_bytes <= CHUNK_BYTES { CHUNK_BYTES } else { min_bytes.next_multiple_of(1 << 16) })
+    }
+
+    fn sized(size: usize) -> Option<Self> {
+        if let Some((free, _)) = pool(size)
+            && let Some(raw) = free.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            return Some(Self { raw: Some(raw) });
+        }
         let m = super::metal()?;
         if let Some(b) = m.new_buffer_from(size, super::buffer_sources::Source::Staging) {
             return Some(Self {
@@ -2120,9 +2135,9 @@ impl StagingChunk {
 impl Drop for StagingChunk {
     fn drop(&mut self) {
         let Some(raw) = self.raw.take() else { return };
-        if raw.len == CHUNK_BYTES {
-            let mut pool = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < MAX_POOLED_CHUNKS {
+        if let Some((free, max)) = pool(raw.len) {
+            let mut pool = free.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < max {
                 pool.push(raw);
                 return;
             }
@@ -2178,7 +2193,7 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
+        (!self.done.is_empty()).then_some(Staging { _late: None, _chunks: self.done })
     }
 }
 
@@ -2186,6 +2201,10 @@ impl StagingBatch {
 /// returned to the pool (or freed) when dropped, which must come after the
 /// GPU copied from it.
 pub(crate) struct Staging {
+    /// Late entries the GPU writes from it (`crate::descriptor::metal::take_late`).
+    /// Before the chunks, so dropped first: until then a late entry's copy in
+    /// them may be written again (`crate::descriptor::metal::repoint`).
+    _late: Option<crate::descriptor::metal::Published>,
     _chunks: Vec<StagingChunk>,
 }
 
@@ -2193,6 +2212,22 @@ pub(crate) struct Staging {
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
+
+/// `bytes` of staging memory for the GPU to read from: the buffer (from its
+/// start), where the CPU writes it, and what keeps it.
+pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
+    let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
+    let raw = chunk.raw();
+    let (handle, at) = (raw.handle, raw.at);
+    Some((handle, at, Staging { _late: None, _chunks: vec![chunk] }))
+}
+
+impl Staging {
+    /// Keeps `late` until the GPU ran what reads this memory.
+    pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
+        self._late = Some(late);
+    }
+}
 
 thread_local! {
     /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
