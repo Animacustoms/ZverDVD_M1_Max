@@ -4883,11 +4883,46 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
+// VICTORY_METAL_AB=<pad|tile16> (a measure, off by default): the switch named works only in every other mesh pull
+// window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
+// "ab A" (without) or "ab B" (with) for the window it closes.
+static const char *ab_name(void)
+{
+    static const char *v = (const char *)1;
+    if (v == (const char *)1) { v = getenv("VICTORY_METAL_AB"); if (v && !*v) v = NULL; }
+    return v;
+}
+static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
+// Whether switch `name` works now: always, unless VICTORY_METAL_AB names it.
+static int ab_for(const char *name)
+{
+    const char *v = ab_name();
+    return !v || strcmp(v, name) != 0 || atomic_load(&ab_b);
+}
+// VICTORY_METAL_TILE16=<pixels> (off by default; R3 of the 16 December GPU plan; =1: 65536): a render pass whose
+// area is at most that many pixels gets 16x16 tiles in place of the driver's 32x32. A tile is one GPU core's: a
+// small target has fewer tiles than the GPU has cores (40x23: 2, 120x68: 12). Out of the game on the M1 Max
+// (miron_tools/bench/tbench.m), a heavy additive pass a pass: 40x23 0.632 -> 0.333 ms, 120x68 0.644 -> 0.179,
+// 240x136 0.646 -> 0.549, 640x360 0.888 -> 0.807, 1280x720 0.568 -> 0.564 (32x32 as unset at every size).
+static u64 tile16_max(void)
+{
+    static long long v = -1;
+    if (v < 0) {
+        const char *e = getenv("VICTORY_METAL_TILE16");
+        v = e ? atoll(e) : 0;
+        if (v == 1) v = 65536;
+        if (v < 0) v = 0;
+        if (v) fprintf(stderr, "victory_metal: VICTORY_METAL_TILE16=%lld: render passes of at most that many pixels take 16x16 tiles "
+                       "(the mesh pull line counts them)\n", v);
+    }
+    return (u64)v;
+}
+static _Atomic u64 tile16_passes; // in the mesh pull window
 // VICTORY_METAL_PAD=<N> (a measure, off by default: 0; PAD of the 16 December GPU plan): about N empty mesh pull
 // kernels a present more, each the one just encoded again with zero groups (an indirect dispatch from a buffer of
 // zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
-// present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them: the line
-// says "ab A" (without) or "ab B" (with) for the window it closes. The picture does not change.
+// present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them. The
+// picture does not change.
 static u64 pad_n(void)
 {
     static long long n = -1;
@@ -4899,13 +4934,6 @@ static u64 pad_n(void)
     }
     return (u64)n;
 }
-static int ab_pad(void)
-{
-    static int on = -1;
-    if (on < 0) { const char *v = getenv("VICTORY_METAL_AB"); on = v && strcmp(v, "pad") == 0; }
-    return on;
-}
-static _Atomic int ab_b;                 // VICTORY_METAL_AB: this window is B (the switch on)
 static _Atomic u64 pad_rate;             // empty kernels a kernel, 16.16 (0: none yet)
 static _Atomic u64 pad_kernels, pad_done; // in the window: pull kernels encoded, empty ones added
 static u64 pad_acc;                      // under the submit lock, as the encoding
@@ -4914,7 +4942,7 @@ static id<MTLBuffer> pad_zero;           // 16 zero bytes: the indirect groups o
 static u64 pad_after(void)
 {
     const u64 n = pad_n();
-    if (!n || (ab_pad() && !atomic_load(&ab_b))) return 0;
+    if (!n || !ab_for("pad")) return 0;
     u64 rate = atomic_load(&pad_rate);
     if (!rate) rate = (n << 16) / 3000; // before the first window: about 3000 kernels a present
     pad_acc += rate;
@@ -6016,11 +6044,22 @@ static void pull_say(void)
         // this window's half, then the other.
         const u64 kernels = atomic_exchange(&pad_kernels, 0), pads = atomic_exchange(&pad_done, 0);
         if (kernels && presents) atomic_store(&pad_rate, (pad_n() * presents << 16) / kernels);
-        const int b = atomic_load(&ab_b);
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PAD %llu: empty kernels added %llu (%.0f a present) to %llu "
-                      "(%.0f a present)%s", pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
-                      presents ? (double)kernels / (double)presents : 0.0, ab_pad() ? (b ? ", ab B" : ", ab A") : "");
-        if (ab_pad()) atomic_store(&ab_b, !b);
+                      "(%.0f a present)", pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
+                      presents ? (double)kernels / (double)presents : 0.0);
+    }
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (tile16_max()) {
+        const u64 t16 = atomic_exchange(&tile16_passes, 0);
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_TILE16 %llu: passes with 16x16 tiles %llu (%.0f a present)",
+                      tile16_max(), t16, presents ? (double)t16 / (double)presents : 0.0);
+    }
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (ab_name()) {
+        // VICTORY_METAL_AB: this window's half, then the other.
+        const int b = atomic_load(&ab_b);
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_AB %s: ab %s", ab_name(), b ? "B" : "A");
+        atomic_store(&ab_b, !b);
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     // The runs ended in the window (one still open is counted when it ends).
@@ -7461,6 +7500,12 @@ static NTSTATUS submit(void *p)
                 pass.renderTargetWidth = o[48];
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
+                // VICTORY_METAL_TILE16: a small pass's tiles.
+                if (tile16_max() && o[48] * o[49] <= tile16_max() && ab_for("tile16")) {
+                    pass.tileWidth = 16;
+                    pass.tileHeight = 16;
+                    atomic_fetch_add(&tile16_passes, 1);
+                }
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
                 if (gt_sb && gt_n < GT_MAX) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gt_sb;
