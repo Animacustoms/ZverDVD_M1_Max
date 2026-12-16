@@ -26,6 +26,7 @@ pub(crate) mod send_report;
 pub(crate) mod stream;
 pub(crate) mod streaming;
 pub(crate) mod texture;
+pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
 #[cfg(test)]
 mod tests;
@@ -544,6 +545,7 @@ impl Metal {
             }
             crate::texback::log(frames);
             upload_stats::log(frames);
+            upload_repeats::log(frames);
             streaming::log(frames);
             crate::delivery_log::log(frames);
             #[cfg(windows)]

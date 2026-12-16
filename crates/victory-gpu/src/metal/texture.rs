@@ -3416,6 +3416,10 @@ impl MetalTexture {
             let mut first_page_hashes: Vec<(usize, usize, u64)> = Vec::new();
             let mut sub_pages: Vec<(usize, usize, usize)> = Vec::new();
             let mut sub_hashes: Vec<(usize, u64)> = Vec::new();
+            // mac (`VICTORY_METAL_UPLOAD_REPEATS=1`, log only): the first
+            // uploads' levels, by mip, and whether each was uploaded before.
+            let repeats = is_tracked && super::upload_repeats::on();
+            let mut repeats_seen: Vec<(u32, bool)> = Vec::new();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -3572,6 +3576,13 @@ impl MetalTexture {
                 });
                 st.hashes[sub] = hash;
                 uploaded_any = true;
+                if repeats && first_sub {
+                    let seen = super::upload_repeats::level(self.format, [mip_w, mip_h, depth], hash, self.memory, sub_bytes as u64);
+                    repeats_seen.push((mip, seen));
+                }
+            }
+            if repeats {
+                super::upload_repeats::texture(&repeats_seen);
             }
             if is_tracked && one_pass {
                 // mac: the page hashes taken with their subresources' (above), but
