@@ -2394,6 +2394,82 @@ mod tests {
     };
     use tracing::{Event, Metadata, Subscriber, span};
 
+    /// mac: `VICTORY_MASK_COUNT=1` on Metal (`VICTORY_GPU=metal`): a newer
+    /// list made through Metal's table counts its 0x470 calls and its draws
+    /// (direct, indexed, mesh; not dispatches), a reset list is full again,
+    /// and a list's mask is its own; off, nothing is counted. In a child
+    /// process each way (the backend and the switch are read once). After
+    /// the WinMac port's #77 (GPL-3.0).
+    #[cfg(windows)]
+    #[test]
+    fn metal_lists_count_their_masked_draws() {
+        const TEST: &str = "list::tests::metal_lists_count_their_masked_draws";
+        const CHILD: &str = "VICTORY_TEST_MASK_CHILD";
+        let Some(enabled) = std::env::var_os(CHILD) else {
+            if crate::metal::metal().is_none() {
+                println!("SKIPPED {TEST}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+                return;
+            }
+            for enabled in ["1", "0"] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, enabled)
+                    .env("VICTORY_GPU", "metal")
+                    .env("VICTORY_MASK_COUNT", enabled)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&child.stdout);
+                assert!(
+                    child.status.success() && out.contains("1 passed"),
+                    "VICTORY_MASK_COUNT={enabled}: {out}\n{}",
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+            return;
+        };
+        let null: This = std::ptr::null();
+        let mut device = null;
+        let version = crate::device::CHECKED_VERSION;
+        assert_eq!(crate::device::create(null.cast(), &version, &crate::device::NEWER_IID, &mut device), S_OK);
+        let mut allocator = null;
+        assert_eq!(create_allocator(device, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let list = || {
+            let mut out = null;
+            assert_eq!(create_list(device, 0, 0, allocator, null, &LIST_IIDS[0], &mut out), S_OK);
+            // SAFETY: a live list; its first field is its table.
+            let table = unsafe { *out.cast::<*const *const ()>() };
+            assert_eq!(table, METAL_NEWER_LIST_FUNCTIONS.0.as_ptr(), "Metal's newer table");
+            out
+        };
+        let (a, b) = (list(), list());
+        let mask = slot::<extern "system" fn(This, u64)>(a, 0x470);
+        let draw = slot::<extern "system" fn(This, u32, u32, u32, u32)>(a, 12 * 8);
+        let indexed = slot::<extern "system" fn(This, u32, u32, u32, i32, u32)>(a, 13 * 8);
+        let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(a, 14 * 8);
+        let mesh = slot::<extern "system" fn(This, u32, u32, u32)>(a, newer_slot(127) * 8);
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(a, 10 * 8);
+        const HALF: u64 = 0xffff_0000_0000_ffff;
+        mask(a, HALF);
+        draw(a, 3, 1, 0, 0);
+        draw(b, 3, 1, 0, 0); // b has no 0x470 yet
+        indexed(a, 3, 1, 0, 0, 0);
+        mesh(a, 1, 1, 1);
+        dispatch(a, 1, 1, 1); // not a draw
+        assert_eq!(reset(a, allocator, null), S_OK);
+        draw(a, 3, 1, 0, 0); // full again
+        let counts = crate::mask_count::counts();
+        if enabled == "1" {
+            // draws, before a first 0x470, under non-full masks, 0x470 calls
+            assert_eq!(counts, [5, 2, 3, 1]);
+        } else {
+            assert_eq!(counts, [0; 4]);
+        }
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for o in [a, b, allocator] {
+            assert_eq!(release(o), 0);
+        }
+    }
+
     struct PipelineBinds(Arc<AtomicUsize>);
 
     impl Subscriber for PipelineBinds {

@@ -209,6 +209,18 @@ fn shaders(pipeline: This) -> ShaderHashes {
     (hash(&["pixel"]), hash(&["vertex", "mesh"]))
 }
 
+/// The window's draws, draws before their list's first 0x470, draws under
+/// non-full masks, and 0x470 calls (tests).
+#[cfg(test)]
+pub(crate) fn counts() -> [u64; 4] {
+    let mut out = [0; 4];
+    with(|c| {
+        let w = &c.window;
+        out = [w.draws, w.unset, w.masked, w.masks.values().map(|m| m[0]).sum()];
+    });
+    out
+}
+
 /// At the frame line: logs the window's line over `frames` presented frames
 /// and starts the next; nothing while the switch is off.
 pub(crate) fn log(frames: f64) {

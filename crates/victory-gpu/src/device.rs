@@ -97,6 +97,11 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
 /// Minecraft (March 2022) and Grand Theft Auto VI (April 2026) pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;
 
+/// The interface a newer title creates its device as (its lists then have
+/// the newer table), for tests.
+#[cfg(test)]
+pub(crate) const NEWER_IID: Iid = LEVEL_IIDS[8];
+
 /// Feature level 12_2, what the console hardware supports.
 const HIGHEST_FEATURE_LEVEL: u32 = 0xc200;
 
