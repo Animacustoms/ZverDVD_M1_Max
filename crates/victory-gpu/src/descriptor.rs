@@ -2338,6 +2338,7 @@ pub(crate) mod tests {
         (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
         desc[3] = 0;
+        desc[12..16].fill(0);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

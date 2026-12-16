@@ -111,26 +111,37 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// mac (`VICTORY_VIEW_SHAPE_PADDING=1`, off by default): a placed view's
-/// shape has its padding words 0 ([`shape_of_as`]). Read once; said once.
-fn padding_cleared() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_VIEW_SHAPE_PADDING");
-        if on {
-            tracing::info!("VICTORY_VIEW_SHAPE_PADDING=1: the padding words of placed view shapes are 0");
+/// mac (`VICTORY_VIEW_SHAPE_PADDING`, off by default): what of a placed
+/// view's shape is made 0 ([`shape_of_as`]): `=1` (any value but 0 and 2)
+/// its padding words, `=2` those and every word nothing reads. Read once;
+/// said once.
+fn padding_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_VIEW_SHAPE_PADDING") {
+            Ok(v) if v.trim() == "2" => 2,
+            _ if crate::switch::on("VICTORY_VIEW_SHAPE_PADDING") => 1,
+            _ => 0,
+        };
+        match level {
+            1 => tracing::info!("VICTORY_VIEW_SHAPE_PADDING=1: the padding words of placed view shapes are 0"),
+            2 => tracing::info!(
+                "VICTORY_VIEW_SHAPE_PADDING=2: the padding words of placed view shapes are 0, and every word \
+                 nothing reads (a buffer's resource but its width, the view's unused union words, its last four)"
+            ),
+            _ => {}
         }
-        on
+        level
     })
 }
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    shape_of_as(unordered, resource, desc, padding_cleared())
+    shape_of_as(unordered, resource, desc, padding_level())
 }
 
-/// [`shape_of`]; with `clear` the words of the two descriptions that are
-/// padding between their fields are 0 in the shape. The title fills its
+/// [`shape_of`]; at `level` 1 or 2 the words of the two descriptions that
+/// are padding between their fields are 0 in the shape. The title fills its
 /// descriptions field by field on its stack, so those words hold whatever
 /// was there, and nearly every view of a buffer is a shape of its own,
 /// kept for the run (the WinMac port, a96774a, 10 December, GPL-3.0: 2.36
@@ -140,12 +151,51 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// (before its union, of 8-byte fields); word 9 of a buffer view's, shader
 /// or unordered (after the buffer member's flags). Nothing reads them: the
 /// first ten words are taken as the D3D12 structure where they are used.
-fn shape_of_as(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], clear: bool) -> (Shape, u64) {
+///
+/// At `level` 2 also every word nothing reads (the WinMac port's #149,
+/// GPL-3.0): of a buffer's resource description all but its dimension and
+/// width (words 0, 4, 5: a placed buffer view reads those alone; a
+/// texture's keeps every field); the view description's last four words
+/// (12..16: nothing past the address reads them); and the words of the
+/// view's union past its member for the view's dimension (a shader view's
+/// union starts at word 4, an unordered view's at word 2; D3D12's layouts).
+fn shape_of_as(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], level: u8) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     let mut resource = *resource;
-    if clear {
+    if level >= 2 {
+        if resource[0] == 1 {
+            resource = [1, 0, 0, 0, resource[4], resource[5], 0, 0, 0, 0, 0, 0, 0, 0];
+        }
+        rest[10..14].fill(0);
+        if !unordered {
+            match rest[1] {
+                // Buffer, 1D array, cube array: word 9; 1D, 3D, cube: 7..10;
+                // 2D: 8..10; 2D array: none; 2D MS: 4..10; 2D MS array,
+                // acceleration structure: 6..10.
+                1 | 3 | 10 => rest[9] = 0,
+                2 | 8 | 9 => rest[7..10].fill(0),
+                4 => rest[8..10].fill(0),
+                6 => rest[4..10].fill(0),
+                7 | 11 => rest[6..10].fill(0),
+                _ => {}
+            }
+        } else {
+            match rest[1] {
+                // Buffer: word 9; 1D: 3..10; 1D array, 3D: 5..10; 2D, 2D MS
+                // array: 4..10; 2D array: 6..10; 2D MS: 2..10.
+                1 => rest[9] = 0,
+                2 => rest[3..10].fill(0),
+                3 | 8 => rest[5..10].fill(0),
+                4 | 7 => rest[4..10].fill(0),
+                5 => rest[6..10].fill(0),
+                6 => rest[2..10].fill(0),
+                _ => {}
+            }
+        }
+    }
+    if level >= 1 {
         (resource[1], resource[13]) = (0, 0);
         if !unordered {
             rest[3] = 0;
@@ -275,23 +325,79 @@ mod tests {
         let mut dirty_buffer = buffer;
         (dirty_buffer[3], dirty_buffer[9]) = (0xdead, 0xbeef);
         for unordered in [false, true] {
-            let (a, at) = shape_of_as(unordered, &resource, &buffer, true);
-            let (b, bt) = shape_of_as(unordered, &dirty_resource, &dirty_buffer, true);
+            let (a, at) = shape_of_as(unordered, &resource, &buffer, 1);
+            let (b, bt) = shape_of_as(unordered, &dirty_resource, &dirty_buffer, 1);
             assert_eq!(at, bt);
             assert_eq!(at, 210 | 211 << 32);
             // Word 3 is padding in a shader view only: an unordered view's
             // buffer member starts at word 2.
             assert_eq!(a == b, !unordered, "unordered {unordered}");
-            let clean = shape_of_as(unordered, &resource, &buffer, false).0;
-            assert_ne!(clean, shape_of_as(unordered, &dirty_resource, &dirty_buffer, false).0, "without the switch, as before");
+            let clean = shape_of_as(unordered, &resource, &buffer, 0).0;
+            assert_ne!(clean, shape_of_as(unordered, &dirty_resource, &dirty_buffer, 0).0, "without the switch, as before");
         }
-        let (a, _) = shape_of_as(false, &resource, &buffer, true);
+        let (a, _) = shape_of_as(false, &resource, &buffer, 1);
         assert_eq!((a.1[1], a.1[13], a.2[3], a.2[9]), (0, 0, 0, 0));
         assert_eq!((a.1[0], a.1[12], a.2[2], a.2[8]), (100, 112, 202, 208), "the fields stay");
         // A texture view's word 9 is a field: kept.
         let mut other = texture;
         other[9] = 7;
-        assert_ne!(shape_of_as(false, &resource, &texture, true).0, shape_of_as(false, &resource, &other, true).0);
+        assert_ne!(shape_of_as(false, &resource, &texture, 1).0, shape_of_as(false, &resource, &other, 1).0);
+    }
+
+    /// `VICTORY_VIEW_SHAPE_PADDING=2`: the words nothing reads make no new
+    /// shape (a buffer's resource but its width, the view's last four, its
+    /// union past the member), the fields do; level 1 keeps them.
+    #[test]
+    fn words_nothing_reads_make_no_new_shape_at_level_2() {
+        let buffer: [u32; 14] = [1, 0, 0, 0, 0x1234_0000, 0x2, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut dirty_buffer = buffer;
+        dirty_buffer[2..4].fill(0xaaaa);
+        dirty_buffer[6..14].fill(0xcccc_dddd);
+        let view: [u32; 16] = [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4980_0000, 0xd, 0, 0, 0, 0];
+        let mut dirty_view = view;
+        dirty_view[12..16].fill(0xdead_beef);
+        let shape = |u, r: &[u32; 14], d: &[u32; 16], level| shape_of_as(u, r, d, level).0;
+        assert_eq!(shape(false, &dirty_buffer, &dirty_view, 2), shape(false, &buffer, &view, 2));
+        assert_ne!(shape(false, &dirty_buffer, &dirty_view, 1), shape(false, &buffer, &view, 1), "level 1 keeps them");
+        let mut wider = buffer;
+        wider[5] = 3;
+        assert_ne!(shape(false, &wider, &view, 2), shape(false, &buffer, &view, 2), "the width is read");
+        let texture: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 1 | 1 << 16, 28, 1, 0, 0, 0, 0];
+        let mut flagged = texture;
+        flagged[12] = 4;
+        assert_ne!(shape(false, &flagged, &view, 2), shape(false, &texture, &view, 2), "a texture keeps its fields");
+        // Shader views: a 2D one reads words 4..8 (8, 9 unused); a 2D array
+        // one all of 4..10.
+        let mut srv_2d = view;
+        srv_2d[1] = 4;
+        let mut unused = srv_2d;
+        (unused[8], unused[9]) = (5, 7);
+        assert_eq!(shape(false, &texture, &unused, 2), shape(false, &texture, &srv_2d, 2));
+        let mut clamp = srv_2d;
+        clamp[7] = 3;
+        assert_ne!(shape(false, &texture, &clamp, 2), shape(false, &texture, &srv_2d, 2), "ResourceMinLODClamp");
+        let mut srv_array = view;
+        srv_array[1] = 5;
+        let mut array_clamp = srv_array;
+        array_clamp[9] = 7;
+        assert_ne!(shape(false, &texture, &array_clamp, 2), shape(false, &texture, &srv_array, 2));
+        // Unordered views: a 1D one reads word 2 alone; a 2D one words 2, 3.
+        let uav_1d: [u32; 16] = [28, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0x4980_0000, 0xd, 0, 0, 0, 0];
+        let mut uav_1d_dirty = uav_1d;
+        uav_1d_dirty[3..10].fill(0x5555);
+        assert_eq!(shape(true, &texture, &uav_1d_dirty, 2), shape(true, &texture, &uav_1d, 2));
+        let mut uav_1d_mip = uav_1d;
+        uav_1d_mip[2] = 2;
+        assert_ne!(shape(true, &texture, &uav_1d_mip, 2), shape(true, &texture, &uav_1d, 2), "MipSlice");
+        let uav_2d: [u32; 16] = [28, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0x4980_0000, 0xd, 0, 0, 0, 0];
+        let mut uav_2d_dirty = uav_2d;
+        uav_2d_dirty[4..10].fill(0x4444);
+        assert_eq!(shape(true, &texture, &uav_2d_dirty, 2), shape(true, &texture, &uav_2d, 2));
+        let mut uav_2d_plane = uav_2d;
+        uav_2d_plane[3] = 0;
+        assert_ne!(shape(true, &texture, &uav_2d_plane, 2), shape(true, &texture, &uav_2d, 2), "PlaneSlice");
+        // The address is the view's, at every level.
+        assert_eq!(shape_of_as(false, &dirty_buffer, &dirty_view, 2).1, 0xd_4980_0000);
     }
 
     /// Constant buffer views are named whole in their records: any address
@@ -327,6 +433,7 @@ mod tests {
         (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
         desc[3] = 0;
+        desc[12..16].fill(0);
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         assert_eq!(words(&view(false, desc), false), None, "not without =all");
         let mut seen = None;
