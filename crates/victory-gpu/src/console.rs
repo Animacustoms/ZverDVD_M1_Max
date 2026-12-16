@@ -26,6 +26,15 @@ impl Console {
         }
     }
 
+    /// The console's memory in bytes, all of it (what a title asking the
+    /// system's memory status would see as its physical total).
+    pub const fn total_memory(self) -> usize {
+        match self {
+            Console::SeriesX => 16 * GIB,
+            Console::SeriesS => 10 * GIB,
+        }
+    }
+
     /// Compute units of the GPU.
     pub const fn compute_units(self) -> u32 {
         match self {

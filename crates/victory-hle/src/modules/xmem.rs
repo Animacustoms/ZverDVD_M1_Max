@@ -27,6 +27,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -1898,8 +1899,8 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// The title's budget and our process's commit as what it uses
+/// ([`told_used`]). No tools memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1907,22 +1908,193 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
+    let commit = our_commit();
+    let (used, limit) = (told_used(commit, told_rule()), title_limit());
+    let stats = WorkingSet {
+        title_limit: limit,
+        title_used: used,
+        gpu_optimal_limit: victory_gpu::console::current().title_memory().0,
+        ..Default::default()
+    };
+    // SAFETY: checked non-null; the title passes room for the structure.
+    unsafe { out.write(stats) };
+    told::note(told::WORKING_SET, [commit as u64, used as u64, limit as u64]);
+    1
+}
+
+/// Our process's commit (`PagefileUsage`): the title's memory and ours (the
+/// translator, the mirrors, Metal's), all of it.
+fn our_commit() -> usize {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    counters.PagefileUsage
+}
+
+/// The title's budget: its console's title memory, less what it handed to the system.
+fn title_limit() -> usize {
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
+    gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed)
+}
+
+/// mac: `VICTORY_XMEM_TITLE_USED=<MiB>[,<cap MiB>]` (off by default): the
+/// title is told it uses our commit less `<MiB>`, the part of it that is
+/// ours, not the title's; and all of it once our commit is over the cap
+/// (14,336 MiB unless given), so that a title told it has room does not
+/// take us over what the Mac gives (16 GiB at the peak, code 8). As
+/// (offset, cap) in bytes.
+///
+/// Why an offset and not the title's own memory: what the title commits
+/// goes through XMemAlloc, its own VirtualAlloc, physical pages mapped and
+/// unmapped, placeholders and file views; none of it is counted apart here,
+/// and a count that misses a path tells it less than it uses with no bound.
+/// Ours on top of the title's is mostly steady (the translator's tables,
+/// the mirrors, Metal's heaps): taken off as one figure, what the title
+/// allocates still shows one for one, as on the console. The figure is
+/// read from the "xmem title memory" line (our commit at the loading
+/// screen, against what the title is known to hold there).
+fn told_rule() -> Option<(usize, usize)> {
+    static RULE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *RULE.get_or_init(|| {
+        let value = std::env::var("VICTORY_XMEM_TITLE_USED").ok()?;
+        let rule = parse_told_rule(&value);
+        match rule {
+            Some((offset, cap)) => tracing::info!(
+                offset_mib = offset >> 20,
+                cap_mib = cap >> 20,
+                "VICTORY_XMEM_TITLE_USED: the title is told it uses our commit less the offset, all of it over the cap"
+            ),
+            None => tracing::warn!(value, "VICTORY_XMEM_TITLE_USED: not <MiB>[,<cap MiB>]: off"),
+        }
+        rule
+    })
+}
+
+fn parse_told_rule(value: &str) -> Option<(usize, usize)> {
+    let mut parts = value.split(',').map(str::trim);
+    let offset: usize = parts.next()?.parse().ok()?;
+    let cap: usize = match parts.next() {
+        Some(cap) => cap.parse().ok()?,
+        None => 14_336,
     };
-    // SAFETY: checked non-null; the title passes room for the structure.
-    unsafe { out.write(stats) };
-    1
+    (offset > 0 && parts.next().is_none()).then_some((offset << 20, cap << 20))
+}
+
+/// What the title is told it uses of our commit `commit` ([`told_rule`]).
+fn told_used(commit: usize, rule: Option<(usize, usize)>) -> usize {
+    match rule {
+        Some((offset, cap)) if commit <= cap => commit.saturating_sub(offset),
+        _ => commit,
+    }
+}
+
+/// mac: `VICTORY_XMEM_CONSOLE_STATUS=1` (off by default): the title's
+/// `GlobalMemoryStatusEx` gives the console's memory, not the Mac's: its
+/// total ([`victory_gpu::console::Console::total_memory`]) as physical and
+/// page file, and as available the title's budget less what it is told it
+/// uses ([`told_used`], as `XMemGetWorkingSetStatistics` tells it). Without
+/// it the host's answer (Wine's: the Mac's 32 GiB, a few GiB available
+/// under load) goes to the title as it is.
+fn console_status() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XMEM_CONSOLE_STATUS").is_ok_and(|v| v == "1"))
+}
+
+/// The title's `GlobalMemoryStatusEx` ([`console_status`]).
+extern "system" fn title_global_memory_status(status: *mut MEMORYSTATUSEX) -> BOOL {
+    // SAFETY: the title's own argument (the host checks it and its length).
+    let ok = unsafe { GlobalMemoryStatusEx(status) };
+    if ok == 0 {
+        return ok;
+    }
+    // SAFETY: the host filled it.
+    let s = unsafe { &mut *status };
+    if console_status() {
+        let total = victory_gpu::console::current().total_memory() as u64;
+        let used = told_used(our_commit(), told_rule()) as u64;
+        let avail = (title_limit() as u64).saturating_sub(used).min(total);
+        s.ullTotalPhys = total;
+        s.ullAvailPhys = avail;
+        s.ullTotalPageFile = total;
+        s.ullAvailPageFile = avail;
+        s.dwMemoryLoad = ((total - avail) * 100 / total) as u32;
+    }
+    told::note(told::STATUS, [s.ullTotalPhys, s.ullAvailPhys, u64::from(s.dwMemoryLoad)]);
+    ok
+}
+
+/// [`title_global_memory_status`] for the title's imports of `GlobalMemoryStatusEx`.
+pub(crate) fn memory_status_module() -> HleModule {
+    HleModule {
+        name: "xmem-memory-status",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-sysinfo-*"],
+        exports: vec![crate::HleExport {
+            name: "GlobalMemoryStatusEx",
+            address: title_global_memory_status as *const () as usize,
+        }],
+    }
+}
+
+/// mac: what the title is told of memory, one line at most every 5 s
+/// ("xmem title memory"): calls of each since the last line, the last
+/// answer, and where the first call came from.
+mod told {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) const WORKING_SET: usize = 0;
+    pub(super) const STATUS: usize = 1;
+    static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// The last answer: our commit, told used, limit; total, available, load.
+    static LAST: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+    static FIRST: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+
+    /// The return addresses above this, as `module+rva`: ours first (how many
+    /// of them inlining leaves is the build's), then the title's.
+    fn callers() -> String {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut(); 6];
+        // SAFETY: fills at most `frames.len()` return addresses.
+        let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let names: Vec<_> = frames[..usize::from(n)].iter().map(|&f| victory_loader::locate(f as usize)).collect();
+        names.join(" < ")
+    }
+
+    pub(super) fn note(which: usize, answer: [u64; 3]) {
+        CALLS[which].fetch_add(1, Relaxed);
+        for (to, v) in LAST[which].iter().zip(answer) {
+            to.store(v, Relaxed);
+        }
+        FIRST[which].get_or_init(callers);
+        static AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let Ok(mut at) = AT.try_lock() else { return };
+        if at.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return;
+        }
+        let secs = at.map_or(5.0, |t| t.elapsed().as_secs_f64());
+        *at = Some(std::time::Instant::now());
+        drop(at);
+        let mib = |v: &AtomicU64| v.load(Relaxed) as f64 / 1048576.0;
+        let [ws, st] = [&CALLS[0], &CALLS[1]].map(|c| c.swap(0, Relaxed) as f64 / secs);
+        let rule = super::told_rule().map_or("off".to_owned(), |(o, c)| format!("offset {} MiB, cap {} MiB", o >> 20, c >> 20));
+        tracing::info!(
+            "xmem title memory: XMemGetWorkingSetStatistics {ws:.1}/s, our commit {:.0} MiB, told used {:.0} MiB of limit {:.0} MiB \
+             (VICTORY_XMEM_TITLE_USED {rule}); GlobalMemoryStatusEx {st:.1}/s, told total {:.0} MiB, available {:.0} MiB, load {}% \
+             ({}, VICTORY_XMEM_CONSOLE_STATUS); first called from: working set {}, status {}",
+            mib(&LAST[0][0]),
+            mib(&LAST[0][1]),
+            mib(&LAST[0][2]),
+            mib(&LAST[1][0]),
+            mib(&LAST[1][1]),
+            LAST[1][2].load(Relaxed),
+            if super::console_status() { "the console's" } else { "the host's" },
+            FIRST[0].get().map_or("-", String::as_str),
+            FIRST[1].get().map_or("-", String::as_str),
+        );
+    }
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -2249,6 +2421,37 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn the_title_is_told_our_commit_less_the_offset_and_all_of_it_over_the_cap() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(parse_told_rule("3000"), Some((3000 * MIB, 14_336 * MIB)));
+        assert_eq!(parse_told_rule(" 3000 , 12000 "), Some((3000 * MIB, 12_000 * MIB)));
+        for bad in ["", "0", "x", "3000,y", "1,2,3"] {
+            assert_eq!(parse_told_rule(bad), None, "{bad:?}");
+        }
+        assert_eq!(told_used(9000 * MIB, None), 9000 * MIB, "off: our commit as before");
+        let rule = parse_told_rule("3000,12000");
+        assert_eq!(told_used(9000 * MIB, rule), 6000 * MIB);
+        assert_eq!(told_used(2000 * MIB, rule), 0);
+        assert_eq!(told_used(12_000 * MIB, rule), 9000 * MIB, "at the cap: still less the offset");
+        assert_eq!(told_used(12_001 * MIB, rule), 12_001 * MIB, "over the cap: all of it");
+    }
+
+    #[test]
+    fn without_the_switch_the_title_gets_the_host_s_memory_status() {
+        // SAFETY: zeroed is a valid MEMORYSTATUSEX.
+        let mut ours: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        ours.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let mut host = MEMORYSTATUSEX { ..ours };
+        assert_ne!(title_global_memory_status(&mut ours), 0);
+        // SAFETY: a sized structure.
+        assert_ne!(unsafe { GlobalMemoryStatusEx(&mut host) }, 0);
+        assert!(!console_status());
+        assert_eq!(ours.ullTotalPhys, host.ullTotalPhys, "the host's total, untouched");
+        let mut short = MEMORYSTATUSEX { dwLength: 8, ..ours };
+        assert_eq!(title_global_memory_status(&mut short), 0, "a wrong length is the host's to refuse");
     }
 
     #[test]
