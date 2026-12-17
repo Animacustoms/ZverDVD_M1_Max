@@ -190,6 +190,7 @@ static uint64_t msc_compat_flags(void)
 
 static u64 arc_loaded, arc_size, arc_run_done;
 static int arc_segs, arc_loaded_n, arc_kept, arc_seg_adds;
+static int arc_seg_draws; // whether a render or mesh pipeline was added to this segment
 static NSArray *arc_all;
 static NSString *arc_root;
 static NSMutableArray *arc_pending, *arc_seg_list;
@@ -268,6 +269,7 @@ static int arc_new_segment(void)
     arc_all = [arc_all arrayByAddingObject:a];
     arc_size = 0;
     arc_seg_adds = 0;
+    arc_seg_draws = 0;
     arc_seg_list = [NSMutableArray new];
     return 1;
 }
@@ -326,8 +328,12 @@ static void save_archive_now(void)
         arc_size = size;
         [arc_pending removeAllObjects];
         // 512 adds (about 120 MB of the game's) or 128 MB a segment: a save stops the builds (the lock) for as
-        // long as it writes the segment.
-        if (arc_seg_adds >= 512 || size >= 128000000ull) {
+        // long as it writes the segment. And one save a segment that holds a render or mesh pipeline: one added
+        // after a save that shares a program with those saved fails the next save ("missing 'vertex' stage in
+        // pipeline no. ...", "expecting 'fragment' stage ..."; tools/metal/bridge-archive, 17 December: 180 of
+        // the 347 later saves of a segment in the game's logs failed, none of the 227 first ones). Compute
+        // pipelines do not.
+        if (arc_seg_draws || arc_seg_adds >= 512 || size >= 128000000ull) {
             arc_run_done += size;
             arc_new_segment();
         }
@@ -351,6 +357,7 @@ static void save_archive_now(void)
                 if ([d isKindOfClass:[MTLComputePipelineDescriptor class]]) [binary_archive addComputePipelineFunctionsWithDescriptor:d error:nil];
                 else if ([d isKindOfClass:[MTLRenderPipelineDescriptor class]]) [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
                 else [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                arc_seg_draws |= ![d isKindOfClass:[MTLComputePipelineDescriptor class]];
             }
             atomic_fetch_add(&archive_dirty_count, arc_pending.count);
             arc_seg_adds = (int)arc_pending.count;
@@ -380,6 +387,7 @@ static void arc_added(BOOL ok, NSError *e, id d)
     [arc_pending addObject:d];
     [arc_seg_list addObject:d];
     arc_seg_adds++;
+    arc_seg_draws |= ![d isKindOfClass:[MTLComputePipelineDescriptor class]];
     mark_archive_dirty();
 }
 
