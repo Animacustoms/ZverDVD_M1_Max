@@ -33,7 +33,13 @@
 //! (our settings file holds 1.0, 1,000 m; 0.35 is 382 m), so lower-detail
 //! models and their pop come nearer. `smallCullThreshold` (1.0 as the title
 //! ships) culls small objects sooner the higher it is. `vehicleLodBias`
-//! (0.0) picks lower vehicle models the higher it is.
+//! (0.0) scales the distance to which detailed vehicle models are drawn, as
+//! `(1 + bias) * distance` (+0x5518790): above 0 they are seen from farther
+//! away, below 0 only from nearer.
+//!
+//! A `lodScale` above 1 draws detailed models farther away than the title
+//! ships, at the cost of more draws; only the scale itself goes above 1, the
+//! distance in metres is the title's clamped one.
 
 // Ported from VIctory-xmem df5e808 (places from ToLIManl/VIctory-Hydra ecbd78be7), GPL-3.0-or-later.
 #[cfg(windows)]
@@ -168,9 +174,13 @@ pub(crate) fn parse(spec: &str, range: std::ops::RangeInclusive<f32>) -> Option<
         .filter(|v| v.is_finite() && *v != 0.0 && range.contains(v))
 }
 
-/// `VICTORY_LOD_SCALE=<s>`, 0.05 to 1.0 (Hydra's preset: 0.35, then 0.25).
+/// What `VICTORY_LOD_SCALE` may be.
+pub(crate) const LOD_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.05..=1.5;
+
+/// `VICTORY_LOD_SCALE=<s>`, 0.05 to 1.5 (Hydra's preset: 0.35, then 0.25);
+/// above 1 detailed models are drawn farther away, with more draws.
 pub(crate) fn asked_lod_scale() -> Option<f32> {
-    asked("VICTORY_LOD_SCALE", 0.05..=1.0)
+    asked("VICTORY_LOD_SCALE", LOD_SCALE_RANGE)
 }
 
 /// `VICTORY_SMALL_CULL=<t>`, 0.25 to 16 (the title's own 1.0; Hydra's
@@ -324,6 +334,16 @@ mod tests {
                 .iter()
                 .all(|&at| at >= output_end)
         );
+    }
+
+    #[test]
+    fn a_scale_above_the_titles_is_taken_up_to_one_and_a_half() {
+        assert_eq!(parse("1.3", LOD_SCALE_RANGE), Some(1.3));
+        assert_eq!(parse("1.5", LOD_SCALE_RANGE), Some(1.5));
+        assert_eq!(parse("1.6", LOD_SCALE_RANGE), None);
+        let code = lod_scale_code(1.3);
+        assert_eq!(code.len(), LOD_SCALE.bytes.len());
+        assert_eq!(code[1..5], 1.3f32.to_bits().to_le_bytes());
     }
 
     #[test]
