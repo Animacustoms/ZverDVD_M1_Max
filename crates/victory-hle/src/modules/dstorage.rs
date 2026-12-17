@@ -649,7 +649,8 @@ impl Lanes {
                 zlib: request.options & ZLIB != 0,
                 place,
             };
-            stats.finished(job.seq, started.elapsed(), done);
+            let file = if place.is_some() { source_name(request) } else { "memory" };
+            stats.finished(job.seq, started.elapsed(), done, file);
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -664,9 +665,10 @@ impl Lanes {
                     staging: self.staging,
                     staging_waits: self.refused,
                 };
-                let batches = stats.batches_line();
+                let (batches, again) = (stats.batches_line(), stats.again_line());
                 tracing::info!("{}", stats.line(elapsed, &now));
                 tracing::info!("{batches}");
+                tracing::info!("{again}");
             }
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
