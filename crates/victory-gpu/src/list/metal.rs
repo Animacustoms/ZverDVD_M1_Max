@@ -441,7 +441,7 @@ enum PastPass {
 const HALF_FRAMES: u64 = 64;
 
 /// Whether frame `frame` is of half B, the one with the switch.
-fn half_b(frame: u64) -> bool {
+pub(crate) fn half_b(frame: u64) -> bool {
     frame / HALF_FRAMES % 2 == 1
 }
 

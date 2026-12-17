@@ -600,6 +600,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
+    crate::put_off::synced(synced.elapsed());
     if let Some(r) = &mut report {
         r.synced();
     }

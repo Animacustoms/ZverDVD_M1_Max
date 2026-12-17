@@ -1192,6 +1192,15 @@ impl MetalHeap {
             return;
         }
         let making = std::time::Instant::now();
+        // mac (`VICTORY_PUT_OFF_SKIP_READY=1`, off by default).
+        let taken = slots.len();
+        if crate::put_off::skip_ready() {
+            self.leave_out_ready(&mut slots);
+        }
+        crate::put_off::taken(taken, taken - slots.len());
+        if slots.is_empty() {
+            return;
+        }
         crate::put_off::distinct(&mut slots);
         // mac: they are this sync's (`VICTORY_MIRROR_COVER=1`, counts only).
         crate::mirror_cover::visited(self as *const Self as usize, &crate::put_off::ranges(&slots));
@@ -1199,6 +1208,14 @@ impl MetalHeap {
         // took cores from the streaming threads (series pa, 12 Dec).
         self.sync_changed(&slots, None);
         crate::put_off::made(slots.len(), making);
+    }
+
+    /// Leaves in `slots`, put off and taken with `draining` held, those whose
+    /// record in title memory now is not what they were last made from
+    /// ([`Self::needs_mirror`], as [`Self::sync_ranges`] begins); one whose
+    /// uses were forgotten stays whatever its record says.
+    fn leave_out_ready(&self, slots: &mut Vec<(u32, u64)>) {
+        slots.retain(|&(index, handle)| self.keys[index as usize].load(Ordering::Acquire) == FORGOTTEN_KEY || self.needs_mirror(index, handle));
     }
 
     /// Mirrors changed slots across mapped slot ranges `ranges` (each `[first, last)`
@@ -5405,6 +5422,35 @@ mod tests {
         });
         assert!(took >= waited * 8 / 10, "waited for the other making: {took:?}");
         assert_eq!(h.keys[2].load(Ordering::Acquire), 0, "and made the slot after");
+        assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    /// mac (`VICTORY_PUT_OFF_SKIP_READY=1`): of the slots put off, one made
+    /// since is left out; one changed since, one cleared since and one whose
+    /// uses were forgotten are made, whatever the record says.
+    #[test]
+    fn only_slots_put_off_that_are_made_already_are_left_out() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED only_slots_put_off_that_are_made_already_are_left_out: no Metal bridge");
+            return;
+        };
+        // Slot 1 as made (key 5 << 32 | 9) and slot 2 empty and cleared: ready.
+        // Slot 3 another view now, slot 4 cleared since, slots 5 (a view) and
+        // 6 (cleared) forgotten.
+        let records = [[0; 3], [VIEW_TAG, 9, 5], [0; 3], [VIEW_TAG, 9, 6], [0; 3], [VIEW_TAG, 9, 5], [0; 3]];
+        let key = 5u64 << 32 | 9;
+        for (slot, made) in [(1, key), (2, 0), (3, key), (4, key), (5, FORGOTTEN_KEY), (6, FORGOTTEN_KEY)] {
+            h.keys[slot].store(made, Ordering::Release);
+        }
+        let at = |n: usize| records[n].as_ptr() as u64;
+        let mut slots = vec![(6, at(6)), (1, at(1)), (3, at(3)), (2, at(2)), (1, at(1)), (5, at(5)), (4, at(4))];
+        h.leave_out_ready(&mut slots);
+        assert_eq!(slots, [(6, at(6)), (3, at(3)), (5, at(5)), (4, at(4))], "the order they were put off in stays");
+        // Through the sync: the cleared ones are made, the ready ones as they were.
+        h.put_off.lock().unwrap().extend([(1, at(1)), (2, at(2)), (4, at(4)), (6, at(6))]);
+        h.sync_put_off();
+        let keys = [1, 2, 4, 6].map(|slot: usize| h.keys[slot].load(Ordering::Acquire));
+        assert_eq!(keys, [key, 0, 0, 0]);
         assert!(h.put_off.lock().unwrap().is_empty());
     }
 
