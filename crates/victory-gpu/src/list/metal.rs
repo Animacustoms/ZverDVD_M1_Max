@@ -3004,7 +3004,13 @@ fn held_back(pipeline: This) -> bool {
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
-    with(this, |r| {
+    with(this, |r| r.dispatch(asked, flags));
+}
+
+impl Recording {
+    /// A dispatch, its size in threads where `flags` has 0x20.
+    fn dispatch(&mut self, asked: [u32; 3], flags: u32) {
+        let r = self;
         if held_back(r.pipeline as This) {
             return;
         }
@@ -3079,7 +3085,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_fixes = arg_fixes;
         r.ambient(p);
         r.alpha_light(p);
-    });
+    }
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
@@ -4638,6 +4644,84 @@ mod tests {
         }
         assert!(!three.contains(&[0.0, 0.0]));
         assert!(parts_of_a_pixel(5).len() == 24 && parts_of_a_pixel(5).contains(&[-0.25, 0.25]));
+    }
+
+    /// `VICTORY_METAL_LIGHT_TILES`: each draw of such a pipeline, indexed or
+    /// not and from a buffer, is recorded again once for each other part of a
+    /// pixel, with the viewport there, and the viewport is then the title's;
+    /// one draw without the switch, and of another pipeline with it.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_DUMP_DIR, the title's programs; with and without VICTORY_METAL_LIGHT_TILES=3"]
+    fn the_light_proxies_draws_are_repeated_at_the_parts_of_a_pixel() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let vertex = std::fs::read(std::path::Path::new(&dir).join("30ee260ef303ac7b.vertex.cdxil")).expect("the program");
+        let steps = crate::mac_switches::light_tile_steps();
+        assert!(!crate::mac_switches::light_tiles("30ee260ef303ac7b"));
+        assert_eq!(crate::mac_switches::light_tiles("5ad3a82b1c3cc63a"), steps > 1);
+        let records = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(records).expect("a buffer");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let signature = crate::signature::test_signature(16, 0);
+        for proxies in [true, false] {
+            let pipeline = crate::pipeline::pipeline_for_test("vertex", &vertex, Some(3), |p| p.light_tiles = proxies && steps > 1);
+            let times = if proxies { (steps * steps) as usize } else { 1 };
+            let mut r = Recording { topology: 4, pipeline: pipeline as usize, ..Recording::default() };
+            r.depth = Some(RtvRecord::whole(crate::resource::test_texture_depth(64, 64)));
+            r.viewports = vec![[8.0, 4.0, 32.0, 16.0, 0.0, 1.0]];
+            assert!(r.pass());
+            r.draw(36, 5, 0, 9);
+            let draws = r.current.stream.operands(Kind::Draw);
+            assert_eq!(draws, vec![vec![3, 0, 36, 5, 9]; times]);
+            let own = r.current.stream.operands(Kind::Viewports);
+            let places = |words: &[u64]| -> (f32, f32) {
+                let all: Vec<f32> = words.iter().flat_map(|w| [f32::from_bits(*w as u32), f32::from_bits((*w >> 32) as u32)]).collect();
+                let x = all.windows(4).position(|w| w[2..] == [32.0, 16.0]).expect("the viewport");
+                (all[x], all[x + 1])
+            };
+            let seen: Vec<(f32, f32)> = own.iter().map(|w| places(w)).collect();
+            assert_eq!(seen.len(), if times > 1 { times + 1 } else { 1 }, "{seen:?}");
+            assert!(seen[0] == (8.0, 4.0) && *seen.last().unwrap() == (8.0, 4.0));
+            let mut parts = seen[..times].to_vec();
+            parts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            parts.dedup();
+            assert_eq!(parts.len(), times, "each part once");
+            assert!(parts.iter().all(|p| (p.0 - 8.0).abs() <= 0.5 && (p.1 - 4.0).abs() <= 0.5));
+            assert!(r.indirect(signature, 2, records, 0, std::ptr::null_mut(), 0));
+            assert_eq!(r.current.stream.operands(Kind::Indirect).len(), times, "from a buffer");
+            r.end_pass();
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// `VICTORY_METAL_BARRIER_AFTER_PIPES`: a dispatch of a program it names
+    /// is followed by one barrier, direct or from a buffer; of another by none.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_DUMP_DIR, the title's programs"]
+    fn a_named_programs_dispatches_have_a_barrier_after_them() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let hash = "d511f57ab09c0a90";
+        let named = std::env::var("VICTORY_METAL_BARRIER_AFTER_PIPES").is_ok_and(|v| v.contains(hash));
+        assert_eq!(crate::mac_switches::barrier_after(hash), named);
+        let program = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect("the program");
+        let records = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(records).expect("a buffer");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let signature = crate::signature::test_signature(12, 2);
+        for after in [true, false] {
+            let pipeline = crate::pipeline::pipeline_for_test("compute", &program, None, |p| p.barrier_after = after);
+            let mut r = Recording { pipeline: pipeline as usize, ..Recording::default() };
+            r.dispatch([1, 1, 1], 0);
+            let (dispatch, barrier) = (Kind::Dispatch as u64, Kind::Barrier as u64);
+            let ours = |r: &Recording| -> Vec<u64> { r.current.stream.kinds().into_iter().filter(|k| [dispatch, barrier, Kind::Indirect as u64].contains(k)).collect() };
+            assert_eq!(ours(&r), if after { vec![dispatch, barrier] } else { vec![dispatch] });
+            r.dispatch([1, 1, 1], 0);
+            assert!(r.indirect(signature, 1, records, 0, std::ptr::null_mut(), 0));
+            assert_eq!(ours(&r).iter().filter(|k| **k == barrier).count(), if after { 3 } else { 0 });
+            assert_eq!(*ours(&r).last().unwrap(), if after { barrier } else { Kind::Indirect as u64 });
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
     }
 
     /// Whole numbers cleared into a normalized texture: each channel's bits.

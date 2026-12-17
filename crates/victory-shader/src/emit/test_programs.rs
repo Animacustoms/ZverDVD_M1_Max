@@ -230,9 +230,50 @@ fn loop_constants_and(more: &[u32], options: Options) -> Result<HostShader, Shad
     read_make_and_store(&words, options)
 }
 
+/// What [`narrow_writes`] writes of the dword read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Narrow {
+    /// Adds it to the dword there, and stores what was there as dword `t`.
+    Add,
+    /// Its lowest byte, or its low half.
+    Byte,
+    Half,
+}
+
+/// [`read_and_store`] through a raw first view, into which thread `t` writes
+/// at byte `to + 4 t`, as `which` says.
+pub fn narrow_writes(which: Narrow, options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
+        0x340E_0082u32, // v_lshlrev_b32 v7, 2, v0
+        0x4A0C_0E03,    // v_add_nc_u32 v6, s3, v7
+    ];
+    words.extend(match which {
+        Narrow::Add => &[
+            0xE0C8_5000u32,
+            0x8002_0206, // buffer_atomic_add v2, v6, s[8:11], 0 offen glc
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_1000,
+            0x8002_0207, // buffer_store_dword v2, v7, s[8:11], 0 offen
+        ][..],
+        Narrow::Byte => &[0xE060_1000, 0x8002_0206], // buffer_store_byte v2, v6, s[8:11], 0 offen
+        Narrow::Half => &[0xE068_1000, 0x8002_0206], // buffer_store_short v2, v6, s[8:11], 0 offen
+    });
+    read_and(&words, options)
+}
+
 /// [`read_and_store`] with `make` between the two: v2 is the dword read, v2
 /// to v5 are stored.
 fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = make.to_vec();
+    words.extend([
+        0xE01C_2000u32,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+    ]);
+    read_and(&words, options)
+}
+
+/// What [`read_and_store`] reads, then `rest`.
+fn read_and(rest: &[u32], options: Options) -> Result<HostShader, ShaderError> {
     let mut words = vec![
         0xBE86_0300u32, // s_mov_b32 s6, s0
         0xBE87_0380,    // s_mov_b32 s7, 0
@@ -250,12 +291,8 @@ fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, Sha
         0x8004_0201, // buffer_load_dword v2, v1, s[16:19], 0 offen
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
     ];
-    words.extend(make);
-    words.extend([
-        0xE01C_2000,
-        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
-        0xBF81_0000, // s_endpgm
-    ]);
+    words.extend(rest);
+    words.push(0xBF81_0000); // s_endpgm
     let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
     let view = |slot: u8, kind| UsedResource {
         kind,

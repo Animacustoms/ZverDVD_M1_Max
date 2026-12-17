@@ -795,11 +795,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// target alone, with the vertex program of container `vertex`.
 #[cfg(all(test, windows))]
 pub(crate) fn rectangles_for_test(vertex: &[u8]) -> This {
-    let shaders = vec![shader("vertex", vertex)];
-    let mut state = host::GraphicsState::default();
-    state.topology.0 = host::RECTANGLES;
-    state.depth_format.0 = 40;
-    let metal = metal::MetalPipeline::new(&shaders, Some(&state)).expect("the Metal pipeline");
+    pipeline_for_test("vertex", vertex, Some(host::RECTANGLES), |_| {})
+}
+
+/// Tests: a title pipeline (kept for good) of the one program of container
+/// `bytes`, a vertex program into a depth target alone for primitives of
+/// `topology`, else a compute program, its Metal one as `edit` leaves it.
+#[cfg(all(test, windows))]
+pub(crate) fn pipeline_for_test(stage: &'static str, bytes: &[u8], topology: Option<i32>, edit: impl FnOnce(&mut metal::MetalPipeline)) -> This {
+    let shaders = vec![shader(stage, bytes)];
+    let state = topology.map(|kind| {
+        let mut state = host::GraphicsState::default();
+        state.topology.0 = kind;
+        state.depth_format.0 = 40;
+        state
+    });
+    let mut metal = metal::MetalPipeline::new(&shaders, state.as_ref()).expect("the Metal pipeline");
+    edit(&mut metal);
     let made = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],

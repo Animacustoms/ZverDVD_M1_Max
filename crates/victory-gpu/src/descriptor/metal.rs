@@ -4197,6 +4197,89 @@ mod tests {
         }
     }
 
+    /// `VICTORY_METAL_NOBOUNDS_ALL` (`Options::store_guard_all`): atomics and
+    /// byte and half stores through a raw view of 80 dwords change nothing
+    /// past its end, with the converter's bounds checks and without, and all
+    /// that lies inside; an atomic past it gives 0. Without the checks and
+    /// the guard they do write past it.
+    #[test]
+    fn narrow_writes_and_atomics_without_bounds_checks_stay_inside_their_view() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs, test_programs::Narrow};
+        let name = "narrow_writes_and_atomics_without_bounds_checks_stay_inside_their_view";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        if std::env::var("VICTORY_METAL_MSC_FLAGS").is_ok_and(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).is_ok_and(|f| f & 1 == 0)) {
+            println!("SKIPPED {name}: the converter's mask leaves every bounds check out");
+            return;
+        }
+        let mut views = PastViews::new(m);
+        // (R32_TYPELESS, raw, at slot 3 of the heap.)
+        let mut uav = [0u32; 10];
+        (uav[0], uav[1], uav[4], uav[8]) = (39, 1, 80, 1);
+        let entry = buffer_view(views.memory[1], 1 << 16, Some(&uav), true, &mut SlotMeta::default());
+        // SAFETY: the heap's fourth entry, and the view-stride table's.
+        unsafe {
+            (views.memory[3] as *mut Entry).add(3).write(entry);
+            (views.memory[2] as *mut u32).add(3).write(4);
+        }
+        // SAFETY: the GPU is idle when they are looked at; 128 dwords of 64 KiB, and the read view's 16.
+        let (out, xs) = unsafe { (std::slice::from_raw_parts_mut(views.memory[1] as *mut u32, 128), std::slice::from_raw_parts_mut(views.memory[0] as *mut u32, 32)) };
+        for (k, x) in xs.iter_mut().enumerate() {
+            *x = 0x0A0B_0C01 + k as u32;
+        }
+        // (Threads 16 to 31 read past the read view: 0 with the checks, so only the first 16 count there.)
+        let was = |k: usize| 0x1111_1111u32.wrapping_mul(k as u32 % 13 + 1);
+        for which in [Narrow::Add, Narrow::Byte, Narrow::Half] {
+            let mut escaped = 0;
+            for (guard, checked) in [(true, true), (true, false), (false, false)] {
+                let options = Options { store_guard: true, store_guard_all: guard, ..Options::default() };
+                let host = test_programs::narrow_writes(which, options).expect("translated");
+                let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+                let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+                let made = if checked { m.compute_pipeline(&container) } else { m.compute_pipeline_unchecked(&container) };
+                let pipeline = made.expect("pipeline").handle;
+                (views.layout, views.user) = (layout, host.user_data);
+                // Wholly inside, and from dword 72: threads 8 and on past the end.
+                for first in [40usize, 72] {
+                    for (k, v) in out.iter_mut().enumerate() {
+                        *v = was(k);
+                    }
+                    let mut s = crate::metal::Stream::default();
+                    let arguments = views.arguments(3, 2, 0, 4 * first as u32);
+                    s.dispatch(pipeline, views.threads, (views.heap.handle, 0), &arguments, [1, 1, 1]);
+                    let serial = m.submit(&mut s).expect("submit");
+                    assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                    assert_eq!(m.errors(), 0);
+                    let label = format!("{which:?}, guard {guard}, checks {checked}, from dword {first}");
+                    for t in 0..32usize {
+                        let (at, x) = (first + t, if t < 16 || !checked { 0x0A0B_0C01 + t as u32 } else { 0 });
+                        let written = match which {
+                            Narrow::Add => was(at).wrapping_add(x),
+                            Narrow::Byte => was(at) & !0xFF | x & 0xFF,
+                            Narrow::Half => was(at) & !0xFFFF | x & 0xFFFF,
+                        };
+                        if at < 80 {
+                            assert_eq!(out[at], written, "{label}: thread {t}");
+                        } else if guard {
+                            assert_eq!(out[at], was(at), "{label}: thread {t} wrote past the view");
+                        } else {
+                            escaped += u32::from(out[at] != was(at));
+                        }
+                        if which == Narrow::Add && (guard || at < 80) {
+                            assert_eq!(out[t], if at < 80 { was(at) } else { 0 }, "{label}: what thread {t}'s atomic gave");
+                        }
+                    }
+                }
+                m.release(pipeline);
+            }
+            println!("{name}: {which:?}: with neither checks nor the guard {escaped} of 24 writes past the view were made");
+            assert!(escaped > 0, "{which:?}: nothing to guard against");
+        }
+    }
+
     /// `VICTORY_LOOP_CONSTANTS` (`Options::loop_constants`): a program whose
     /// loop reads constants gives the same with them read once a group: from
     /// the view, from an address read from it, and past its end in a branch
@@ -4349,6 +4432,69 @@ mod tests {
         for p in pipelines {
             m.release(p.handle);
         }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
+    /// What a compute program writes to an R8G8B8A8_UNORM texture is D3D12's:
+    /// a NaN 0, past 1 the most, below 0 nothing. With
+    /// `VICTORY_MSC_STAGE_FLAGS=1` only `VICTORY_MSC_COMPUTE_UNORM=1` asks the
+    /// converter for it; without, this says what the GPU makes of them.
+    #[test]
+    fn what_compute_writes_to_a_normalized_texture_is_held_to_it() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "what_compute_writes_to_a_normalized_texture_is_held_to_it";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        let asked = !on("VICTORY_MSC_STAGE_FLAGS") || on("VICTORY_MSC_COMPUTE_UNORM");
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let program = victory_shader::emit::test_programs::reads_its_own_texture(false);
+        let pipeline = m.compute_pipeline(&with_root_signature(&program, &layout.serialize()).expect("root signature")).expect("pipeline");
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let (from, out) = (m.new_buffer(1 << 16).expect("buffer"), m.new_buffer(1 << 16).expect("buffer"));
+        const N: u32 = 64;
+        // The third texture, normalized, takes 1.5 of what the second held and
+        // the place (its `old` plus half of it plus (x, y, x, y)).
+        let textures = [2, 2, 28].map(|format| crate::metal::texture::texture(crate::resource::test_texture_written(N.into(), N, format)).expect("a texture"));
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        let cases = [(f32::NAN, 0u8), (-f32::NAN, 0), (4.0 / 3.0, 255), (2.0, 255), (f32::INFINITY, 255), (-1.0, 0), (f32::NEG_INFINITY, 0), (0.0, 0)];
+        // The first row's texels alone: the place is (x, 0).
+        // SAFETY: the GPU is idle; the first row's 64 texels of 16 bytes.
+        let given = unsafe { std::slice::from_raw_parts_mut(from.cpu as *mut [f32; 4], N as usize) };
+        for (x, v) in given.iter_mut().enumerate() {
+            *v = [0.0, cases[x % cases.len()].0, 0.0, cases[x % cases.len()].0];
+        }
+        let (row, size) = (16 * u64::from(N), [N, 1, 1]);
+        let mut s = crate::metal::Stream::default();
+        s.upload(from.handle, 0, row, row, textures[1].handle, 0, 0, [0; 3], size);
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &[0; 16], [N / 8, 1, 1]);
+        s.barrier();
+        s.download(textures[2].handle, 0, 0, [0; 3], size, out.handle, 0, 256, 256);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+        assert_eq!(m.errors(), 0, "{name}: GPU errors");
+        // SAFETY: the GPU is done; 64 texels of 4 bytes.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const [u8; 4], N as usize) };
+        let wrong: Vec<_> = got.iter().enumerate().filter(|(x, t)| [t[1], t[3]] != [cases[x % cases.len()].1; 2]).map(|(x, t)| (cases[x % cases.len()].0, [t[1], t[3]])).collect();
+        println!("{name}: asked of the converter: {asked}; other than D3D12's: {wrong:?}");
+        assert!(wrong.is_empty() || !asked, "{wrong:?}");
+        m.release(pipeline.handle);
         for h in [from.handle, out.handle, heap.handle] {
             m.release(h);
         }

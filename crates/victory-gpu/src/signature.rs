@@ -92,6 +92,16 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Tests: a signature (kept for good) of one argument of D3D12's `kind`.
+#[cfg(test)]
+pub(crate) fn test_signature(stride: u32, kind: u32) -> This {
+    let argument = [[kind, 0, 0, 0]];
+    let desc = Desc { stride, count: 1, arguments: argument.as_ptr(), nodes: 0 };
+    let mut signature = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), &desc, std::ptr::null(), &SIGNATURE_IIDS[0], &mut signature), crate::object::S_OK);
+    signature
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
