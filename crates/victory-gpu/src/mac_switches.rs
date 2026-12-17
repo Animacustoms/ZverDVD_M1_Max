@@ -417,6 +417,21 @@ pub(crate) fn fast_minmax() -> bool {
     })
 }
 
+/// mac: [`fast_minmax`]'s medians of a NaN, and the zeros a reciprocal, a
+/// root or a logarithm reads, are the console's
+/// (`victory_shader::emit::Options::med3_nan`). Only with
+/// `VICTORY_MED3_NAN=1` (B3 and B5 of the 17 December bundle).
+pub(crate) fn med3_nan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_MED3_NAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_MED3_NAN=1: a median of a NaN is the least of the others, and a zero keeps its sign before a reciprocal (with VICTORY_FAST_MINMAX=1)");
+        }
+        on
+    })
+}
+
 /// mac: the programs (the title's hashes) that keep exact reciprocals with
 /// `VICTORY_RCP_FAST=1`: compiled with the host's own they take more spill
 /// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program

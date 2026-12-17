@@ -1198,6 +1198,13 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// `VICTORY_MED3_NAN=1` (mac), with [`Options::fast_minmax`]: the host's
+    /// own median of a NaN is the least of the others, as the console's (a
+    /// title's `clamp(x, 0, 65504)` then makes 0 of a NaN, not the largest
+    /// number), and a result one of the sign-of-zero's readers takes
+    /// (`v_rcp`, `v_rsq`, `v_sqrt`, `v_log`) has the exact form. From
+    /// macbox-gdk #171 (1cbc567, GPL-3.0). The shader cache keys on it.
+    pub med3_nan: bool,
     /// `VICTORY_RCP_FAST=1` (mac): the title's reciprocals (`v_rcp_f32`,
     /// `v_rcp_iflag_f32`, approximate on the console's GPU to one unit in the
     /// last place) are divisions that may be by the host's own reciprocal
@@ -1863,6 +1870,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
+            med3_nan: options.med3_nan,
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),

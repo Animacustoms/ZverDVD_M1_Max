@@ -698,6 +698,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And that with the median of a NaN and the sign of a zero before a
+    // reciprocal as the console has them (`VICTORY_MED3_NAN=1`); off, nothing.
+    let key = if options.fast_minmax && options.med3_nan {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"med3 nan 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And reciprocals the host may take its own for (mac,
     // `VICTORY_RCP_FAST=1`); off, nothing.
     let key = if options.rcp_fast {
@@ -939,6 +949,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_daz: crate::mac_switches::host_daz(),
         // mac: `VICTORY_FAST_MINMAX`.
         fast_minmax: crate::mac_switches::fast_minmax(),
+        med3_nan: crate::mac_switches::med3_nan(),
         // mac: `VICTORY_RCP_FAST`.
         rcp_fast: crate::mac_switches::rcp_fast() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Rcp),
         // mac: `VICTORY_LOOP_CONSTANTS`.

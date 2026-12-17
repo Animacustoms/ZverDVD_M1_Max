@@ -62,6 +62,7 @@ const ORDER: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    med3_nan: false,
     rcp_fast: false,
     site_slots: false,
 };

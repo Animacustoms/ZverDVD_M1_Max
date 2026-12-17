@@ -113,6 +113,48 @@ pub fn reciprocals(chain: usize, options: Options) -> Result<HostShader, ShaderE
     read_make_and_store(&words, options)
 }
 
+/// What [`medians`] stores of the dword read, `x`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medians {
+    /// The medians of `x`, 0 and 65504, in three orders, and in the other three.
+    Between,
+    BetweenTurned,
+    /// Those of `x`, the thread's number and 40, in three orders.
+    Unknown,
+    /// 1 over the greater of +0 and `x`, 1 over the lesser, and `x`.
+    Zeros,
+}
+
+/// [`read_and_store`] of the dword read and three values of `which`; the
+/// medians are read by a sum with 0 alone.
+pub fn medians(which: Medians, options: Options) -> Result<HostShader, ShaderError> {
+    const X: u32 = 0x102; // v2
+    const N: u32 = 0x107; // v7
+    const LITERAL: u32 = 255;
+    let median = |to: u32, [a, b, c]: [u32; 3], literal: f32| {
+        // v_med3_f32 v<to>, a, b, c; v_add_f32 v<to>, 0, v<to>.
+        [0xD557_0000 | to, a | b << 9 | c << 18, literal.to_bits(), 0x0600_0080 | to << 17 | to << 9]
+    };
+    let three = |orders: [[u32; 3]; 3], literal| -> Vec<u32> { (3..).zip(orders).flat_map(|(to, order)| median(to, order, literal)).collect() };
+    let words = match which {
+        Medians::Between => three([[X, 128, LITERAL], [128, X, LITERAL], [128, LITERAL, X]], 65504.0),
+        Medians::BetweenTurned => three([[LITERAL, 128, X], [LITERAL, X, 128], [X, LITERAL, 128]], 65504.0),
+        Medians::Unknown => {
+            let mut words = vec![0x7E0E_0D00]; // v_cvt_f32_u32 v7, v0
+            words.extend(three([[X, N, LITERAL], [LITERAL, N, X], [N, X, LITERAL]], 40.0));
+            words
+        }
+        Medians::Zeros => vec![
+            0x2006_0480, // v_max_f32 v3, 0, v2
+            0x7E06_5503, // v_rcp_f32 v3, v3
+            0x1E08_0480, // v_min_f32 v4, 0, v2
+            0x7E08_5504, // v_rcp_f32 v4, v4
+            0x7E0A_0302, // v_mov_b32 v5, v2
+        ],
+    };
+    read_make_and_store(&words, options)
+}
+
 /// [`read_and_store`] of what a loop makes of constants of the raw view:
 /// five times over 24 of its dwords read by `s_buffer_load_dword` (the first
 /// 15 in turn) are folded into a float that begins as the thread's number; so

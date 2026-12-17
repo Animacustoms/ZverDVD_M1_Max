@@ -4442,6 +4442,48 @@ mod tests {
         assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
     }
 
+    /// `VICTORY_MED3_NAN=1` (`Options::med3_nan`) with the host's own
+    /// medians, as Metal compiles them: of a NaN the least of the others in
+    /// every order, of numbers the median; and 1 over the greater of +0 and
+    /// -0 is +inf, over the lesser -inf.
+    #[test]
+    fn a_median_of_a_nan_is_the_least_and_a_zero_keeps_its_sign() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs, test_programs::Medians};
+        let name = "a_median_of_a_nan_is_the_least_and_a_zero_keeps_its_sign";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let xs: [f32; 16] = [
+            f32::NAN, -f32::NAN, 0.0, -0.0, 1.0, -1.0, 65504.0, 1.0e9, -1.0e9, f32::INFINITY, f32::NEG_INFINITY, 12.5, 39.0, 41.0, 100.0, f32::NAN,
+        ];
+        // SAFETY: the GPU is idle; the raw view's 16 dwords.
+        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), views.memory[0] as *mut f32, 16) };
+        let of = |x: f32, a: f32, b: f32| if x.is_nan() { a.min(b) } else { x.clamp(a.min(b), a.max(b)) };
+        for which in [Medians::Between, Medians::BetweenTurned, Medians::Unknown, Medians::Zeros] {
+            let options = Options { host_daz: true, fast_minmax: true, med3_nan: true, store_guard: true, ..Options::default() };
+            let host = test_programs::medians(which, options).expect("translated");
+            let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+            assert!(layout == views.layout);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+            let pipeline = m.compute_pipeline(&container).expect("pipeline").handle;
+            for (t, (&x, [_, got @ ..])) in xs.iter().zip(&views.run(pipeline, 0, 0)).enumerate() {
+                match which {
+                    Medians::Zeros if x == 0.0 => {
+                        let least = if x.is_sign_negative() { f32::NEG_INFINITY } else { f32::INFINITY };
+                        assert_eq!(got[..2], [f32::INFINITY, least], "{x:?}");
+                    }
+                    Medians::Zeros => {}
+                    Medians::Unknown => assert_eq!(*got, [of(x, t as f32, 40.0); 3], "{x:?}, {t} and 40"),
+                    _ => assert_eq!(*got, [of(x, 0.0, 65504.0); 3], "{which:?} of {x:?}"),
+                }
+            }
+            m.release(pipeline);
+        }
+    }
+
     /// `VICTORY_RCP_FAST=1` (`Options::rcp_fast`): the reciprocals of a
     /// translated program, as Metal compiles it, beside the exact ones and
     /// beside the console's bound (one unit in the last place of the exact
