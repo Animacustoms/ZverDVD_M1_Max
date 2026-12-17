@@ -567,6 +567,94 @@ enum { MQ_INDIRECT, MQ_MERGED, MQ_GEOMETRY, MQ_DIRECT, MQ_KINDS };
 static const char *const mq_name[MQ_KINDS] = {"indirect", "merged runs", "geometry emulation", "direct"};
 static _Atomic u64 mq_cmds[MQ_KINDS], mq_groups[MQ_KINDS], mq_none[MQ_KINDS], mq_threads[MQ_KINDS], mq_most, mq_presents, mq_said_ns;
 static _Atomic u64 pull_presents; // VICTORY_METAL_MESH_PULL: presents since its last line (`pull_say`)
+// VICTORY_METAL_GPU_TIMES, log only: what the passes' attachments load and store (a tile GPU reads a loaded attachment
+// from memory before the pass and writes a stored one after it), by whether Apple GPUs may keep the texture compressed
+// without loss: a colour texture not with pixel format views or shader write in its usage (its root's: a view has its
+// texture's). Depth is compressed with format views too (measured on an M1 Max, depthview3.m, 17 Dec 2026: the same
+// time a pass and the same allocated size with the flag and without, where a texture with allowGPUOptimizedContents off
+// takes twice the time and has no room for the metadata; a colour texture loses that room with either flag). Bytes
+// are those of the pass's size as if not compressed; a pass merged into the one before loads and stores nothing. PA_*:
+// depth and stencil; colour that may be compressed, that may not for format views alone, and that may not for shader
+// write.
+enum { PA_DEPTH, PA_COLOUR, PA_COLOUR_VIEWS, PA_COLOUR_WRITE, PA_KINDS };
+static const char *const pa_name[PA_KINDS] = {"depth", "colour compressible",
+                                              "colour with format views", "colour with shader write"};
+// The kinds not compressible, by size, format and usage (under pa_lock; what does not fit is in the sums alone).
+enum { PA_SHAPES = 64 };
+static struct pa_shape { uint32_t w, h, format, usage; u64 bytes, times; } pa_shapes[PA_SHAPES];
+static int pa_shape_n;
+static u64 pa_load[PA_KINDS], pa_store[PA_KINDS], pa_loads[PA_KINDS], pa_stores[PA_KINDS];
+static os_unfair_lock pa_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic u64 pa_presents, pa_said_ns;
+// Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
+static u64 pa_texel(MTLPixelFormat f, int stencil)
+{
+    if (stencil) return 1;
+    if (f == MTLPixelFormatDepth16Unorm) return 2;
+    if (f >= 250 && f < 270) return 4; // the depth plane
+    return f < 20 ? 1 : f < 50 ? 2 : f < 100 ? 4 : f < 120 ? 8 : f < 130 ? 16 : 4;
+}
+static void pa_note(id<MTLTexture> t, MTLLoadAction load, MTLStoreAction store, u64 w, u64 h, u64 layers, int depth, int stencil)
+{
+    int loads = load == MTLLoadActionLoad, stores = store == MTLStoreActionStore;
+    if (!t || (!loads && !stores)) return;
+    __unsafe_unretained id<MTLTexture> root = t.parentTexture ? t.parentTexture : t;
+    MTLTextureUsage usage = root.usage;
+    int write = usage == MTLTextureUsageUnknown || (usage & (MTLTextureUsageShaderWrite | 0x20)) != 0; // (0x20: shader atomics)
+    int views = (usage & MTLTextureUsagePixelFormatView) != 0;
+    int kind = depth ? PA_DEPTH : write ? PA_COLOUR_WRITE : views ? PA_COLOUR_VIEWS : PA_COLOUR;
+    u64 bytes = w * h * (layers ? layers : 1) * (root.sampleCount ? root.sampleCount : 1) * pa_texel(root.pixelFormat, stencil);
+    os_unfair_lock_lock(&pa_lock);
+    if (loads) { pa_load[kind] += bytes; pa_loads[kind]++; }
+    if (stores) { pa_store[kind] += bytes; pa_stores[kind]++; }
+    if (kind != PA_DEPTH && kind != PA_COLOUR) {
+        uint32_t f = (uint32_t)root.pixelFormat, u = (uint32_t)usage;
+        int i = 0;
+        while (i < pa_shape_n && !(pa_shapes[i].w == w && pa_shapes[i].h == h && pa_shapes[i].format == f && pa_shapes[i].usage == u)) i++;
+        if (i == pa_shape_n && i < PA_SHAPES)
+            pa_shapes[pa_shape_n++] = (struct pa_shape){(uint32_t)w, (uint32_t)h, f, u, 0, 0};
+        if (i < pa_shape_n) { pa_shapes[i].bytes += bytes * (u64)(loads + stores); pa_shapes[i].times++; }
+    }
+    os_unfair_lock_unlock(&pa_lock);
+}
+static u64 now_ns(void);
+// Every 5 s, from a completed handler: MiB a present loaded and stored of each kind, and the six shapes with the most.
+static void pa_say(void)
+{
+    u64 now = now_ns(), last = atomic_load(&pa_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&pa_said_ns, &last, now)) return;
+    u64 presents = atomic_exchange(&pa_presents, 0);
+    u64 load[PA_KINDS], store[PA_KINDS], loads[PA_KINDS], stores[PA_KINDS];
+    struct pa_shape top[PA_SHAPES];
+    os_unfair_lock_lock(&pa_lock);
+    memcpy(load, pa_load, sizeof load); memcpy(store, pa_store, sizeof store);
+    memcpy(loads, pa_loads, sizeof loads); memcpy(stores, pa_stores, sizeof stores);
+    memset(pa_load, 0, sizeof pa_load); memset(pa_store, 0, sizeof pa_store);
+    memset(pa_loads, 0, sizeof pa_loads); memset(pa_stores, 0, sizeof pa_stores);
+    int n = pa_shape_n;
+    memcpy(top, pa_shapes, sizeof top[0] * (size_t)n);
+    pa_shape_n = 0;
+    os_unfair_lock_unlock(&pa_lock);
+    u64 any = 0;
+    for (int k = 0; k < PA_KINDS; k++) any += loads[k] + stores[k];
+    if (!last || !any) return; // the first window starts here
+    double per = 1.0 / (double)(presents ? presents : 1), mib = per / 1048576.0;
+    char line[1800];
+    int at = snprintf(line, sizeof line, "victory_metal: pass attachments (5 s, %llu presents), MiB (passes) a present loaded + stored:", presents);
+    for (int k = 0; k < PA_KINDS && at < (int)sizeof line; k++)
+        at += snprintf(line + at, sizeof line - (size_t)at, "%s %s %.1f (%.1f) + %.1f (%.1f)", k ? "," : "", pa_name[k],
+                       (double)load[k] * mib, (double)loads[k] * per, (double)store[k] * mib, (double)stores[k] * per);
+    if (n && at < (int)sizeof line) at += snprintf(line + at, sizeof line - (size_t)at, "; not compressible, the most:");
+    for (int i = 0; i < 6 && i < n; i++) {
+        int m = i;
+        for (int j = i + 1; j < n; j++) if (top[j].bytes > top[m].bytes) m = j;
+        struct pa_shape s = top[m]; top[m] = top[i]; top[i] = s;
+        if (at < (int)sizeof line)
+            at += snprintf(line + at, sizeof line - (size_t)at, "%s %ux%u format %u usage %#x %.1f (%.1f)", i ? "," : "", s.w, s.h, s.format, s.usage,
+                           (double)s.bytes * mib, (double)s.times * per);
+    }
+    fprintf(stderr, "%s\n", line);
+}
 struct mq_job { u64 off; uint32_t kind, threads; };
 static int mesh_count_on(void)
 {
@@ -2543,6 +2631,7 @@ static NTSTATUS present(void *p)
         bpx_have = 0; bpx_have2 = 0; bpx_between = 0; bpx_open = 0; // the pass census: a frame's passes against its own
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
+        atomic_fetch_add(&pa_presents, 1);
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
@@ -7972,6 +8061,12 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(&tile16_passes, 1);
                 }
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
+                if (mesh_count_on()) { // what it loads and stores (`pa_say`)
+                    for (int i = 0; i < 8; i++)
+                        if (o[5 * i]) pa_note(pass.colorAttachments[i].texture, pass.colorAttachments[i].loadAction, pass.colorAttachments[i].storeAction, o[48], o[49], o[51], 0, 0);
+                    if (dp[0]) pa_note(pass.depthAttachment.texture, pass.depthAttachment.loadAction, pass.depthAttachment.storeAction, o[48], o[49], o[51], 1, 0);
+                    if (st[0]) pa_note(pass.stencilAttachment.texture, pass.stencilAttachment.loadAction, pass.stencilAttachment.storeAction, o[48], o[49], o[51], 1, 1);
+                }
                 if (gt_sb && gt_n < GT_MAX) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gt_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = GT_AT(gt_n);
@@ -8666,6 +8761,7 @@ static NTSTATUS submit(void *p)
                 free(mq);
             }
             if (mq_on) mq_say();
+            if (mq_on) pa_say();
             if (pull_ring_buf) pull_say();
             mp_say();
             bp_cb_note(done);
