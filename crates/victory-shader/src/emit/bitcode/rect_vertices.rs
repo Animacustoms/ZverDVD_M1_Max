@@ -16,11 +16,12 @@
 //!
 //! Not for every program: one with effects other than its outputs, with
 //! outputs a path may pass by or make twice, with wave operations other than
-//! a read of the first lane, or that never asks for its vertex, stays as it
-//! is (and the caller with it).
+//! a read of the first lane, with such a read of what is made of the vertex
+//! or the instance (the lanes beside a vertex are others here), or that never
+//! asks for its vertex, stays as it is (and the caller with it).
 
 use super::opt::{Effect, effect, map_operands};
-use super::{Bin, Module, Op, Term, V, pred, successors};
+use super::{Bin, Module, Op, Term, V, for_each_operand, pred, successors};
 
 /// An output element: its number in the signature, its columns, whether they
 /// are floats.
@@ -68,6 +69,7 @@ impl Module {
                 match effect(&self.funcs[*f as usize]) {
                     Effect::Writes => return Err("it has other effects"),
                     Effect::Lanes if !name.starts_with("dx.op.waveReadLaneFirst.") => return Err("it asks other lanes"),
+                    Effect::Lanes if self.made_of_inputs(i) => return Err("it takes the first lane's of a vertex's own value"),
                     _ => {}
                 }
                 asks |= self.reads_input(i, vertex);
@@ -214,6 +216,26 @@ impl Module {
         Ok(())
     }
 
+    /// Whether an input of the signature (a vertex program of rectangle lists
+    /// has its vertex and its instance alone) is among what `i` is made of.
+    fn made_of_inputs(&self, i: u32) -> bool {
+        let mut seen = std::collections::HashSet::from([i]);
+        let mut work = vec![i];
+        while let Some(i) = work.pop() {
+            if self.op_name(i).is_some_and(|n| n.starts_with("loadInput.")) {
+                return true;
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(of) = v
+                    && seen.insert(of)
+                {
+                    work.push(of);
+                }
+            });
+        }
+        false
+    }
+
     /// Whether `i` reads input `id` of the signature.
     fn reads_input(&self, i: u32, id: u32) -> bool {
         self.op_name(i).is_some_and(|n| n.starts_with("loadInput."))
@@ -271,6 +293,16 @@ mod tests {
             let code = m.i32(110);
             m.call(end, f, vec![code]);
         }
+        if let Some(of) = match how {
+            "takes the first lane's of a constant" => Some(three),
+            "takes the first lane's of its sum" => Some(sum1),
+            _ => None,
+        } {
+            let ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let f = m.function("dx.op.waveReadLaneFirst.i32", ty, None, false);
+            let code = m.i32(118);
+            m.call(end, f, vec![code, of]);
+        }
         let five = m.i32(5);
         let x = m.cast(end, Cast::UiToFp, sum1, f32t);
         for col in 0..4u8 {
@@ -297,11 +329,19 @@ mod tests {
     }
 
     #[test]
+    fn the_first_lanes_of_a_constant_is_every_lanes() {
+        let mut m = program("takes the first lane's of a constant");
+        assert_eq!(m.complete_rectangles(VERTEX, &OUTPUTS, 0), Ok(()));
+        assert_eq!(m.written_calls("dx.op.waveReadLaneFirst.i32"), 3);
+    }
+
+    #[test]
     fn programs_that_do_more_stay_as_they_are() {
         for (how, why) in [
             ("asks another input", "it never asks for its vertex"),
             ("writes", "it writes memory"),
             ("asks other lanes", "it asks other lanes"),
+            ("takes the first lane's of its sum", "it takes the first lane's of a vertex's own value"),
             ("stores in the loop", "an output not made once in every run"),
         ] {
             let mut m = program(how);

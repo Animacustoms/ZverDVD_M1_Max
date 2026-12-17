@@ -6860,6 +6860,7 @@ static void pull_say(void)
         const u64 by_mesh = atomic_exchange(&rect_n[0], 0), by_vertex = atomic_exchange(&rect_n[1], 0);
         if (by_mesh || by_vertex) n += snprintf(line + n, sizeof line - n, "; indirect rectangle lists by geometry %llu, by vertex program (VICTORY_METAL_RECT_VERTEX=1) %llu", by_mesh, by_vertex);
     }
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (light_every()) n += snprintf(line + n, sizeof line - n, "; light estimates gathered (VICTORY_METAL_LIGHT_EVERY=2) %llu, left out %llu",
                                      atomic_exchange(&light_n[0], 0), atomic_exchange(&light_n[1], 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
