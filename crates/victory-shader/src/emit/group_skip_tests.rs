@@ -153,6 +153,7 @@ fn parts<'a>(
     native: &'a crate::native::NativeProgram,
     (p, st, io, res): walk::Stages<'a>,
     reads: bool,
+    mac: Mac,
 ) -> lower::Parts<'a> {
     lower::Parts {
         native,
@@ -171,7 +172,7 @@ fn parts<'a>(
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: HalvesLocal { reads, lds: false },
-        mac: mac(),
+        mac,
         host_wave32: true,
     }
 }
@@ -184,13 +185,23 @@ fn translated(
     threads: u32,
     group_skip: bool,
 ) -> Result<(lower::Lowered, usize), crate::ShaderError> {
+    translated_with(words, threads, group_skip, mac())
+}
+
+/// [`translated`] with the Mac line's settings `mac`.
+fn translated_with(
+    words: &[u32],
+    threads: u32,
+    group_skip: bool,
+    mac: Mac,
+) -> Result<(lower::Lowered, usize), crate::ShaderError> {
     let native = native(words, threads, 0);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lower = |stages: walk::Stages<'_>, reads: bool, plan: Option<&super::lockstep::Plan>| {
-        lower::lower_with(&parts(&native, stages, reads), None, plan)
+        lower::lower_with(&parts(&native, stages, reads, mac), None, plan)
     };
     let start = (&p, &st, &io, &res);
     let made = walk::open_with(&native, start, true, group_skip, lower)
@@ -280,6 +291,53 @@ fn the_walks_skips_are_kept_as_group_branches() {
     }
 }
 
+/// With [`Mac::site_slots`] (`Options::halves_site_slots`, from macbox-gdk
+/// a7b3583) a kept branch in a block on no cycle hands the group's decision
+/// over through slots of its own and leaves out the barrier after its
+/// loads: one group barrier fewer for each kept branch, the hand-overs
+/// still made. A kept branch on a cycle (the `loop_` programs) shares its
+/// slots and keeps both barriers: the same translation, byte for byte.
+#[test]
+fn a_kept_branch_on_no_cycle_takes_slots_of_its_own() {
+    let sited = Mac { site_slots: true, ..mac() };
+    for (name, words, ..) in cases() {
+        for threads in [64, 128] {
+            let (shared, kept) =
+                translated(&words, threads, true).unwrap_or_else(|e| panic!("{name}, {threads}: shared: {e}"));
+            let (own, kept_own) = translated_with(&words, threads, true, sited)
+                .unwrap_or_else(|e| panic!("{name}, {threads}: own slots: {e}"));
+            assert_eq!(kept_own, kept, "{name}, {threads} threads: kept branches");
+            if name.starts_with("loop") {
+                assert_eq!(own.dxil, shared.dxil, "{name}, {threads} threads: a branch on a cycle changed");
+                continue;
+            }
+            assert_eq!(own.wave_size, Some(32), "{name}");
+            assert_eq!(own.exchanges, shared.exchanges, "{name}, {threads} threads: hand-overs");
+            assert_eq!(
+                own.barriers + kept,
+                shared.barriers,
+                "{name}, {threads} threads: one barrier fewer for each kept branch"
+            );
+            assert_ne!(own.dxil, shared.dxil, "{name}, {threads} threads");
+        }
+    }
+}
+
+/// Without [`Mac::site_slots`] nothing asks which blocks are on a cycle:
+/// the walked form, which keeps no branch, is the same with it, byte for
+/// byte.
+#[test]
+fn own_slots_change_nothing_where_no_branch_is_kept() {
+    let sited = Mac { site_slots: true, ..mac() };
+    for (name, words, ..) in cases() {
+        let (plain, _) = translated(&words, 128, false).unwrap_or_else(|e| panic!("{name}: walked: {e}"));
+        let (with, kept) =
+            translated_with(&words, 128, false, sited).unwrap_or_else(|e| panic!("{name}: walked, own slots: {e}"));
+        assert_eq!(kept, 0, "{name}");
+        assert_eq!(with.dxil, plain.dxil, "{name}");
+    }
+}
+
 /// Without the switch [`walk::open_with`] is [`walk::open`]: the same
 /// translation, bit for bit.
 #[test]
@@ -291,7 +349,7 @@ fn without_the_switch_the_walk_is_as_it_was() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
         let start = (&p, &st, &io, &res);
-        let old = walk::open(&native, start, true, |s, r| lower::lower(&parts(&native, s, r))).expect("walked");
+        let old = walk::open(&native, start, true, |s, r| lower::lower(&parts(&native, s, r, mac()))).expect("walked");
         let (new, kept) = translated(&words, 128, false).expect("walked");
         assert_eq!(kept, 0, "{name}");
         assert_eq!(old.dxil, new.dxil, "{name}");
@@ -313,8 +371,10 @@ fn writes_the_group_skip_programs_for_the_gpu_run() {
     let mut list = String::new();
     for (name, words, lanes, inner) in cases() {
         let expect: Vec<u8> = console(threads, lanes, inner).iter().flat_map(|v| v.to_le_bytes()).collect();
-        for (mode, group_skip) in [("walked", false), ("grouped", true)] {
-            let (l, _) = translated(&words, threads, group_skip).unwrap();
+        // `sited`: grouped with `Mac::site_slots`, a kept branch's own slots.
+        let sited = Mac { site_slots: true, ..mac() };
+        for (mode, group_skip, mac) in [("walked", false, mac()), ("grouped", true, mac()), ("sited", true, sited)] {
+            let (l, _) = translated_with(&words, threads, group_skip, mac).unwrap();
             assert!(l.root_srvs.is_empty() && l.root_uavs.is_empty(), "{name}: root views");
             let dwords = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
             let file = format!("gs_{name}_{mode}");

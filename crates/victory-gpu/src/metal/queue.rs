@@ -37,6 +37,37 @@ struct Owed {
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
+    since: Since,
+}
+
+/// When work of the title's was on its way (log only, the bridge's "gpu
+/// holes"): its `ExecuteCommandLists` began (none: it waited for a value, and
+/// went when that came), and it was queued for the submit worker.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Since {
+    pub(crate) prepared: Option<std::time::Instant>,
+    pub(crate) queued: Option<std::time::Instant>,
+}
+
+thread_local! {
+    /// When this thread's `ExecuteCommandLists` began, while it runs.
+    static EXECUTING: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`EXECUTING`] until it is dropped.
+struct Executing;
+
+impl Executing {
+    fn now() -> Executing {
+        EXECUTING.set(Some(std::time::Instant::now()));
+        Executing
+    }
+}
+
+impl Drop for Executing {
+    fn drop(&mut self) {
+        EXECUTING.set(None);
+    }
 }
 
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
@@ -449,6 +480,7 @@ fn pump(s: &mut State) {
         if super::queue_stats::on() {
             super::queue_stats::command_buffer();
         }
+        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()) };
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -547,6 +579,7 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: one begun while another runs is counted (`VICTORY_MIRROR_PUT_OFF=1`).
     let _executing = crate::put_off::Executing::enter();
+    let _began = Executing::now();
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
     crate::debug_delay::report();
@@ -873,7 +906,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words_since(&words, owed.since);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {

@@ -718,6 +718,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a compute program's first reads of the textures it writes through
+    // read-only views (mac, `VICTORY_NOFENCE`); off, nothing.
+    let key = if options.own_reads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"own reads 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the screen effects left out of the title's programs (mac,
     // `VICTORY_POSTFX_*`); none left out, nothing.
     let key = if options.postfx.any() {
@@ -761,6 +771,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"store guard");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And a lockstep branch outside a loop with slots of its own
+    // (`VICTORY_HALVES_SITE_SLOTS=1`); off, nothing.
+    let key = if options.halves_site_slots {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves site slots");
         *h.finalize().as_bytes()
     } else {
         key
@@ -899,6 +919,10 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         loop_constants: crate::mac_switches::loop_constants() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Loops),
         // mac: `VICTORY_POSTFX_*`.
         postfx: crate::mac_switches::postfx(),
+        // mac: `VICTORY_HALVES_SITE_SLOTS`.
+        halves_site_slots: crate::mac_switches::site_slots() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Slots),
+        // mac: `VICTORY_NOFENCE`.
+        own_reads: crate::mac_switches::nofence() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::NoFence),
     }
 }
 
@@ -968,6 +992,10 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // Loops' constants shared in the programs asked for, and in none built
     // without bounds checks: its reads no longer wait for their branches.
     options.loop_constants &= crate::mac_switches::loop_constants_for(container) && !options.store_guard;
+    // Lockstep slots of their own, and first reads of written textures without
+    // a fence, in the programs asked for.
+    options.halves_site_slots &= crate::mac_switches::site_slots_for(container);
+    options.own_reads &= crate::mac_switches::nofence_for(container);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {
@@ -1480,7 +1508,8 @@ mod tests {
     /// Writes the translations (this run's settings) of every program of
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
-    /// `loops`: `Options::loop_constants`), without it to
+    /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
+    /// `slots`: `Options::halves_site_slots`), without it to
     /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
     /// list of `crate::mac_switches::RCP_EXACT` is made from what they compile
     /// to.
@@ -1489,7 +1518,7 @@ mod tests {
     #[ignore = "a tool: needs VICTORY_TEST_DUMP_DIR, _OUT"]
     fn dump_both_ways() {
         let ending = format!(".{}.cdxil", std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into()));
-        let loops = std::env::var("VICTORY_TEST_DUMP_WHICH").is_ok_and(|w| w == "loops");
+        let which = std::env::var("VICTORY_TEST_DUMP_WHICH").unwrap_or("rcp".into());
         let only = std::env::var("VICTORY_TEST_DUMP_LIST").ok();
         // (One takes minutes: f133e35efed2a48a, 93 s on every core in a run.)
         let skip = std::env::var("VICTORY_TEST_DUMP_SKIP").unwrap_or_default();
@@ -1510,9 +1539,12 @@ mod tests {
                             println!("{name} {with}");
                             // (Its own switches too, but the lists of these two.)
                             let base = options_of(&c, runtime_options());
-                            let options = match loops {
-                                true => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
-                                false => victory_shader::emit::Options { rcp_fast: with, ..base },
+                            let options = match which.as_str() {
+                                "loops" => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
+                                "nofence" => victory_shader::emit::Options { own_reads: with, ..base },
+                                "slots" => victory_shader::emit::Options { halves_site_slots: with, ..base },
+                                "rcp" => victory_shader::emit::Options { rcp_fast: with, ..base },
+                                other => panic!("VICTORY_TEST_DUMP_WHICH={other}"),
                             };
                             victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)
                         });
@@ -1599,6 +1631,16 @@ mod tests {
         println!("by stage, the same and changed: {changed:?}");
         assert!(changed["compute"][1] > 0 && changed["pixel"][1] > 0);
         assert!(changed["mesh"][0] > 0 && changed["mesh"][1] + changed["vertex"][1] == 0);
+    }
+
+    /// `VICTORY_NOFENCE` changes translations, so the cache keys on it; off,
+    /// the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_first_reads_of_written_textures() {
+        use victory_shader::emit::Options;
+        let off = Options::default();
+        assert_ne!(translation_build(off), translation_build(Options { own_reads: true, ..off }));
+        assert_eq!(translation_build(off), translation_build(Options { own_reads: false, ..off }));
     }
 
     /// `VICTORY_RCP_FAST` and `VICTORY_LOOP_CONSTANTS` change translations, so
@@ -1798,6 +1840,19 @@ mod tests {
         let ordered = victory_shader::emit::Options { halves_order: true, ..off };
         assert_ne!(translation_build(ordered), translation_build(victory_shader::emit::Options { fast_math: true, ..ordered }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { fast_math: false, ..off }));
+    }
+
+    /// A lockstep branch's own slots (`Options::halves_site_slots`) change
+    /// translations, so the cache keys on them; off, the key is the one
+    /// without them.
+    #[test]
+    fn the_cache_keys_on_halves_site_slots() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { halves_site_slots: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let first = victory_shader::emit::Options { halves_fast_first: true, ..off };
+        assert_ne!(translation_build(first), translation_build(victory_shader::emit::Options { halves_site_slots: true, ..first }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_site_slots: false, ..off }));
     }
 
     /// The first lane handed over at one barrier

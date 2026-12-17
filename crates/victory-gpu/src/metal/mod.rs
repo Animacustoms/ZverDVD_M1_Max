@@ -247,44 +247,46 @@ impl Metal {
     /// the first). `listed`: how many programs the switch lists, for its line,
     /// and `title` this one's hash.
     pub(crate) fn without_bounds(&self, dxil: &[u8], plain: Handle, listed: usize, title: u64) -> Result<(), String> {
-        self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title]).map(|_| ())
+        self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title, 0]).map(|_| ())
     }
 
     /// `VICTORY_METAL_AB=rcp` and `=loops`: a pipeline of `dxil`, the program
     /// of `plain` translated with that switch, for the bridge to run in
     /// `plain`'s place in every other window (it owns it, as above).
-    pub(crate) fn second_pipeline(&self, dxil: &[u8], plain: Handle, which: crate::mac_switches::Second, title: u64) -> Result<(), String> {
-        self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title]).map(|_| ())
+    /// `unchecked`: without bounds checks, as the pipeline that runs in the
+    /// other half.
+    pub(crate) fn second_pipeline(&self, dxil: &[u8], plain: Handle, which: crate::mac_switches::Second, title: u64, unchecked: bool) -> Result<(), String> {
+        self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title, u64::from(unchecked)]).map(|_| ())
     }
 
     /// And a program that has none, and why, for the bridge's line.
     pub(crate) fn no_second_pipeline(&self, why: crate::mac_switches::SecondMade) {
-        let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0]);
+        let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0, 0]);
     }
 
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
-        let _ = self.pipeline_of_kind(0x200 + (chain << 8), &[], pipeline, [0; 2]);
+        let _ = self.pipeline_of_kind(0x200 + (chain << 8), &[], pipeline, [0; 3]);
     }
 
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
-        self.pipeline_of_kind(0, dxil, 0, [0; 2])
+        self.pipeline_of_kind(0, dxil, 0, [0; 3])
     }
 
     /// The bridge's compute pipeline entry: kind 0 makes one; 0x100, 0x200
     /// and 0x300 are about the one at `plain` ([`Metal::without_bounds`],
     /// [`Metal::time_chain`]), with `more` in the first two thread words.
-    fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 2]) -> Result<ComputePipeline, String> {
+    fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 3]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
             kind,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
             handle: plain,
-            threads: [more[0], more[1], 0],
+            threads: more,
             convert_us: 0,
             build_us: 0,
             err: [0; 256],
@@ -374,6 +376,13 @@ impl Metal {
     /// (`texture::repoint_promoted`), and no promotion runs between that and
     /// the submission (`texture::PROMOTING`).
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        self.submit_words_since(words, Default::default())
+    }
+
+    /// [`Metal::submit_words`] of work of the title's: when its submission
+    /// began and when it was queued, where known (log only, the bridge's "gpu
+    /// holes").
+    pub(crate) fn submit_words_since(&self, words: &[u64], since: queue::Since) -> Result<u64, u64> {
         let _promoting = loop {
             if texture::repoints_waiting() {
                 texture::repoint_promoted(self);
@@ -384,6 +393,8 @@ impl Metal {
             }
         };
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let ago = |at: Option<std::time::Instant>| at.map_or(0, |at| (at.elapsed().as_nanos() as u64).max(1));
+        (a.prepared_ago, a.queued_ago) = (ago(since.prepared), ago(since.queued));
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };

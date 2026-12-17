@@ -62,6 +62,7 @@ const ORDER: Mac = Mac {
     host_daz: false,
     fast_minmax: false,
     rcp_fast: false,
+    site_slots: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

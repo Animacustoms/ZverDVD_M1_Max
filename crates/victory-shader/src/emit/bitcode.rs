@@ -14,6 +14,8 @@ use crate::structure::Map;
 pub(crate) mod opt;
 /// Mac: constants read in loops shared by a thread group.
 pub(crate) mod loop_constants;
+/// Mac: reads of textures a program writes, before it writes any.
+pub(crate) mod own_reads;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

@@ -68,6 +68,152 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
+/// blit encoder's do: after the work before them, before the work behind, and
+/// in their order where one reads what another wrote. Sizes a kernel does not
+/// take go the old way. The same without the switch: run the suite both
+/// ways. (count-test.hlsl adds the groups that ran to the first word of a
+/// page.)
+#[cfg(victory_dxc_metal)]
+#[test]
+fn copies_beside_dispatches_land_in_order() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "copies_beside_dispatches_land_in_order";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let at = |k: usize| (k * PAGE) as u64;
+    for round in 0..60usize {
+        let words = memory.words();
+        words.fill(0);
+        let n = 4 + (round * 377) % (PAGE / 4 - 8);
+        for (i, x) in words[1..PAGE / 4].iter_mut().enumerate() {
+            *x = (round * 1000 + i) as u32;
+        }
+        let bytes = 4 * n as u64;
+        let (first, then) = (1 + round as u32 % 50, 2 + round as u32 % 7);
+        let count = |s: &mut Stream, page: usize, groups: u32| {
+            s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &(w.gpu + at(page)).to_le_bytes(), [groups, 1, 1]);
+        };
+        let mut s = Stream::default();
+        // Counted into page 0; that to 1 and 1 to 2 with no barrier between,
+        // and 0 to 3 beside them; counted into 2; that to 4 by a size for a
+        // blit encoder, and counted again behind it.
+        count(&mut s, 0, first);
+        s.barrier();
+        s.copy((w.handle, at(0)), (w.handle, at(1)), bytes);
+        s.copy((w.handle, at(1)), (w.handle, at(2)), bytes);
+        s.copy((w.handle, at(0)), (w.handle, at(3)), bytes);
+        s.barrier();
+        count(&mut s, 2, then);
+        s.barrier();
+        s.copy((w.handle, at(2)), (w.handle, at(4)), bytes - 2);
+        s.barrier();
+        count(&mut s, 4, 1);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let words = memory.words();
+        let of = |page: usize, i: usize| words[page * PAGE / 4 + i];
+        assert_eq!([0, 1, 2, 3, 4].map(|p| of(p, 0)), [first, first, first + then, first, first + then + 1], "round {round}: the counts");
+        for i in 1..n {
+            let x = of(0, i);
+            assert_eq!([of(1, i), of(2, i), of(3, i)], [x; 3], "round {round}, word {i}");
+            if i + 1 < n {
+                assert_eq!(of(4, i), x, "round {round}, word {i}, by the odd copy");
+            }
+        }
+        assert_eq!([1, 2, 3, 4].map(|p| of(p, n)), [0; 4], "round {round}: no more than asked");
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// `VICTORY_METAL_LIGHT_EVERY=2`: the light estimate shows each frame's light
+/// without the switch; with it every second frame shows the light of the one
+/// before, never of an older one, and not where the near plane changed. The
+/// radiance is one colour a frame, over a flat depth; the passes mix in no
+/// mean and no floor, so that what they write is what was gathered. (Run the
+/// suite both ways, and with `VICTORY_METAL_AMBIENT_OPT=depth`.)
+#[test]
+fn the_light_estimate_is_gathered_every_frame_or_every_second() {
+    use crate::ambient_estimate_set::{CX, CY, PX, PY, Pass, constants};
+    let name = "the_light_estimate_is_gathered_every_frame_or_every_second";
+    let Some(m) = bridge(name) else { return };
+    let every_second = std::env::var("VICTORY_METAL_LIGHT_EVERY").is_ok_and(|v| v == "2");
+    let texture = |r| crate::metal::texture::texture(r).expect("a texture");
+    let radiance = texture(crate::resource::test_target(64, 64, 26));
+    let depth = texture(crate::resource::test_texture_depth(64, 64));
+    let light = texture(crate::resource::test_texture_written(64, 64, 42));
+    let out = m.new_buffer(65536).expect("readback");
+    let colour = |k: usize| std::array::from_fn::<f32, 4, _>(|c| if c == k || c == 3 { 1.0 } else { 0.0 });
+    // The frames' colours and near planes, and what each shows: without the
+    // switch its own; with it, where it is left out, the frame's before.
+    let frames = [(0, 0.1f32), (1, 0.1), (2, 0.1), (0, 0.1), (1, 0.1), (2, 0.2), (0, 0.2), (1, 0.2)];
+    let left_out = [1, 3, 6];
+    for (k, &(own, near)) in frames.iter().enumerate() {
+        let given = Pass {
+            level: 1.0,
+            shade: [0.0, 0.6, near, 0.5],
+            follow: 1.0,
+            most: 0.0,
+            size: [64, 64],
+            flat: false,
+            air: 0.0,
+            slices: 0,
+            jump: 0.0,
+            fresh: 0.0,
+            dt: 0.0,
+            held: 0.0,
+            mix: [0.0, 0.0, 0.0, 10.0],
+            sky: [0.0, 0.0, 1.0],
+            floor: [0.0; 3],
+            sky_size: [0, 0],
+            reflect_least: 0.0,
+        };
+        let bytes: Vec<u8> = constants(&given).into_iter().flat_map(u32::to_le_bytes).collect();
+        let cleared = |handle| stream::Attachment { texture: handle, level: 0, slice: 0, load: 1, store: 0 };
+        let mut s = Stream::default();
+        s.pass(&[(cleared(radiance.handle), colour(own))], Some((cleared(depth.handle), 0.02)), None, (64, 64), 1, 1);
+        s.end_pass();
+        s.ambient(0, 0, radiance.handle, 0, [CX / 8, CY / 4, 1], &bytes);
+        s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
+        s.ambient(2, 0, depth.handle, 0, [CX / 8, CY / 4, 1], &bytes);
+        s.ambient(3, 0, depth.handle, 0, [PX / 8, PY / 2, 1], &bytes);
+        s.ambient(4, light.handle, depth.handle, 0, [8, 8, 1], &bytes);
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [64, 64, 1], out.handle, 0, 256, 256 * 64);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the GPU is done; 64 rows of 64 texels.
+        let texels = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 64 * 64) };
+        let shown = if every_second && left_out.contains(&k) { frames[k - 1].0 } else { own };
+        for &t in [texels[0], texels[32 * 64 + 32], texels[64 * 64 - 1]].iter() {
+            let c = [t & 511, t >> 9 & 511, t >> 18 & 511];
+            let most = (0..3).max_by_key(|&i| c[i]).unwrap();
+            assert!(c[most] > 100 && (0..3).all(|i| i == most || c[i] < 8), "frame {k}: one colour, {c:?}");
+            assert_eq!(most, shown, "frame {k}, every second {every_second}: {c:?}");
+        }
+    }
+    m.release(out.handle);
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile

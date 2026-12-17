@@ -13,6 +13,9 @@ thread_local! {
     /// Whether compute modules finished on this thread share the constants
     /// their loops read ([`LoopConstantsScope`]).
     static LOOP_CONSTANTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// And whether they read the textures they write through read-only views
+    /// before they write any ([`OwnReadsScope`]).
+    static OWN_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Gives the programs this thread makes the clean-up passes `passes`
@@ -45,6 +48,22 @@ impl LoopConstantsScope {
 impl Drop for LoopConstantsScope {
     fn drop(&mut self) {
         LOOP_CONSTANTS.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac (`emit::Options::own_reads`): as [`CleanScope`], whether the modules
+/// made from here on get `Module::read_before_own_writes`.
+pub(crate) struct OwnReadsScope(bool);
+
+impl OwnReadsScope {
+    pub(crate) fn new(on: bool) -> Self {
+        OwnReadsScope(OWN_READS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for OwnReadsScope {
+    fn drop(&mut self) {
+        OWN_READS.with(|c| c.set(self.0));
     }
 }
 
@@ -773,8 +792,13 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
-        // Mac: constants read in a compute program's loops, once a group.
-        if LOOP_CONSTANTS.with(std::cell::Cell::get) && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
+        // Mac: reads of the textures a compute program writes, before it does.
+        if OWN_READS.with(std::cell::Cell::get) && compute {
+            self.m.read_before_own_writes();
+        }
+        // And constants read in its loops, once a group.
+        if LOOP_CONSTANTS.with(std::cell::Cell::get) && compute {
             self.m.share_loop_constants();
         }
         // The flags of what lowering made, as the module writes it: what only
@@ -791,7 +815,6 @@ impl Shader {
         // UAVs outside pixel and compute programs (the write and read marks
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
         // ranges declared below, not UAVs indexed from the heap.
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
         let declared_uavs =
             !self.root_uavs.is_empty() || self.memory_dirty.is_some() || self.view_writes.is_some();
         if declared_uavs && !self.pixel && !compute {

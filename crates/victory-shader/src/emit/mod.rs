@@ -1209,12 +1209,30 @@ pub struct Options {
     /// taken: not for a program built without bounds checks. The shader cache
     /// keys on it.
     pub loop_constants: bool,
+    /// `VICTORY_NOFENCE` (mac): a compute program reads the textures it
+    /// writes through read-only views where nothing was written before
+    /// (`bitcode::own_reads`): the converter then puts no fence before those
+    /// reads. The same values. The shader cache keys on it.
+    pub own_reads: bool,
     /// macOS port: the screen effects left out of the title's programs
     /// before they are translated ([`postfx`]; `VICTORY_POSTFX_VIGNETTE`,
     /// `VICTORY_POSTFX_DARK_EDGES`, `VICTORY_POSTFX_DOF`,
     /// `VICTORY_POSTFX_HEAT_HAZE`). None by default, and then every
     /// translation is the one without it. The shader cache keys on it.
     pub postfx: Strips,
+    /// `VICTORY_HALVES_SITE_SLOTS=1` (mac; from the macbox-gdk fork,
+    /// a7b3583, "per-site lockstep slots"): a group-lockstep branch
+    /// (`emit::lockstep`, `emit::walk`'s group skips) hands the group's
+    /// decision over as "store the wave's slot, group barrier, load every
+    /// wave's slot, group barrier"; the second barrier is there because all
+    /// such branches share one set of slots, which the next one stores to.
+    /// With the switch a branch in a block that lies on no cycle takes slots
+    /// of its own (four bytes a host wave of the group, where they fit in
+    /// the group-shared memory), stored once by each thread, and the barrier
+    /// after its loads is left out. A branch on a cycle keeps the shared
+    /// slots and both barriers. The same values. Off by default, and then
+    /// every translation is the one without it. The shader cache keys on it.
+    pub halves_site_slots: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1670,6 +1688,8 @@ fn emit_pruned(
     // And a compute program's constants shared (not those of a mesh program's
     // compute form, whose group memory is the vertices').
     let _loops = shader::LoopConstantsScope::new(options.loop_constants && !options.mesh_pull);
+    // And its first reads of the textures it writes made read-only.
+    let _reads = shader::OwnReadsScope::new(options.own_reads && !options.mesh_pull);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1833,6 +1853,7 @@ fn emit_form_with(
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),
+            site_slots: options.halves_site_slots,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
