@@ -1,4 +1,4 @@
-# PLAYBOOK — what we tested on an M1 Max and what we learned (14 Dec)
+# PLAYBOOK — what we tested on an M1 Max and what we learned (17 Dec)
 
 [est.] = estimate, [hyp.] = hypothesis.
 
@@ -31,6 +31,8 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 - **Warm cache, own cache per variant.** Switches that change shaders evict each other's Metal pipelines when they share a cache. Each variant gets its own `VICTORY_METAL_CACHE`, and the warm-up run is not counted.
 - **Criterion first.** The pass/fail rule is written down before the first counted run.
 - "Noise" is not "no effect": we state the smallest effect the series could have seen.
+- **A/B inside one run** (since 16 Dec). `VICTORY_METAL_AB=<name>` switches one change on and off by halves of 64 frames (about 4 s), and the log gives each half its own GPU times. Both halves see the same route and the same time of day, so a GPU change of a few tenths of a millisecond can be read from one 3–5 minute run. One name per run; a change that alters shaders needs its programs built for both halves before counting.
+- **Equal-load bins.** Different routes are compared only in bins of equal draws (for example 900 draws or more), never as whole-run means.
 
 ### Sharing one Mac between many workers
 - A lock file on the Mac names who measures and since when. While it exists, nobody builds, runs tests or heavy scripts. If something must run, it runs with `nice -n 19`, one process.
@@ -39,7 +41,7 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 
 ### Log lines we read
 - `switches given from outside` — what the run really had on. We compare these lines between runs before comparing any numbers.
-- `metal frame summary` (frame, GPU, gpu_errors) and `frame_hist` (p95 by buckets, so p95 is a bucket's upper edge).
+- `metal frame summary` (frame, GPU, gpu_errors, `pipelines_waiting`) and `frame_hist`. A `frame_hist` bucket is named by its **upper** edge: `100:n` counts frames from 90 to under 100 ms, so "100 ms or more" is the buckets from `110` up. 1% low = 1000 / the 99th percentile of the frame time from the summed buckets.
 - Scene windows only: 5 s windows with GPU > 30 ms and > 20 frames; means are weighted by frames.
 - Cost lines:
   - `metal heap sync split`, `send report`, `metal upload split`;
@@ -71,7 +73,16 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 | **Spin on `BUILDING`** (`METAL_BUILDING_SPIN=1`) | owner A/B | heap sync +1.03; ≥ 100 ms frames +7.7 pp | Worse everywhere. Reverted. |
 | **`HOT_OPEN=2`** | owner A/B | upload +8.7; p99 +26.5 | Worse. |
 | **Two async-compute chains in one queue** (`QUEUE_FENCES=ceiling`) | static scene, 2+2 | GPU busy −1.2 ms (noise); idle 2.3 → 11.9 ms | No effect in static scenes; not tried in driving. |
-| **`FLOAT_EMU=ftz,minmax`** | warm autoruns, 4+4+4 | −0.54 ms frame, under the −0.83 threshold; a code 9 in warm-up | Not a candidate. (The `plain` variant: −1.33 frame / −1.64 GPU, ≈ 2.3σ, not merged.) |
+| **Loop constants in registers** (`VICTORY_LOOP_CONSTANTS`, 8 programs) | A/B inside one run, 17 Dec | GPU −0.10 ms (90 %: −0.26…+0.09), the same difference where the change does not apply | Noise. The code stays, off. |
+| **Clears that wait past other passes** (`VICTORY_METAL_CLEAR_PAST_PASS`) | A/B inside one run, 17 Dec | passes without draws 28.1 vs 28.4 a frame, 1.12 ms in both halves; 13 704 clears waited, 0 were taken by their own pass | A clear's own pass never comes before the next barrier, so waiting gains nothing. Off. |
+| **Clears that wait past dispatches** | code reading | 73 % of dispatches (127 645 of 174 243 in 5 s) read textures by heap index, so their resource list says "any" | Not safe to prove; for the rest the gain would be ≤ 0.05 ms [est.]. Not done. |
+| **Culling hidden triangles in mesh pull** | stand in the title's shape (39 passes, 3 315 draws), three runs | 2.25 → 2.14–2.22 ms (1–6 %) at 40 % of the triangles kept; −21…−24 % only where geometry dominates | Under the 30 % threshold: the passes themselves hold the time. Closed. |
+| **Fewer command buffers** | stand | gap at a buffer boundary 15.8 µs vs 15.0 µs between two encoders (27.1/27.2, 36.8/35.8) | Nothing to gain. Closed. |
+| **"Depth is not compressed on the M1 Max"** | stand | depth targets are already compressed | Wrong premise. Closed. |
+| **"Our compute is slower than D3DMetal"** | one trace of each, program by program, 14 Dec | compute 29 vs 35.5 ms: ours is faster; render passes lag about 5.8 ms | Refuted for compute; the render lag is real. |
+| **Farther detail** (`VICTORY_LOD_SCALE=1.3`, `VICTORY_VEHICLE_LOD_BIAS=0.5`, 10 texture upgrades a frame) | owner's eye against a base run on the same route, 17 Dec | no visible change; frame +0.3 ms; peak 15.3 GiB | The models are not too coarse by distance: standing still they fill in within about 3 s, so it is a delay. Off. |
+| **"The streamer's stages hold the world back"** | a streamer instrument in a drive, 17 Dec | request lists empty while driving (35 of 36 lines), no request older than 1 s | Not our queue. Where the 3 s go is still open. |
+| **`FLOAT_EMU=ftz,minmax`** | warm autoruns, 4+4+4 | −0.54 ms frame, under the −0.83 threshold; a code 9 in warm-up | Not a candidate. (The `plain` variant: −1.33 frame / −1.64 GPU, ≈ 2.3σ; in the base since 16 Dec.) |
 
 ---
 
@@ -95,6 +106,16 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
    **Lesson:** dry-run every step and run the first command by hand before detaching.
 8. **Instrumentation that was not there.** A CPU-load switch was set in a series, but the tree under test did not contain the observer. The flag was in the log, the data was not (autorun series, 13 Dec).
    **Lesson:** a switch counts only if its own output line is in the log.
+9. **A histogram read by the wrong edge.** `frame_hist` buckets were read as lower edges for several days, so our "frames of 100 ms or more" were really 90 ms or more. Comparisons held (the threshold was the same everywhere), absolute shares did not.
+   **Lesson:** read the meaning of a log field in the code that writes it, not from its look.
+10. **A run name already taken.** A new run group got a name an older group already had, so the run would have gone without its switches. A dry run caught it: its switch list was compared against the base.
+   **Lesson:** every run group is dry-run and diffed against the base before the series; only its own switches may differ.
+11. **A warm-up that warmed something else.** The warm-up for a shader-changing switch ran it as an in-run A/B, which builds the second variant of compute programs only. The counted run then built about 2 950 pixel pipelines while driving, and its numbers were void.
+   **Lesson:** warm up with exactly the counted run's switches, until `pipelines_waiting` is 0.
+12. **The pipeline archive failed to save.** A draw pipeline that shares a function with pipelines already saved in a segment made the next save of that segment fail (`cannot pack`; 180 failures in 347 resaves, 15–17 Dec). Fixed: a segment with draw pipelines is saved once, and new ones go to a new segment; a stand checks it.
+   **Lesson:** count failures in the log lines of every save, not only the first error.
+13. **Keeping every texture level without the GPU mip streaming.** `MIP_DROP=0` alone ran out of memory (21.8 GiB, code 8).
+   **Lesson:** the code now raises `MIP_DROP` to 2 by itself when the mip streaming is asked for but cannot be set up, and the run script keeps the two together.
 
 ---
 
@@ -113,21 +134,30 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 | **Frame generation, our own port of a motion-vector generator** | 0.94 ms GPU per generated frame in the prologue, 0.97–0.98 in driving; runs to the end with shader build on its own thread (1214 ms); about 29–30 fps on screen in driving (title + generated frames per second, three drives 13 Dec) | `VICTORY_FRAMEGEN=mvfg` | prologue autoruns, one run each; owner's drive, 13 Dec |
 | **Frame generation with MetalFX interpolation** | 3.74 ms GPU per generated frame (one run) | `VICTORY_FRAMEGEN=metalfx` | prologue autorun, one run, 13 Dec |
 | **DualSense** (triggers, rumble, haptics) | Wine exposes a 4-channel output of the pad (float32, 48 kHz); haptics over USB only | `VICTORY_DUALSENSE`, `_DS_TRIGGERS`, `_DS_RUMBLE`, `_DS_HAPTICS` | stand tests; full-build prologue autorun, 13 Dec |
-| **Memory leak fixed by evicting typed shadow buffers** (in the current build; both switches are in the recommended command of the README) | before: live = made, 2737 → 15243 typed shadows (171 → 953 MiB) in 15 min of one drive (14 Dec), 17 159 (1073 MiB) at 23 min; code 8 (out of memory) after 26–28 min (owner's drives, 13 Dec); one code 8 at 11 min in a drive of 14 Dec (cause not established). After: two prologue autoruns (≈ 7 min each): 1261 of 1361 and 1321 of 1415 evicted, 94–100 live (6.1–6.5 MiB), sweep ≤ 53 ms on its own thread; 0 and 1 GPU errors (an early code 9 at load, seen in runs without eviction too); not yet confirmed in a drive of ≥ 30 min | `VICTORY_SHADOW_TYPED_EVICT=120`, `VICTORY_SHADOW_TYPED_REFILL=1` | before: owner's drives, 13–14 Dec; after: two prologue autoruns with eviction |
+| **Memory leak fixed by evicting typed shadow buffers** (in the current build; both switches are in the recommended command of the README) | before: live = made, 2737 → 15243 typed shadows (171 → 953 MiB) in 15 min of one drive (14 Dec), 17 159 (1073 MiB) at 23 min; code 8 (out of memory) after 26–28 min (owner's drives, 13 Dec); one code 8 at 11 min in a drive of 14 Dec (cause not established). After: two prologue autoruns (≈ 7 min each): 1261 of 1361 and 1321 of 1415 evicted, 94–100 live (6.1–6.5 MiB), sweep ≤ 53 ms on its own thread; 0 and 1 GPU errors (an early code 9 at load, seen in runs without eviction too); confirmed in play: 28 minutes on 17 Dec without out-of-memory, peak 15.3 GiB | `VICTORY_SHADOW_TYPED_EVICT=120`, `VICTORY_SHADOW_TYPED_REFILL=1` | before: owner's drives, 13–14 Dec; after: two prologue autoruns with eviction |
+| **Mip streaming on the GPU** (from WinMac) | pair of drives, 17 Dec: frame 66.8 → 64.2 ms, frames of 90 ms or more 11.4 → 6.0 %, inspect + wait in heavy windows 4.2 → 1.1 ms, peak 16.0 → 15.0 GiB, 0 out-of-memory; owner: smoother, the world loads in better. With it every texture level is kept (`MIP_DROP=0`): sharp loading-screen art | `VICTORY_MIPS_ON_CARD=1` with `VICTORY_METAL_TEX_MIP_DROP=0` | owner's drives, 17 Dec |
+| **Bounds checks off in four shadow programs** | GPU −1.17 ± 0.21 ms (A/B inside one run, 12 of 12 programs built both ways); the volumetric-light list gave −0.09 ± 0.14 and was not taken | `VICTORY_METAL_NOBOUNDS=<4 hashes>`, `VICTORY_METAL_NULL_GUARD=1` | owner's drive, 17 Dec |
+| **Fast reciprocals** | GPU −1.0 ms in a direct pair (90 %: −2.2…0.0), −1.5 ms against four base runs (−2.3…−0.7); both runs with it faster than every base run; no GPU errors, no visible change | `VICTORY_RCP_FAST=1` | owner's drives, 17 Dec |
+| **Streaming batches in WinMac's order** | owner: the world fills in sooner, fps higher; large batches' status latency p50/p95 18/114 vs 22/121 ms; the frame gain is within noise | `VICTORY_DSTORAGE_BATCH=1` | owner's drives, 17 Dec |
+| **The 17 Dec base in a long session** | 28 minutes of classic title gameplay: 19.5 fps, median frame 50.1 ms, 1% low 10.5 fps, GPU 47.8 ms, 0.7 % of frames at 100 ms or more, peak 15.3 GiB, no crash, no out-of-memory, one GPU error without effect | the README's command | owner's session, 17 Dec |
 | **CPU I/O: libdeflate + inflate cache** | libdeflate 2.23× faster than miniz under Rosetta, byte-identical; frame not measured (one run with all switches; no A/B); inflate cache 11 % hits, 2049 MiB reused in one run | libdeflate, `INFLATE_CACHE`, `BCPACK_DIRECT`, `QOS`; in the current build and on GitHub (`arch/ports`), all off by default | decompression stand outside the game; full-build prologue autorun, one run |
 
 ---
 
-## 5. Where to go next
+## 5. Where to go next (17 Dec)
 
-| idea | why | expected | status |
+Where the frame goes in the 17 Dec base: the GPU mostly waits. Arithmetic is busy 14 % of the time in pixel work and 20 % in compute, memory bandwidth does not limit. 8.2 ms of the 38 ms of compute a frame run with the GPU less than 3 % full: the last threads of a launch hold it. Inside command buffers 6.0–6.8 ms a frame are gaps between passes; between buffers the GPU idles 3.3 ms a frame on average, mostly in rare holes longer than 1 ms.
+
+| idea | why | expected [est.] | status |
 |---|---|---|---|
-| **Heap sync, three code fixes** (no parallelism change) | per changed texture slot the full texture layout is rebuilt just to read its swizzle; two hash lookups under locks per slot | A (no layout rebuild) −1…−2.5 ms, no picture risk; V −0.3…−0.8; B (cache of ready entries by view index and generation) −1.5…−3, medium risk [est.] | A is done (no switch; its tests compare the old and the new key for every format) and waits for a measurement; V and B planned: core team |
-| **Skip textures that did not change** | ≈ 243 textures per frame are re-viewed and many end with the same bytes | not estimated | open for anyone |
-| **Compare our shaders with D3DMetal's** for the same title shaders | find where our translation is longer or spills more | not estimated | planned: core team (put off on 13 Dec) |
-| **New launcher** | the current launcher is out of date; the README marks it so | — | in progress: core team (the README says a rewrite is in progress) |
-| **p95 tails on the submit thread's CPU** | in driving a slow frame is CPU: GPU idles ≥ 15 ms in one piece in 104 of 105 dumps; the tail matches texture loading on the submit thread most (≈ 39 %) [est.]; even removing all tails gives ≈ −5.7 ms and p95 ≈ 95–100, while p95 ≤ 50 needs a mean of ≈ 40 ms | first submit not waiting for textures already loading: −2 ms mean, −10…−30 in tails [est.] | partly planned (background view no-wait is in, see §4); the rest open for anyone |
-| **Bounds checks off** (shader converter mask without bit 1, plus a null guard: `VICTORY_METAL_MSC_FLAGS=0x486`, `VICTORY_METAL_NULL_GUARD=1`) | one probe run is alive: reached the end of the prologue in 445 s, 0 exceptions, 2 GPU code 9 errors without a crash; one screenshot shows an artefact on the left half — the owner judges the picture; siblings on another Mac report compute 64.5 → 32.9 ms with a related idea (their number; a different path: their IR flag, not the converter mask) | possibly the largest single lever [hyp.]; speed not measured (the probe was cold) | tried once, not yet measured, planned: core team (ABBA 2+2, then the owner judges the picture) |
-| **Encoder-order changes from a reviewer's branch** (`CB_CARRY` + `BLIT_KEEP`) | aim at the 9.1 ms of idle inside command buffers (measured with the camera above a highway, not while driving); the first ABBA series stopped after 1 run of A and 0 counted runs of B (the B run ended by itself) | −3…−5 ms of the 9.1 for the whole set, `CB_CARRY` 0.3–1, `BLIT_KEEP` ≤ 0.5 [est.] | tried once, not yet measured, planned: core team |
-| **GPU gaps in driving** | 11.2–11.7 ms of gaps inside command buffers in driving (7.8 in the cutscenes), of them 8.4–8.6 before render passes | the largest unexplained reserve | open for anyone |
-| **Mesh pull for the remaining un-pulled mesh passes** | un-pulled mesh passes cost a hidden compute pass of the driver | ceiling ≈ 1.1 ms | open for anyone |
+| **Rectangles without mesh emulation** | three rectangle passes after compute go through the mesh path; on a stand in their shape the buffer costs 3.53 ms that way and 0.36 ms as plain vertex draws | −0.8 ms, ceiling −1.6 | stand passed; in work |
+| **Volumetric light without a fence** | the light program is more than half empty; a variant without the fence spills 208 B instead of 352 | −0.5, ceiling −1.2 | in work, A/B inside one run |
+| **Light estimate every other frame** | the ambient estimate is recomputed every frame | −0.35, ceiling −0.5; the light lags one frame | in work, the owner judges the picture |
+| **Fewer barriers in the two heaviest shadow programs** | they sit at an even 8 % fill with no tail | −0.4, ceiling −1 | in work |
+| **Holes of more than 1 ms between buffers** | 2.7 ms of the 3.3 ms of idle; their cause is not proven | an instrument first | in work |
+| **Copies inside the compute encoder; pull kernels in their own preparation encoder** | gaps before blits and before mesh pull | −0.3…−0.4 each | in work |
+| **The 3 s until models fill in** | the requests do not wait in our queue; one read of 250–450 ms holds the batches behind it in 40 % of driving windows | an instrument of batches first | open |
+| **Hitches right after the start** | long frames follow the heap sync (correlation 0.72), not the GPU (0.41) | a pair of runs without `MIRROR_PUT_OFF` + `BUILDING_SHORT`, 0 lines of code | open |
+| **New launcher** | the current launcher is out of date | — | in progress: core team |
+
+Still open from 14 Dec: heap sync fixes V and B, skipping textures that did not change, and the encoder-order changes from a reviewer's branch (`CB_CARRY` + `BLIT_KEEP`).

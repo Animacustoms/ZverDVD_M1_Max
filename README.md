@@ -72,7 +72,7 @@ tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
 - For frame generation add `VICTORY_FRAMEGEN=mvfg` (about 29–30 fps on screen from about 15 real, 13 December).
-- For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1 VICTORY_PROMPTS=auto VICTORY_AUTO_DRIVE=0` (the 17 December session was played so), in a Wine prefix without `DisableHidraw`.
+- For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1 VICTORY_AUTO_DRIVE=0` (the 17 December session was played with a DualSense so), and `VICTORY_PROMPTS=auto` for PlayStation button pictures, in a Wine prefix without `DisableHidraw`.
 - `FORJAVI_DRY_RUN=1` prints what would run and starts nothing.
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
