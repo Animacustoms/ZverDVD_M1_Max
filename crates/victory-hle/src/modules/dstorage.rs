@@ -492,11 +492,12 @@ struct Lane {
     /// disabled that, [`options_on`]).
     auto_submit: bool,
     /// mac ([`Lanes::batched`]): the first status entry with reads ahead of it
-    /// not started, their bytes, and the class's finished batches when it
-    /// became the first.
+    /// not started (`None`: the title has queued none behind them yet), their
+    /// bytes, and the class's finished batches when they became the first
+    /// (`None`: no read waits).
     head_batch_status: Option<u64>,
     head_batch_remaining: u64,
-    head_batch_epoch: u64,
+    head_batch_epoch: Option<u64>,
     /// mac (`VICTORY_DSTORAGE_STATS=1`): the bytes read since the last status
     /// entry, and the entries written since the scheduler last took them:
     /// microseconds from queued to written, and their batch's bytes.
@@ -684,13 +685,15 @@ impl Lanes {
             of_class
                 .filter_map(|(&id, l)| {
                     let first = *l.reads.keys().next()?;
+                    let passed = l.head_batch_epoch.map_or(0, |since| completions.saturating_sub(since)) >= MAX_BATCH_BYPASS;
                     Some(match l.head_batch_status {
-                        // Passed by enough others: the oldest such first.
-                        Some(status) if completions.saturating_sub(l.head_batch_epoch) >= MAX_BATCH_BYPASS => {
-                            (0u8, status, l.head_batch_remaining, first, id)
-                        }
+                        // Passed by enough others: the oldest such first. (Reads
+                        // with no entry behind them too: a batch of more than
+                        // half a queue is submitted before its entry comes, and
+                        // the title may stand at the full queue until they go.)
+                        status if passed => (0u8, status.unwrap_or(first), l.head_batch_remaining, first, id),
                         Some(status) => (1, l.head_batch_remaining, status, first, id),
-                        // Reads nothing waits for (yet), as without the switch.
+                        // Reads nothing waits for yet take turns by bytes.
                         None => (2, l.clock, first, first, id),
                     })
                 })
@@ -711,13 +714,16 @@ impl Lanes {
         lane.running.insert(seq);
         self.staged += staging;
         let size = request_size(&request);
-        if self.batched
-            && let Some(status) = lane.head_batch_status
-            && seq < status
-        {
+        if self.batched {
             lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
-            if lane.reads.keys().next().is_none_or(|&next| next > status) {
-                self.batch_completions[class] += 1;
+            let next = lane.reads.keys().next().copied();
+            let done = lane.head_batch_status.is_some_and(|status| next.is_none_or(|next| next > status));
+            self.batch_completions[class] += u64::from(done);
+            if done {
+                // (What follows is another batch, whether its entry is there or not.)
+                lane.head_batch_epoch = None;
+            }
+            if done || next.is_none() {
                 lane.recompute_head_batch(self.batch_completions[class]);
             }
         }
@@ -867,35 +873,26 @@ impl Lane {
             auto_submit: true,
             head_batch_status: None,
             head_batch_remaining: 0,
-            head_batch_epoch: 0,
+            head_batch_epoch: None,
             batch_bytes: 0,
             written: Vec::new(),
         }
     }
 
-    /// Recomputes the earliest status entry that still has unstarted reads
-    /// ahead of it, plus the total bytes of those reads. Preserves the batch's
-    /// aging epoch if the same status entry remains at the head.
+    /// Looks again which status entry the first waiting read is for, and the
+    /// bytes of the reads before that. The batch's age starts at `epoch`
+    /// when its reads come first in the queue, the entry queued behind them
+    /// or not yet, and goes on when it comes.
     fn recompute_head_batch(&mut self, epoch: u64) {
-        let Some((&first_read, _)) = self.reads.first_key_value() else {
-            self.head_batch_status = None;
-            self.head_batch_remaining = 0;
-            return;
+        let status = self.reads.keys().next().and_then(|&first| Some(*self.statuses.range(first + 1..).next()?.0));
+        let same = self.head_batch_status.is_none() || self.head_batch_status == status;
+        self.head_batch_epoch = match self.head_batch_epoch {
+            _ if self.reads.is_empty() => None,
+            Some(since) if same => Some(since),
+            _ => Some(epoch),
         };
-        let Some((&status_seq, _)) = self.statuses.range((first_read + 1)..).next() else {
-            self.head_batch_status = None;
-            self.head_batch_remaining = 0;
-            return;
-        };
-        if self.head_batch_status != Some(status_seq) {
-            self.head_batch_status = Some(status_seq);
-            self.head_batch_epoch = epoch;
-        }
-        self.head_batch_remaining = self
-            .reads
-            .range(..status_seq)
-            .map(|(_, r)| request_size(r))
-            .sum();
+        self.head_batch_status = status;
+        self.head_batch_remaining = status.map_or(0, |status| self.reads.range(..status).map(|(_, r)| request_size(r)).sum());
     }
 
     /// Requests and status entries held, submitted or not.
@@ -2275,6 +2272,75 @@ mod tests {
         }
         let order: Vec<u64> = std::iter::from_fn(|| l.start().map(|j| j.lane)).collect();
         assert_eq!(order, [0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Small batches without end, one more after every read started: reads no
+    /// status entry follows yet (a batch larger than half a queue, submitted
+    /// before its entry) are passed by [`MAX_BATCH_BYPASS`] of them at most,
+    /// and an entry that comes meanwhile does not start their wait again.
+    #[test]
+    fn reads_without_a_status_entry_are_not_starved() {
+        for entry_after in [None, Some(5)] {
+            let mut l = lanes(STAGING);
+            l.batched = true;
+            l.lanes.insert(0, Lane::new(2, 64));
+            (0..20).for_each(|_| read(&mut l, 0, 0, 1 << 20));
+            l.submit(0);
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            let status = || {
+                add_ref_instance(array);
+                Command::Status(Status::new(array, 0))
+            };
+            let (mut passed, mut started) = (0, 0);
+            for id in 1..200 {
+                if entry_after == Some(passed) && started == 0 {
+                    l.lanes.get_mut(&0).unwrap().unsubmitted.push(status());
+                    l.submit(0);
+                }
+                l.lanes.insert(id, Lane::new(2, 64));
+                read(&mut l, id, 0, 16);
+                l.lanes.get_mut(&id).unwrap().unsubmitted.push(status());
+                l.submit(id);
+                let job = l.start().unwrap();
+                if job.lane == 0 {
+                    started += 1;
+                } else if started == 0 {
+                    passed += 1;
+                }
+                l.finish(&job, Ok(()));
+            }
+            assert_eq!((passed, started), (MAX_BATCH_BYPASS, 20), "an entry after {entry_after:?}");
+            l.lanes.clear();
+            release(array);
+        }
+    }
+
+    /// A batch whose entry is there waits from when it comes first in its
+    /// queue, not from when the batch before it did.
+    #[test]
+    fn the_next_batch_of_a_queue_waits_anew() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        l.lanes.insert(0, Lane::new(2, 64));
+        for _ in 0..2 {
+            read(&mut l, 0, 0, 4096);
+            add_ref_instance(array);
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
+        }
+        read(&mut l, 0, 0, 4096); // and one with no entry yet
+        l.submit(0);
+        for batch in 1..=2 {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            assert_eq!(l.lanes[&0].head_batch_epoch, Some(batch));
+        }
+        assert_eq!(l.lanes[&0].head_batch_status, None);
+        let job = l.start().unwrap();
+        l.finish(&job, Ok(()));
+        assert_eq!((l.lanes[&0].head_batch_epoch, l.batch_completions[2]), (None, 2));
+        l.lanes.clear();
+        release(array);
     }
 
     /// With it, reads no status entry follows yet give way to those of a
