@@ -3587,7 +3587,9 @@ mod tests {
             return; // no host GPU here
         }
         let memory = vec![0u8; 1 << 16];
-        let words: [u32; 14] = [3, 0, 0, 0, 4, 0, 1, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
+        // (Eight wide: the test above leaves textures four wide on record at
+        // memory it gave back, which this one's may be.)
+        let words: [u32; 14] = [3, 0, 0, 0, 8, 0, 1, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
         let base = memory.as_ptr() as u64;
         assert_eq!(texture_found_at(base, &words), None, "would be made");
         assert_eq!(texture_found_at(base, &words), None, "and the lookup made none");

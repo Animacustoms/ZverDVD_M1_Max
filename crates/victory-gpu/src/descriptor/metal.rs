@@ -102,6 +102,7 @@ struct SlotMeta {
     /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
     /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
     /// none yet (the entry made is null).
+    mip: bool,
     mip_ident: u64,
     mip_null: bool,
 }
@@ -1764,6 +1765,7 @@ impl MetalHeap {
             };
         MIP_KEPT.fetch_add(u64::from(keep), Ordering::Relaxed);
         let mip_ident = if keep || !meta.mip_null { meta.mip_ident } else { 0 };
+        let late = meta.mip;
         // mac: by what it was made, for the heap sync split's line (log only).
         kinds[usize::from(meta.kind)] += 1;
         let new_tex = meta.texture;
@@ -1817,8 +1819,14 @@ impl MetalHeap {
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
         // (A kept slot's entry is the one it holds: not written again.)
+        // A view of a mip handle is written late whenever it is made: the
+        // title writes its views again, in the same slots, once the reads
+        // have landed, when the handle shows a texture whose uploads may be
+        // queued behind work that still reads the slot. (WinMac writes it at
+        // once.) The lists that read it are submitted after the next
+        // [`take_late`].
         if !keep {
-            self.set(index, entry, false, old_tex.as_ref());
+            self.set(index, entry, late, old_tex.as_ref());
             if let Some(s) = self.slot_mip_idents.get(idx_u) {
                 s.store(mip_ident, Ordering::Relaxed);
             }
@@ -2489,6 +2497,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 // written again when its texture changes ([`remake_mip`]).
                 let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
                 let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on());
+                meta.mip = true;
                 meta.mip_ident = ident;
                 MIP_STOOD_IN.fetch_add(u64::from(stood), Ordering::Relaxed);
                 let made = shown.and_then(|t| texture_entry_of(t, std::ptr::null(), words, *unordered, meta));

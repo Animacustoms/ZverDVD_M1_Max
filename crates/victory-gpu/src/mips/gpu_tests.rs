@@ -234,12 +234,16 @@ fn every_level_shown_is_the_images_through_growths_and_drops() {
                 check(m, handle, &image, mips - 3, &what);
                 let mut before = mips - 3;
                 for first in [mips - 6, mips - 2, 0, 1] {
+                    let uploaded = mipcard::uploaded();
                     set_levels(handle, first);
                     let reads = image.reads(handle, first, before.max(first));
                     issued(handle);
                     image.land(&reads, &mut random);
                     submit(m, |_| {});
                     check(m, handle, &image, first, &format!("{what}: from level {first}, before from {before}"));
+                    // The levels read count, not those copied on the card; a drop counts nothing.
+                    let new: u64 = (first..before.max(first)).map(|l| rows_of(&image.layout, l).1 * u64::from(slices)).sum();
+                    assert_eq!(mipcard::uploaded() - uploaded, new, "{what}: bytes uploaded, {before} to {first}");
                     before = first;
                 }
                 // Whole, read into a range of its own in one piece.
@@ -474,9 +478,7 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
         let now = texels[first as usize];
         assert_eq!(picture.colours(0, &what), [now; 2], "{what}: the mesh pipeline's stages");
         assert_eq!(picture.colours(1, &what), [now; 2], "{what}: the pulled draw's");
-        // (A drop's view, written ahead, showed the dropped level of the texture before.)
-        let until = if first > before { now } else { shown };
-        assert_eq!(picture.colours(2, &what), [until; 2], "{what}: the work before");
+        assert_eq!(picture.colours(2, &what), [shown; 2], "{what}: the work before");
         (shown, before) = (now, first);
     }
     // Another handle of levels this one held before: the texture kept of them, with no read.
@@ -508,6 +510,72 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
     assert_eq!(picture.colours(0, name), [texels[4]; 2], "released, still shown");
     drop(picture);
     with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// The title's order once its reads have landed: the exchange is recorded and
+/// submitted behind work that still reads the slot, and only then does the
+/// title write its view again in the same slot, when the handle shows the new
+/// texture already. The work before reads the old texture to its end; what
+/// is submitted after reads the new one.
+#[test]
+fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
+    let name = "a_view_written_again_after_the_exchange_waits_for_the_work_before";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0xFEDC_BA98_7654_3211);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (512, 512), 1, 10, 0x109, 78);
+    let texel = |level: u32| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    let mut handle = hand_out(&image.range(Kind::InPlace, 6, None));
+    let reads = image.reads(handle, 6, 10);
+    issued(handle);
+    let held = hold();
+    image.land(&reads, &mut random);
+    picture.view(&image, handle, 6);
+    submit_held(m, held, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2]);
+    let mut before = 6;
+    for (round, first) in [3u32, 1, 0, 2, 5].into_iter().enumerate() {
+        let what = format!("{name}: round {round}, from level {first}");
+        let held = hold();
+        // Work before, still to run.
+        let mut s = Stream::default();
+        for _ in 0..400 {
+            picture.draw(&mut s, round % 2 == 0, 2);
+        }
+        let old = m.submit(&mut s).expect("submitted");
+        // A handle of its own every other round (the title's whole ranges), else the same one's levels.
+        let gone = (round % 2 == 1).then(|| std::mem::replace(&mut handle, hand_out(&image.range(Kind::Whole, first, None))));
+        let reads = if gone.is_some() {
+            image.reads(handle, first, 10)
+        } else {
+            set_levels(handle, first);
+            image.reads(handle, first, before.max(first))
+        };
+        issued(handle);
+        image.land(&reads, &mut random);
+        let mut s = Stream::default();
+        let (staging, drained) = mipcard::drain(&mut s);
+        let (late, taken) = take_late(&mut s);
+        let exchange = m.submit(&mut s).expect("submitted");
+        mipcard::drained(drained);
+        late_queued(taken);
+        assert!(mipcard::shown_and_ident(handle, false).0.is_some(), "{what}: shown from its exchange on");
+        assert!(m.completed() < old, "{what}: the work before is over already, nothing is tested");
+        picture.view(&image, handle, first);
+        if let Some(gone) = gone {
+            release(gone);
+        }
+        submit_held(m, held, |s| picture.draw(s, round % 2 == 1, 0));
+        assert!(m.wait(exchange, Duration::from_secs(20)) >= exchange);
+        drop((staging, late));
+        assert_eq!(picture.colours(2, &what), [texel(before); 2], "{what}: the work before");
+        assert_eq!(picture.colours(0, &what), [texel(first); 2], "{what}: the work after");
+        before = first;
+    }
+    release(handle);
+    submit(m, |_| {});
+    drop(picture);
     none_left(name);
 }
 

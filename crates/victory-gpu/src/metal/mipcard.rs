@@ -124,6 +124,9 @@ pub(crate) struct Hosted {
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the levels uploaded into them: what the reads brought, without
+/// the levels copied on the card.
+static UPLOADED: AtomicU64 = AtomicU64::new(0);
 static GONE: AtomicU64 = AtomicU64::new(0);
 static GONE_BYTES: AtomicU64 = AtomicU64::new(0);
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
@@ -342,6 +345,24 @@ pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, resource
     });
 }
 
+/// The slots of `stale`, each as it was when noted from that record, show
+/// `handle` no longer: forgotten, but for one noted again since from another
+/// record, which shows it.
+#[cfg(windows)]
+fn forget_slots(handle: u64, stale: &[((usize, u32), u64)]) {
+    if stale.is_empty() {
+        return;
+    }
+    with_registry(|r| {
+        let Some(e) = r.get_mut(&handle) else { return };
+        for (at, key) in stale {
+            if e.slots.get(at).is_some_and(|slot| slot.0 == *key) {
+                e.slots.remove(at);
+            }
+        }
+    });
+}
+
 /// Frames between two lines.
 const LINE_FRAMES: u64 = 600;
 static LINE_AT: AtomicU64 = AtomicU64::new(0);
@@ -395,6 +416,8 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
                 if let Some(t) = into.texture() {
+                    let bytes = |p: &crate::mips::Piece| p.image * u64::from(p.size[2]);
+                    UPLOADED.fetch_add(pieces.iter().map(bytes).sum(), Relaxed);
                     for p in &pieces {
                         stream.upload(buffer, p.offset, p.row, p.image, t.handle, p.level - into.first, p.slice, [0; 3], p.size);
                     }
@@ -437,18 +460,10 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                     if crate::descriptor::metal::remake_mip(heap, index, key, &resource, &desc) {
                         remade += 1;
                     } else {
-                        stale.push((heap, index));
+                        stale.push(((heap, index), key));
                     }
                 }
-                if !stale.is_empty() {
-                    with_registry(|r| {
-                        if let Some(e) = r.get_mut(&handle) {
-                            for at in &stale {
-                                e.slots.remove(at);
-                            }
-                        }
-                    });
-                }
+                forget_slots(handle, &stale);
             }
         }
     }
@@ -490,14 +505,14 @@ pub(crate) fn cover_log() {
     }
     static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let since = |k: usize, now: u64| now - SEEN[k].swap(now, Relaxed);
-    let (handles, bytes) = (since(0, MADE.load(Relaxed)), since(1, MADE_BYTES.load(Relaxed)));
+    let (handles, bytes) = (since(0, MADE.load(Relaxed)), since(1, UPLOADED.load(Relaxed)));
     let [old, old_bytes, old_full] = super::texture::take_first_uploads();
     let [held, held_bytes, held_full] = super::texture::from_memory();
     let mib = |n: u64| n as f64 / (1 << 20) as f64;
     let share = 100.0 * bytes as f64 / ((bytes + old_full) as f64).max(1.0);
     let [half, p95, most, n] = spread(&mut std::mem::take(&mut *DELIVERED.lock().unwrap_or_else(|e| e.into_inner())));
     tracing::info!(
-        "mips cover: handles {:.1} MiB/{handles}, old path {:.1} MiB/{old} uploaded, {:.1} MiB with every level; handles' share {share:.0} %; \
+        "mips cover: handles {:.1} MiB uploaded, {handles} textures made, old path {:.1} MiB/{old} uploaded, {:.1} MiB with every level; handles' share {share:.0} %; \
          old path holds {held} textures, {:.0} MiB, {:.0} MiB with every level; handles hold {:.0} MiB; delivery of {n} changes \
          (asked for to shown) median {half} ms, p95 {p95} ms, most {most} ms",
         mib(bytes),
@@ -507,6 +522,12 @@ pub(crate) fn cover_log() {
         mib(held_full),
         mib(MADE_BYTES.load(Relaxed).saturating_sub(GONE_BYTES.load(Relaxed))),
     );
+}
+
+/// The bytes uploaded into the handles' textures since the start.
+#[cfg(test)]
+pub(crate) fn uploaded() -> u64 {
+    UPLOADED.load(Relaxed)
 }
 
 /// The handles' textures that stand now.
@@ -548,6 +569,24 @@ mod tests {
             let (shown, id, stood) = shown_and_ident(b, true);
             assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");
         }
+    }
+
+    /// A slot the title wrote again while an exchange found its old record
+    /// gone is still the handle's; one not written again is forgotten.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_noted_again_meanwhile_is_not_forgotten() {
+        let handle = 0x7_1000_0003_u64;
+        handle_made(handle, 0);
+        let (resource, desc) = ([0u32; 14], [0u32; 16]);
+        slot_made(handle, 1, 5, 11, &resource, &desc);
+        slot_made(handle, 1, 6, 12, &resource, &desc);
+        let collected = [((1usize, 5u32), 11u64), ((1, 6), 12)];
+        slot_made(handle, 1, 5, 13, &resource, &desc);
+        forget_slots(handle, &collected);
+        let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.0)).collect::<Vec<_>>());
+        assert_eq!(left, [((1, 5), 13)]);
+        handle_released(handle);
     }
 
     #[test]
