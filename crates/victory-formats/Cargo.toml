@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 miniz_oxide.workspace = true
 libdeflate-sys.workspace = true
+fast-bcpack.workspace = true
 zlib-rs = { workspace = true, optional = true }
 
 [features]
@@ -41,4 +42,8 @@ harness = false
 
 [[bench]]
 name = "inflate"
+harness = false
+
+[[bench]]
+name = "bcpack"
 harness = false

@@ -25,7 +25,7 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-use victory_formats::bcpack::{self, Tables};
+use victory_formats::bcpack::Tables;
 use victory_formats::zlib;
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
@@ -35,6 +35,7 @@ use crate::{HleModule, hle_export};
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
 mod stats;
+mod unpack;
 
 /// The factory interface Grand Theft Auto VI asks for.
 const FACTORY: Guid = Guid::new(
@@ -640,12 +641,7 @@ impl Lanes {
         }
         if let Some(stats) = self.stats.as_deref_mut() {
             let request = &job.request;
-            let place = (request.options & MEMORY_SOURCE == 0 && !request.source.is_null()).then(|| {
-                use std::hash::{DefaultHasher, Hash, Hasher};
-                let mut h = DefaultHasher::new();
-                (source_name(request), request.offset, request.source_size).hash(&mut h);
-                h.finish()
-            });
+            let place = place_of(request);
             let done = stats::Done {
                 source: request.source_size,
                 written: request.destination_size,
@@ -1429,7 +1425,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     if let (true, Some(tables)) = (direct, tables) {
         let unpack = |packed: &[u8]| {
             into_destination_with(request, size, Some(&SCATTERED), |out| {
-                bcpack::decode(bc, packed, out, tables)
+                unpack::unpack(bc, packed, out, tables, || place_of(request))
                     .map(|()| out.len())
                     .map_err(|e| fail(INVALID_DATA, &e.to_string()))
             })
@@ -1457,7 +1453,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => unpack::unpack(bc, &source, out, tables, || place_of(request))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1549,10 +1545,10 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with, or `VICTORY_BCPACK_TABLES`'s.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    Tables::parse(&victory_formats::bcpack::table_file()?).map_err(|e| format!("the BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1743,6 +1739,16 @@ fn write_scattered(
         "dstorage: a destination's physical pages could not be written; its request fails"
     );
     Err(E_INVALIDARG)
+}
+
+/// The file and the place in it a request reads, as a hash (`None`: from memory).
+fn place_of(request: &Request) -> Option<u64> {
+    (request.options & MEMORY_SOURCE == 0 && !request.source.is_null()).then(|| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (source_name(request), request.offset, request.source_size).hash(&mut h);
+        h.finish()
+    })
 }
 
 /// The file a request reads, as the title named it, or "memory".
@@ -2585,7 +2591,7 @@ mod tests {
             }
             t.extend([0; 256 + 64 + 256]);
             t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
+            t.resize(victory_formats::bcpack::TABLES_SIZE, 0);
             let dir = tempfile::tempdir().unwrap().keep();
             std::fs::write(dir.join("tables.bin"), t).unwrap();
             use_bcpack_tables(dir);

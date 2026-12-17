@@ -12,6 +12,8 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+pub mod fast;
+
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,18 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The tables VIctory ships with ([`Tables::parse`]).
+const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+
+/// The table file both decoders read ([`Tables::parse`], [`fast::Tables::parse`]):
+/// the one `VICTORY_BCPACK_TABLES` names, else the one VIctory ships with.
+pub fn table_file() -> Result<std::borrow::Cow<'static, [u8]>, String> {
+    match std::env::var_os("VICTORY_BCPACK_TABLES").filter(|p| !p.is_empty()) {
+        None => Ok(BUILTIN.into()),
+        Some(path) => std::fs::read(&path).map(Into::into).map_err(|e| format!("VICTORY_BCPACK_TABLES={}: {e}", path.display())),
+    }
+}
 
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
@@ -121,7 +135,7 @@ impl Reader<'_> {
 impl Tables {
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::parse(BUILTIN)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
