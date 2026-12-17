@@ -3038,6 +3038,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.init_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.barrier_after {
+            r.current.stream.barrier();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -3337,6 +3340,9 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.barrier_after {
+                self.current.stream.barrier();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);

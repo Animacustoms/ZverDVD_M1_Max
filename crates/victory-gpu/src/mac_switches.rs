@@ -979,6 +979,28 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// mac: `VICTORY_METAL_BARRIER_AFTER_PIPES=<hash,...>` (unset: none; A3 of the
+/// 17 December bundle, from WinMac #254, 3056cd6, GPL-3.0): the compute
+/// programs, by the title's hashes, each of whose dispatches is followed by a
+/// barrier: for d511f57ab09c0a90, which clears the exposure's histogram, and
+/// whose reader the title does not make wait. An unreadable list is none.
+pub(crate) fn barrier_after(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BARRIER_AFTER_PIPES").unwrap_or_default())
+            .inspect(|list| {
+                if !list.is_empty() {
+                    tracing::info!(programs = ?list, "VICTORY_METAL_BARRIER_AFTER_PIPES: a barrier after each dispatch of these");
+                }
+            })
+            .unwrap_or_else(|bad| {
+                tracing::warn!(bad, "VICTORY_METAL_BARRIER_AFTER_PIPES: not a list of 16-digit hashes: none");
+                Vec::new()
+            })
+    });
+    list.iter().any(|h| h == hash)
+}
+
 /// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
 /// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
 /// title's is built without the converter's bounds checks, but those

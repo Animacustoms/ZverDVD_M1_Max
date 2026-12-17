@@ -65,6 +65,9 @@ pub(crate) struct MetalPipeline {
     /// draws of twice the vertices that are not indexed. The same arguments,
     /// to the vertex stage.
     pub(crate) rect_vertex: Option<Handle>,
+    /// mac: a barrier follows each of its dispatches
+    /// (`VICTORY_METAL_BARRIER_AFTER_PIPES`).
+    pub(crate) barrier_after: bool,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -354,6 +357,7 @@ impl MetalPipeline {
                     stages,
                     geometry: None,
                     rect_vertex: None,
+                    barrier_after: compute.is_some_and(|cs| crate::mac_switches::barrier_after(&cs.hash)),
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -462,6 +466,7 @@ impl MetalPipeline {
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             rect_vertex,
+            barrier_after: false,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -716,6 +721,7 @@ impl PullPipeline {
             stages: vec![(pull, Visibility::All)],
             geometry: None,
             rect_vertex: None,
+            barrier_after: false,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
@@ -791,6 +797,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         stages: vec![(pulled.compute.clone(), Visibility::All)],
         geometry: None,
         rect_vertex: None,
+        barrier_after: false,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],
