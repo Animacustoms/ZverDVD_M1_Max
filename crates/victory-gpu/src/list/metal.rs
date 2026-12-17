@@ -215,6 +215,21 @@ impl Segment {
         }
     }
 
+    /// The title memory [`Segment::finish_downloads`] is to write, `(from,
+    /// to)` each.
+    pub(crate) fn copies_to(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.buffer_downloads.iter().filter(|d| d.len > 0).map(|d| (d.dst_va as usize, d.dst_va as usize + d.len))
+    }
+
+    /// A segment that only copies `bytes` to title address `to`.
+    #[cfg(test)]
+    pub(crate) fn copying(to: usize, bytes: &'static [u8]) -> Segment {
+        Segment {
+            buffer_downloads: vec![BufferDownload { dst_va: to as u64, src_ptr: bytes.as_ptr(), len: bytes.len(), handle: 0 }],
+            ..Segment::default()
+        }
+    }
+
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.

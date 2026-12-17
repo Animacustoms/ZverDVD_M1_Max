@@ -1682,21 +1682,41 @@ fn finish_removed(removed: Removed) {
     }
 }
 
+/// The bytes of one kind from `at` on, for an unmapping that names no length of
+/// memory no wrap begins at.
+fn region_len(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data, and a query of our own address space into it.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let known = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    if known { (info.BaseAddress as usize + info.RegionSize).saturating_sub(at).max(1) } else { 1 }
+}
+
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
     }
-    let removed = {
+    let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        let wrapped = if len == 0 { map.get(&at).map(|w| w.len) } else { Some(len) };
+        let len = wrapped.unwrap_or(1);
+        // mac (`VICTORY_PAID_BEFORE_UNMAP`): looked at while no submission is
+        // between its addresses and its list of writes.
+        let looked = if wrapped.is_none() && super::queue::any_unpaid() { region_len(at) } else { len };
+        let unpaid = super::queue::unpaid_to(at, at.saturating_add(looked));
+        (remove_in(&mut map, at, len), unpaid)
     };
     if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
         finish_removed(removed);
+    }
+    // And what is still to be stored there once the GPU has run it.
+    if let Some(unpaid) = unpaid {
+        unpaid.wait();
     }
 }
 
@@ -1707,12 +1727,19 @@ pub(crate) fn unwrap(at: usize, len: usize) {
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
-    let removed = {
+    let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        // mac (`VICTORY_PAID_BEFORE_UNMAP`): as in `unwrap`.
+        let unpaid = super::queue::unpaid_to(at, at.saturating_add(len));
+        (remove_in(&mut map, at, len), unpaid)
     };
+    // Our writes by this address, still to come, before another page is there;
+    // the GPU itself is not waited for, as ever.
+    if let Some(unpaid) = unpaid {
+        unpaid.wait();
+    }
     if removed.is_empty() {
         return None;
     }

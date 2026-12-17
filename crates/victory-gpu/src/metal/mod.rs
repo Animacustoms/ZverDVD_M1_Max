@@ -30,6 +30,7 @@ pub(crate) mod streaming;
 pub(crate) mod texture;
 pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
+mod unpaid;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
