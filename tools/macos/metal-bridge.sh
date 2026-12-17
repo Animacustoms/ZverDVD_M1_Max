@@ -5297,10 +5297,11 @@ static u64 tile16_max(void)
 }
 static _Atomic u64 tile16_passes; // in the mesh pull window
 // VICTORY_METAL_AB=clearpass (with VICTORY_METAL_CLEAR_PAST_PASS=1; needs VICTORY_METAL_GPU_TIMES): the halves are
-// victory-gpu's, 256 frames each, and not the mesh pull windows: every pass says its own (K_PASS_HALF_B), and a
+// victory-gpu's (`HALF_FRAMES`, 64 each), and not the mesh pull windows: every pass says its own (K_PASS_HALF_B), and a
 // command buffer is of its passes' half. Every 5 s a line with, for each half: the frames, its command buffers and
 // their GPU time, the time of their compute encoders, the passes' vertex and fragment stages, the gaps between
-// encoders, the passes and those of them with no draw. Left out: command buffers with passes of both halves
+// encoders, the passes, those of them with no draw and the time of those (from their vertex stage's start, or where
+// they have none their fragment stage's; "timed": how many had a time). Left out: command buffers with passes of both halves
 // ("mixed"), and those with no pass, or not timed. Under gt_lock.
 static int ab_clearpass(void)
 {
@@ -5308,7 +5309,7 @@ static int ab_clearpass(void)
     if (on < 0) on = ab_name() && strcmp(ab_name(), "clearpass") == 0;
     return on;
 }
-static struct cp_half { double gpu, compute, vertex, fragment, gaps; u64 cbs, passes, empty; } cp[2];
+static struct cp_half { double gpu, compute, vertex, fragment, gaps, empty_ms; u64 cbs, passes, empty, empty_timed; } cp[2];
 static u64 cp_mixed, cp_none, cp_said_ns;
 // VICTORY_METAL_PAD=<N> (a measure, off by default: 0; PAD of the 16 December GPU plan): about N empty mesh pull
 // kernels a present more, each the one just encoded again with zero groups (an indirect dispatch from a buffer of
@@ -6094,8 +6095,8 @@ static int cp_note(int half, char *line, size_t size)
     for (int h = 0; h < 2; h++) {
         const struct cp_half *c = &cp[h];
         n += snprintf(line + n, size - (size_t)n, " %c frames %llu, command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
-                      "gaps %.3f, passes %llu, without draws %llu;", 'A' + h, atomic_exchange(&cp_presents[h], 0), c->cbs, c->gpu, c->compute,
-                      c->vertex, c->fragment, c->gaps, c->passes, c->empty);
+                      "gaps %.3f, passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), c->cbs, c->gpu, c->compute,
+                      c->vertex, c->fragment, c->gaps, c->passes, c->empty, c->empty_ms, c->empty_timed);
     }
     snprintf(line + n, size - (size_t)n, " command buffers of both halves %llu, with no pass %llu\n", cp_mixed, cp_none);
     memset(cp, 0, sizeof cp);
@@ -6119,6 +6120,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     }
     if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
     else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
+    for (int i = 0; half && gt.ns_per_tick > 0 && i < n; i++) {
+        if (rec[i].kind != 1 || rec[i].dcmds) continue;
+        uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
+        if ((!a || a == ~0ull) && gt_q == 4) a = t[GT_AT(i) + 3];
+        if (!a || a == ~0ull || b == ~0ull || b < a) continue;
+        half->empty_ms += (double)(b - a) * gt.ns_per_tick / 1e6;
+        half->empty_timed++;
+    }
     if (gt.ns_per_tick > 0) {
         for (int i = 0; i < n; i++) {
             uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];

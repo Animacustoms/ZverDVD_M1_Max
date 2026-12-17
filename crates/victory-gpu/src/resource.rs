@@ -2965,6 +2965,36 @@ fn placed_shard(address: u64) -> &'static std::sync::RwLock<PlacedMap> {
 #[cfg(windows)]
 pub(crate) static PLACED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where title texture `this` starts in title memory and where it ends, by
+/// its console layout; `None` for a buffer. (The sizes are kept by
+/// description, a thread: a layout is worked out once.)
+#[cfg(windows)]
+pub(crate) fn texture_span(this: This) -> Option<(usize, usize)> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static SIZES: RefCell<HashMap<[u32; 14], usize>> = RefCell::new(HashMap::new());
+    }
+    let (start, desc) = texture_memory(this)?;
+    let words = texture_desc(this)?;
+    let size = SIZES.with_borrow_mut(|sizes| {
+        if sizes.len() > 4096 {
+            sizes.clear();
+        }
+        *sizes.entry(words).or_insert_with(|| {
+            // (A format it does not know: no less than it can take, 16 bytes
+            // a texel and as much again for the other levels.)
+            let most = || {
+                [u64::from(desc.height), u64::from(desc.depth_or_array_size), u64::from(desc.sample_count), 32]
+                    .iter()
+                    .fold(desc.width.max(1), |n, &by| n.saturating_mul(by.max(1)))
+            };
+            footprint(&desc).map_or_else(most, |f| f.size) as usize
+        })
+    });
+    Some((start as usize, (start as usize).saturating_add(size)))
+}
+
 /// Console bytes of a texture of resource description `desc` (as words).
 #[cfg(windows)]
 pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
@@ -3310,6 +3340,36 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
 #[cfg(all(test, windows))]
 pub(crate) fn test_target(width: u64, height: u32, format: u32) -> This {
     test_texture_flags(width, height, format, 1, 1)
+}
+
+/// Two targets of one description in one memory, and one of 64 KiB in its
+/// last 64 KiB.
+#[cfg(all(test, windows))]
+pub(crate) fn test_targets_in_one_memory(width: u64, height: u32, format: u32) -> [This; 3] {
+    let properties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = |width, height, format| ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 1,
+    };
+    let of = desc(width, height, format);
+    let size = footprint(&of).expect("a size").size.next_multiple_of(1 << 16);
+    let mut heap = std::ptr::null();
+    let asked = HeapDesc { size, properties, alignment: 0, flags: 0 };
+    assert_eq!(create_heap(std::ptr::null(), &asked, &HEAP_IIDS[0], &mut heap), S_OK);
+    [(0, of), (0, of), (size - (1 << 16), desc(128, 128, 28))].map(|(offset, desc)| {
+        let mut out = std::ptr::null();
+        assert_eq!(create_placed(std::ptr::null(), heap, offset, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        out
+    })
 }
 
 /// A depth target (D32_FLOAT).

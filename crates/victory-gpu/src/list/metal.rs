@@ -279,10 +279,19 @@ struct PendingClear {
     barrier: bool,
     /// Kept past a pass that does not draw to its target ([`clear_past_pass`]).
     past_pass: bool,
+    /// Where the target starts and ends in title memory (only with
+    /// [`clear_past_pass`]; else nowhere).
+    memory: (usize, usize),
 }
 
-/// What a pass draws to of a texture: the level, the first slice, the slices.
-type Drawn = (Arc<MetalTexture>, u16, u16, u32);
+/// What a pass draws to of a texture: the level, the first slice, the
+/// slices, and where the texture starts and ends in title memory.
+type Drawn = (Arc<MetalTexture>, u16, u16, u32, (usize, usize));
+
+/// Whether two stretches of memory, from a start to an end, share a byte.
+fn share(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
 
 impl PendingClear {
     /// Whether it clears any of these `slices` slices of `t` from `slice`.
@@ -296,8 +305,8 @@ impl PendingClear {
     /// among what the pass draws to, nor in its memory.
     fn may_wait_past(&self, drawn: &[Drawn]) -> bool {
         !self.barrier
-            && drawn.iter().all(|(t, level, slice, slices)| {
-                if Arc::ptr_eq(t, &self.tex) { !self.meets(t, *level, *slice, *slices) } else { !t.shares_memory(&self.tex) }
+            && drawn.iter().all(|(t, level, slice, slices, memory)| {
+                if Arc::ptr_eq(t, &self.tex) { !self.meets(t, *level, *slice, *slices) } else { !share(*memory, self.memory) }
             })
     }
 }
@@ -424,7 +433,7 @@ enum PastPass {
 }
 
 /// Frames a half of a run with `VICTORY_METAL_AB=clearpass` lasts at a time.
-const HALF_FRAMES: u64 = 256;
+const HALF_FRAMES: u64 = 64;
 
 /// Whether frame `frame` is of half B, the one with the switch.
 fn half_b(frame: u64) -> bool {
@@ -852,6 +861,7 @@ impl Recording {
                 }
             }
             self.flush_kept_beside(record.resource, &a, &t, slice_count);
+            let memory = self.clear_memory(record.resource);
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
             self.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
@@ -870,6 +880,7 @@ impl Recording {
                 sval: 0,
                 barrier: false,
                 past_pass: false,
+                memory,
             });
         }
     }
@@ -900,6 +911,12 @@ impl Recording {
             PastPass::On => true,
             PastPass::Halves => half_b(crate::frame::current()),
         })
+    }
+
+    /// Where title texture `resource` is in title memory, for what its clears
+    /// wait past; nowhere without [`clear_past_pass`].
+    fn clear_memory(&mut self, resource: This) -> (usize, usize) {
+        if self.clears_past_passes() { crate::resource::texture_span(resource).unwrap_or((0, 0)) } else { (0, 0) }
     }
 
     /// The half of the run this list is of, for what is counted by halves
@@ -1282,11 +1299,19 @@ impl Recording {
         self.emit_clears(pending, why);
     }
 
+    /// Flushes the clears of `resource`; with [`clear_past_pass`], those of
+    /// every target in some of its memory (another resource of the title's
+    /// may name the same texture).
     fn flush_clears_for(&mut self, resource: This, why: ClearWhy) {
         if self.pending_clears.is_empty() {
             return;
         }
-        if !self.pending_clears.iter().any(|c| c.resource == resource) {
+        let memory = self.clear_memory(resource);
+        self.flush_clears_where(|c| c.resource == resource || share(c.memory, memory), why);
+    }
+
+    fn flush_clears_where(&mut self, own: impl Fn(&PendingClear) -> bool, why: ClearWhy) {
+        if !self.pending_clears.iter().any(&own) {
             return;
         }
         if self.pass.is_some() {
@@ -1299,7 +1324,7 @@ impl Recording {
             return;
         }
         let pending = std::mem::take(&mut self.pending_clears);
-        let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|c| c.resource == resource);
+        let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(&own);
         self.pending_clears = keep;
         self.emit_clears(flush, why);
     }
@@ -1374,6 +1399,10 @@ impl Recording {
             }
         };
         if let Some(to_depth) = copy {
+            if self.clears_past_passes() {
+                // (A clear of it that waits was recorded before this use.)
+                self.flush_clears_where(|c| Arc::ptr_eq(&c.tex, t), ClearWhy::Copy);
+            }
             self.end_pass();
             if t.record_twin_sync(to_depth, &mut self.current.stream) {
                 self.current.keep.push(t.clone());
@@ -1853,7 +1882,6 @@ impl Recording {
         {
             let _ = t.depth_alone(color_meta.iter().any(Option::is_some));
         }
-        let drawn_depth: Option<Drawn> = depth.as_ref().map(|(a, t, _, slices, ..)| (t.clone(), a.level, a.slice, *slices));
         let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
@@ -1867,8 +1895,14 @@ impl Recording {
         // What this pass draws to, as the title's views name it (below they
         // may become views of their own).
         let drawn: Vec<Drawn> = if past_passes && !self.pending_clears.is_empty() {
-            let colours = color_meta.iter().flatten().map(|(a, t, slices, _)| (t.clone(), a.level, a.slice, *slices));
-            colours.chain(drawn_depth).collect()
+            let records = self.colors.iter().map(|&r| (r, false)).chain([(self.depth, true)]);
+            records
+                .filter_map(|(r, depth)| {
+                    let r = r?;
+                    let (a, t, _, slices, _) = attachment(&r, depth)?;
+                    Some((t, a.level, a.slice, slices, crate::resource::texture_span(r.resource)?))
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -3087,6 +3121,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
             r.flush_kept_beside(record.resource, &a, &t, slice_count);
+            let memory = r.clear_memory(record.resource);
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
             if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
@@ -3114,6 +3149,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     sval: stencil,
                     barrier: false,
                     past_pass: false,
+                    memory,
                 });
             }
         }
@@ -4450,11 +4486,12 @@ mod tests {
     /// `VICTORY_METAL_AB=clearpass`: the halves by frames, and the setting.
     #[test]
     fn the_halves_of_a_run_are_blocks_of_frames() {
-        for (from, to) in [(0, 0), (0, 256), (0, 257), (255, 513), (300, 301), (100, 5000), (511, 512), (512, 1024)] {
+        const H: u64 = HALF_FRAMES;
+        for (from, to) in [(0, 0), (0, H), (0, H + 1), (H - 1, 2 * H + 1), (H + 9, H + 10), (100, 5000), (2 * H - 1, 2 * H), (2 * H, 4 * H)] {
             let b = (from..to).filter(|&f| half_b(f)).count() as u64;
             assert_eq!(frames_by_half(from, to), [to - from - b, b], "{from}..{to}");
         }
-        assert!(!half_b(255) && half_b(256) && half_b(511) && !half_b(512));
+        assert!(!half_b(H - 1) && half_b(H) && half_b(2 * H - 1) && !half_b(2 * H));
         use PastPass::{Halves, Off, On};
         for (on, ab, want) in [
             (false, None, Off),
@@ -4534,7 +4571,7 @@ mod tests {
         let depth_clear = |r: &mut Recording| {
             let (a, tex, size, slice_count, view_format) = attachment(&whole(depth), true).expect("a depth target");
             let (color, dval, sval) = ([0.0; 4], 0.5, 0);
-            r.pending_clears.push(PendingClear { resource: depth, a, tex, size, slice_count, view_format, depth: true, flags: 1, color, dval, sval, barrier: false, past_pass: false });
+            r.pending_clears.push(PendingClear { resource: depth, a, tex, size, slice_count, view_format, depth: true, flags: 1, color, dval, sval, barrier: false, past_pass: false, memory: crate::resource::texture_span(depth).expect("its memory") });
         };
         let to_depth = |r: &mut Recording| {
             r.depth = Some(whole(depth));
@@ -4543,26 +4580,79 @@ mod tests {
         assert_eq!(both(false, &|r| { depth_clear(r); pass(r, whole(b)); to_depth(r); }), ["PEPC", "PCEPEP"]);
     }
 
-    /// A clear does not wait past a pass to another texture in some of its
-    /// memory, and does past one beside it.
+    /// Two resources of the title's in one memory are one texture here, and a
+    /// third in some of it another: what is done to one finds the clear of
+    /// the other that waited past a pass.
     #[test]
-    fn a_clear_does_not_wait_past_a_pass_into_its_memory() {
-        let name = "a_clear_does_not_wait_past_a_pass_into_its_memory";
+    fn a_waiting_clear_is_found_through_every_resource_of_its_memory() {
+        let name = "a_waiting_clear_is_found_through_every_resource_of_its_memory";
         if crate::metal::metal().is_none() {
             println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
             return;
         }
-        let big = crate::resource::test_target(256, 256, 28);
-        let (memory, mut desc) = crate::resource::texture_memory(big).expect("its memory");
-        let mut r = Recording { past_pass: Some(true), ..Recording::default() };
-        r.clear_target(&RtvRecord::whole(big), [0.0; 4], &[]);
-        let clear = &r.pending_clears[0];
-        (desc.width, desc.height) = (64, 64);
-        let bytes = 256 * 256 * 4;
-        for (at, waits) in [(0, false), (0x1_0000, false), (bytes - 0x1_0000, false), (bytes, true)] {
-            let other = crate::metal::texture::texture_of(memory as usize + at, &desc).expect("a target there");
-            assert_eq!(clear.may_wait_past(&[(other, 0, 0, 1)]), waits, "{at:#x} bytes in");
+        // (8 bytes a texel: the third is in the half past 4 bytes a texel.)
+        let [a, same, inside] = crate::resource::test_targets_in_one_memory(512, 512, 10);
+        let b = crate::resource::test_target(64, 64, 28);
+        let whole = RtvRecord::whole;
+        let of = |r| crate::metal::texture::texture(r).expect("a target");
+        assert!(Arc::ptr_eq(&of(a), &of(same)) && !Arc::ptr_eq(&of(a), &of(inside)), "{name}: one texture, and another");
+        let pass = |r: &mut Recording, v: RtvRecord| {
+            r.colors = vec![Some(v)];
+            assert!(r.pass());
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let on = |f: &dyn Fn(&mut Recording)| {
+            let mut r = Recording { past_barrier_test: Some(false), past_pass: Some(true), ..Recording::default() };
+            r.clear_target(&whole(a), red, &[]);
+            pass(&mut r, whole(b));
+            assert_eq!((r.pending_clears.len(), told(&r).as_str()), (1, "P"), "{name}: it waits past the pass to b");
+            f(&mut r);
+            told(&r)
+        };
+        for other in [same, inside] {
+            // A barrier on the other, for the open pass or a copy to read it.
+            assert_eq!(on(&|r| r.barrier_recorded(false, true, &[other], Vec::new())), "PEPCEB");
+            // A copy from it with no barrier at all.
+            assert_eq!(on(&|r| r.flush_clears_for(other, ClearWhy::Copy)), "PEPCE");
+            // A pass to it. (The same texture: the pass takes the clear.)
+            assert_eq!(on(&|r| pass(r, whole(other))), if other == same { "PEPC" } else { "PEPCEP" });
         }
+        // A clear through the other resource replaces it, or of a part flushes it.
+        assert_eq!(on(&|r| { r.clear_target(&whole(same), red, &[]); pass(r, whole(a)); }), "PEPC");
+        let part = [crate::list::Rect { left: 0, top: 0, right: 8, bottom: 8 }];
+        assert!(on(&|r| r.clear_target(&whole(same), red, &part)).starts_with("PEPCE"));
+        // Beside it: nothing to do with it.
+        assert_eq!(on(&|r| r.flush_clears_for(b, ClearWhy::Copy)), "P");
+    }
+
+    /// A depth target's clear that waits goes before a copy of what a
+    /// program wrote into its twin.
+    #[test]
+    fn a_waiting_depth_clear_goes_before_a_twin_copy() {
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::{DEPTH, TWIN};
+        let name = "a_waiting_depth_clear_goes_before_a_twin_copy";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let (depth, b) = (crate::resource::test_texture_depth(64, 64), crate::resource::test_target(64, 64, 28));
+        let mut r = Recording { past_pass: Some(true), ..Recording::default() };
+        let (a, tex, size, slice_count, view_format) = attachment(&RtvRecord::whole(depth), true).expect("a depth target");
+        let t = tex.clone();
+        assert!(t.depth_twin().is_some(), "{name}: a twin");
+        r.use_depth_twin(&t, DEPTH, true);
+        let memory = r.clear_memory(depth);
+        r.pending_clears.push(PendingClear {
+            resource: depth, a, tex, size, slice_count, view_format, depth: true, flags: 1, color: [0.0; 4], dval: 0.5, sval: 0, barrier: false, past_pass: false, memory,
+        });
+        r.colors = vec![Some(RtvRecord::whole(b))];
+        assert!(r.pass());
+        r.use_depth_twin(&t, TWIN, true);
+        let kinds = r.current.stream.kinds();
+        let sync = kinds.iter().position(|&k| k == Kind::SyncDepth as u64).expect("a copy to the twin");
+        assert_eq!(kinds[..sync].iter().filter(|&&k| k == Kind::Pass as u64).count(), 2, "{name}: {kinds:?}");
+        assert!(r.pending_clears.is_empty());
     }
 
     /// The commands of `r` for the table above.
@@ -4614,13 +4704,16 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
             return;
         }
-        let single = [(); 3].map(|_| crate::resource::test_target(64, 64, 28));
-        let array = crate::resource::test_target_array(64, 64, 28, 3, 1);
-        // Views: each target, each slice of the array, all of the array.
+        let [first, again, _] = crate::resource::test_targets_in_one_memory(128, 128, 28);
+        let single = [first, crate::resource::test_target(128, 128, 28), crate::resource::test_target(128, 128, 28)];
+        let array = crate::resource::test_target_array(128, 128, 28, 3, 1);
+        // Views: each target, each slice of the array, all of the array, and
+        // the first target through another resource in its memory.
         // (resource, view, the subresources by number: 0 to 2, then the slices)
         let mut views: Vec<(This, RtvRecord, Vec<usize>)> = single.iter().enumerate().map(|(i, &t)| (t, RtvRecord::whole(t), vec![i])).collect();
         views.extend((0..3).map(|s| (array, RtvRecord::slices(array, 28, 0, s, 1), vec![3 + s as usize])));
         views.push((array, RtvRecord::slices(array, 28, 0, 0, 3), vec![3, 4, 5]));
+        views.push((again, RtvRecord::whole(again), vec![0]));
         let place: HashMap<u64, usize> =
             single.iter().chain([&array]).enumerate().map(|(i, &t)| (crate::metal::texture::texture(t).expect("target").handle, i)).collect();
         const READ: u32 = 1;
@@ -4635,6 +4728,7 @@ mod tests {
             /// The read of a barriered target by a copy: flushes its clears alone.
             Copy(usize),
         }
+        let two = |v: usize, w: usize| views[v].2.len() == 1 && views[w].2.len() == 1 && views[v].2 != views[w].2;
         let record = |ops: &[Op], past_pass: bool, past_barrier: bool| {
             let mut r = Recording { past_barrier_test: Some(past_barrier), past_pass: Some(past_pass), ..Recording::default() };
             for (id, op) in ops.iter().enumerate() {
@@ -4642,7 +4736,7 @@ mod tests {
                     Op::Clear(v) => r.clear_target(&views[v].1, [id as f32, 0.0, 0.0, 1.0], &[]),
                     Op::Draw(v, w) => {
                         r.colors = vec![Some(views[v].1)];
-                        if views[v].2.len() == 1 && views[w].2.len() == 1 && v != w {
+                        if two(v, w) {
                             r.colors.push(Some(views[w].1));
                         }
                         assert!(r.pass());
@@ -4704,15 +4798,25 @@ mod tests {
             (seed >> 20) as usize % n
         };
         let (mut passes, mut reads, mut wrong) = ([0usize; 4], 0usize, [0usize; 4]);
-        for round in 0..4000 {
+        for round in 0..8000 {
+            // First with clears of the whole array and no second resource,
+            // then the other way round: then the switch must be right alone.
+            if round == 4000 {
+                println!("{reads} reads; wrong {wrong:?} (for the order of two clears); passes recorded: neither switch {}, past passes {}, past barriers {}, both {}", passes[0], passes[1], passes[2], passes[3]);
+                assert!(wrong[1] <= wrong[0] && wrong[0] * 100 < reads, "{wrong:?} of {reads}");
+                assert!(passes[1] < passes[0] && passes[3] < passes[2], "{passes:?}");
+                (passes, reads, wrong) = ([0; 4], 0, [0; 4]);
+            }
+            let late = round >= 4000;
             let ops: Vec<Op> = (0..4 + chance(14))
                 .map(|_| match chance(16) {
+                    0..5 if late => Op::Clear([0, 1, 2, 3, 4, 5, 7][chance(7)]),
                     0..5 => Op::Clear(chance(7)),
-                    5..11 => Op::Draw(chance(7), chance(7)),
+                    5..11 => Op::Draw(chance(7 + usize::from(late)), chance(7 + usize::from(late))),
                     11 => Op::Global,
-                    12 | 13 => Op::Named(chance(7)),
+                    12 | 13 => Op::Named(chance(7 + usize::from(late))),
                     14 => Op::Dispatch,
-                    _ => Op::Copy(chance(7)),
+                    _ => Op::Copy(chance(7 + usize::from(late))),
                 })
                 .collect();
             // What may be looked at, by op: the targets a barrier followed the
@@ -4724,8 +4828,7 @@ mod tests {
             let mut truth: HashMap<u64, [Vec<u64>; 6]> = HashMap::new();
             for (id, op) in ops.iter().enumerate() {
                 let drawn = |v: usize, w: usize| {
-                    let two = views[v].2.len() == 1 && views[w].2.len() == 1 && v != w;
-                    views[v].2.iter().chain(two.then_some(&views[w].2).into_iter().flatten()).copied().collect::<Vec<_>>()
+                    views[v].2.iter().chain(two(v, w).then_some(&views[w].2).into_iter().flatten()).copied().collect::<Vec<_>>()
                 };
                 truth.insert(id as u64, right.clone());
                 match *op {
@@ -4773,8 +4876,8 @@ mod tests {
                 }
             }
         }
-        println!("{reads} reads; wrong by the order of two clears alone {wrong:?}; passes recorded: neither switch {}, past passes {}, past barriers {}, both {}", passes[0], passes[1], passes[2], passes[3]);
-        assert!(wrong[1] <= wrong[0] && wrong[0] * 100 < reads, "{wrong:?} of {reads}");
+        println!("with two resources in one memory: {reads} reads; wrong {wrong:?}; passes recorded: {passes:?}");
+        assert_eq!((wrong[1], wrong[3]), (0, 0), "with the switch");
         assert!(passes[1] < passes[0] && passes[3] < passes[2], "{passes:?}");
     }
 
