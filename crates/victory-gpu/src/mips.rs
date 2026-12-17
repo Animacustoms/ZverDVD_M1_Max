@@ -2059,6 +2059,36 @@ pub(crate) fn line(frames: u64) {
     }
 }
 
+/// The switch was asked for and the front end placed nothing.
+static NOT_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The fewest of the finest levels left out of textures from title memory
+/// when the switch was asked for and is not applied: without it every level
+/// of every texture took the card to 21.8 GiB and Metal's code 8.
+const LEFT_OUT_WITHOUT: u32 = 2;
+
+/// `VICTORY_METAL_TEX_MIP_DROP` as set (0 to 3; unset or no number: 0).
+fn left_out_asked() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3))
+}
+
+/// How many of the finest levels a large texture from title memory leaves
+/// out: `VICTORY_METAL_TEX_MIP_DROP`, and no fewer than
+/// [`LEFT_OUT_WITHOUT`] once [`not_applied`].
+pub fn left_out() -> u32 {
+    let asked = left_out_asked();
+    if NOT_APPLIED.load(Relaxed) { asked.max(LEFT_OUT_WITHOUT) } else { asked }
+}
+
+/// The front end was asked for the switch and placed nothing, said before
+/// the title runs (so before any texture is made): the levels left out as
+/// set, and as they are from now on.
+pub fn not_applied() -> (u32, u32) {
+    NOT_APPLIED.store(true, Relaxed);
+    (left_out_asked(), left_out())
+}
+
 /// Whether the switch is on (`VICTORY_MIPS_ON_CARD`, not 0; read once). The
 /// front end places its replacements only then, so no handle exists
 /// without it.

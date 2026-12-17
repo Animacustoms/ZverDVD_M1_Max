@@ -1610,5 +1610,28 @@ pub unsafe fn install(base: usize, m: &'static victory_game::mips::Mips) -> Resu
     Ok(placed)
 }
 
+/// What the run says of the switch, asked for and placed or not. Not placed,
+/// textures from title memory leave out two levels or more whatever
+/// `VICTORY_METAL_TEX_MIP_DROP` says (`layer::not_applied`): call before the
+/// title runs.
+pub fn said(done: Result<usize, String>) -> Vec<String> {
+    match done {
+        Ok(n) => vec![format!(
+            "mips on card   on: {n} functions of the title's mip streaming replaced, streamed levels live on the GPU only"
+        )],
+        Err(why) => {
+            let mut lines = vec![format!("mips on card   not applied: {why}")];
+            let (asked, now) = layer::not_applied();
+            if now != asked {
+                lines.push(format!(
+                    "mips on card   WARNING: VICTORY_METAL_TEX_MIP_DROP={asked} RAISED TO {now}: without {SWITCH} every level \
+                     of every texture does not fit in memory; large textures are less sharp in this run"
+                ));
+            }
+            lines
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

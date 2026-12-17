@@ -1983,7 +1983,8 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
 }
 
 /// How many of the finest mip levels a new texture leaves out: 0 unless
-/// `VICTORY_METAL_TEX_MIP_DROP=<n>` is set and the texture is a plain sampled
+/// `VICTORY_METAL_TEX_MIP_DROP=<n>` is set (or `VICTORY_MIPS_ON_CARD` was asked
+/// for and not applied, `crate::mips::left_out`) and the texture is a plain sampled
 /// 2D one of at least 1024 texels with at least 4 levels left after the drop.
 /// Each level dropped takes 3/4 of its memory. mac
 /// (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN=1`, `super::mip_keep`): 0 too for one
@@ -1994,8 +1995,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
 #[allow(clippy::too_many_arguments)]
 fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32, pixel_format: u64, bytes: u64) -> u32 {
     use super::mip_keep::{self, Fate};
-    static N: OnceLock<u32> = OnceLock::new();
-    let n = *N.get_or_init(|| std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3));
+    let n = crate::mips::left_out();
     #[cfg(test)]
     let n = n.max(TEST_DROP.with(|c| c.get()));
     if n == 0 || target || more != 0 || samples != 1 || !matches!(kind, kind::TWO | kind::TWO_ARRAY) {
@@ -3748,6 +3748,38 @@ pub(crate) fn from_memory() -> [u64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_MIPS_ON_CARD` asked for and not applied: a large texture made
+    /// from then on leaves out two levels or more, whatever
+    /// `VICTORY_METAL_TEX_MIP_DROP` says; before, as many as it says. In a
+    /// process of its own (the refusal is for the whole process).
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_mip_switch_cuts_the_textures_made_after() {
+        const CHILD: &str = "VICTORY_TEST_REFUSED_MIPS";
+        let name = "metal::texture::tests::a_refused_mip_switch_cuts_the_textures_made_after";
+        if std::env::var_os(CHILD).is_none() {
+            for asked in ["0", "1", "2", "3"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, asked)
+                    .env("VICTORY_METAL_TEX_MIP_DROP", asked)
+                    .env("VICTORY_METAL_TEX_MIP_KEEP_SCREEN", "0")
+                    .output()
+                    .expect("this test run again");
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && text.contains("1 passed"), "asked for {asked}: {text}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        }
+        let asked: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(2048, 2048, 98, 1)).expect("desc");
+        desc.mip_levels = 10;
+        let cut = || mip_drop(0x7000_0000, &desc, kind::TWO, 1, 0, false, 10, crate::metal::format::mtl::BC7_RGBA_UNORM, 1 << 20);
+        assert_eq!(cut(), asked);
+        assert_eq!(crate::mips::not_applied(), (asked, asked.max(2)));
+        assert_eq!(cut(), asked.max(2));
+    }
 
     /// mac (`VICTORY_METAL_TEX_MIP_KEEP_SCREEN`, `super::mip_keep`): with the
     /// switch, a texture of a screen's size or a plain format keeps every

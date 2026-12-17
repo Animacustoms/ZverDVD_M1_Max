@@ -722,3 +722,21 @@ fn another_build_is_left_as_it_is() {
         assert_eq!(code(), before);
     }
 }
+
+/// Placed, the levels left out are as `VICTORY_METAL_TEX_MIP_DROP` says;
+/// refused, they are two or more from then on, and the run says so.
+#[test]
+fn a_refusal_leaves_two_levels_out() {
+    let asked = std::env::var("VICTORY_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(3);
+    let lines = said(Ok(10));
+    assert!(lines.len() == 1 && lines[0].starts_with("mips on card   on: 10 functions"), "{lines:?}");
+    assert_eq!(layer::left_out(), asked);
+    let (base, m) = title(Some(3));
+    // SAFETY: an image of ours; nothing runs in it.
+    let lines = said(unsafe { install(base, m) });
+    assert!(lines[0].starts_with("mips on card   not applied: tex_mip_drop_ready_q"), "{lines:?}");
+    assert_eq!(layer::left_out(), asked.max(2));
+    let raised = lines.get(1).is_some_and(|l| l.contains(&format!("WARNING: VICTORY_METAL_TEX_MIP_DROP={asked} RAISED TO 2")));
+    assert_eq!(raised, asked < 2, "{lines:?}");
+    assert_eq!(lines.len(), 1 + usize::from(asked < 2));
+}

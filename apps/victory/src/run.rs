@@ -381,9 +381,8 @@ pub fn run(
             // SAFETY: the image stays mapped and nothing of it has run yet.
             unsafe { crate::mips::install(image.base() as usize, victory_game::mips::mips()) }
         };
-        match done {
-            Ok(n) => println!("mips on card   on: {n} functions of the title's mip streaming replaced, streamed levels live on the GPU only"),
-            Err(why) => println!("mips on card   not applied: {why}"),
+        for line in crate::mips::said(done) {
+            println!("{line}");
         }
     }
     // macOS port: on a Series S the title's upscaler choice returns its own
