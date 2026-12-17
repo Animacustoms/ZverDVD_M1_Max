@@ -3225,6 +3225,20 @@ static int dxil_has_fp64(u64 dxil, u64 len)
     return (features & 1) != 0;
 }
 
+// VICTORY_MSC_COMPUTE_UNORM=1 (off by default; B4 of the 17 December bundle), with VICTORY_MSC_STAGE_FLAGS=1: the
+// float-to-unorm patch for compute programs too, so that what they write to a UNORM texture is D3D12's (a NaN 0, past 1
+// the largest). From macbox-gdk #171 (1cbc567, GPL-3.0). Without the stage flags every program has it.
+static int msc_compute_unorm(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_MSC_COMPUTE_UNORM");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_MSC_COMPUTE_UNORM=1: compute programs keep the float-to-unorm patch\n");
+    }
+    return on;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10). `plain`: the
@@ -3242,7 +3256,7 @@ static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain, int no
     // VICTORY_MSC_STAGE_FLAGS=1: by the program's stage (see `msc_stage_flags`).
     if (msc_stage_flags()) {
         const int kind = plain ? dxil_kind(dxil, len) : -1;
-        if (kind == 5) { flags &= ~(uint64_t)(2 | 8 | 16); unorm = 0; payload = 0; }
+        if (kind == 5) { flags &= ~(uint64_t)(2 | 8 | 16); unorm = msc_compute_unorm(); payload = 0; }
         else if (kind == 1) { flags &= ~(uint64_t)8; unorm = 0; payload = 0; }
         else if (kind == 0) { flags &= ~(uint64_t)(2 | 16); payload = 0; }
         fp64 = dxil_has_fp64(dxil, len);
@@ -3321,6 +3335,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, int nobound
     if (msc_stage_flags()) {
         static const char probe[] = "msc stage flags 1";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+        // And VICTORY_MSC_COMPUTE_UNORM=1, the compute programs alone.
+        if (msc_compute_unorm() && mode == PLAIN && dxil_kind(dxil, len) == 5) {
+            static const char unorm[] = "msc compute unorm 1";
+            CC_SHA256_Update(&ctx, unorm, (CC_LONG)(sizeof unorm - 1));
+        }
     }
     // VICTORY_METAL_NOBOUNDS: the same container converted without bounds checks is another program.
     if (nobounds) {
