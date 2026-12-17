@@ -325,6 +325,11 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
     if !done {
         stats::pending_poll();
+    } else if stats::on()
+        // SAFETY: an array we created and the title still holds.
+        && let Some(entry) = unsafe { &*this }.state.entries.get(index as usize)
+    {
+        stats::entry_seen(std::ptr::from_ref(entry) as usize);
     }
     done
 }
@@ -634,8 +639,21 @@ impl Lanes {
             self.pages += 1;
         }
         if let Some(stats) = self.stats.as_deref_mut() {
-            let (source, written) = (job.request.source_size, job.request.destination_size);
-            stats.finished(job.seq, started.elapsed(), source, written);
+            let request = &job.request;
+            let place = (request.options & MEMORY_SOURCE == 0 && !request.source.is_null()).then(|| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                (source_name(request), request.offset, request.source_size).hash(&mut h);
+                h.finish()
+            });
+            let done = stats::Done {
+                source: request.source_size,
+                written: request.destination_size,
+                bcpack: ((request.options & BCPACK) >> 1) as u8,
+                zlib: request.options & ZLIB != 0,
+                place,
+            };
+            stats.finished(job.seq, started.elapsed(), done);
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -650,7 +668,9 @@ impl Lanes {
                     staging: self.staging,
                     staging_waits: self.refused,
                 };
+                let batches = stats.batches_line();
                 tracing::info!("{}", stats.line(elapsed, &now));
+                tracing::info!("{batches}");
             }
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
@@ -930,6 +950,9 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+            if status.queued.is_some() {
+                stats::entry_written(std::ptr::from_ref(status.entry()) as usize, status.batch);
+            }
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
