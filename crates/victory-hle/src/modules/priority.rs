@@ -22,8 +22,11 @@
 //!   time unchanged).
 //!
 //! - mac: `log`: nothing is changed. Every priority the title sets is said,
-//!   and every 5 s a line: the processor time of each thread it set below
-//!   normal, and which threads ordered reads, at what priority. (It sets
+//!   and every 5 s a line: the threads it set below normal, and which
+//!   threads ordered reads, at what priority and with how much processor
+//!   time (each measures its own as it orders: under Wine the time of
+//!   another thread reads as 0, so that of one that orders none is not
+//!   known). (It sets
 //!   some to -15, next to nothing on macOS: whether those order its reads is
 //!   the question.)
 //!
@@ -106,11 +109,13 @@ pub(crate) fn ordered(submit: bool) {
 }
 
 /// The 5 s line's words on a thread: its number, the priority it was given
-/// and has now, the percent of one processor it got, its orders and submits.
+/// and has now, the percent of one processor it got if it is known, its
+/// orders and submits.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn words(thread: u32, asked: Option<i32>, now: i32, percent: f64, [orders, submits]: [u64; 2]) -> String {
+fn words(thread: u32, asked: Option<i32>, now: i32, percent: Option<f64>, [orders, submits]: [u64; 2]) -> String {
     let asked = asked.map_or("-".to_owned(), |a| a.to_string());
-    format!("{thread} (asked {asked}, has {now}) {percent:.1}% orders {orders} submits {submits}")
+    let percent = percent.map_or("time not known".to_owned(), |p| format!("{p:.1}%"));
+    format!("{thread} (asked {asked}, has {now}) {percent} orders {orders} submits {submits}")
 }
 
 /// `SetThreadPriority` for the title; bound only under `title` and `log`.
@@ -138,6 +143,7 @@ mod host {
     use std::ffi::c_void;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
@@ -198,12 +204,24 @@ mod host {
     }
 
     /// A thread under `log`: the last priority the title gave it, its orders
-    /// and submits since the last line, and its processor time then (100 ns).
+    /// and submits since the last line, and its processor time (100 ns) as it
+    /// measured it itself, with when: at the last line's end, and last.
     #[derive(Default)]
     struct Watched {
         asked: Option<i32>,
         ordered: [u64; 2],
-        time: Option<u64>,
+        was: Option<(Instant, u64)>,
+        is: Option<(Instant, u64)>,
+    }
+
+    /// The calling thread's processor time, user and kernel (100 ns).
+    pub(super) fn own_time() -> u64 {
+        let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut made, mut gone, mut kernel, mut user) = (none, none, none, none);
+        // SAFETY: our own thread, and four places for times.
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut gone, &mut kernel, &mut user) };
+        let of = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        of(kernel) + of(user)
     }
 
     /// Looks at the threads under `log`; the first look starts the thread
@@ -228,7 +246,15 @@ mod host {
     pub(super) fn ordered(submit: bool) {
         // SAFETY: a plain call.
         let id = unsafe { GetCurrentThreadId() };
-        watched(|w| w.entry(id).or_default().ordered[usize::from(submit)] += 1);
+        watched(|w| {
+            let t = w.entry(id).or_default();
+            t.ordered[usize::from(submit)] += 1;
+            // (Not at each of thousands of orders.)
+            if t.is.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(50)) {
+                t.is = Some((Instant::now(), own_time()));
+                t.was = t.was.or(t.is);
+            }
+        });
     }
 
     /// The line: threads below normal, and those that ordered reads. One that
@@ -241,23 +267,20 @@ mod host {
             if handle.is_null() {
                 return false;
             }
-            let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let (mut made, mut gone, mut kernel, mut user) = (none, none, none, none);
-            // SAFETY: an open handle and four places for times; closed once.
-            let (now, ok) = unsafe {
+            // SAFETY: an open handle, closed once.
+            let now = unsafe {
                 let now = get(handle);
-                let ok = GetThreadTimes(handle, &mut made, &mut gone, &mut kernel, &mut user);
                 CloseHandle(handle);
-                (now, ok)
+                now
             };
-            let of = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-            let time = (ok != 0).then(|| of(kernel) + of(user));
-            // 5 s are 50,000,000 of the clock's 100 ns.
-            let percent = match (t.time, time) {
-                (Some(was), Some(is)) => is.saturating_sub(was) as f64 / 500_000.0,
-                _ => f64::NAN,
+            // Between its first and last order of the window.
+            let percent = match (t.was, t.is) {
+                (Some((from, was)), Some((to, is))) if to > from + Duration::from_millis(500) => {
+                    Some(is.saturating_sub(was) as f64 / 1e5 / to.duration_since(from).as_secs_f64())
+                }
+                _ => None,
             };
-            t.time = time;
+            t.was = t.is;
             let ordered = std::mem::take(&mut t.ordered);
             if now < 0 || t.asked.is_some_and(|a| a < 0) || ordered != [0; 2] {
                 said.push((id, super::words(id, t.asked, now, percent, ordered)));
@@ -323,8 +346,8 @@ mod tests {
         for p in [-15, BELOW_NORMAL, 0, 15] {
             assert_eq!(given(log, p), p);
         }
-        assert_eq!(words(40, Some(-15), -15, 0.25, [3, 1]), "40 (asked -15, has -15) 0.2% orders 3 submits 1");
-        assert_eq!(words(7, None, 0, 100.0, [0, 0]), "7 (asked -, has 0) 100.0% orders 0 submits 0");
+        assert_eq!(words(40, Some(-15), -15, Some(0.25), [3, 1]), "40 (asked -15, has -15) 0.2% orders 3 submits 1");
+        assert_eq!(words(7, None, 0, None, [0, 0]), "7 (asked -, has 0) time not known orders 0 submits 0");
     }
 
     /// Under `ds` the title's threads keep what it asks for: the workers
