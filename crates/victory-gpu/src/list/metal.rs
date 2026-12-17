@@ -1332,10 +1332,19 @@ impl Recording {
     /// Before a new clear of `slices` slices of `t` at `a`: the clears of
     /// `resource` are flushed if one kept past a pass ([`clear_past_pass`])
     /// clears some of the same slices, but not through the same view of the
-    /// same ones (which the new clear replaces).
+    /// same ones (which the new clear replaces), or another texture in some
+    /// of its memory (as the target is after a promotion: its clears by its
+    /// old handle and its new would go into one pass).
     fn flush_kept_beside(&mut self, resource: This, a: &Attachment, t: &Arc<MetalTexture>, slices: u32) {
         let same = |c: &PendingClear| c.a.texture == a.texture && c.a.slice == a.slice && c.slice_count == slices;
-        if self.pending_clears.iter().any(|c| c.past_pass && c.meets(t, a.level, a.slice, slices) && !same(c)) {
+        if !self.pending_clears.iter().any(|c| c.past_pass) {
+            return;
+        }
+        let memory = self.clear_memory(resource);
+        let beside = |c: &PendingClear| {
+            if Arc::ptr_eq(&c.tex, t) { c.meets(t, a.level, a.slice, slices) && !same(c) } else { share(c.memory, memory) }
+        };
+        if self.pending_clears.iter().any(|c| c.past_pass && beside(c)) {
             self.flush_clears_for(resource, ClearWhy::PartialClear);
         }
     }
@@ -4617,10 +4626,10 @@ mod tests {
             // A pass to it. (The same texture: the pass takes the clear.)
             assert_eq!(on(&|r| pass(r, whole(other))), if other == same { "PEPC" } else { "PEPCEP" });
         }
-        // A clear through the other resource replaces it, or of a part flushes it.
+        // A clear through the other resource replaces it, and one of another
+        // texture there flushes it first.
         assert_eq!(on(&|r| { r.clear_target(&whole(same), red, &[]); pass(r, whole(a)); }), "PEPC");
-        let part = [crate::list::Rect { left: 0, top: 0, right: 8, bottom: 8 }];
-        assert!(on(&|r| r.clear_target(&whole(same), red, &part)).starts_with("PEPCE"));
+        assert_eq!(on(&|r| r.clear_target(&whole(inside), red, &[])), "PEPCE");
         // Beside it: nothing to do with it.
         assert_eq!(on(&|r| r.flush_clears_for(b, ClearWhy::Copy)), "P");
     }
