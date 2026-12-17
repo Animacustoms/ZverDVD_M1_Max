@@ -1093,6 +1093,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    super::priority::ordered(false);
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -1239,6 +1240,7 @@ fn queue(this: QueueRef, command: Command) {
 }
 
 extern "system" fn submit(this: QueueRef) {
+    super::priority::ordered(true);
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
