@@ -24,9 +24,9 @@
 //! - mac: `log`: nothing is changed. Every priority the title sets is said,
 //!   and every 5 s a line: the threads it set below normal, and which
 //!   threads ordered reads, at what priority and with how much processor
-//!   time (each measures its own as it orders: under Wine the time of
-//!   another thread reads as 0, so that of one that orders none is not
-//!   known). (It sets
+//!   time (each measures its own as it orders, through the Metal bridge:
+//!   under Wine the time of another thread reads as 0 and one's own as the
+//!   whole process's, so that of one that orders none is not known). (It sets
 //!   some to -15, next to nothing on macOS: whether those order its reads is
 //!   the question.)
 //!
@@ -145,9 +145,9 @@ mod host {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetCurrentThreadId, GetThreadId, GetThreadPriority as get, GetThreadTimes, OpenThread,
+        GetCurrentThread, GetCurrentThreadId, GetThreadId, GetThreadPriority as get, OpenThread,
         SetThreadPriority as set, THREAD_QUERY_LIMITED_INFORMATION,
     };
 
@@ -214,14 +214,9 @@ mod host {
         is: Option<(Instant, u64)>,
     }
 
-    /// The calling thread's processor time, user and kernel (100 ns).
-    pub(super) fn own_time() -> u64 {
-        let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut made, mut gone, mut kernel, mut user) = (none, none, none, none);
-        // SAFETY: our own thread, and four places for times.
-        unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut gone, &mut kernel, &mut user) };
-        let of = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-        of(kernel) + of(user)
+    /// The calling thread's processor time (100 ns), if it can be known.
+    pub(super) fn own_time() -> Option<u64> {
+        victory_gpu::metal_thread_cpu_ns().map(|ns| ns / 100)
     }
 
     /// Looks at the threads under `log`; the first look starts the thread
@@ -250,8 +245,10 @@ mod host {
             let t = w.entry(id).or_default();
             t.ordered[usize::from(submit)] += 1;
             // (Not at each of thousands of orders.)
-            if t.is.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(50)) {
-                t.is = Some((Instant::now(), own_time()));
+            if t.is.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(50))
+                && let Some(time) = own_time()
+            {
+                t.is = Some((Instant::now(), time));
                 t.was = t.was.or(t.is);
             }
         });

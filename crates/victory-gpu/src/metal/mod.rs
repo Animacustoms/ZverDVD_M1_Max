@@ -71,6 +71,13 @@ pub(crate) struct Metal {
 
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
+/// The calling thread's processor time so far in nanoseconds; `None` without
+/// the Metal bridge, which asks macOS for it (Wine's own answer is the
+/// process's).
+pub fn thread_cpu_ns() -> Option<u64> {
+    metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
+}
+
 pub(crate) fn metal() -> Option<&'static Metal> {
     static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL

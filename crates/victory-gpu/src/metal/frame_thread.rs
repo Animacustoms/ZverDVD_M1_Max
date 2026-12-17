@@ -1,9 +1,10 @@
 //! mac: `VICTORY_METAL_FRAME_THREAD=1` (off by default, log only): what the
 //! title's threads that submit, present and close lists spend a frame on.
 //!
-//! Every thread measures itself, at its own calls: under Wine `GetThreadTimes`
-//! gives 0 for another thread (17 December 2026, the test below), and to ask
-//! macOS for one by its block could stop threads. So its window closes at its
+//! Every thread measures itself, at its own calls, through the bridge, which
+//! asks macOS: under Wine `GetThreadTimes` gives 0 for another thread and the
+//! whole process's time for the calling one (17 December 2026, the test
+//! below), and to ask macOS for another thread by its block could stop threads. So its window closes at its
 //! first call after the lines were said, and the lines tell of the window
 //! before: some 5 s late.
 //!
@@ -91,23 +92,10 @@ fn waits(id: u32) -> u64 {
     WAITS.get().map_or(0, |of| of(id))
 }
 
-/// The calling thread's processor time so far, user and kernel, in 100 ns
-/// units.
-#[cfg(windows)]
+/// The calling thread's processor time so far in 100 ns units (0 without
+/// the bridge).
 fn processor_time() -> u64 {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-    let [created, exited, kernel, user] = &mut t;
-    // SAFETY: four times of our own thread into our own variables.
-    unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) };
-    let v = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-    v(user) + v(kernel)
-}
-
-#[cfg(not(windows))]
-fn processor_time() -> u64 {
-    0
+    super::thread_cpu_ns().unwrap_or(0) / 100
 }
 
 #[cfg(windows)]
@@ -287,24 +275,41 @@ mod tests {
     use super::*;
 
     /// What the lines stand on: a thread's own processor time grows while it
-    /// computes and not while it sleeps. And why each asks for its own: for
-    /// another thread Wine on macOS says 0.
+    /// computes and not while it sleeps, whatever other threads do meanwhile
+    /// (Wine's `GetThreadTimes` counted theirs too: 1500 ms for these 200).
     #[cfg(windows)]
     #[test]
     fn processor_time_grows_with_work_and_not_with_sleep() {
-        let ms = |from: u64| (processor_time() - from) as f64 / 1e4;
-        let (start, started) = (processor_time(), Instant::now());
-        while started.elapsed() < Duration::from_millis(200) {
-            std::hint::spin_loop();
+        if super::super::metal().is_none() {
+            println!("SKIPPED processor_time_grows_with_work_and_not_with_sleep: no Metal bridge");
+            return;
         }
-        let worked = ms(start);
-        let start = processor_time();
-        std::thread::sleep(Duration::from_millis(200));
-        let slept = ms(start);
-        println!("200 ms of work: {worked:.1} ms; 200 ms of sleep: {slept:.1} ms");
-        // (Other tests run beside it: it may have had no core for a while.)
-        assert!(worked > 40.0 && worked < 260.0, "{worked}");
-        assert!(slept < 20.0 && slept < worked / 4.0, "{slept}");
+        let ms = |from: u64| (processor_time() - from) as f64 / 1e4;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let done = &done;
+        std::thread::scope(|s| {
+            // Three threads that compute beside it.
+            for _ in 0..3 {
+                s.spawn(move || {
+                    while !done.load(Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            let (start, started) = (processor_time(), Instant::now());
+            while started.elapsed() < Duration::from_millis(200) {
+                std::hint::spin_loop();
+            }
+            let worked = ms(start);
+            let start = processor_time();
+            std::thread::sleep(Duration::from_millis(200));
+            let slept = ms(start);
+            done.store(true, Relaxed);
+            println!("200 ms of work: {worked:.1} ms; 200 ms of sleep: {slept:.1} ms");
+            // (Other tests run beside it too: it may have had no core for a while.)
+            assert!(worked > 20.0 && worked < 230.0, "{worked}");
+            assert!(slept < 20.0, "{slept}");
+        });
     }
 
     /// A thread's window closes at its first call after the lines, with what

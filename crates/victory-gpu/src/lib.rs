@@ -320,6 +320,14 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     }
 }
 
+/// mac: the calling thread's processor time so far in nanoseconds, asked of
+/// macOS through the Metal bridge (`None` without it): under Wine
+/// `GetThreadTimes` gives the whole process's.
+#[cfg(windows)]
+pub fn metal_thread_cpu_ns() -> Option<u64> {
+    if metal::on() { metal::thread_cpu_ns() } else { None }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
