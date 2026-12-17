@@ -594,6 +594,10 @@ static int pa_shape_n;
 static u64 pa_load[PA_KINDS], pa_store[PA_KINDS], pa_loads[PA_KINDS], pa_stores[PA_KINDS];
 static os_unfair_lock pa_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic u64 pa_presents, pa_said_ns;
+// VICTORY_METAL_AB=clearpass (`ab_clearpass`): the half of the last command buffer submitted with a pass (1 A, 2 B;
+// 0 none yet), and the presents after one of each.
+static _Atomic int cp_last;
+static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
 static u64 pa_texel(MTLPixelFormat f, int stencil)
 {
@@ -2640,6 +2644,7 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
+        if (atomic_load(&cp_last)) atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
@@ -4129,6 +4134,7 @@ static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34
 //   fork does (a measurement: wrong where the pass does sample that depth).
 // Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own without it (`mp_say`).
 static const u64 K_PASS_DEPTH_READ_ONLY = 1ull << 16; // in a K_PASS's depth actions (victory-gpu `Stream::pass_reads_depth`)
+static const u64 K_PASS_HALF_B = 1ull << 17; // there too, with a depth target or not: VICTORY_METAL_AB=clearpass, half B (`Stream::pass`)
 static _Atomic u64 mp_merged, mp_prep, mp_store, mp_state, mp_depth, mp_said_ns;
 static int merge_passes_level(void)
 {
@@ -5254,7 +5260,7 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
-// VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops> (a measure, off by default): the switch named works only in every other mesh pull
+// VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops; clearpass, not by these windows: `ab_clearpass`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void)
@@ -5290,6 +5296,20 @@ static u64 tile16_max(void)
     return (u64)v;
 }
 static _Atomic u64 tile16_passes; // in the mesh pull window
+// VICTORY_METAL_AB=clearpass (with VICTORY_METAL_CLEAR_PAST_PASS=1; needs VICTORY_METAL_GPU_TIMES): the halves are
+// victory-gpu's, 256 frames each, and not the mesh pull windows: every pass says its own (K_PASS_HALF_B), and a
+// command buffer is of its passes' half. Every 5 s a line with, for each half: the frames, its command buffers and
+// their GPU time, the time of their compute encoders, the passes' vertex and fragment stages, the gaps between
+// encoders, the passes and those of them with no draw. Left out: command buffers with passes of both halves
+// ("mixed"), and those with no pass, or not timed. Under gt_lock.
+static int ab_clearpass(void)
+{
+    static int on = -1;
+    if (on < 0) on = ab_name() && strcmp(ab_name(), "clearpass") == 0;
+    return on;
+}
+static struct cp_half { double gpu, compute, vertex, fragment, gaps; u64 cbs, passes, empty; } cp[2];
+static u64 cp_mixed, cp_none, cp_said_ns;
 // VICTORY_METAL_PAD=<N> (a measure, off by default: 0; PAD of the 16 December GPU plan): about N empty mesh pull
 // kernels a present more, each the one just encoded again with zero groups (an indirect dispatch from a buffer of
 // zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
@@ -6061,7 +6081,28 @@ static void nb_say(int half)
     os_unfair_lock_unlock(&gt_lock);
     if (due) fputs(line, stderr);
 }
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half)
+// Counts command buffer's half `half` (1 A, 2 B, 3 both, 0 no pass), under gt_lock; the line when it is due.
+static int cp_note(int half, char *line, size_t size)
+{
+    if (half == 3) cp_mixed++;
+    else if (!half) cp_none++;
+    const u64 now = now_ns();
+    if (!cp_said_ns) cp_said_ns = now;
+    if (now - cp_said_ns < 5000000000ull) return 0;
+    cp_said_ns = now;
+    int n = snprintf(line, size, "victory_metal: ab clearpass (5 s):");
+    for (int h = 0; h < 2; h++) {
+        const struct cp_half *c = &cp[h];
+        n += snprintf(line + n, size - (size_t)n, " %c frames %llu, command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
+                      "gaps %.3f, passes %llu, without draws %llu;", 'A' + h, atomic_exchange(&cp_presents[h], 0), c->cbs, c->gpu, c->compute,
+                      c->vertex, c->fragment, c->gaps, c->passes, c->empty);
+    }
+    snprintf(line + n, size - (size_t)n, " command buffers of both halves %llu, with no pass %llu\n", cp_mixed, cp_none);
+    memset(cp, 0, sizeof cp);
+    cp_mixed = cp_none = 0;
+    return 1;
+}
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
 {
     const u64 own0 = now_ns();
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
@@ -6070,6 +6111,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     MTLTimestamp cpu = 0, gpu = 0;
     [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
     os_unfair_lock_lock(&gt_lock);
+    struct cp_half *const half = cp_of == 1 || cp_of == 2 ? &cp[cp_of - 1] : NULL;
+    if (half) {
+        half->cbs++; half->gpu += cb_ms;
+        // (Counted with timestamps or not: a pass with no draw may have no vertex stage, and no start.)
+        for (int i = 0; i < n; i++) if (rec[i].kind == 1) { half->passes++; half->empty += !rec[i].dcmds; }
+    }
     if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
     else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
     if (gt.ns_per_tick > 0) {
@@ -6093,6 +6140,9 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     gt.st_dc_ms[dc][0] += vms; gt.st_dc_ms[dc][1] += wms; gt.st_dc_ms[dc][2] += fms; gt.st_dc_n[dc]++;
                 } else gt.st_none++;
             }
+            if (half && k == 0) half->compute += ms;
+            // (A pass without its stages' times counts as fragment.)
+            if (half && k == 1) { half->vertex += vms >= 0 ? vms : 0; half->fragment += vms >= 0 ? fms : ms; }
             if (rec[i].pull) pull_gpu_note(k, ms, vms, fms);
             if (bp_on()) bp_add(&rec[i], ms, k == 1 && gt_q == 4 ? vms : -1, fms);
             if (k == 1 && rec[i].pipe) {
@@ -6164,6 +6214,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                     if (ms > 1000.0) gt.gap_wild++;
                     else {
                         gt.gap_ms[g] += ms; gt.gap_n[g]++;
+                        if (half) half->gaps += ms;
                         if (rec[i].kind == 1 && last_i >= 0) {
                             const struct gt_rec *pr = &rec[last_i];
                             int pk = across ? ENC_CAUSES + 2 : pr->kind == 1 ? ENC_CAUSES : pr->kind == 2 ? ENC_CAUSES + 1
@@ -6584,7 +6635,7 @@ static void pull_say(void)
                       pm[PM_PIPELINE], pm[PM_HEAPS], pm[PM_ARGS], PULL_RUN_MAX, pm[PM_SPLIT], pm[PM_NO_FORM], pm[PM_NO_ROOM]);
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
-    if (ab_name()) {
+    if (ab_name() && !ab_clearpass()) {
         // VICTORY_METAL_AB: this window's half, then the other.
         const int b = atomic_load(&ab_b);
         n += snprintf(line + n, sizeof line - n, "; window gpu %.1f ms", (double)atomic_exchange(&ab_gpu_ns, 0) * 1e-6);
@@ -6640,6 +6691,7 @@ static NTSTATUS submit(void *p)
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0);
         const int nb_half = nb_named ? 1 + (atomic_load(&ab_b) != 0) : 0;
+        int cp_of = 0; // VICTORY_METAL_AB=clearpass: the halves of its passes (1 A, 2 B, 3 both)
         int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
@@ -7411,6 +7463,10 @@ static NTSTATUS submit(void *p)
             case K_PASS: {
                 sw_chain = 0; // a render pass ends a VICTORY_METAL_SPLIT_FNV chain
                 if (len >= 53) {
+                    if (ab_clearpass()) {
+                        cp_of |= o[42] & K_PASS_HALF_B ? 2 : 1;
+                        atomic_store(&cp_last, o[42] & K_PASS_HALF_B ? 2 : 1);
+                    }
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
                         atomic_fetch_add(&bp_pairs, 1);
@@ -8819,10 +8875,17 @@ static NTSTATUS submit(void *p)
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
-                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half);
+                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of);
                 free(gt_copy);
             }
             if (nb_half || nb_listed) nb_say(nb_half);
+            if (ab_clearpass()) {
+                char text[900];
+                os_unfair_lock_lock(&gt_lock);
+                const int due = cp_note(cp_of, text, sizeof text);
+                os_unfair_lock_unlock(&gt_lock);
+                if (due) fputs(text, stderr);
+            }
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);

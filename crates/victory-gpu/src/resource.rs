@@ -3312,8 +3312,25 @@ pub(crate) fn test_target(width: u64, height: u32, format: u32) -> This {
     test_texture_flags(width, height, format, 1, 1)
 }
 
+/// A depth target (D32_FLOAT).
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_depth(width: u64, height: u32) -> This {
+    test_texture_flags(width, height, 40, 1, 2)
+}
+
+/// [`test_target`] with `slices` slices, each of `mips` levels.
+#[cfg(all(test, windows))]
+pub(crate) fn test_target_array(width: u64, height: u32, format: u32, slices: u16, mips: u16) -> This {
+    test_texture_shaped(width, height, format, 1, 1, slices, mips)
+}
+
 #[cfg(all(test, windows))]
 fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_texture_shaped(width, height, format, layout, flags, 1, 1)
+}
+
+#[cfg(all(test, windows))]
+fn test_texture_shaped(width: u64, height: u32, format: u32, layout: u32, flags: u32, slices: u16, mips: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3326,8 +3343,8 @@ fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: 
         alignment: 0,
         width,
         height,
-        depth_or_array_size: 1,
-        mip_levels: 1,
+        depth_or_array_size: slices,
+        mip_levels: mips,
         format,
         sample_count: 1,
         sample_quality: 0,

@@ -275,6 +275,31 @@ struct PendingClear {
     color: [f32; 4],
     dval: f32,
     sval: u8,
+    /// A barrier of the title's was recorded since.
+    barrier: bool,
+    /// Kept past a pass that does not draw to its target ([`clear_past_pass`]).
+    past_pass: bool,
+}
+
+/// What a pass draws to of a texture: the level, the first slice, the slices.
+type Drawn = (Arc<MetalTexture>, u16, u16, u32);
+
+impl PendingClear {
+    /// Whether it clears any of these `slices` slices of `t` from `slice`.
+    fn meets(&self, t: &Arc<MetalTexture>, level: u16, slice: u16, slices: u32) -> bool {
+        let (from, own) = (u32::from(slice), u32::from(self.a.slice));
+        Arc::ptr_eq(t, &self.tex) && level == self.a.level && from < own + self.slice_count && own < from + slices
+    }
+
+    /// Whether the clear may wait past a pass that draws to `drawn`
+    /// ([`clear_past_pass`]): no barrier since, and nothing of what it clears
+    /// among what the pass draws to, nor in its memory.
+    fn may_wait_past(&self, drawn: &[Drawn]) -> bool {
+        !self.barrier
+            && drawn.iter().all(|(t, level, slice, slices)| {
+                if Arc::ptr_eq(t, &self.tex) { !self.meets(t, *level, *slice, *slices) } else { !t.shares_memory(&self.tex) }
+            })
+    }
 }
 
 // SAFETY: `resource` is only used for pointer identity comparison, never dereferenced.
@@ -349,6 +374,10 @@ pub(crate) struct Recording {
     /// it; any other work emits them, then the barrier, as without the
     /// switch ([`Recording::settle_owed`]).
     clears_owed: bool,
+    /// mac (`VICTORY_METAL_CLEAR_PAST_PASS=1`): whether this list's clears
+    /// wait past other passes, the same from its first command to its last
+    /// ([`Recording::clears_past_passes`]).
+    past_pass: Option<bool>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -382,6 +411,80 @@ fn clear_past_barrier() -> bool {
             );
         }
         on
+    })
+}
+
+/// How `VICTORY_METAL_CLEAR_PAST_PASS` is set ([`clear_past_pass`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PastPass {
+    Off,
+    On,
+    /// On in every other [`HALF_FRAMES`] frames (`VICTORY_METAL_AB=clearpass`).
+    Halves,
+}
+
+/// Frames a half of a run with `VICTORY_METAL_AB=clearpass` lasts at a time.
+const HALF_FRAMES: u64 = 256;
+
+/// Whether frame `frame` is of half B, the one with the switch.
+fn half_b(frame: u64) -> bool {
+    frame / HALF_FRAMES % 2 == 1
+}
+
+/// Whether the halves of this run differ by [`clear_past_pass`].
+pub(crate) fn clear_halves() -> bool {
+    clear_past_pass() == PastPass::Halves
+}
+
+/// Of the frames from `from` up to `to`, those of halves A and B.
+pub(crate) fn frames_by_half(from: u64, to: u64) -> [u64; 2] {
+    let b = |frame: u64| frame / (2 * HALF_FRAMES) * HALF_FRAMES + (frame % (2 * HALF_FRAMES)).saturating_sub(HALF_FRAMES);
+    let in_b = b(to).saturating_sub(b(from));
+    [to.saturating_sub(from) - in_b, in_b]
+}
+
+/// The setting for the switch and `VICTORY_METAL_AB`.
+fn past_pass_rule(on: bool, ab: Option<&str>) -> PastPass {
+    match (on, ab.map(str::trim)) {
+        (false, _) => PastPass::Off,
+        (true, Some("clearpass")) => PastPass::Halves,
+        (true, _) => PastPass::On,
+    }
+}
+
+/// mac: `VICTORY_METAL_CLEAR_PAST_PASS=1` (off by default; T2 of the
+/// 16 December tile review): a pass that does not draw to a cleared target
+/// no longer flushes its deferred clear into a pass of its own, if no
+/// barrier was recorded since the clear. It waits on for its own pass.
+///
+/// Why the order holds: without a barrier the target is still in the state
+/// of one, so that nothing but a pass drawing to it may touch it, and that
+/// pass takes the clear as its load action; the pass between and the clear
+/// do not depend on each other. A pass that draws to any of what it clears,
+/// or to another texture in its memory, flushes it as before, and so does
+/// all other work. Two clears of some of the same slices do not wait either:
+/// their order would be lost to the pass that takes one of them. A title that reads a target with no barrier (no D3D12
+/// program may) would read what it held before the clear.
+///
+/// With `VICTORY_METAL_AB=clearpass` a list has it or not by the frame its
+/// recording began in ([`HALF_FRAMES`]), and its passes say which half they
+/// are of for the bridge's "ab clearpass" line
+/// (`crate::metal::stream::Stream::PASS_HALF_B_BIT`).
+fn clear_past_pass() -> PastPass {
+    static HOW: std::sync::OnceLock<PastPass> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| {
+        let ab = std::env::var("VICTORY_METAL_AB").ok();
+        let how = past_pass_rule(crate::switch::on("VICTORY_METAL_CLEAR_PAST_PASS"), ab.as_deref());
+        if how != PastPass::Off {
+            tracing::info!(
+                ?how,
+                "VICTORY_METAL_CLEAR_PAST_PASS=1: a deferred clear with no barrier since waits past passes to other targets \
+                 (\"metal clear flushes\" with VICTORY_METAL_GPU_TIMES: other_pass, kept past another pass)"
+            );
+        } else if ab.is_some_and(|ab| ab.trim() == "clearpass") {
+            tracing::warn!("VICTORY_METAL_AB=clearpass does nothing: its switch (VICTORY_METAL_CLEAR_PAST_PASS=1) is off");
+        }
+        how
     })
 }
 
@@ -432,6 +535,7 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(Recording::new_list);
+    r.mark_half();
     f(&mut *r);
 }
 
@@ -442,6 +546,7 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(Recording::new_list);
+    r.mark_half();
     let epoch = crate::metal::memory::move_epoch();
     if r.current.move_epoch == 0 {
         r.current.move_epoch = epoch;
@@ -630,6 +735,9 @@ impl Recording {
         touched: &[This],
         syncs: Vec<(Arc<MetalTexture>, bool)>,
     ) {
+        for c in &mut self.pending_clears {
+            c.barrier = true;
+        }
         if global_barrier && syncs.is_empty() && !self.pending_clears.is_empty() && self.clears_past_barriers() {
             // VICTORY_METAL_CLEAR_PAST_BARRIER: those of resources it names
             // as before; the others wait for their pass, the barrier owed.
@@ -743,6 +851,7 @@ impl Recording {
                     return;
                 }
             }
+            self.flush_kept_beside(record.resource, &a, &t, slice_count);
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
             self.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
@@ -759,6 +868,8 @@ impl Recording {
                 color: colour,
                 dval: 1.0,
                 sval: 0,
+                barrier: false,
+                past_pass: false,
             });
         }
     }
@@ -778,6 +889,33 @@ impl Recording {
             return on;
         }
         clear_past_barrier()
+    }
+
+    /// `VICTORY_METAL_CLEAR_PAST_PASS=1`: whether this list's clears wait
+    /// past passes to other targets. Decided once a list: by the frame now,
+    /// where the halves of a run differ by it.
+    fn clears_past_passes(&mut self) -> bool {
+        *self.past_pass.get_or_insert_with(|| match clear_past_pass() {
+            PastPass::Off => false,
+            PastPass::On => true,
+            PastPass::Halves => half_b(crate::frame::current()),
+        })
+    }
+
+    /// The half of the run this list is of, for what is counted by halves
+    /// (without `VICTORY_METAL_AB=clearpass`: A without the switch, B with).
+    fn half(&mut self) -> usize {
+        usize::from(self.clears_past_passes())
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass`, has the passes recorded from here
+    /// on say their half.
+    #[inline]
+    fn mark_half(&mut self) {
+        if clear_past_pass() == PastPass::Halves {
+            let b = self.clears_past_passes();
+            self.current.stream.set_half_b(b);
+        }
     }
 
     /// The barrier owed ([`Recording::clears_owed`]): the clears pending,
@@ -1034,6 +1172,7 @@ impl Recording {
             1
         }
         let (n, mut passes) = (clears.len() as u64, 0u64);
+        let (half, past) = (self.half(), clears.iter().filter(|c| c.past_pass).count() as u64);
         // One open pass per size and sample count: clears of different
         // subresources do not depend on each other's order.
         let mut groups: Vec<Group> = Vec::new();
@@ -1071,7 +1210,7 @@ impl Recording {
         for g in &mut groups {
             passes += close(&mut self.current.stream, g);
         }
-        crate::metal::clear_stats::flushed(why, n, passes);
+        crate::metal::clear_stats::flushed(why, n, passes, half, past);
     }
 
     /// One clear in passes of its own (a layered target's, or a 3D
@@ -1150,6 +1289,10 @@ impl Recording {
         if !self.pending_clears.iter().any(|c| c.resource == resource) {
             return;
         }
+        if self.pass.is_some() {
+            // (Only a clear kept past the open pass: it would have gone before that.)
+            crate::metal::clear_stats::split(self.half());
+        }
         self.end_pass();
         if self.pending_clears.is_empty() {
             // The barrier owed took them ([`Recording::settle_owed`]).
@@ -1159,6 +1302,17 @@ impl Recording {
         let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|c| c.resource == resource);
         self.pending_clears = keep;
         self.emit_clears(flush, why);
+    }
+
+    /// Before a new clear of `slices` slices of `t` at `a`: the clears of
+    /// `resource` are flushed if one kept past a pass ([`clear_past_pass`])
+    /// clears some of the same slices, but not through the same view of the
+    /// same ones (which the new clear replaces).
+    fn flush_kept_beside(&mut self, resource: This, a: &Attachment, t: &Arc<MetalTexture>, slices: u32) {
+        let same = |c: &PendingClear| c.a.texture == a.texture && c.a.slice == a.slice && c.slice_count == slices;
+        if self.pending_clears.iter().any(|c| c.past_pass && c.meets(t, a.level, a.slice, slices) && !same(c)) {
+            self.flush_clears_for(resource, ClearWhy::PartialClear);
+        }
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -1699,6 +1853,7 @@ impl Recording {
         {
             let _ = t.depth_alone(color_meta.iter().any(Option::is_some));
         }
+        let drawn_depth: Option<Drawn> = depth.as_ref().map(|(a, t, _, slices, ..)| (t.clone(), a.level, a.slice, *slices));
         let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
@@ -1708,6 +1863,15 @@ impl Recording {
         if layers == u32::MAX || layers == 0 {
             layers = 1;
         }
+        let past_passes = self.clears_past_passes();
+        // What this pass draws to, as the title's views name it (below they
+        // may become views of their own).
+        let drawn: Vec<Drawn> = if past_passes && !self.pending_clears.is_empty() {
+            let colours = color_meta.iter().flatten().map(|(a, t, slices, _)| (t.clone(), a.level, a.slice, *slices));
+            colours.chain(drawn_depth).collect()
+        } else {
+            Vec::new()
+        };
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
             let (a, clear_color) = match entry {
@@ -1724,7 +1888,7 @@ impl Recording {
                             && slice_count == layers
                     }) {
                         let c = self.pending_clears.remove(pos);
-                        crate::metal::clear_stats::taken();
+                        crate::metal::clear_stats::taken(usize::from(past_passes), c.past_pass);
                         a.load = 1;
                         cval = c.color;
                     }
@@ -1758,7 +1922,7 @@ impl Recording {
                     && c.slice_count == layers
             }) {
                 let c = self.pending_clears.remove(pos);
-                crate::metal::clear_stats::taken();
+                crate::metal::clear_stats::taken(usize::from(past_passes), c.past_pass);
                 if c.flags & 1 != 0 {
                     d_load = 1;
                     dval = c.dval;
@@ -1784,7 +1948,30 @@ impl Recording {
         // Flush any remaining unmatched pending clears before starting this pass.
         if !self.pending_clears.is_empty() {
             let rest = std::mem::take(&mut self.pending_clears);
-            self.emit_clears(rest, ClearWhy::OtherPass);
+            let after_barrier = rest.iter().filter(|c| c.barrier).count() as u64;
+            // VICTORY_METAL_CLEAR_PAST_PASS: those this pass has nothing to
+            // do with wait on. (None with a barrier owed: it is since them.)
+            let waits: Vec<bool> = rest
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let alone = |(k, o): (usize, &PendingClear)| k == i || !o.meets(&c.tex, c.a.level, c.a.slice, c.slice_count);
+                    past_passes && c.may_wait_past(&drawn) && rest.iter().enumerate().all(alone)
+                })
+                .collect();
+            let mut waits = waits.into_iter();
+            let (mut keep, flush): (Vec<_>, Vec<_>) = rest.into_iter().partition(|_| waits.next() == Some(true));
+            debug_assert!(keep.is_empty() || !self.clears_owed);
+            let all = (keep.len() + flush.len()) as u64;
+            let again = keep.iter().filter(|c| c.past_pass).count() as u64;
+            crate::metal::clear_stats::met_other_pass(usize::from(past_passes), after_barrier, all - after_barrier, keep.len() as u64 - again);
+            for c in &mut keep {
+                c.past_pass = true;
+            }
+            self.pending_clears = keep;
+            if !flush.is_empty() {
+                self.emit_clears(flush, ClearWhy::OtherPass);
+            }
         }
         // VICTORY_METAL_CLEAR_PAST_BARRIER: the barrier owed, after the
         // clears it follows and before this pass, which took its own.
@@ -2899,6 +3086,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                 SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+            r.flush_kept_beside(record.resource, &a, &t, slice_count);
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
             if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
@@ -2924,6 +3112,8 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     color: [0.0; 4],
                     dval: depth,
                     sval: stencil,
+                    barrier: false,
+                    past_pass: false,
                 });
             }
         }
@@ -4255,6 +4445,422 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// `VICTORY_METAL_AB=clearpass`: the halves by frames, and the setting.
+    #[test]
+    fn the_halves_of_a_run_are_blocks_of_frames() {
+        for (from, to) in [(0, 0), (0, 256), (0, 257), (255, 513), (300, 301), (100, 5000), (511, 512), (512, 1024)] {
+            let b = (from..to).filter(|&f| half_b(f)).count() as u64;
+            assert_eq!(frames_by_half(from, to), [to - from - b, b], "{from}..{to}");
+        }
+        assert!(!half_b(255) && half_b(256) && half_b(511) && !half_b(512));
+        use PastPass::{Halves, Off, On};
+        for (on, ab, want) in [
+            (false, None, Off),
+            (false, Some("clearpass"), Off),
+            (true, None, On),
+            (true, Some("bounds"), On),
+            (true, Some("clearpass"), Halves),
+        ] {
+            assert_eq!(past_pass_rule(on, ab), want, "{on} {ab:?}");
+        }
+    }
+
+    /// `VICTORY_METAL_CLEAR_PAST_PASS`: what a clear, passes to other
+    /// targets and barriers record in every order, with the switch and
+    /// without (B a barrier, P a pass, E its end, C the pass clears a
+    /// target at its load), and with `VICTORY_METAL_CLEAR_PAST_BARRIER`.
+    #[test]
+    fn clears_wait_past_passes_to_other_targets_until_a_barrier() {
+        let name = "clears_wait_past_passes_to_other_targets_until_a_barrier";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let [a, b, c] = [(); 3].map(|_| crate::resource::test_target(64, 64, 28));
+        let array = crate::resource::test_target_array(64, 64, 28, 4, 2);
+        let one = |level, slice| RtvRecord::slices(array, 28, level, slice, 1);
+        let clear = |r: &mut Recording, v: RtvRecord| r.clear_target(&v, [1.0, 0.0, 0.0, 1.0], &[]);
+        let pass = |r: &mut Recording, v: RtvRecord| {
+            r.colors = vec![Some(v)];
+            assert!(r.pass());
+        };
+        let whole = RtvRecord::whole;
+        let global = |r: &mut Recording| r.barrier_recorded(true, true, &[], Vec::new());
+        let named = |r: &mut Recording, res| r.barrier_recorded(false, true, &[res], Vec::new());
+        // With the switch, without it.
+        let both = |past_barrier: bool, f: &dyn Fn(&mut Recording)| {
+            [true, false].map(|on| {
+                let mut r = Recording { past_barrier_test: Some(past_barrier), past_pass: Some(on), ..Recording::default() };
+                f(&mut r);
+                told(&r)
+            })
+        };
+        // The clear waits for its own pass, past one other or more.
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); pass(r, whole(a)); }), ["PEPC", "PCEPEP"]);
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); pass(r, whole(c)); pass(r, whole(a)); }), ["PEPEPC", "PCEPEPEP"]);
+        // A barrier between the clear and the other pass: as without it.
+        for res in [a, b, c] {
+            let [on, off] = both(false, &|r| { clear(r, whole(a)); named(r, res); pass(r, whole(b)); pass(r, whole(a)); });
+            assert_eq!(on, off, "a barrier before the pass");
+        }
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); global(r); pass(r, whole(b)); pass(r, whole(a)); }), ["PCEBPEP"; 2]);
+        assert_eq!(both(true, &|r| { clear(r, whole(a)); global(r); pass(r, whole(b)); pass(r, whole(a)); }), ["PCEBPEP"; 2]);
+        // A barrier after the other pass: the clear goes before it, or with
+        // the other switch past that too.
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); global(r); pass(r, whole(a)); }), ["PEPCEBP", "PCEPEBP"]);
+        assert_eq!(both(true, &|r| { clear(r, whole(a)); pass(r, whole(b)); global(r); pass(r, whole(a)); }), ["PEBPC", "PCEPEBP"]);
+        // One that names the cleared target flushes it; one that names
+        // another leaves it to the next pass, which flushes it.
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); named(r, a); }), ["PEPCEB", "PCEPB"]);
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); named(r, c); pass(r, whole(c)); }), ["PBEPCEP", "PCEPBEP"]);
+        // A clear after the barrier is a clear with none since.
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); global(r); clear(r, whole(a)); pass(r, whole(b)); pass(r, whole(a)); })[0], "PCEBPEPC");
+        // Other work and the close flush it, after the pass it waited past.
+        assert_eq!(both(false, &|r| { clear(r, whole(a)); pass(r, whole(b)); r.flush_pending_clears(ClearWhy::Dispatch); r.end_pass(); }), ["PEPCE", "PCEPE"]);
+        // Another slice or level is another target; a pass to all of them is not.
+        assert_eq!(both(false, &|r| { clear(r, one(0, 0)); pass(r, one(0, 1)); pass(r, one(0, 0)); })[0], "PEPC");
+        assert_eq!(both(false, &|r| { clear(r, one(1, 0)); pass(r, one(0, 0)); pass(r, one(1, 0)); })[0], "PEPC");
+        let all = RtvRecord::slices(array, 28, 0, 0, 4);
+        assert_eq!(both(false, &|r| { clear(r, one(0, 2)); pass(r, all); }), ["PCEP"; 2]);
+        assert_eq!(both(false, &|r| { clear(r, all); pass(r, one(0, 2)); }), ["PCEP"; 2]);
+        // Two clears of some of the same slices keep their order: neither
+        // waits, and a second one flushes the first that did.
+        assert_eq!(both(false, &|r| { clear(r, all); clear(r, one(0, 1)); pass(r, whole(b)); }), ["PCEPCEP"; 2]);
+        assert_eq!(both(false, &|r| { clear(r, all); pass(r, whole(b)); clear(r, one(0, 1)); pass(r, all); })[0], "PEPCEPCEP");
+        // A cleared depth target waits past a colour pass.
+        let depth = crate::resource::test_texture_depth(64, 64);
+        let depth_clear = |r: &mut Recording| {
+            let (a, tex, size, slice_count, view_format) = attachment(&whole(depth), true).expect("a depth target");
+            let (color, dval, sval) = ([0.0; 4], 0.5, 0);
+            r.pending_clears.push(PendingClear { resource: depth, a, tex, size, slice_count, view_format, depth: true, flags: 1, color, dval, sval, barrier: false, past_pass: false });
+        };
+        let to_depth = |r: &mut Recording| {
+            r.depth = Some(whole(depth));
+            pass(r, whole(b));
+        };
+        assert_eq!(both(false, &|r| { depth_clear(r); pass(r, whole(b)); to_depth(r); }), ["PEPC", "PCEPEP"]);
+    }
+
+    /// A clear does not wait past a pass to another texture in some of its
+    /// memory, and does past one beside it.
+    #[test]
+    fn a_clear_does_not_wait_past_a_pass_into_its_memory() {
+        let name = "a_clear_does_not_wait_past_a_pass_into_its_memory";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let big = crate::resource::test_target(256, 256, 28);
+        let (memory, mut desc) = crate::resource::texture_memory(big).expect("its memory");
+        let mut r = Recording { past_pass: Some(true), ..Recording::default() };
+        r.clear_target(&RtvRecord::whole(big), [0.0; 4], &[]);
+        let clear = &r.pending_clears[0];
+        (desc.width, desc.height) = (64, 64);
+        let bytes = 256 * 256 * 4;
+        for (at, waits) in [(0, false), (0x1_0000, false), (bytes - 0x1_0000, false), (bytes, true)] {
+            let other = crate::metal::texture::texture_of(memory as usize + at, &desc).expect("a target there");
+            assert_eq!(clear.may_wait_past(&[(other, 0, 0, 1)]), waits, "{at:#x} bytes in");
+        }
+    }
+
+    /// The commands of `r` for the table above.
+    fn told(r: &Recording) -> String {
+        use crate::metal::stream::Kind;
+        let mut out = String::new();
+        for (kind, o) in commands(r.current.stream.words()) {
+            if kind == Kind::Barrier as u64 {
+                out.push('B');
+            } else if kind == Kind::EndPass as u64 {
+                out.push('E');
+            } else if kind == Kind::Pass as u64 {
+                out.push('P');
+                if (0..8).map(|i| 5 * i).chain([40, 44]).any(|i| o[i] != 0 && o[i + 2] & 0xff == 1) {
+                    out.push('C');
+                }
+            }
+        }
+        out
+    }
+
+    fn commands(words: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let head = *words.get(at)?;
+            let len = ((head >> 16) & 0xffff).max(1) as usize;
+            let command = (head & 0xffff, &words[at + 1..at + len]);
+            at += len;
+            Some(command)
+        })
+    }
+
+    /// Clears, passes, barriers and reads in orders by chance, of three
+    /// targets and the slices of a fourth: with `VICTORY_METAL_CLEAR_PAST_PASS`
+    /// and `VICTORY_METAL_CLEAR_PAST_BARRIER` in every combination, each draw
+    /// and dispatch finds in every target a barrier made readable, and in
+    /// those it draws to, what the title's calls say; and so at the end.
+    /// What a target holds is followed through the recorded commands: its
+    /// last clear and the draws since. (Where the recorder is wrong with
+    /// neither switch, the same wrong will do: it may lose the order of two
+    /// clears of some of the same slices with nothing between, those of a
+    /// slice and of the whole array, as it did before the switch.)
+    #[test]
+    fn what_is_read_is_the_same_with_clears_that_wait_past_passes() {
+        use crate::metal::stream::Kind;
+        use std::collections::HashMap;
+        let name = "what_is_read_is_the_same_with_clears_that_wait_past_passes";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let single = [(); 3].map(|_| crate::resource::test_target(64, 64, 28));
+        let array = crate::resource::test_target_array(64, 64, 28, 3, 1);
+        // Views: each target, each slice of the array, all of the array.
+        // (resource, view, the subresources by number: 0 to 2, then the slices)
+        let mut views: Vec<(This, RtvRecord, Vec<usize>)> = single.iter().enumerate().map(|(i, &t)| (t, RtvRecord::whole(t), vec![i])).collect();
+        views.extend((0..3).map(|s| (array, RtvRecord::slices(array, 28, 0, s, 1), vec![3 + s as usize])));
+        views.push((array, RtvRecord::slices(array, 28, 0, 0, 3), vec![3, 4, 5]));
+        let place: HashMap<u64, usize> =
+            single.iter().chain([&array]).enumerate().map(|(i, &t)| (crate::metal::texture::texture(t).expect("target").handle, i)).collect();
+        const READ: u32 = 1;
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Clear(usize),
+            /// A pass to a view and a second one, with a draw.
+            Draw(usize, usize),
+            Global,
+            Named(usize),
+            Dispatch,
+            /// The read of a barriered target by a copy: flushes its clears alone.
+            Copy(usize),
+        }
+        let record = |ops: &[Op], past_pass: bool, past_barrier: bool| {
+            let mut r = Recording { past_barrier_test: Some(past_barrier), past_pass: Some(past_pass), ..Recording::default() };
+            for (id, op) in ops.iter().enumerate() {
+                match *op {
+                    Op::Clear(v) => r.clear_target(&views[v].1, [id as f32, 0.0, 0.0, 1.0], &[]),
+                    Op::Draw(v, w) => {
+                        r.colors = vec![Some(views[v].1)];
+                        if views[v].2.len() == 1 && views[w].2.len() == 1 && v != w {
+                            r.colors.push(Some(views[w].1));
+                        }
+                        assert!(r.pass());
+                        r.current.stream.stencil_ref(id as u32, 0);
+                    }
+                    Op::Global => r.barrier_recorded(true, true, &[], Vec::new()),
+                    Op::Named(v) => r.barrier_recorded(false, true, &[views[v].0], Vec::new()),
+                    Op::Dispatch => {
+                        r.flush_pending_clears(ClearWhy::Dispatch);
+                        r.end_pass();
+                        r.current.stream.stencil_ref(id as u32, READ);
+                    }
+                    Op::Copy(v) => {
+                        r.flush_clears_for(views[v].0, ClearWhy::Copy);
+                        r.end_pass();
+                        r.current.stream.stencil_ref(id as u32, READ);
+                    }
+                }
+            }
+            r.flush_pending_clears(ClearWhy::Close);
+            r.end_pass();
+            r
+        };
+        // What each subresource holds at each draw or read, and at the end.
+        let follow = |r: &Recording| {
+            let mut held: [Vec<u64>; 6] = Default::default();
+            let mut seen: HashMap<u64, [Vec<u64>; 6]> = HashMap::new();
+            let (mut open, mut passes): (Vec<usize>, usize) = (Vec::new(), 0);
+            for (kind, o) in commands(r.current.stream.words()) {
+                if kind == Kind::Pass as u64 {
+                    passes += 1;
+                    assert!(open.is_empty(), "a pass in a pass");
+                    for c in (0..8).map(|i| &o[5 * i..5 * i + 5]).filter(|c| c[0] != 0) {
+                        let (target, slice) = (place[&c[0]], (c[1] >> 16) as usize);
+                        let layers = if target == 3 { o[51].max(1) as usize } else { 1 };
+                        for s in 0..layers {
+                            let at = if target == 3 { 3 + slice + s } else { target };
+                            if c[2] & 0xff == 1 {
+                                held[at] = vec![1 << 32 | c[3] & 0xffff_ffff];
+                            }
+                            open.push(at);
+                        }
+                    }
+                } else if kind == Kind::EndPass as u64 {
+                    open.clear();
+                } else if kind == Kind::StencilRef as u64 {
+                    seen.insert(o[0], held.clone());
+                    open.iter().for_each(|&at| held[at].push(o[0]));
+                }
+            }
+            seen.insert(u64::MAX, held);
+            (seen, passes)
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut chance = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let (mut passes, mut reads, mut wrong) = ([0usize; 4], 0usize, [0usize; 4]);
+        for round in 0..4000 {
+            let ops: Vec<Op> = (0..4 + chance(14))
+                .map(|_| match chance(16) {
+                    0..5 => Op::Clear(chance(7)),
+                    5..11 => Op::Draw(chance(7), chance(7)),
+                    11 => Op::Global,
+                    12 | 13 => Op::Named(chance(7)),
+                    14 => Op::Dispatch,
+                    _ => Op::Copy(chance(7)),
+                })
+                .collect();
+            // What may be looked at, by op: the targets a barrier followed the
+            // last write of (the title may read them), and those drawn to.
+            let mut written = [false; 6];
+            let mut may: HashMap<u64, Vec<usize>> = HashMap::new();
+            // And what each holds there by the title's calls.
+            let mut right: [Vec<u64>; 6] = Default::default();
+            let mut truth: HashMap<u64, [Vec<u64>; 6]> = HashMap::new();
+            for (id, op) in ops.iter().enumerate() {
+                let drawn = |v: usize, w: usize| {
+                    let two = views[v].2.len() == 1 && views[w].2.len() == 1 && v != w;
+                    views[v].2.iter().chain(two.then_some(&views[w].2).into_iter().flatten()).copied().collect::<Vec<_>>()
+                };
+                truth.insert(id as u64, right.clone());
+                match *op {
+                    Op::Clear(v) => views[v].2.iter().for_each(|&s| right[s] = vec![1 << 32 | u64::from((id as f32).to_bits())]),
+                    Op::Draw(v, w) => drawn(v, w).into_iter().for_each(|s| right[s].push(id as u64)),
+                    _ => {}
+                }
+                let readable = |written: &[bool; 6]| (0..6).filter(|&s| !written[s]).collect::<Vec<_>>();
+                match *op {
+                    Op::Clear(v) => views[v].2.iter().for_each(|&s| written[s] = true),
+                    Op::Draw(v, w) => {
+                        let to = drawn(v, w);
+                        let mut all = readable(&written);
+                        all.extend(&to);
+                        to.iter().for_each(|&s| written[s] = true);
+                        may.insert(id as u64, all);
+                    }
+                    Op::Global => written = [false; 6],
+                    Op::Named(v) => (0..6).filter(|&s| views.iter().any(|x| x.0 == views[v].0 && x.2.contains(&s))).for_each(|s| written[s] = false),
+                    Op::Dispatch => {
+                        may.insert(id as u64, readable(&written));
+                    }
+                    Op::Copy(v) => {
+                        may.insert(id as u64, readable(&written).into_iter().filter(|s| views[v].2.contains(s)).collect());
+                    }
+                }
+            }
+            may.insert(u64::MAX, (0..6).collect());
+            truth.insert(u64::MAX, right);
+            let mut first = None;
+            for (k, (past_pass, past_barrier)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+                let (seen, n) = follow(&record(&ops, past_pass, past_barrier));
+                passes[k] += n;
+                let first = first.get_or_insert_with(|| seen.clone());
+                for (id, subs) in &may {
+                    for &s in subs {
+                        reads += 1;
+                        let want = &truth[id][s];
+                        if seen[id][s] == *want {
+                            continue;
+                        }
+                        wrong[k] += 1;
+                        assert_eq!(seen[id][s], first[id][s], "{want:?} is right; round {round}, at {id}, target {s}, past passes {past_pass}, past barriers {past_barrier}: {ops:?}");
+                    }
+                }
+            }
+        }
+        println!("{reads} reads; wrong by the order of two clears alone {wrong:?}; passes recorded: neither switch {}, past passes {}, past barriers {}, both {}", passes[0], passes[1], passes[2], passes[3]);
+        assert!(wrong[1] <= wrong[0] && wrong[0] * 100 < reads, "{wrong:?} of {reads}");
+        assert!(passes[1] < passes[0] && passes[3] < passes[2], "{passes:?}");
+    }
+
+    /// `VICTORY_METAL_CLEAR_PAST_PASS` on the GPU: a target cleared before a
+    /// pass to another, and drawn to after it, holds its clear, and the other
+    /// its own; the same with a barrier and a flush between.
+    #[test]
+    fn a_clear_kept_past_a_pass_lands_on_the_gpu() {
+        let name = "a_clear_kept_past_a_pass_lands_on_the_gpu";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let [a, b] = [(); 2].map(|_| crate::resource::test_target(64, 64, 28));
+        let [red, blue, green] = [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]];
+        let pass = |r: &mut Recording, res| {
+            r.colors = vec![Some(RtvRecord::whole(res))];
+            assert!(r.pass());
+        };
+        for end in 0..3 {
+            let mut r = Recording { past_barrier_test: Some(true), past_pass: Some(true), ..Recording::default() };
+            for res in [a, b] {
+                r.clear_target(&RtvRecord::whole(res), green, &[]);
+            }
+            r.flush_pending_clears(ClearWhy::Close);
+            r.current.stream.barrier();
+            r.clear_target(&RtvRecord::whole(a), red, &[]);
+            r.clear_target(&RtvRecord::whole(b), blue, &[]);
+            pass(&mut r, b);
+            assert_eq!(r.pending_clears.len(), 1, "{name}: a's clear waits past the pass to b");
+            match end {
+                0 => pass(&mut r, a),
+                1 => {
+                    r.barrier_recorded(true, true, &[], Vec::new());
+                    pass(&mut r, a);
+                }
+                _ => r.flush_pending_clears(ClearWhy::Dispatch),
+            }
+            r.end_pass();
+            let out = [(); 2].map(|_| m.new_buffer(65536).expect("readback"));
+            r.current.stream.barrier();
+            for (res, out) in [a, b].iter().zip(&out) {
+                let t = crate::metal::texture::texture(*res).expect("target");
+                r.current.stream.download(t.handle, 0, 0, [0, 0, 0], [64, 64, 1], out.handle, 0, 256, 256 * 64);
+            }
+            let serial = m.submit(&mut r.current.stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0, "{name}: GPU errors");
+            for (out, want) in out.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
+                // SAFETY: the GPU finished; 64 rows of 256 bytes.
+                let px = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 256 * 64) };
+                assert!(px.chunks_exact(4).all(|p| p == want), "{name}: end {end}, {:?} for {want:?}", &px[..4]);
+                m.release(out.handle);
+            }
+        }
+    }
+
+    /// With VICTORY_METAL_CLEAR_PAST_PASS=1, VICTORY_METAL_AB=clearpass and
+    /// VICTORY_METAL_GPU_TIMES=1: seven seconds of command buffers of one half,
+    /// the other, both and neither, for the bridge's "ab clearpass" line.
+    #[test]
+    #[ignore = "seven seconds, for the bridge's line; needs the switches"]
+    fn the_bridge_tells_the_halves_of_passes_apart() {
+        let m = crate::metal::metal().expect("the bridge");
+        assert!(clear_halves(), "the switches");
+        let [a, b] = [(); 2].map(|_| crate::resource::test_target(512, 512, 28));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        let mut counts = [0u64; 4];
+        while std::time::Instant::now() < until {
+            for kind in [0usize, 1, 1, 1, 2, 3] {
+                let mut r = Recording { past_pass: Some(true), ..Recording::default() };
+                for (i, res) in [a, b].into_iter().enumerate().filter(|_| kind < 3) {
+                    r.current.stream.set_half_b(kind == 1 || (kind == 2 && i == 1));
+                    r.colors = vec![Some(RtvRecord::whole(res))];
+                    assert!(r.pass());
+                }
+                r.end_pass();
+                if kind == 3 {
+                    r.current.stream.barrier();
+                }
+                let serial = m.submit(&mut r.current.stream).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                counts[kind] += 1;
+            }
+        }
+        println!("command buffers: A {}, B {}, both {}, with no pass {}; two passes each", counts[0], counts[1], counts[2], counts[3]);
     }
 
     /// `VICTORY_METAL_INIT_PROBE_RAYS`: the zeroing of the probe directions

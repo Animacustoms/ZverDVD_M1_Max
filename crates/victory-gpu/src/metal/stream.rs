@@ -196,6 +196,8 @@ pub(crate) struct Stream {
     /// recorded with nothing but barriers since, and those barriers.
     dry_prev: bool,
     dry_barriers: u32,
+    /// The passes recorded now are of half B ([`Stream::PASS_HALF_B_BIT`]).
+    half_b: bool,
 }
 
 impl Stream {
@@ -460,6 +462,9 @@ impl Stream {
         if let Some((a, clear)) = stencil {
             o[44..48].copy_from_slice(&[a.texture, a.place(), a.actions(), u64::from(clear)]);
         }
+        if self.half_b {
+            o[42] |= Self::PASS_HALF_B_BIT;
+        }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
         self.push(Kind::Pass, &o);
     }
@@ -470,6 +475,16 @@ impl Stream {
     /// read by `VICTORY_METAL_MERGE_PASSES` alone, which does not keep such
     /// a pass in the encoder of one that may write that depth).
     pub(crate) const PASS_DEPTH_READ_ONLY_BIT: u64 = 1 << 16;
+
+    /// In the same operand, with a depth target or not: the pass is of half B
+    /// of a run with `VICTORY_METAL_AB=clearpass` (the bridge's
+    /// `K_PASS_HALF_B`, read for its "ab clearpass" line alone).
+    pub(crate) const PASS_HALF_B_BIT: u64 = 1 << 17;
+
+    /// Whether the passes recorded from here on are of half B.
+    pub(crate) fn set_half_b(&mut self, b: bool) {
+        self.half_b = b;
+    }
 
     /// Marks the pass just begun ([`Stream::pass`], the last command) as one
     /// with a read-only depth view (`PASS_DEPTH_READ_ONLY_BIT`).

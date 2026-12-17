@@ -1708,7 +1708,7 @@ pub(crate) fn would_promote(t: &MetalTexture) -> bool {
     t.lazy.is_some() && t.promoted().is_none()
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+pub(crate) fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
@@ -2857,6 +2857,13 @@ impl MetalTexture {
         views.insert(key, v);
         super::streaming::tick(super::streaming::C::ViewMade);
         Some(v)
+    }
+
+    /// Whether `other`, another texture, may lie in the same title memory,
+    /// by where they start and the bytes they take here.
+    pub(crate) fn shares_memory(&self, other: &MetalTexture) -> bool {
+        let end = |t: &MetalTexture| t.memory.saturating_add(t.full_bytes.max(1) as usize);
+        self.memory < end(other) && other.memory < end(self)
     }
 
     /// The texture it was promoted to, if it was (`VICTORY_METAL_RT_LAZY_USAGE`).
