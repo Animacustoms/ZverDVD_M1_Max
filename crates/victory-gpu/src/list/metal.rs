@@ -2832,6 +2832,22 @@ impl Recording {
             && self.rects_by_vertices()
     }
 
+    /// Records `draw`, just recorded for the pipeline bound, again at the
+    /// parts of a pixel `VICTORY_METAL_LIGHT_TILES` says, if the pipeline is one
+    /// of those; the viewports are then as before.
+    fn repeat_at_parts(&mut self, draw: impl Fn(&mut crate::metal::Stream)) {
+        if self.viewports.is_empty() || !crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| p.light_tiles) {
+            return;
+        }
+        let s = &mut self.current.stream;
+        for [dx, dy] in parts_of_a_pixel(crate::mac_switches::light_tile_steps()) {
+            let moved: Vec<[f32; 6]> = self.viewports.iter().map(|v| [v[0] + dx, v[1] + dy, v[2], v[3], v[4], v[5]]).collect();
+            s.viewports(&moved);
+            draw(s);
+        }
+        s.viewports(&self.viewports);
+    }
+
     /// DrawInstanced.
     fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
         if self.topology == RECTANGLE_LIST
@@ -2858,7 +2874,10 @@ impl Recording {
         } else if bound {
             match geometry {
                 Some(sizes) => self.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => self.current.stream.draw(kind, first, vertices, instances, first_instance),
+                None => {
+                    self.current.stream.draw(kind, first, vertices, instances, first_instance);
+                    self.repeat_at_parts(|s| s.draw(kind, first, vertices, instances, first_instance));
+                }
             }
         }
     }
@@ -2882,6 +2901,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
     super::count_draw();
     super::count_masked(this);
     with(this, |r| r.draw(vertices, instances, first, first_instance));
+}
+
+/// Where in a pixel the draws of `VICTORY_METAL_LIGHT_TILES` are repeated: the
+/// `n` x `n` places from edge to edge, without its middle, which the draw
+/// itself has.
+fn parts_of_a_pixel(n: u32) -> Vec<[f32; 2]> {
+    if n < 2 {
+        return Vec::new();
+    }
+    let step = |i: u32| i as f32 / (n - 1) as f32 - 0.5;
+    (0..n * n).map(|i| [step(i % n), step(i / n)]).filter(|at| *at != [0.0; 2]).collect()
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
@@ -2911,8 +2941,12 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    let draw = |s: &mut crate::metal::Stream| {
+                        s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                        s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    };
+                    draw(&mut r.current.stream);
+                    r.repeat_at_parts(draw);
                 }
             }
         }
@@ -3486,6 +3520,15 @@ impl Recording {
             } else {
                 self.current.stream.fix_place(10, 11, va, len);
             }
+        }
+        if matches!(what, Indirect::Draw { .. } | Indirect::Indexed { .. }) {
+            self.repeat_at_parts(|s| {
+                s.indirect(what, at, stride, max, counted, widest);
+                fix_indirect(s);
+                if let Some((_, _, _, _, va, len)) = index {
+                    s.fix_place(10, 11, va, len);
+                }
+            });
         }
         true
     }
@@ -4581,6 +4624,20 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// `VICTORY_METAL_LIGHT_TILES`: a pixel's corners and the middles of its
+    /// edges, not its middle.
+    #[test]
+    fn the_parts_of_a_pixel_go_round_its_middle() {
+        assert!(parts_of_a_pixel(1).is_empty() && parts_of_a_pixel(0).is_empty());
+        let three = parts_of_a_pixel(3);
+        assert_eq!(three.len(), 8);
+        for at in [[-0.5, -0.5], [0.5, 0.5], [0.0, 0.5], [-0.5, 0.0]] {
+            assert!(three.contains(&at), "{at:?}");
+        }
+        assert!(!three.contains(&[0.0, 0.0]));
+        assert!(parts_of_a_pixel(5).len() == 24 && parts_of_a_pixel(5).contains(&[-0.25, 0.25]));
     }
 
     /// Whole numbers cleared into a normalized texture: each channel's bits.

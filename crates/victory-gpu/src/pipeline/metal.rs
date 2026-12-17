@@ -68,6 +68,9 @@ pub(crate) struct MetalPipeline {
     /// mac: a barrier follows each of its dispatches
     /// (`VICTORY_METAL_BARRIER_AFTER_PIPES`).
     pub(crate) barrier_after: bool,
+    /// mac: its draws are repeated at parts of a pixel
+    /// (`VICTORY_METAL_LIGHT_TILES`, the light proxies').
+    pub(crate) light_tiles: bool,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -358,6 +361,7 @@ impl MetalPipeline {
                     geometry: None,
                     rect_vertex: None,
                     barrier_after: compute.is_some_and(|cs| crate::mac_switches::barrier_after(&cs.hash)),
+                    light_tiles: false,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -467,6 +471,7 @@ impl MetalPipeline {
             geometry: geometry.map(|_| pipeline.threads),
             rect_vertex,
             barrier_after: false,
+            light_tiles: find("pixel").is_some_and(|ps| crate::mac_switches::light_tiles(&ps.hash)),
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -722,6 +727,7 @@ impl PullPipeline {
             geometry: None,
             rect_vertex: None,
             barrier_after: false,
+            light_tiles: false,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
@@ -798,6 +804,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         geometry: None,
         rect_vertex: None,
         barrier_after: false,
+        light_tiles: false,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],

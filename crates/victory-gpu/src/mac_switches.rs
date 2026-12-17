@@ -979,6 +979,40 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// mac: `VICTORY_METAL_LIGHT_TILES=3` (off by default; B2 of the 17 December
+/// bundle): draws with the light proxies' pixel program (5ad3a82b1c3cc63a,
+/// `ps_light_proxy_conservative`) are repeated with the viewport moved by half
+/// a pixel each way, eight times more. The title bins its lamps by drawing
+/// them over 32-pixel tiles and asks for conservative rasterization, which
+/// Metal has not: a lamp that touches a tile and not its middle is dropped from
+/// all of it, a dark square that moves with the camera. The program only adds
+/// lamps to a tile, so a repeat changes nothing already there. `5`: by
+/// quarters, 24 times more. From macbox-gdk #250 (bf3b58a, GPL-3.0), where
+/// every such pipeline was repeated (12 ms a frame): here that program alone.
+pub(crate) fn light_tiles(hash: &str) -> bool {
+    light_tile_steps() > 1 && hash == "5ad3a82b1c3cc63a"
+}
+
+/// The places an axis [`light_tiles`] samples a pixel at: 1 (off), 3 or 5.
+pub(crate) fn light_tile_steps() -> u32 {
+    static STEPS: OnceLock<u32> = OnceLock::new();
+    *STEPS.get_or_init(|| {
+        let steps = match std::env::var("VICTORY_METAL_LIGHT_TILES").ok().as_deref().map(str::trim) {
+            Some("3") => 3,
+            Some("5") => 5,
+            None | Some("" | "0" | "1") => 1,
+            Some(other) => {
+                tracing::warn!(other, "VICTORY_METAL_LIGHT_TILES is neither 0, 3 nor 5: off");
+                1
+            }
+        };
+        if steps > 1 {
+            tracing::info!(steps, "VICTORY_METAL_LIGHT_TILES: the light proxies' draws are repeated at parts of a pixel");
+        }
+        steps
+    })
+}
+
 /// mac: `VICTORY_METAL_UNORM_CLEARS=1` (off by default; E3 of the 17 December
 /// bundle): whole numbers cleared into a normalized texture are its channels'
 /// bits, as in D3D12 (255 into R8 is 1.0), not floats of that size (which all
