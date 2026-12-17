@@ -4649,6 +4649,20 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
+// VICTORY_AMBIENT_KEEP=cell (off by default; E2 of the 17 December bundle, `set::SOURCE`'s KEEP_CELL): each cell of the
+// light estimate is the mean of the whole cell, up to 24 x 24 of its texels, not of 25; a texel counts for no more than
+// 4, not 20; and a cell goes 15 to 35 % of the way to its new light a frame. One lamp in 25 texels came and went with
+// the camera by a pixel. Not in one run with VICTORY_METAL_LIGHT_EVERY=2: both change when the estimate's light moves.
+static int ambient_keep_cell(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_AMBIENT_KEEP");
+        on = v && strcmp(v, "cell") == 0;
+    }
+    return on;
+}
+
 // Compute kernels for VICTORY_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
@@ -4688,6 +4702,29 @@ static const char *AMBIENT_SOURCE =
     "                         texture2d<float, access::read> radiance [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= CX || at.y >= CY) return;\n"
     "    float3 sum = float3(0.0f);\n"
+    "#if AMBIENT_KEEP_CELL\n"
+    "    if (s.width == 0u || s.height == 0u) return;\n"
+    "    uint x0 = min(at.x * s.width / CX, s.width - 1u), x1 = min(max(x0 + 1u, (at.x + 1u) * s.width / CX), s.width);\n"
+    "    uint y0 = min(at.y * s.height / CY, s.height - 1u), y1 = min(max(y0 + 1u, (at.y + 1u) * s.height / CY), s.height);\n"
+    "    uint across = max(1u, (x1 - x0 + 23u) / 24u), down = max(1u, (y1 - y0 + 23u) / 24u), count = 0u;\n"
+    "    for (uint y = y0; y < y1; y += down)\n"
+    "        for (uint x = x0; x < x1; x += across) {\n"
+    "            float3 c = radiance.read(uint2(x, y)).xyz;\n"
+    "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "            if (!sane) c = float3(0.0f);\n"
+    "            float peak = max(luma(c), 0.5f * max(c.x, max(c.y, c.z)));\n"
+    "            sum += c / max(1.0f, peak / 4.0f);\n"
+    "            count++;\n"
+    "        }\n"
+    "    float3 now = sum / float(count);\n"
+    "    float4 was = cells[at.y * CX + at.x];\n"
+    "    bool kept = was.w > 0.0f && was.x >= 0.0f && was.y >= 0.0f && was.z >= 0.0f && was.x < 65100.0f && was.y < 65100.0f && was.z < 65100.0f;\n"
+    "    if (kept && s.follow < 1.0f) {\n"
+    "        float a = max(luma(now), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
+    "        if (!(s.jump > 0.0f && max(a / b, b / a) > s.jump)) now = mix(was.xyz, now, clamp(s.follow * 3.0f, 0.15f, 0.35f));\n"
+    "    }\n"
+    "    cells[at.y * CX + at.x] = float4(now, 1.0f);\n"
+    "#else\n"
     "    for (uint y = 0; y < 5; y++)\n"
     "        for (uint x = 0; x < 5; x++) {\n"
     "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
@@ -4698,6 +4735,7 @@ static const char *AMBIENT_SOURCE =
     "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
     "        }\n"
     "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
@@ -4955,10 +4993,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // VICTORY_METAL_AMBIENT_OPT: the macros (options of the default math mode, as nil gives); without it nil.
         const unsigned opt = ambient_opt();
         MTLCompileOptions *co = nil;
-        if (opt & (AO_RECIP | AO_SHADE | AO_UNROLL)) {
+        if ((opt & (AO_RECIP | AO_SHADE | AO_UNROLL)) || ambient_keep_cell()) {
             co = [MTLCompileOptions new];
             co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
-                                      @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0)};
+                                      @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0), @"AMBIENT_KEEP_CELL": @(ambient_keep_cell())};
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");

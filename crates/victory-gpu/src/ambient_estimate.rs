@@ -142,6 +142,27 @@ fn air_bound() -> f32 {
     *SET.get_or_init(|| set::air(var("VICTORY_AMBIENT_AIR").as_deref()))
 }
 
+/// `VICTORY_AMBIENT_KEEP=cell` (unset: 25 texels a cell, as before; E2 of the
+/// 17 December bundle): the light estimate's cells are means of their whole
+/// part of the picture, hold a lamp to 4 and follow by a share a frame, against
+/// lamps that flicker at night. Changes neither the floor nor the sky's light.
+/// Not for one run with `VICTORY_METAL_LIGHT_EVERY=2`, which has the light of
+/// every other frame a frame late: what is seen could be either's.
+/// (The Metal bridge reads the switch itself: `ambient_keep_cell`.)
+fn keeps_cells() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let on = set::keeps_cells(var("VICTORY_AMBIENT_KEEP").as_deref());
+        if on {
+            tracing::info!("VICTORY_AMBIENT_KEEP=cell: the light estimate keeps whole cells, a lamp held to 4, and follows by a share a frame");
+            if var("VICTORY_METAL_LIGHT_EVERY").as_deref() == Some("2") {
+                tracing::warn!("VICTORY_AMBIENT_KEEP=cell together with VICTORY_METAL_LIGHT_EVERY=2: both change the same light; a run with the two says nothing of either");
+            }
+        }
+        on
+    })
+}
+
 /// How the slow mean of the light around settles
 /// (`VICTORY_AMBIENT_SETTLE`, `set::settle`; by the clock unless it says
 /// 0: then `None`, 0.04 of the way a frame).
@@ -290,7 +311,8 @@ fn stage(pass: &str, name: PCSTR) -> windows::core::Result<Stage> {
         Param::Uav { register: 3 },
         Param::Uav { register: 4 },
     ];
-    let (root, pso) = crate::compute::pipeline(&set::part(pass), name, 0, &params)?;
+    let whole = if pass == set::KEEP && keeps_cells() { "#define KEEP_CELL\n" } else { "" };
+    let (root, pso) = crate::compute::pipeline(&format!("{whole}{}", set::part(pass)), name, 0, &params)?;
     Ok(Stage { root, pso })
 }
 
@@ -977,6 +999,8 @@ pub(crate) fn metal_keep(
         keep.push(d.clone());
     }
     let ms = frame_ms();
+    // (Said once; the bridge has its own.)
+    let _ = keeps_cells();
     let given = set::Pass {
         size: [t.width, t.height],
         follow: set::follow(settle(), ms),
