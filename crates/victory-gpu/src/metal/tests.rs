@@ -119,6 +119,11 @@ fn copies_beside_dispatches_land_in_order() {
         s.copy((w.handle, at(0)), (w.handle, at(1)), bytes);
         s.copy((w.handle, at(1)), (w.handle, at(2)), bytes);
         s.copy((w.handle, at(0)), (w.handle, at(3)), bytes);
+        // Again behind the title's own barriers: 3 to 5, 5 to 6.
+        s.barrier();
+        s.copy((w.handle, at(3)), (w.handle, at(5)), bytes);
+        s.barrier();
+        s.copy((w.handle, at(5)), (w.handle, at(6)), bytes);
         s.barrier();
         count(&mut s, 2, then);
         s.barrier();
@@ -133,12 +138,12 @@ fn copies_beside_dispatches_land_in_order() {
         assert_eq!([0, 1, 2, 3, 4].map(|p| of(p, 0)), [first, first, first + then, first, first + then + 1], "round {round}: the counts");
         for i in 1..n {
             let x = of(0, i);
-            assert_eq!([of(1, i), of(2, i), of(3, i)], [x; 3], "round {round}, word {i}");
+            assert_eq!([1, 2, 3, 5, 6].map(|p| of(p, i)), [x; 5], "round {round}, word {i}");
             if i + 1 < n {
                 assert_eq!(of(4, i), x, "round {round}, word {i}, by the odd copy");
             }
         }
-        assert_eq!([1, 2, 3, 4].map(|p| of(p, n)), [0; 4], "round {round}: no more than asked");
+        assert_eq!([1, 2, 3, 4, 5, 6].map(|p| of(p, n)), [0; 6], "round {round}: no more than asked");
     }
     m.release(w.handle);
     m.release(pipeline.handle);
@@ -162,11 +167,31 @@ fn the_light_estimate_is_gathered_every_frame_or_every_second() {
     let light = texture(crate::resource::test_texture_written(64, 64, 42));
     let out = m.new_buffer(65536).expect("readback");
     let colour = |k: usize| std::array::from_fn::<f32, 4, _>(|c| if c == k || c == 3 { 1.0 } else { 0.0 });
-    // The frames' colours and near planes, and what each shows: without the
-    // switch its own; with it, where it is left out, the frame's before.
-    let frames = [(0, 0.1f32), (1, 0.1), (2, 0.1), (0, 0.1), (1, 0.1), (2, 0.2), (0, 0.2), (1, 0.2)];
-    let left_out = [1, 3, 6];
-    for (k, &(own, near)) in frames.iter().enumerate() {
+    // The frames' colours and near planes, the presents before each (two: one
+    // without an estimate between; none: a second estimate of one frame), and
+    // what each shows: without the switch its own; with it, where it is left
+    // out, the frame's before.
+    let frames = [
+        (0, 0.1f32, 1),
+        (1, 0.1, 1),
+        (2, 0.1, 1),
+        (0, 0.1, 1),
+        (1, 0.1, 1),
+        (2, 0.2, 1),
+        (0, 0.2, 1),
+        (1, 0.2, 1),
+        (2, 0.2, 2),
+        (0, 0.2, 0),
+        (1, 0.2, 1),
+    ];
+    let left_out = [1, 3, 6, 10];
+    for (k, &(own, near, presents)) in frames.iter().enumerate() {
+        for _ in 0..presents {
+            // (No window here: the bridge counts it and returns.)
+            let mut shown = PresentArgs::default();
+            // SAFETY: the entry's struct.
+            unsafe { m.bridge.call(Call::Present, &mut shown) };
+        }
         let given = Pass {
             level: 1.0,
             shade: [0.0, 0.6, near, 0.5],

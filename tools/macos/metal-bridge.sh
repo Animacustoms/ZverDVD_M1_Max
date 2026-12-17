@@ -471,22 +471,24 @@ static _Atomic u64 bp_presents;
 static void bp_cb_note(id<MTLCommandBuffer> done);
 // What a hole of the GPU, over 1 ms with nothing of ours to run, was spent on: until the title's call that the next
 // command buffer is of; from there until it was handed on (its heaps synced, its textures uploaded); until the thread
-// that encodes took it; until it was committed; until the GPU began. (Where the first two are not known, for work that
+// that encodes took it; until a present had its drawable (no other has one to wait for); until it was committed; until
+// the GPU began. (Where the first two are not known, for work that
 // waited for a value or is our own: with the title's.) Every 5 s a line, "gpu holes" (VICTORY_METAL_CPU_TIMES, log only;
 // G2 of the 17 December gap review).
-enum { HOLE_TITLE, HOLE_PREPARED, HOLE_QUEUED, HOLE_ENCODED, HOLE_DRIVER, HOLE_PARTS };
+enum { HOLE_TITLE, HOLE_PREPARED, HOLE_QUEUED, HOLE_DRAWABLE, HOLE_ENCODED, HOLE_DRIVER, HOLE_PARTS };
 static const char *const hole_name[HOLE_PARTS] = {"nothing sent by the title", "preparing the submission", "waiting to be encoded",
-                                                  "encoding", "committed, not begun"};
+                                                  "a present waiting for its drawable", "encoding", "committed, not begun"};
 static double hole_ms[HOLE_PARTS], hole_all_ms, hole_longest[1 + HOLE_PARTS], hole_said;
 static u64 hole_n, hole_most[HOLE_PARTS];
 static double tl_now(void);
 // The hole from `from` to `to` (s), before a command buffer of those times (`prepared` 0: not known); under gap_lock.
 // Writes the line if it is due.
-static int hole_note(double from, double to, double prepared, double queued, double encoded, double committed, char *line, size_t size)
+// `shown`: when a present had its drawable, else 0.
+static int hole_note(double from, double to, double prepared, double queued, double encoded, double shown, double committed, char *line, size_t size)
 {
     if (queued <= 0 || queued > encoded) queued = encoded;
     if (prepared <= 0 || prepared > queued) prepared = queued;
-    const double ends[HOLE_PARTS] = {prepared, queued, encoded, committed, to};
+    const double ends[HOLE_PARTS] = {prepared, queued, encoded, shown > encoded ? shown : encoded, committed, to};
     double at = from, part[HOLE_PARTS];
     int most = 0;
     for (int k = 0; k < HOLE_PARTS; k++) {
@@ -518,14 +520,14 @@ static int hole_note(double from, double to, double prepared, double queued, dou
 }
 static _Atomic u64 cp_idle_ns[2], cp_hole_ns[2]; // by half of a VICTORY_METAL_AB by frames: the idle before its command buffers, that in holes
 // Notes command buffer `done` in the busy and idle sums above (VICTORY_METAL_CPU_TIMES=1); `half` 1 or 2, or 0.
-static void gap_note(id<MTLCommandBuffer> done, double prepared, double queued, double encoded, double committed, int half)
+static void gap_note(id<MTLCommandBuffer> done, double prepared, double queued, double encoded, double shown, double committed, int half)
 {
     if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
     os_unfair_lock_lock(&gap_lock);
     double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
     char line[900];
     const int due = gap > 0.001 && gap < 1.0 && encoded > 0
-        && hole_note(gap_last_end, done.GPUStartTime, prepared, queued, encoded, committed, line, sizeof line);
+        && hole_note(gap_last_end, done.GPUStartTime, prepared, queued, encoded, shown, committed, line, sizeof line);
     if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
     os_unfair_lock_unlock(&gap_lock);
     if (due) fputs(line, stderr);
@@ -656,6 +658,7 @@ static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
+static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
 static u64 pa_texel(MTLPixelFormat f, int stencil)
@@ -2663,6 +2666,7 @@ static NTSTATUS present(void *p)
             for (unsigned k = 0; k < 3; k++) tl_slow_before[k] = tl_phead > k + 1 ? tl_pres[(tl_phead - 1 - k) % 32] - tl_pres[(tl_phead - 2 - k) % 32] : 0; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    atomic_fetch_add(&present_no, 1);
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
@@ -2760,13 +2764,13 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
-        // (`gap_note`: the call, which waits for the drawable, and the commit.)
-        const double present_at = (double)start * 1e-9, present_committed = tl_now();
+        // (`gap_note`: the call, the drawable, and the commit.)
+        const double present_at = (double)start * 1e-9, present_shown = (double)(asked + a->waited_ns) * 1e-9, present_committed = tl_now();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_committed, 0);
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 note_revoked(done);
@@ -4889,6 +4893,7 @@ static const char *AMBIENT_SOURCE =
 // (where the pipeline allows 1024 threads); g84: the gather in 8x4 groups, not 8x2 (16 threads: half a SIMD). The
 // first five from the WinMac port (GPL-3.0); g84 ours. Read once.
 enum { AO_RECIP = 1, AO_SHADE = 2, AO_UNROLL = 4, AO_LARGE = 8, AO_DEPTH = 16, AO_G84 = 32 };
+static int light_every(void);
 static unsigned ambient_opt(void)
 {
     static int v = -1;
@@ -4905,6 +4910,9 @@ static unsigned ambient_opt(void)
                     if (at && (at == e || at[-1] == ',') && (at[n] == 0 || at[n] == ',')) bits |= 1u << i;
                 }
         }
+        // (VICTORY_METAL_LIGHT_EVERY=2 weighs a frame's points by the depth they were gathered at: kept in every
+        // frame, so that the halves of its A/B differ by the gathering alone.)
+        if (light_every()) bits |= AO_DEPTH;
         v = (int)bits;
     }
     return (unsigned)v;
@@ -5405,10 +5413,11 @@ static struct cp_half { double gpu, compute, vertex, fragment, gaps, gaps_pull, 
 static u64 cp_mixed, cp_none, cp_said_ns;
 // VICTORY_METAL_LIGHT_EVERY=2 (off by default; C6 of the 17 December plan): the light estimate's cells are placed and
 // gathered (`ambient_place`, `ambient_gather`) every second frame; the frame between shades (`ambient_raise`) with the
-// points gathered the frame before, against the depth they were gathered at where that is kept
-// (VICTORY_METAL_AMBIENT_OPT's cache). The light of the estimate is then a frame late half the time, also over a cut.
-// Never twice in a row, and not where the picture's size, near plane or field of view changed. With
-// VICTORY_METAL_AB=light2, in every other AB_FRAMES presents. Under the submit lock.
+// points gathered the frame before, against the depth they were gathered at (VICTORY_METAL_AMBIENT_OPT's depth cache,
+// which this turns on; without it nothing is left out). The light of the estimate is then a frame late half the time,
+// also over a cut. Left out only where the last gathering was in the present right before (`present_no`: not two in a
+// row, not after a menu, not a second estimate of one frame), and not where the picture's size, near plane or field of
+// view changed. With VICTORY_METAL_AB=light2, in every other AB_FRAMES presents. Under the submit lock.
 static int light_every(void)
 {
     static int on = -1;
@@ -5419,9 +5428,10 @@ static int light_every(void)
     }
     return on;
 }
-// The last gathering's near plane, field of view, width and height (words 3, 4, 7 and 8 of its constants), whether
-// there was one, whether its depth was kept, whether the one after it was left out, and whether this frame's is.
-static struct { uint32_t of[4]; int have, depth, left, now; } light_last;
+// The last gathering's near plane, field of view, width and height (words 3, 4, 7 and 8 of its constants), the present
+// it was in, whether its depth was kept (else there is nothing to shade a later frame with), and whether the one being
+// encoded is left out.
+static struct { uint32_t of[4]; u64 in; int depth, now; } light_last;
 static _Atomic u64 light_n[2]; // gatherings run and left out since the mesh pull line before
 // VICTORY_METAL_PULL_ONE_ENC=1 (off by default; G4 of the 17 December gap review, R4 of 16 December's, from eed3c3ac of
 // arch/gpu): a pass's mesh pull kernels go into the encoder of its prep, after a buffer and texture memory barrier, not
@@ -5445,7 +5455,7 @@ static _Atomic u64 pull_one; // passes whose kernels went into their prep's enco
 // beside compute work (an open compute encoder, or a dispatch next after them) is made by a kernel of ours in that
 // encoder, not in a blit encoder between two others: two encoder boundaries less. Only a run of copies of whole 4-byte
 // words, 1 MiB at most each, with nothing but barriers between. In order as a blit encoder makes them: a memory barrier
-// before the run and after it, and between two where one touches what the other writes. With VICTORY_METAL_AB=copies, in
+// before the run and after it, where the title has one, and between two where one touches what the other writes. With VICTORY_METAL_AB=copies, in
 // every other AB_FRAMES presents. Under the submit lock.
 static const char *const COPY_SOURCE =
     "#include <metal_stdlib>\n"
@@ -7710,9 +7720,14 @@ static NTSTATUS submit(void *p)
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:copy_pipeline()];
                         RESET_COMPUTE_CACHE();
-                        u64 since = at; // the first copy no barrier of ours has followed
+                        u64 since = at; // the first copy no barrier has followed
                         for (u64 c = at; c < end; c += (w[c] >> 16) & 0xffff) {
-                            if ((w[c] & 0xffff) != K_COPY) continue;
+                            if ((w[c] & 0xffff) != K_COPY) {
+                                // The title's own barrier between two copies stays one (several in a row: one).
+                                if (since < c) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                since = c + ((w[c] >> 16) & 0xffff);
+                                continue;
+                            }
                             const u64 *q = w + c + 1;
                             int meets = 0;
                             for (u64 d = since; d < c && !meets; d += (w[d] >> 16) & 0xffff) {
@@ -8866,12 +8881,12 @@ static NTSTATUS submit(void *p)
                     if (o[0] == 2) {
                         const uint32_t *c = (const uint32_t *)(uintptr_t)o[7];
                         const uint32_t of[4] = {o[8] >= 36 ? c[3] : 0, o[8] >= 36 ? c[4] : 0, o[8] >= 36 ? c[7] : 0, o[8] >= 36 ? c[8] : 0};
-                        light_last.now = AB_ON("light2") && light_last.have && !light_last.left && memcmp(of, light_last.of, sizeof of) == 0;
-                        light_last.left = light_last.now;
+                        light_last.now = AB_ON("light2") && light_last.depth && light_last.in + 1 == atomic_load(&present_no) &&
+                            memcmp(of, light_last.of, sizeof of) == 0;
                         memcpy(light_last.of, of, sizeof of);
                     } else atomic_fetch_add(&light_n[light_last.now], 1);
                     if (light_last.now) { ambient_gathered = NULL; break; }
-                    if (o[0] == 3) light_last.have = 1;
+                    if (o[0] == 3) light_last.in = atomic_load(&present_no);
                 }
                 MTLSize ag = MTLSizeMake(o[4], o[5], o[6]), at_ = tgs[o[0]];
                 const int store_depth = ambient_depth && o[0] == 3 && o[2] && o[4] == 20 && o[5] == 45 && o[6] == 1;
@@ -9219,7 +9234,7 @@ static NTSTATUS submit(void *p)
                 else if (!tl_slow_only && hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, sent_prepared, sent_queued, sent_encoded, sent_committed, cp_of);
+            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}

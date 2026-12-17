@@ -166,13 +166,11 @@ impl Module {
         one_table && a.bytes >> 5 != b.bytes >> 5
     }
 
-    /// Whether `a` and `b` are the same value: one, or made alike of root
-    /// constants.
+    /// Whether `a` and `b` are the same value in every run of them: made alike
+    /// of root constants. (One instruction is no exception: in a loop it may
+    /// give another table each time.)
     fn alike(&self, a: V, b: V, depth: u32) -> bool {
-        if a == b {
-            return true;
-        }
-        let (V::Inst(x), V::Inst(y)) = (a, b) else { return false };
+        let (V::Inst(x), V::Inst(y)) = (a, b) else { return a == b };
         if depth == 0 {
             return false;
         }
@@ -297,9 +295,12 @@ mod tests {
         let no = m.bool(false);
         let user = m.func_ty(i32t, vec![i32t, i32t]);
         let user = m.function("dx.op.threadId.i32", user, Some(Attr::ReadNone), false);
-        let tables = [0, 1].map(|k| {
-            let (code, k) = (m.i32(93), m.i32(k));
-            m.call(0, user, vec![code, k])
+        // Two of root constants, and one a loop may change.
+        let root = m.func_ty(i32t, vec![i32t, i32t]);
+        let root = m.function("dx.op.cbufferLoadLegacy.i32", root, Some(Attr::ReadOnly), false);
+        let tables = [(root, 59, 0), (root, 59, 1), (user, 93, 0)].map(|(f, code, k)| {
+            let (code, k) = (m.i32(code), m.i32(k));
+            m.call(0, f, vec![code, k])
         });
         let handles = [(places[0], props[0]), (places[1], props[1])].map(|(place, kind)| {
             let place = match place {
@@ -416,6 +417,7 @@ mod tests {
             (Table(0, 576), Table(0, 576), 0),
             (Table(0, 576), Table(0, 580), 0), // in the same descriptor
             (Table(0, 576), Table(1, 480), 0), // another table may overlap this one
+            (Table(2, 576), Table(2, 480), 0), // and so may this one's own place the next time round
             (Table(0, 576), Heap(3), 0),
             (Heap(3), Heap(3), 0),
             (Heap(3), Heap(4), 1),
