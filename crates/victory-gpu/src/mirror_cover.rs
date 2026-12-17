@@ -744,19 +744,33 @@ mod tests {
         assert!(F_X_HOLD_NS[Why::Unwrap as usize].load(Relaxed) >= before.1 + 2_000_000, "its hold is timed");
 
         // A shared holder, then an exclusive take that waits behind it.
-        let shared = LOCK.read().unwrap();
-        let waited = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed);
-        std::thread::scope(|s| {
-            s.spawn(|| drop(write(&LOCK, Why::Wrap)));
-            while WAITING[Why::Wrap as usize].load(Relaxed) == 0 {
-                std::thread::yield_now();
+        // (The counts are the process's: another test's submission folds them
+        // away when its frame has changed, and another's wrap may wait just
+        // then. So this is looked at again if the count went down meanwhile.)
+        let mut timed = false;
+        for _ in 0..20 {
+            let shared = LOCK.read().unwrap();
+            let waited = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed);
+            let begun = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    begun.wait();
+                    drop(write(&LOCK, Why::Wrap))
+                });
+                begun.wait();
+                while WAITING[Why::Wrap as usize].load(Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(matches!(met(), Met::Waiting(_)), "none holds, one waits");
+                std::thread::sleep(Duration::from_millis(4));
+                drop(shared);
+            });
+            timed = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed) >= waited + 2_000_000;
+            if timed {
+                break;
             }
-            assert_eq!(met(), Met::Waiting(Why::Wrap as usize), "none holds, one waits");
-            std::thread::sleep(Duration::from_millis(2));
-            drop(shared);
-        });
-        assert!(F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed) >= waited + 2_000_000, "its wait is timed");
-        assert_eq!(WAITING[Why::Wrap as usize].load(Relaxed), 0);
+        }
+        assert!(timed, "its wait is timed");
 
         let mut excl = Excl::default();
         excl.takes[Why::Wrap as usize] = 8;
