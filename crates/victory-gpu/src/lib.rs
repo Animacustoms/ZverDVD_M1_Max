@@ -141,6 +141,7 @@ mod primitive;
 // mac: a sampling profile of the process's threads (`VICTORY_PROFILE`).
 pub mod profile;
 pub mod query;
+mod queries;
 pub mod queue;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]

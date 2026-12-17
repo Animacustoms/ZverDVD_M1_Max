@@ -4260,6 +4260,7 @@ extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: 
 }
 
 extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
+    crate::queries::note(kind, crate::queries::Step::Resolved, u64::from(count));
     let Some((at, len)) = crate::resource::buffer_bytes(buffer) else { return };
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
     // timestamps the clock, statistics zero.

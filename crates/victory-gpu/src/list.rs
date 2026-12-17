@@ -1420,7 +1420,13 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn begin_query(_: This, _heap: This, kind: u32, _index: u32) {
+    crate::queries::note(kind, crate::queries::Step::Begun, 1);
+}
+
+extern "system" fn end_query(_: This, _heap: This, kind: u32, _index: u32) {
+    crate::queries::note(kind, crate::queries::Step::Ended, 1);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1442,6 +1448,7 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    crate::queries::note(kind, crate::queries::Step::Resolved, u64::from(count));
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -2297,8 +2304,8 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
     (53, state::clear_unordered_uint as *const ()), // 0x1a8
     (54, state::clear_unordered_float as *const ()), // 0x1b0
     (55, discard_resource as *const ()),            // 0x1b8 DiscardResource
-    (28, query_mark as *const ()),                  // 0xe0 BeginQuery
-    (29, query_mark as *const ()),                  // 0xe8 EndQuery
+    (28, begin_query as *const ()),                 // 0xe0 BeginQuery
+    (29, end_query as *const ()),                   // 0xe8 EndQuery
     (30, resolve_queries as *const ()),             // 0xf0
     (78, dispatch_x as *const ()),                  // 0x270
     (98, state::dispatch_mesh_x as *const ()),      // 0x310
