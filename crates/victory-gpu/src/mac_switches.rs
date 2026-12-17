@@ -391,6 +391,116 @@ pub(crate) fn fast_minmax() -> bool {
     })
 }
 
+/// mac: the programs (the title's hashes) that keep exact reciprocals with
+/// `VICTORY_RCP_FAST=1`: compiled with the host's own they take more spill
+/// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program
+/// at hand, translated with the owner's switches both ways
+/// (`shader_cache`'s `dump_both_ways`) and compiled with the converter's flags
+/// 0x487: the spill field of the compiled code's metadata, larger by any
+/// amount, and those it was not read for. One a line, in order.
+const RCP_EXACT: &str = include_str!("metal/rcp_exact.txt");
+
+/// Whether the program in `container` is one of [`RCP_EXACT`] (asked only
+/// with the switch on).
+pub(crate) fn rcp_exact_for(container: &[u8]) -> bool {
+    rcp_fast() && rcp_exact(&blake3::hash(container).to_hex()[..16])
+}
+
+fn rcp_exact(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<&str>> = OnceLock::new();
+    LIST.get_or_init(|| RCP_EXACT.lines().collect()).binary_search(&hash).is_ok()
+}
+
+/// mac: which compute programs read the constants of their loops once a
+/// thread group (`victory_shader::emit::Options::loop_constants`):
+/// `VICTORY_LOOP_CONSTANTS=1` every one the rule takes, or a list of the
+/// title's hashes (16 digits, commas). Off by default, until measured.
+fn loop_constants_list() -> &'static Option<Vec<String>> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = loop_constants_rule(std::env::var("VICTORY_LOOP_CONSTANTS").ok().as_deref());
+        match &list {
+            Some(l) if l.is_empty() => tracing::info!("VICTORY_LOOP_CONSTANTS=1: constants read in a compute program's loops are read once a thread group"),
+            Some(l) => tracing::info!(programs = l.len(), "VICTORY_LOOP_CONSTANTS: the listed programs read the constants of their loops once a thread group"),
+            None => {}
+        }
+        list
+    })
+}
+
+/// `VICTORY_LOOP_CONSTANTS`'s rule: `None` off, an empty list every program.
+fn loop_constants_rule(value: Option<&str>) -> Option<Vec<String>> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => None,
+        Some("1") => Some(Vec::new()),
+        Some(list) => {
+            let hashes: Vec<String> = list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+            let good = |h: &String| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+            if hashes.iter().all(good) {
+                return Some(hashes);
+            }
+            tracing::warn!(list, "VICTORY_LOOP_CONSTANTS is neither 0, 1 nor a list of 16-digit hashes: off");
+            None
+        }
+    }
+}
+
+pub(crate) fn loop_constants() -> bool {
+    loop_constants_list().is_some()
+}
+
+/// Whether the switch takes the program in `container`.
+pub(crate) fn loop_constants_for(container: &[u8]) -> bool {
+    match loop_constants_list() {
+        None => false,
+        Some(l) if l.is_empty() => true,
+        Some(l) => {
+            let hash = blake3::hash(container).to_hex();
+            l.iter().any(|h| **h == hash[..16])
+        }
+    }
+}
+
+/// mac: what compute programs are translated a second time with, for the
+/// halves of one run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Second {
+    Rcp = 1,
+    Loops = 2,
+}
+
+/// mac: `VICTORY_METAL_AB=rcp` with `VICTORY_RCP_FAST=1`, or `=loops` with
+/// `VICTORY_LOOP_CONSTANTS`: programs are translated without that switch, and
+/// the compute programs it changes a second time with it; the bridge runs
+/// the second pipelines in every other window of the run. (Graphics programs
+/// are without it in both.)
+pub(crate) fn ab_second() -> Option<Second> {
+    static SECOND: OnceLock<Option<Second>> = OnceLock::new();
+    *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
+        Some("rcp") if rcp_fast() => Some(Second::Rcp),
+        Some("loops") if loop_constants() => Some(Second::Loops),
+        Some(ab @ ("rcp" | "loops")) => {
+            tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS) is off");
+            None
+        }
+        _ => None,
+    })
+}
+
+/// mac: the title's reciprocals may use the host's own
+/// (`victory_shader::emit::Options::rcp_fast`). Only with
+/// `VICTORY_RCP_FAST=1`, until measured.
+pub(crate) fn rcp_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_RCP_FAST").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_RCP_FAST=1: v_rcp_f32 divides with the reciprocal allowed (arcp), not exactly");
+        }
+        on
+    })
+}
+
 /// `VICTORY_FAST_MINMAX`'s rule: on only for `1`.
 fn fast_minmax_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
@@ -446,6 +556,27 @@ mod postfx_tests {
 #[cfg(test)]
 mod fast_minmax_tests {
     use super::fast_minmax_rule;
+
+    /// The programs that keep exact reciprocals are hashes in order, and the
+    /// two known first are among them.
+    #[test]
+    fn the_programs_with_exact_reciprocals_are_a_list_in_order() {
+        let list: Vec<&str> = super::RCP_EXACT.lines().collect();
+        assert!(list.windows(2).all(|w| w[0] < w[1]), "in order, each once");
+        assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))));
+        assert!(super::rcp_exact("922e1d0ee1e19a85") && super::rcp_exact("be6ce5d849d51127"));
+        assert!(!super::rcp_exact("8bbcbda6008eaa37") && !super::rcp_exact(""));
+    }
+
+    #[test]
+    fn loop_constants_take_every_program_or_a_list() {
+        use super::loop_constants_rule as rule;
+        for off in [None, Some(""), Some("0"), Some(" 0 "), Some("8bbc"), Some("8bbcbda6008eaa37,x")] {
+            assert_eq!(rule(off), None, "{off:?}");
+        }
+        assert_eq!(rule(Some("1")), Some(vec![]));
+        assert_eq!(rule(Some("8BBCBDA6008EAA37, 776d835da5ffa646,")), Some(vec!["8bbcbda6008eaa37".into(), "776d835da5ffa646".into()]));
+    }
 
     #[test]
     fn the_fast_minimum_and_maximum_switch_is_off_unless_it_is_1() {

@@ -1193,6 +1193,20 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// `VICTORY_RCP_FAST=1` (mac): the title's reciprocals (`v_rcp_f32`,
+    /// `v_rcp_iflag_f32`, approximate on the console's GPU to one unit in the
+    /// last place) are divisions that may be by the host's own reciprocal
+    /// (`arcp`), not exact ones. An infinity for zero and its sign stay. The
+    /// shader cache keys on it.
+    pub rcp_fast: bool,
+    /// `VICTORY_LOOP_CONSTANTS` (mac): a compute program that reads 20
+    /// constants or more inside its loops, and has something that keeps the
+    /// host's compiler from taking them out by itself, reads them once a
+    /// thread group, in a prologue, into group-shared memory
+    /// (`bitcode::loop_constants`). They are then read whatever branch is
+    /// taken: not for a program built without bounds checks. The shader cache
+    /// keys on it.
+    pub loop_constants: bool,
     /// macOS port: the screen effects left out of the title's programs
     /// before they are translated ([`postfx`]; `VICTORY_POSTFX_VIGNETTE`,
     /// `VICTORY_POSTFX_DARK_EDGES`, `VICTORY_POSTFX_DOF`,
@@ -1651,6 +1665,9 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let _clean = shader::CleanScope::new(options.shader_clean);
+    // And a compute program's constants shared (not those of a mesh program's
+    // compute form, whose group memory is the vertices').
+    let _loops = shader::LoopConstantsScope::new(options.loop_constants && !options.mesh_pull);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1811,6 +1828,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
+            rcp_fast: options.rcp_fast,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

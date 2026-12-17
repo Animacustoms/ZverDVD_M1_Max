@@ -237,6 +237,36 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// The title's container, while it is kept or from disk; empty if gone.
+    fn console_container(&self) -> Vec<u8> {
+        let mut c = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if c.is_empty()
+            && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
+        {
+            c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        c
+    }
+
+    /// mac (`VICTORY_METAL_AB=rcp` and `=loops`, `crate::mac_switches::ab_second`):
+    /// compute program `self` translated with the switch the run's halves
+    /// differ by, which its plain translation is made without. `None` where
+    /// the switch changes nothing in it.
+    pub(crate) fn translate_second(&self, which: crate::mac_switches::Second) -> Option<victory_shader::emit::HostShader> {
+        let container = self.console_container();
+        if container.is_empty() {
+            tracing::info!(compute = %self.hash, "VICTORY_METAL_AB: the container is gone; it runs alike in both halves");
+            return None;
+        }
+        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        match which {
+            crate::mac_switches::Second::Rcp => options.rcp_fast = true,
+            crate::mac_switches::Second::Loops => options.loop_constants = true,
+        }
+        let made = crate::shader_cache::host_shader_with(&container, options).0.ok()?;
+        (made.dxil != self.translated()?.host.dxil).then_some(made)
+    }
+
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -271,7 +301,10 @@ impl Shader {
                         // clip distances too).
                         || (mesh_pull()
                             && self.stage == "mesh"
-                            && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)));
+                            && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)))
+                        // mac: and a compute shader's translated a second way
+                        // for the halves of a run ([`translate_second`]).
+                        || (self.stage == "compute" && crate::mac_switches::ab_second().is_some() && done.0.is_ok());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -989,15 +1022,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
     let result = if !plain && !clip {
         None
     } else {
-        let container = {
-            let mut c = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if c.is_empty()
-                && let (Some(full), Some(dir)) = (ms.spilled.get(), SPILL_DIR.get())
-            {
-                c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
-            }
-            c
-        };
+        let container = ms.console_container();
         let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;

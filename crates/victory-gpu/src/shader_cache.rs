@@ -698,6 +698,26 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And reciprocals the host may take its own for (mac,
+    // `VICTORY_RCP_FAST=1`); off, nothing.
+    let key = if options.rcp_fast {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rcp fast");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And constants read in loops shared by a thread group (mac,
+    // `VICTORY_LOOP_CONSTANTS`); off, nothing.
+    let key = if options.loop_constants {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"loop constants 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the screen effects left out of the title's programs (mac,
     // `VICTORY_POSTFX_*`); none left out, nothing.
     let key = if options.postfx.any() {
@@ -873,6 +893,10 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_daz: crate::mac_switches::host_daz(),
         // mac: `VICTORY_FAST_MINMAX`.
         fast_minmax: crate::mac_switches::fast_minmax(),
+        // mac: `VICTORY_RCP_FAST`.
+        rcp_fast: crate::mac_switches::rcp_fast() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Rcp),
+        // mac: `VICTORY_LOOP_CONSTANTS`.
+        loop_constants: crate::mac_switches::loop_constants() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Loops),
         // mac: `VICTORY_POSTFX_*`.
         postfx: crate::mac_switches::postfx(),
     }
@@ -926,6 +950,11 @@ pub(crate) fn host_shader_with(
     options.min_gather_samples = conservative_hiz(container);
     // Stores kept inside their views in the programs built without bounds checks.
     options.store_guard = crate::mac_switches::nobounds_for(container);
+    // Reciprocals left exact where the host's own cost registers (mac).
+    options.rcp_fast &= !crate::mac_switches::rcp_exact_for(container);
+    // Loops' constants shared in the programs asked for, and in none built
+    // without bounds checks: its reads no longer wait for their branches.
+    options.loop_constants &= crate::mac_switches::loop_constants_for(container) && !options.store_guard;
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {
@@ -1437,7 +1466,65 @@ mod tests {
             let host = host_shader_with(&c, runtime_options()).0.expect(hash);
             let at = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE").expect("bitcode");
             std::fs::write(std::path::Path::new(&to).join(format!("{hash}.bc")), &host.dxil[at..]).expect("written");
+            std::fs::write(std::path::Path::new(&to).join(format!("{hash}.dxil")), &host.dxil).expect("written");
         }
+    }
+
+    /// Writes the translations (this run's settings) of every program of
+    /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
+    /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
+    /// `loops`: `Options::loop_constants`), without it to
+    /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
+    /// list of `crate::mac_switches::RCP_EXACT` is made from what they compile
+    /// to.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_DIR, _OUT"]
+    fn dump_both_ways() {
+        let ending = format!(".{}.cdxil", std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into()));
+        let loops = std::env::var("VICTORY_TEST_DUMP_WHICH").is_ok_and(|w| w == "loops");
+        let only = std::env::var("VICTORY_TEST_DUMP_LIST").ok();
+        let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let files: Vec<_> = std::fs::read_dir(&from).expect("the folder").flatten().map(|f| f.path()).filter(|p| p.to_string_lossy().ends_with(&ending)).collect();
+        let (next, changed, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..9 {
+                let work = || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let c = std::fs::read(path).expect("read");
+                        let name = path.file_name().unwrap().to_string_lossy()[..16].to_owned();
+                        if only.as_ref().is_some_and(|o| !o.contains(&name)) {
+                            continue;
+                        }
+                        println!("begins {name}");
+                        let made = [false, true].map(|with| {
+                            println!("{name} {with}");
+                            let base = runtime_options();
+                            let options = match loops {
+                                true => victory_shader::emit::Options { loop_constants: with, ..base },
+                                false => victory_shader::emit::Options { rcp_fast: with, ..base },
+                            };
+                            victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)
+                        });
+                        println!("ends {name}");
+                        match made {
+                            [Ok(exact), Ok(fast)] if exact != fast => {
+                                changed.fetch_add(1, Ordering::Relaxed);
+                                for (k, dxil) in [exact, fast].iter().enumerate() {
+                                    std::fs::write(std::path::Path::new(&to).join(k.to_string()).join(format!("{name}.dxil")), dxil).expect("written");
+                                }
+                            }
+                            [Ok(_), Ok(_)] => {}
+                            _ => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).expect("a thread");
+            }
+        });
+        println!("dump_both_ways: of {} programs {} change, {} are not translated", files.len(), changed.into_inner(), failed.into_inner());
     }
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
@@ -1471,6 +1558,19 @@ mod tests {
         let bvh = victory_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(bvh), translation_build(victory_shader::emit::Options { descriptor_as_data: true, ..bvh }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { descriptor_as_data: false, ..off }));
+    }
+
+    /// `VICTORY_RCP_FAST` and `VICTORY_LOOP_CONSTANTS` change translations, so
+    /// the cache keys on each; off, the key is the one without them.
+    #[test]
+    fn the_cache_keys_on_fast_reciprocals_and_loop_constants() {
+        use victory_shader::emit::Options;
+        let off = Options::default();
+        let [rcp, loops] = [Options { rcp_fast: true, ..off }, Options { loop_constants: true, ..off }];
+        let both = Options { loop_constants: true, ..rcp };
+        let keys = [off, rcp, loops, both].map(translation_build);
+        assert!((0..4).all(|a| (0..a).all(|b| keys[a] != keys[b])));
+        assert_eq!(keys[0], translation_build(Options { rcp_fast: false, loop_constants: false, ..off }));
     }
 
     /// `VICTORY_HALVES_WHOLE_WAVE` changes translations, so the cache keys on

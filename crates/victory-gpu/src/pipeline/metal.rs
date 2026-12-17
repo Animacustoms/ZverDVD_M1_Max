@@ -333,6 +333,7 @@ impl MetalPipeline {
             if let (Ok(p), Some(cs)) = (&made, compute) {
                 note_compute(&cs.hash, p.handle, &c, p.threads);
                 no_bounds(m, &cs.hash, p.handle, &c);
+                second_half(m, cs, p, &layout);
             }
             return match made {
                 Ok(p) => Some(count_made(0, MetalPipeline {
@@ -819,6 +820,38 @@ fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8
             Ok(()) => tracing::info!(hash, plain = format_args!("{plain:#x}"), "VICTORY_METAL_NOBOUNDS: also built without bounds checks"),
             Err(e) => tracing::warn!(hash, error = %e, "VICTORY_METAL_NOBOUNDS: not built without bounds checks; it runs with them"),
         }
+    }
+}
+
+/// `VICTORY_METAL_AB=rcp` and `=loops`: for compute program `cs` just made as
+/// `plain`, its second pipeline, of its translation with the switch, if that
+/// is another program and takes the same arguments; and the programs whose
+/// encoders the "ab" line times, as [`no_bounds`] does. Else nothing.
+fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::ComputePipeline, layout: &Layout) {
+    let Some(which) = crate::mac_switches::ab_second() else { return };
+    if crate::mac_switches::nobounds_count() == 0 {
+        match cs.hash.as_str() {
+            "28153514665eb0ad" => m.time_chain(plain.handle, 0),
+            "4e65e4280be47b4b" => m.time_chain(plain.handle, 1),
+            _ => {}
+        }
+    }
+    // (A program with a second one without bounds checks has its one place in the bridge's table.)
+    if crate::mac_switches::nobounds_hash(&cs.hash) {
+        return;
+    }
+    let Some(host) = cs.translate_second(which) else { return };
+    let made = || -> Result<(), String> {
+        let first = cs.translated().ok_or("no first translation")?;
+        if !binds_alike(&host, &first.host) {
+            return Err("it does not bind as the first".into());
+        }
+        let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).map_err(|e| e.to_string())?;
+        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0))
+    };
+    match made() {
+        Ok(()) => tracing::info!(hash = %cs.hash, ?which, plain = format_args!("{:#x}", plain.handle), "VICTORY_METAL_AB: also built the second way"),
+        Err(e) => tracing::warn!(hash = %cs.hash, ?which, error = %e, "VICTORY_METAL_AB: not built the second way; it runs alike in both halves"),
     }
 }
 

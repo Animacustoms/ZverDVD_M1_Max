@@ -166,6 +166,7 @@ const EARLY: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    rcp_fast: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -354,6 +355,7 @@ const WRITERS: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    rcp_fast: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

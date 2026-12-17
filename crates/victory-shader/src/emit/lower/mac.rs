@@ -322,6 +322,9 @@ pub(crate) struct Mac {
     /// from macbox-gdk a7b3583). Not exact: a zero's sign, and a median with
     /// a NaN among its operands.
     pub fast_minmax: bool,
+    /// `v_rcp_f32` and `v_rcp_iflag_f32` divide with `arcp`
+    /// (`emit::Options::rcp_fast`).
+    pub rcp_fast: bool,
 }
 
 thread_local! {

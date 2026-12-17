@@ -10,6 +10,9 @@ thread_local! {
     /// The clean-up passes ([`opt`]) that [`Shader::new`] gives the programs
     /// this thread makes, while a [`CleanScope`] says so (mac).
     static CLEAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether compute modules finished on this thread share the constants
+    /// their loops read ([`LoopConstantsScope`]).
+    static LOOP_CONSTANTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Gives the programs this thread makes the clean-up passes `passes`
@@ -26,6 +29,22 @@ impl CleanScope {
 impl Drop for CleanScope {
     fn drop(&mut self) {
         CLEAN.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac (`emit::Options::loop_constants`): as [`CleanScope`], whether the
+/// modules made from here on get `Module::share_loop_constants`.
+pub(crate) struct LoopConstantsScope(bool);
+
+impl LoopConstantsScope {
+    pub(crate) fn new(on: bool) -> Self {
+        LoopConstantsScope(LOOP_CONSTANTS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for LoopConstantsScope {
+    fn drop(&mut self) {
+        LOOP_CONSTANTS.with(|c| c.set(self.0));
     }
 }
 
@@ -753,6 +772,10 @@ impl Shader {
             .then(|| opt::check::before(&self.m));
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // Mac: constants read in a compute program's loops, once a group.
+        if LOOP_CONSTANTS.with(std::cell::Cell::get) && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+            self.m.share_loop_constants();
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

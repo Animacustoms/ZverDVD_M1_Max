@@ -87,7 +87,85 @@ pub const STORE_THREADS: u32 = 32;
 /// t` of the second and stores it, four times, as element `to + t` of the
 /// first.
 pub fn read_and_store(options: Options) -> Result<HostShader, ShaderError> {
-    let words = [
+    read_make_and_store(
+        &[
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7E08_0302, // v_mov_b32 v4, v2
+            0x7E0A_0302, // v_mov_b32 v5, v2
+        ],
+        options,
+    )
+}
+
+/// [`read_and_store`] of the dword read, its reciprocal as `v_rcp_f32` and as
+/// `v_rcp_iflag_f32` give it, and what `chain` steps of `x = 1 / (0.5 + x)`
+/// make of it.
+pub fn reciprocals(chain: usize, options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
+        0x7E06_5502u32, // v_rcp_f32 v3, v2
+        0x7E08_5702,    // v_rcp_iflag_f32 v4, v2
+        0x7E0A_0302,    // v_mov_b32 v5, v2
+    ];
+    for _ in 0..chain {
+        words.push(0x060A_0AF0); // v_add_f32 v5, 0.5, v5
+        words.push(0x7E0A_5505); // v_rcp_f32 v5, v5
+    }
+    read_make_and_store(&words, options)
+}
+
+/// [`read_and_store`] of what a loop makes of constants of the raw view:
+/// five times over 24 of its dwords read by `s_buffer_load_dword` (the first
+/// 15 in turn) are folded into a float that begins as the thread's number; so
+/// is, at address `[60] + 4`, one whose address is read from it; and, in the
+/// fourth pass alone, the one at byte 256, past a view of 64. Its every
+/// field is that float.
+pub fn loop_constants(options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
+        0x7E04_0D00u32, // v_cvt_f32_u32 v2, v0
+        0xBE94_0380,    // s_mov_b32 s20, 0
+    ];
+    let head = words.len();
+    for k in 0..24u32 {
+        words.extend([
+            0xF420_0548,
+            0xFA00_0000 | 4 * (k % 15), // s_buffer_load_dword s21, s[16:19], 4 k
+            0xBF8C_C07F,                // s_waitcnt lgkmcnt(0)
+            0x1004_04F0,                // v_mul_f32 v2, 0.5, v2
+            0x0604_0415,                // v_add_f32 v2, s21, v2
+        ]);
+    }
+    words.extend([
+        0xF420_0608,
+        0xFA00_003C, // s_buffer_load_dword s24, s[16:19], 60
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_05C8,
+        0x3000_0004, // s_buffer_load_dword s23, s[16:19], s24 + 4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x0604_0417, // v_add_f32 v2, s23, v2
+        0xBF06_8314, // s_cmp_eq_u32 s20, 3
+        0xBF84_0005, // s_cbranch_scc0 over the five words
+        0xF420_0588,
+        0xFA00_0100, // s_buffer_load_dword s22, s[16:19], 256
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x1004_04F0, // v_mul_f32 v2, 0.5, v2
+        0x0604_0416, // v_add_f32 v2, s22, v2
+        0x8014_8114, // s_add_u32 s20, s20, 1
+        0xBF0A_8514, // s_cmp_lt_u32 s20, 5
+    ]);
+    let back = head as i32 - (words.len() as i32 + 1);
+    words.extend([
+        0xBF85_0000 | u32::from(back as i16 as u16), // s_cbranch_scc1 the loop
+        0x7E06_0302,                                 // v_mov_b32 v3, v2
+        0x7E08_0302,                                 // v_mov_b32 v4, v2
+        0x7E0A_0302,                                 // v_mov_b32 v5, v2
+    ]);
+    read_make_and_store(&words, options)
+}
+
+/// [`read_and_store`] with `make` between the two: v2 is the dword read, v2
+/// to v5 are stored.
+fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
         0xBE86_0300u32, // s_mov_b32 s6, s0
         0xBE87_0380,    // s_mov_b32 s7, 0
         0xF408_0203,
@@ -103,13 +181,13 @@ pub fn read_and_store(options: Options) -> Result<HostShader, ShaderError> {
         0xE030_1000,
         0x8004_0201, // buffer_load_dword v2, v1, s[16:19], 0 offen
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0x7E06_0302, // v_mov_b32 v3, v2
-        0x7E08_0302, // v_mov_b32 v4, v2
-        0x7E0A_0302, // v_mov_b32 v5, v2
+    ];
+    words.extend(make);
+    words.extend([
         0xE01C_2000,
         0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
         0xBF81_0000, // s_endpgm
-    ];
+    ]);
     let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
     let view = |slot: u8, kind| UsedResource {
         kind,

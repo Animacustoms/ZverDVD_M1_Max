@@ -4191,6 +4191,238 @@ mod tests {
         }
     }
 
+    /// `VICTORY_LOOP_CONSTANTS` (`Options::loop_constants`): a program whose
+    /// loop reads constants gives the same with them read once a group: from
+    /// the view, from an address read from it, and past its end in a branch
+    /// taken once (0, and no fault, also where the branch is never taken and
+    /// for a null view).
+    #[test]
+    fn constants_shared_by_a_group_are_those_the_loop_read() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs};
+        let name = "constants_shared_by_a_group_are_those_the_loop_read";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let made = [false, true].map(|loop_constants| {
+            let host = test_programs::loop_constants(Options { loop_constants, store_guard: true, ..Options::default() }).expect("translated");
+            let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+            assert!(layout == views.layout);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+            (host.dxil, m.compute_pipeline(&container).expect("pipeline").handle)
+        });
+        let shares = |dxil: &[u8]| dxil.windows(8).any(|w| w == b"loop_con") || made[0].0.len() < dxil.len();
+        assert!(made[0].0 != made[1].0 && shares(&made[1].0), "nothing was shared");
+        let mut random = 0x1234_5679u32;
+        for round in 0..64 {
+            for k in 0..64u64 {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                let value = if k == 15 { (random >> 8) % 20 * 4 } else { (random as i32 as f32 / 65536.0).to_bits() };
+                // SAFETY: the GPU is idle; inside `data`.
+                unsafe { ((views.memory[0] + 4 * k) as *mut u32).write(value) };
+            }
+            let [plain, shared] = [0, 1].map(|k: usize| views.run(made[k].1, 0, 0));
+            // On the CPU, as the program does it.
+            // SAFETY: as above.
+            let data = |byte: u32| if byte < 64 { unsafe { ((views.memory[0] + u64::from(byte)) as *const f32).read() } } else { 0.0 };
+            // SAFETY: as above.
+            let far = unsafe { ((views.memory[0] + 60) as *const u32).read() } + 4;
+            for (t, (p, s)) in plain.iter().zip(&shared).enumerate().take(16) {
+                let mut want = t as f32;
+                for pass in 0..5 {
+                    (0..24u32).for_each(|k| want = 0.5 * want + data(4 * (k % 15)));
+                    want += data(far);
+                    if pass == 3 {
+                        want = 0.5 * want + 0.0;
+                    }
+                }
+                assert_eq!(p, s, "round {round}, thread {t}");
+                assert!((p[0] - want).abs() <= want.abs() * 1e-5 + 1e-2, "round {round}, thread {t}: {} and not {want}", p[0]);
+            }
+        }
+        // A null view: zeros throughout, and the GPU goes on.
+        // SAFETY: the GPU is idle; the heap's third entry, put back below.
+        let entry = unsafe { (views.memory[3] as *mut Entry).add(2).replace(Entry { gpu: pages::null_gpu(false), ..Entry::default() }) };
+        assert_eq!(views.run(made[0].1, 0, 0), views.run(made[1].1, 0, 0), "a null view");
+        // SAFETY: as above.
+        unsafe { (views.memory[3] as *mut Entry).add(2).write(entry) };
+        let arguments = views.arguments(1, 2, 0, 0);
+        let mut took = [Vec::new(), Vec::new()];
+        for k in 0..24 {
+            let which = (k + k / 2) % 2;
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(made[which].1, views.threads, (views.heap.handle, 0), &arguments, [4096, 16, 1]);
+            let start = std::time::Instant::now();
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(20)) >= serial);
+            took[which].push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        assert_eq!(m.errors(), 0);
+        let [plain, shared] = took.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        println!("{name}: 65,536 groups of 32 threads: read in the loop {plain:.2} ms, shared {shared:.2} ms");
+        for (_, p) in made {
+            m.release(p);
+        }
+    }
+
+    /// `VICTORY_METAL_AB=rcp` and `=loops` over its windows: a program with a
+    /// second pipeline of another container runs as the first in one half and
+    /// as the second in the other, in turn; released, it leaves the others'.
+    #[test]
+    #[ignore = "22 seconds; needs VICTORY_METAL_AB=loops or rcp, VICTORY_METAL_GPU_TIMES=1"]
+    fn the_halves_of_a_run_of_two_translations_take_turns() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs};
+        let which = match std::env::var("VICTORY_METAL_AB").as_deref() {
+            Ok("rcp") => crate::mac_switches::Second::Rcp,
+            Ok("loops") => crate::mac_switches::Second::Loops,
+            _ => panic!("VICTORY_METAL_AB"),
+        };
+        let m = crate::metal::metal().expect("the bridge");
+        let views = PastViews::new(m);
+        let host = test_programs::reciprocals(0, Options { store_guard: true, ..Options::default() }).expect("translated");
+        let second = with_root_signature(&host.dxil, &views.layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+        // (Many others in the table, one of them gone.)
+        let others: Vec<Handle> = (0..40).map(|_| past_views_program(m, true).2.handle).collect();
+        others.iter().for_each(|&p| m.second_pipeline(&second, p, which, 0xB).expect("a second pipeline"));
+        let (.., first, _) = past_views_program(m, true);
+        m.time_chain(first.handle, 1);
+        m.second_pipeline(&second, first.handle, which, 0xA).expect("a second pipeline");
+        m.release(others[7]);
+        let alone = past_views_program(m, true).2.handle;
+        let mut pulled = crate::metal::pull_merge_tests::Pulled::new(m);
+        let (mut halves, mut steps) = (Vec::new(), 0u32);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(22) {
+            pulled.step();
+            let got = views.run(first.handle, 0, 0);
+            let half = match got[2] {
+                [102.0, 102.0, 102.0, 102.0] => 'A',
+                [102.0, r, _, 102.0] if (r - 1.0 / 102.0).abs() < 1e-6 => 'B',
+                other => panic!("step {steps}: {other:?}"),
+            };
+            assert_eq!(views.run(alone, 0, 0)[2], [102.0; 4], "a program with no second one");
+            if steps % 50 == 0 {
+                views.run(others[20], 0, 0);
+            }
+            if halves.last().is_none_or(|&(h, _)| h != half) {
+                halves.push((half, start.elapsed().as_millis()));
+            }
+            steps += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("{steps} steps; halves from (ms): {halves:?}");
+        assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
+    }
+
+    /// `VICTORY_RCP_FAST=1` (`Options::rcp_fast`): the reciprocals of a
+    /// translated program, as Metal compiles it, beside the exact ones and
+    /// beside the console's bound (one unit in the last place of the exact
+    /// result): infinities for zeros with their sign, zeros for infinities
+    /// with theirs, NaN for NaN; and what a chain of them costs.
+    #[test]
+    fn fast_reciprocals_keep_zeros_infinities_and_signs() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs};
+        let name = "fast_reciprocals_keep_zeros_infinities_and_signs";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let make = |fast: bool, chain: usize| {
+            let host = test_programs::reciprocals(chain, Options { rcp_fast: fast, store_guard: true, ..Options::default() }).expect("translated");
+            let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+            assert!(layout == views.layout);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+            (host.dxil, m.compute_pipeline(&container).expect("pipeline").handle)
+        };
+        let ((exact_dxil, exact), (fast_dxil, fast)) = (make(false, 1), make(true, 1));
+        assert!(exact_dxil != fast_dxil);
+        let ulps = |a: f32, b: f32| (a.to_bits() as i32).abs_diff(b.to_bits() as i32);
+        let (mut worst, mut count) = ([0u32; 2], 0u32);
+        let mut random = 0x9E37_79B9u32;
+        for round in 0..256 {
+            let xs: [f32; 16] = std::array::from_fn(|k| match (round, k) {
+                (0, 0..16) => [
+                    0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0, -1.0, 2.0, 3.0, -3.0, 1.0e-30, -1.0e30, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 8.0e37, 0.1,
+                ][k],
+                _ => {
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    // Any sign and bits, the exponents whose reciprocal is no denormal.
+                    f32::from_bits(random & 0x807F_FFFF | (2 + (random >> 23) % 250) << 23)
+                }
+            });
+            // SAFETY: the GPU is idle; the raw view's 16 dwords.
+            unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), views.memory[0] as *mut f32, 16) };
+            for (which, pipeline) in [exact, fast].into_iter().enumerate() {
+                let got = views.run(pipeline, 0, 0);
+                for (x, [read, rcp, iflag, _]) in xs.iter().zip(&got) {
+                    let want = 1.0 / x;
+                    for r in [rcp, iflag] {
+                        if x.is_nan() {
+                            assert!(read.is_nan() && r.is_nan(), "{x}: {r}");
+                        } else if *x == 0.0 || x.is_infinite() {
+                            assert_eq!(r.to_bits(), want.to_bits(), "1 / {x:?} is {r:?}");
+                        } else {
+                            assert_eq!(r.is_sign_negative(), x.is_sign_negative(), "1 / {x:?} is {r:?}");
+                            worst[which] = worst[which].max(ulps(*r, want));
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Denormal operands, and operands whose reciprocal is one: what the
+        // exact division gives on this GPU, the fast one gives.
+        let edges: [f32; 16] = [
+            1.0e-40, -1.0e-40, 1.0e-45, -1.0e-45, 1.1e-38, -1.1e-38, 2.0e-39, -2.0e-39, 1.0e38, -1.0e38, 2.0e38, -2.0e38, f32::MAX, f32::MIN, 8.6e37, 1.7e38,
+        ];
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(edges.as_ptr(), views.memory[0] as *mut f32, 16) };
+        let [of_exact, of_fast] = [exact, fast].map(|p| views.run(p, 0, 0));
+        for ((x, e), f) in edges.iter().zip(&of_exact).zip(&of_fast) {
+            println!("{name}: 1 / {x:e}: exact {:e}, fast {:e}", e[1], f[1]);
+            assert_eq!((e[1].to_bits(), e[2].to_bits()), (f[1].to_bits(), f[2].to_bits()), "1 / {x:e}");
+        }
+        println!("{name}: of {count}, the farthest from 1 / x in units of the last place: exact {}, fast {}", worst[0], worst[1]);
+        assert!(worst[0] <= 1 && worst[1] <= 2, "{worst:?}");
+        for p in [exact, fast] {
+            m.release(p);
+        }
+        // What they cost: 512 in a row a thread.
+        let chains = [make(false, 512).1, make(true, 512).1];
+        let arguments = views.arguments(1, 2, 0, 0);
+        let mut took = [Vec::new(), Vec::new()];
+        for k in 0..24 {
+            let which = (k + k / 2) % 2;
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(chains[which], views.threads, (views.heap.handle, 0), &arguments, [4096, 16, 1]);
+            let start = std::time::Instant::now();
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(20)) >= serial);
+            took[which].push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        assert_eq!(m.errors(), 0);
+        let [exact, fast] = took.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        println!("{name}: 65,536 groups of 32 threads, 512 reciprocals and sums each: exact {exact:.2} ms, fast {fast:.2} ms");
+        for p in chains {
+            m.release(p);
+        }
+    }
+
     /// `VICTORY_METAL_AB=bounds` over its windows (`pull_say`'s, five seconds
     /// each, which want a pulled draw now and then): a listed program's
     /// dispatch runs with bounds checks or without, the halves in turn, and

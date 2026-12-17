@@ -250,6 +250,13 @@ impl Metal {
         self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title]).map(|_| ())
     }
 
+    /// `VICTORY_METAL_AB=rcp` and `=loops`: a pipeline of `dxil`, the program
+    /// of `plain` translated with that switch, for the bridge to run in
+    /// `plain`'s place in every other window (it owns it, as above).
+    pub(crate) fn second_pipeline(&self, dxil: &[u8], plain: Handle, which: crate::mac_switches::Second, title: u64) -> Result<(), String> {
+        self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title]).map(|_| ())
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {

@@ -1015,7 +1015,9 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 /// Empty batches and fence signals may pay immediately only once both the GPU
 /// has reached `last` and no earlier serial's writes/signals are still queued
 /// in `owed` waiting for the completion thread to pay them, or taken from it
-/// and being paid by another thread ([`settle`]).
+/// and being paid by another thread ([`settle`]). The submit worker pays so
+/// without [`PAYING`], which is right only while it alone adds to `owed`: what
+/// another thread added meanwhile could be paid before it.
 fn can_pay_immediately(c: &CompletionState, completed: u64) -> bool {
     c.owed.is_empty() && c.paying == 0 && completed >= c.last
 }

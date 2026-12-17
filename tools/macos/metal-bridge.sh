@@ -3533,8 +3533,27 @@ static void conc_drop(u64 handle)
 // programs by its hash must tell the two apart: the IR cache by its key; the binary archive by the converted
 // function. The lists by FNV (VICTORY_METAL_CONCURRENT_PIPES, VICTORY_METAL_SPLIT_FNV, pf_note) hold handles, and only
 // the first pipeline has one. Under nb_lock. `nb_chain`: the pipelines whose encoders the "ab bounds" line times.
-#define NB_MAX 64
-static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used; } nb[NB_MAX];
+// VICTORY_METAL_AB=rcp and =loops (with VICTORY_RCP_FAST=1 and VICTORY_LOOP_CONSTANTS): a compute program translated
+// with the switch is another container; its pipeline is the second one of the same program's without it, in the
+// same table (`ab`: NB_BOUNDS, NB_RCP, NB_LOOPS), and runs in its place in the command buffers begun in a B window.
+#define NB_MAX 4096
+enum { NB_BOUNDS, NB_RCP, NB_LOOPS };
+static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used, ab; } nb[NB_MAX];
+// By the first pipeline's handle, its place in `nb` plus one (open addressing; made again when one goes).
+static uint16_t nb_at[4 * NB_MAX];
+static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 50); } // of 4 * NB_MAX
+static void nb_enter(int i)
+{
+    uint32_t k = nb_hash(nb[i].plain);
+    while (nb_at[k]) k = (k + 1) % (4 * NB_MAX);
+    nb_at[k] = (uint16_t)(i + 1);
+}
+static int nb_find(u64 handle)
+{
+    for (uint32_t k = nb_hash(handle); nb_at[k]; k = (k + 1) % (4 * NB_MAX))
+        if (nb[nb_at[k] - 1].plain == handle) return nb_at[k] - 1;
+    return -1;
+}
 static _Atomic int nb_n;
 static int nb_listed;
 static u64 nb_chain[2][8];
@@ -3542,13 +3561,13 @@ static int nb_chain_n[2];
 static NSMutableArray *nb_gone; // of released pipelines: kept, a command buffer in flight may still run one
 static _Atomic u64 nb_runs;     // dispatches run without bounds checks, since the last line
 static os_unfair_lock nb_lock = OS_UNFAIR_LOCK_INIT;
-// The pipeline to run for `handle`: its second one if it has one.
-static u64 nb_swap(u64 handle)
+// The pipeline to run for `handle`: its second one if it has one of a kind in `kinds` (bits by NB_*).
+static u64 nb_swap(u64 handle, int kinds)
 {
     u64 to = handle;
     os_unfair_lock_lock(&nb_lock);
-    for (int i = 0, n = atomic_load(&nb_n); i < n; i++)
-        if (nb[i].plain == handle) { to = (u64)(uintptr_t)(__bridge void *)nb[i].pipe; nb[i].used = 1; break; }
+    const int i = nb_find(handle);
+    if (i >= 0 && (kinds >> nb[i].ab & 1)) { to = (u64)(uintptr_t)(__bridge void *)nb[i].pipe; nb[i].used = 1; }
     os_unfair_lock_unlock(&nb_lock);
     if (to != handle) atomic_fetch_add(&nb_runs, 1);
     return to;
@@ -3564,6 +3583,8 @@ static void nb_drop(u64 handle)
             nb[i] = nb[n - 1];
             nb[n - 1].pipe = nil;
             atomic_store(&nb_n, n - 1);
+            memset(nb_at, 0, sizeof nb_at);
+            for (int j = 0; j < n - 1; j++) nb_enter(j);
             break;
         }
     for (int c = 0; c < 2; c++)
@@ -3621,7 +3642,8 @@ static NTSTATUS make_pipeline(void *p)
         a->ok = 1;
         return 0;
     }
-    const int nobounds = a->kind == 0x100;
+    // 0x400: its second pipeline, of another container (`threads_x` NB_RCP or NB_LOOPS, `threads_y` as above).
+    const int nobounds = a->kind == 0x100, second = a->kind == 0x400, second_ab = second ? (int)a->threads_x : NB_BOUNDS;
     const u64 plain = a->handle, title = a->threads_y;
     if (nobounds) nb_listed = (int)a->threads_x;
     // A mask without the checks (VICTORY_METAL_MSC_FLAGS=0x486) builds both alike, under two keys and at two
@@ -3634,7 +3656,7 @@ static NTSTATUS make_pipeline(void *p)
         SAY(a->err, "the converter's mask has no bounds checks to leave out");
         return 0;
     }
-    if (a->kind != 0 && !nobounds) {
+    if (a->kind != 0 && !nobounds && !second) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
     }
@@ -3688,20 +3710,22 @@ static NTSTATUS make_pipeline(void *p)
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
             return 0;
         }
-        if (nobounds) {
+        if (nobounds || second) {
             // Never the checked one again, from whatever cache: that would measure nothing.
             if ((u64)(uintptr_t)(__bridge void *)pipeline == plain || pipeline == nil) {
-                SAY(a->err, "the pipeline with bounds checks came back");
+                SAY(a->err, "the first pipeline came back");
                 return 0;
             }
             os_unfair_lock_lock(&nb_lock);
             const int at = atomic_load(&nb_n);
             if (at < NB_MAX) {
-                nb[at].plain = plain; nb[at].title = title; nb[at].pipe = pipeline; nb[at].used = 0;
+                nb[at].plain = plain; nb[at].title = title; nb[at].pipe = pipeline; nb[at].used = 0; nb[at].ab = second_ab;
+                nb_enter(at);
                 atomic_store(&nb_n, at + 1);
             }
             os_unfair_lock_unlock(&nb_lock);
-            if (at >= NB_MAX) { SAY(a->err, "more than %d pipelines without bounds checks", NB_MAX); return 0; }
+            if (at >= NB_MAX) { SAY(a->err, "more than %d second pipelines", NB_MAX); return 0; }
+            if (second) { a->ok = 1; return 0; }
             fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS: program %016llx: pipeline %#llx with bounds checks, %#llx without (different); "
                     "IR cache keys %.12s and %.12s\n", title, plain, (u64)(uintptr_t)(__bridge void *)pipeline,
                     ir_cache_key(a->dxil, a->len, PLAIN, 0, 0).UTF8String, ir_cache_key(a->dxil, a->len, PLAIN, 0, 1).UTF8String);
@@ -5214,7 +5238,7 @@ static int pull_sort(void)
     if (on < 0) { const char *v = getenv("VICTORY_METAL_MESH_PULL_SORT"); on = v && strcmp(v, "1") == 0; }
     return on;
 }
-// VICTORY_METAL_AB=<pad|tile16|merge|bounds> (a measure, off by default): the switch named works only in every other mesh pull
+// VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void)
@@ -5978,8 +6002,9 @@ static int swt_n;
 static u64 swt_chains;
 // VICTORY_METAL_AB=bounds: the GPU time of the two chains' compute encoders (by their first pipeline, as the "gpu by
 // compute pipeline" lines) by the half their command buffer ran in, and the command buffers; under gt_lock.
-static double nb_ab_ms[2][2];
-static u64 nb_ab_n[2][2], nb_ab_cbs[2], nb_said_ns;
+// And of all compute encoders ([2]).
+static double nb_ab_ms[2][3];
+static u64 nb_ab_n[2][3], nb_ab_cbs[2], nb_said_ns;
 static void nb_say(int half)
 {
     char line[512];
@@ -5994,7 +6019,7 @@ static void nb_say(int half)
         os_unfair_lock_lock(&nb_lock);
         for (int i = 0, n = atomic_load(&nb_n); i < n; i++) {
             int seen = !nb[i].used;
-            for (int j = 0; j < i; j++) if (nb[j].used && nb[j].title == nb[i].title) seen = 1;
+            for (int j = 0; n <= 256 && j < i; j++) if (nb[j].used && nb[j].title == nb[i].title) seen = 1;
             used += !seen;
         }
         const int built = atomic_load(&nb_n);
@@ -6003,6 +6028,11 @@ static void nb_say(int half)
         if (!half)
             snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu\n",
                      used, nb_listed, built, atomic_exchange(&nb_runs, 0));
+        else if (strcmp(ab_name(), "bounds") != 0)
+            snprintf(line, sizeof line, "victory_metal: ab %s (5 s): programs %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu, all compute %.3f/%llu; B 2815 %.3f/%llu, "
+                 "4e65 %.3f/%llu, all compute %.3f/%llu; command buffers A %llu, B %llu; second pipelines %d, their dispatches %llu\n", ab_name(), used,
+                 nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[0][2], nb_ab_n[0][2], nb_ab_ms[1][0], nb_ab_n[1][0],
+                 nb_ab_ms[1][1], nb_ab_n[1][1], nb_ab_ms[1][2], nb_ab_n[1][2], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0));
         else snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],
@@ -6053,6 +6083,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 if (g < 0 && gr_n < GR_MAX) { g = gr_n++; gr_h[g] = rec[i].pipe; gr_ms[g] = 0; gr_vms[g] = 0; gr_fms[g] = 0; gr_enc[g] = 0; gr_calls[g] = 0; gr_pchg[g] = 0; gr_w[g] = rec[i].w; gr_h_px[g] = rec[i].h; }
                 if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; gr_pchg[g] += rec[i].pchg; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
             }
+            if (nb_half && k == 0) { nb_ab_ms[nb_half - 1][2] += ms; nb_ab_n[nb_half - 1][2]++; }
             if (nb_half && k == 0 && rec[i].pipe) {
                 const int chain = nb_chain_of(rec[i].pipe);
                 if (chain >= 0) { nb_ab_ms[nb_half - 1][chain] += ms; nb_ab_n[nb_half - 1][chain]++; }
@@ -6586,8 +6617,11 @@ static NTSTATUS submit(void *p)
         struct gt_rec gt_rec[GT_MAX];
         // VICTORY_METAL_NOBOUNDS: whether this command buffer's dispatches of the listed programs run without bounds
         // checks; with VICTORY_METAL_AB=bounds also its half (1 A, 2 B; else 0), read here once for both.
-        const int nb_b = ab_for("bounds"), nb_on = nb_b && atomic_load(&nb_n);
-        const int nb_half = ab_name() && strcmp(ab_name(), "bounds") == 0 ? 1 + (nb_b != 0) : 0;
+        // (And so for the second pipelines of VICTORY_METAL_AB=rcp and =loops.)
+        const int nb_b = ab_for("bounds"), nb_second = atomic_load(&ab_b) ? 1 << NB_RCP | 1 << NB_LOOPS : 0;
+        const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
+        const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0);
+        const int nb_half = nb_named ? 1 + (atomic_load(&ab_b) != 0) : 0;
         int gt_n = 0, gt_untimed = 0;
         struct gt_rec *gt_cur = NULL;
         if (gt_enabled()) {
@@ -7098,7 +7132,7 @@ static NTSTATUS submit(void *p)
                             if (gq_n < gq_cap) gq[gq_n++] = (struct gq_job){ (int)(gt_cur - gt_rec), (uint32_t)records, off };
                         }
                     }
-                    const u64 run_ = nb_on ? nb_swap(o[8]) : o[8];
+                    const u64 run_ = nb_on ? nb_swap(o[8], nb_on) : o[8];
                     if (cur_cpipe != run_) { [compute setComputePipelineState:OBJ(run_)]; cur_cpipe = run_; ED_POST(compute, "indirect dispatch", o[8]); LAB_POST(o[8]); }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -7256,7 +7290,7 @@ static NTSTATUS submit(void *p)
                     gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                     if (sw_chain) gt_cur->chain = (uint32_t)sw_chain;
                 }
-                const u64 run_ = nb_on ? nb_swap(o[0]) : o[0];
+                const u64 run_ = nb_on ? nb_swap(o[0], nb_on) : o[0];
                 if (cur_cpipe != run_) { [compute setComputePipelineState:OBJ(run_)]; cur_cpipe = run_; ED_POST(compute, "dispatch", o[0]); LAB_POST(o[0]); }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
