@@ -195,14 +195,21 @@ struct CompletionState {
     /// By serial, in order.
     owed: VecDeque<(u64, Owed)>,
     last: u64,
+    /// Entries taken from `owed` whose payment is not over ([`settle`]).
+    paying: usize,
 }
+
+/// Held while what finished serials owe is paid, so that it is paid in their
+/// order whichever threads look ([`settle`]). Taken before [`COMPLETION`];
+/// nothing paid under it takes a lock of this queue but that and [`PENDING`].
+static PAYING: Mutex<()> = Mutex::new(());
 
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
+static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0, paying: 0 });
 /// Wakes the completion thread when something is owed.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -309,30 +316,45 @@ pub(crate) fn flush_submits() {
     }
 }
 
-/// Pays what every finished serial owes outside any queue lock; returns whether
+/// Pays what every finished serial owes, in their order; returns whether
 /// anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
-    let done = m.completed();
-    let finished: Vec<Owed> = {
-        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            out.push(c.owed.pop_front().unwrap().1);
-        }
-        out
-    };
-    if finished.is_empty() {
-        return false;
-    }
-    for owed in finished {
-        pay(owed);
-    }
-    true
+    settle(&PAYING, &COMPLETION, || m.completed(), pay)
 }
 
-fn pay(owed: Owed) {
+/// Pays the entries of `completion` up to the serial `done` gives, oldest
+/// first, one thread at a time under `paying`: a thread that takes later ones
+/// pays them after those another took before it, so that the title is never
+/// told of a later submission before an earlier one's copies have landed.
+/// What they held is let go after that lock. Whether there were any.
+fn settle(paying: &Mutex<()>, completion: &Mutex<CompletionState>, done: impl Fn() -> u64, pay: impl Fn(&mut Owed)) -> bool {
+    let state = || completion.lock().unwrap_or_else(|e| e.into_inner());
+    let due = |c: &CompletionState, done: u64| c.owed.front().is_some_and(|(serial, _)| *serial <= done);
+    // (Nothing of ours to pay: another thread's payment is not waited for.)
+    let now = done();
+    if !due(&state(), now) {
+        return false;
+    }
+    let mut finished: Vec<Owed> = Vec::new();
+    {
+        let _paying = paying.lock().unwrap_or_else(|e| e.into_inner());
+        let now = done();
+        {
+            let mut c = state();
+            while due(&c, now) {
+                finished.push(c.owed.pop_front().unwrap().1);
+            }
+            c.paying = finished.len();
+        }
+        finished.iter_mut().for_each(pay);
+        state().paying = 0;
+    }
+    !finished.is_empty()
+}
+
+fn pay(owed: &mut Owed) {
     let mut texbacks = Vec::new();
     for seg in &owed.segments {
         seg.finish_downloads();
@@ -341,10 +363,10 @@ fn pay(owed: Owed) {
     if !texbacks.is_empty() {
         crate::texback::land_all_metal(&texbacks);
     }
-    for (address, what, bytes) in owed.writes {
+    for (address, what, bytes) in std::mem::take(&mut owed.writes) {
         what.write(address as *mut u8, bytes);
     }
-    for (fence, value) in owed.signals {
+    for (fence, value) in std::mem::take(&mut owed.signals) {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
@@ -833,7 +855,7 @@ fn workers() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if can_pay_immediately(&c, m.completed()) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -843,8 +865,9 @@ fn workers() {
                                 (p, last)
                             };
                             record_committed_token(seq, last);
-                            if let Some(owed) = pay_now {
-                                pay(owed);
+                            if let Some(mut owed) = pay_now {
+                                pay(&mut owed);
+                                drop(owed);
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -902,7 +925,7 @@ fn workers() {
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if can_pay_immediately(&c, m.completed()) {
                                 true
                             } else {
                                 let last = c.last;
@@ -991,9 +1014,10 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 
 /// Empty batches and fence signals may pay immediately only once both the GPU
 /// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
+/// in `owed` waiting for the completion thread to pay them, or taken from it
+/// and being paid by another thread ([`settle`]).
+fn can_pay_immediately(c: &CompletionState, completed: u64) -> bool {
+    c.owed.is_empty() && c.paying == 0 && completed >= c.last
 }
 
 #[cfg(test)]
@@ -1028,16 +1052,80 @@ mod tests {
 
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
-        let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
+        let mut c = CompletionState { owed: VecDeque::new(), last: 5, paying: 0 };
+        assert!(can_pay_immediately(&c, 5));
+        assert!(!can_pay_immediately(&c, 4));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
+        owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        assert!(!can_pay_immediately(&c, 5));
+        assert!(!can_pay_immediately(&c, 99));
 
-        owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
+        // And those another thread took and is still paying.
+        c.owed.pop_front();
+        c.paying = 1;
+        assert!(!can_pay_immediately(&c, 99));
+        c.paying = 0;
+        assert!(can_pay_immediately(&c, 5));
+    }
+
+    /// Several threads looking for what is finished at once, with the submit
+    /// worker paying by itself what it finds nothing before: everything is
+    /// paid once, in the order of the serials, and a thread that looked while
+    /// nothing was due goes on.
+    #[test]
+    fn what_finished_serials_owe_is_paid_in_order_by_many_threads() {
+        const SERIALS: u64 = 3000;
+        let paying = Mutex::new(());
+        let completion = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0, paying: 0 });
+        let (done, paid) = (AtomicU64::new(0), Mutex::new(Vec::new()));
+        // A payment: long at times (a copy into title memory), then told of.
+        let pay = |o: &mut Owed| {
+            if o.serial % 7 == 0 {
+                std::thread::sleep(Duration::from_micros(50));
+            } else if o.serial % 3 == 0 {
+                std::thread::yield_now();
+            }
+            paid.lock().unwrap().push(o.serial);
+        };
+        let mut alone = 0;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while paid.lock().unwrap().len() < SERIALS as usize {
+                        settle(&paying, &completion, || done.load(Ordering::Acquire), pay);
+                    }
+                });
+            }
+            for serial in 1..=SERIALS {
+                let mut owed = Owed { serial, ..Default::default() };
+                let mut c = completion.lock().unwrap();
+                // (Every tenth comes when all before it is paid.)
+                while serial % 10 == 0 && !can_pay_immediately(&c, done.load(Ordering::Acquire)) {
+                    drop(c);
+                    std::thread::yield_now();
+                    c = completion.lock().unwrap();
+                }
+                if serial % 2 == 0 && can_pay_immediately(&c, done.load(Ordering::Acquire)) {
+                    // (An empty batch behind the last serial, as the worker's.)
+                    drop(c);
+                    alone += 1;
+                    pay(&mut owed);
+                    continue;
+                }
+                c.last = serial;
+                owe(&mut c.owed, serial, owed);
+                drop(c);
+                done.store(serial, Ordering::Release);
+                if serial % 5 == 0 {
+                    std::thread::sleep(Duration::from_micros(60));
+                }
+            }
+        });
+        let paid = paid.into_inner().unwrap();
+        let first = paid.windows(2).find(|w| w[0] > w[1]);
+        assert_eq!((paid.len() as u64, first), (SERIALS, None), "told of a later one first");
+        assert!(alone >= SERIALS / 10, "{alone} paid by the worker at once");
+        assert_eq!(completion.lock().unwrap().paying, 0);
     }
 }
