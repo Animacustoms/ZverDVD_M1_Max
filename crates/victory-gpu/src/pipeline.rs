@@ -272,7 +272,7 @@ impl Shader {
     /// What it is translated with: its own options or this run's, and with
     /// what hangs on its stage.
     fn options(&self) -> victory_shader::emit::Options {
-        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = self.options.unwrap_or_else(crate::translation_options);
         // mac: a compute program built without bounds checks guards its writes.
         options.store_guard_all = self.stage == "compute" && crate::mac_switches::nobounds_all_hash(&self.hash);
         options
@@ -359,7 +359,7 @@ impl Shader {
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
-                            .filter(|_| crate::shader_cache::under_wine())
+                            .filter(|_| crate::under_wine())
                         {
                             tracing::warn!(
                                 hash = %self.hash,
@@ -513,7 +513,7 @@ fn link_mesh_outputs() -> bool {
         merge_mesh_rows() != 0
             || match std::env::var_os("VICTORY_LINK_MESH_OUTPUTS") {
                 Some(v) => crate::switch::value_is_on(Some(&v)),
-                None => crate::shader_cache::under_wine(),
+                None => crate::under_wine(),
             }
     })
 }
@@ -544,7 +544,7 @@ pub(crate) fn merge_mesh_rows() -> u8 {
         // in the prison yard, as at level 6). `=7` adds a pixel-shader clip
         // for a pair still over the limit (none now), `=6` is the order
         // alone, `=3` the reorder before the measured rule, `=0` off.
-        let default = if crate::shader_cache::under_wine() { 8 } else { 0 };
+        let default = if crate::under_wine() { 8 } else { 0 };
         std::env::var("VICTORY_MERGE_MESH_ROWS").ok().and_then(|v| v.parse().ok()).filter(|m| *m <= 8).unwrap_or(default)
     })
 }
@@ -574,7 +574,7 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_MESH_OVER_LIMIT") {
         Some(v) => !crate::switch::value_is_on(Some(&v)),
-        None => crate::shader_cache::under_wine(),
+        None => crate::under_wine(),
     })
 }
 
@@ -625,7 +625,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let options = crate::translation_options();
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -862,7 +862,7 @@ pub(crate) fn translate_merged(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mut options = crate::shader_cache::runtime_options();
+    let mut options = crate::translation_options();
     options.merged_draws = true;
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
@@ -1076,7 +1076,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         None
     } else {
         let container = ms.console_container();
-        let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = ms.options.unwrap_or_else(crate::translation_options);
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
