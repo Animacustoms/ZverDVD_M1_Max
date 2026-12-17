@@ -1045,23 +1045,11 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
-                let negative = step == -32;
-                let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
-                        break;
-                    }
-                    quant += 31;
-                }
-                quant_step += if negative {
-                    -(quant + step)
-                } else {
-                    quant + step
-                };
+                let more = step_extension(b);
+                quant_step += if step == -32 { -more } else { more };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1201,9 +1189,46 @@ fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
+/// What follows a quantisation step at the end of its range: numbers of 5
+/// bits, summed, up to and with the first that is not 31, or the packet's last
+/// 5 bits. (As WinMac #278, baba739, GPL-3.0: the last 5 were left unread, and
+/// the sum ended by the packet counted its last number twice.)
+fn step_extension(b: &mut Bits) -> i32 {
+    let mut sum = 0;
+    while b.pos + 5 <= b.end {
+        let more = b.read(5) as i32;
+        sum += more;
+        if more != 31 {
+            break;
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step's extension that ends with the packet, one that the packet
+    /// cuts off, and none.
+    #[test]
+    fn a_steps_extension_reads_to_the_packets_last_bit() {
+        for (numbers, end, sum, read) in [
+            (&[31u32, 31, 4][..], 15, 66, 15), // its last number is the packet's last
+            (&[31, 31, 4], 40, 66, 15),
+            (&[7, 31], 40, 7, 5),
+            (&[31, 31], 10, 62, 10), // cut off: what was read, once
+            (&[31, 31], 9, 31, 5),   // 4 bits are no number
+            (&[], 4, 0, 0),
+        ] {
+            let mut data = [0u8; 8];
+            for (i, &n) in numbers.iter().enumerate() {
+                put_bits(&mut data, 5 * i, 5, n);
+            }
+            let mut b = Bits { data: &data, pos: 0, end };
+            assert_eq!((step_extension(&mut b), b.pos), (sum, read), "{numbers:?} in {end} bits");
+        }
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
