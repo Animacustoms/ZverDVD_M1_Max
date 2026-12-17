@@ -298,6 +298,7 @@ pub(crate) fn present(
         *pending += 1;
         drop(pending);
         super::waits::add(super::waits::Wait::PresentQueue, queued.elapsed());
+        super::frame_thread::add(super::frame_thread::Part::PresentQueue, queued.elapsed());
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
 }
@@ -579,6 +580,8 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: one begun while another runs is counted (`VICTORY_MIRROR_PUT_OFF=1`).
     let _executing = crate::put_off::Executing::enter();
+    // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    let _inside = super::frame_thread::executing();
     let _began = Executing::now();
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
@@ -601,10 +604,13 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::descriptor::sync_heaps();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     crate::put_off::synced(synced.elapsed());
+    super::frame_thread::add(super::frame_thread::Part::HeapSync, synced.elapsed());
     if let Some(r) = &mut report {
         r.synced();
     }
+    let viewed = std::time::Instant::now();
     upload_viewed();
+    super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
     if let Some(r) = &mut report {
         r.uploaded();
     }

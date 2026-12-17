@@ -98,5 +98,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     if victory_loader::amd::wake_mode() {
         victory_gpu::fence::on_moved(victory_loader::amd::fence_moved);
     }
+    // `VICTORY_METAL_FRAME_THREAD=1` (log only): those waits by thread.
+    #[cfg(windows)]
+    victory_gpu::fence::waits_by_thread(victory_loader::amd::thread_waits);
     all
 }

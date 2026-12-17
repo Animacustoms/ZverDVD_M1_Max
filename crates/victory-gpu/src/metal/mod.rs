@@ -12,6 +12,7 @@ pub(crate) mod buffer_sources;
 pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
+pub(crate) mod frame_thread;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
