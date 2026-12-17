@@ -6,6 +6,13 @@
 use super::*;
 
 impl Lower<'_> {
+    /// Mac (`Mac::store_guard_all`): as [`Self::store_inside`], for what the
+    /// plain guard leaves out (atomics, byte and half stores, and stores by a
+    /// computed address); `guard` itself without the option.
+    fn write_inside(&mut self, h: V, at: V, width: u32, guard: Option<V>) -> Option<V> {
+        if self.x.mac.store_guard_all { self.store_inside(h, at, width, guard) } else { guard }
+    }
+
     /// Mac (`Mac::store_guard`): the lanes whose store of `width` at `at`
     /// lies inside buffer view `h` of the heap, among those of `guard`: in
     /// elements of a typed or structured view, in bytes of a raw one, as
@@ -467,7 +474,19 @@ impl Lower<'_> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
-            let at = self.begin_guarded(guard);
+            // (An atomic past the view's end gives 0, as the hardware's and
+            // the converter's checked one; a lane that is off keeps its own.)
+            let width = if index.is_some() { 1 } else { 4 };
+            let inside = self.write_inside(h, coords[0], width, guard);
+            let old = match guard {
+                _ if inside == guard => old,
+                Some(on) => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(self.cur, on, zero, old)
+                }
+                None => self.s.m.i32(0),
+            };
+            let at = self.begin_guarded(inside);
             if self.device_sync && returns {
                 self.barrier_with(self.cur, 2);
             }
@@ -522,6 +541,7 @@ impl Lower<'_> {
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
             let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), true, coherent, guard)?;
+            let guard = self.write_inside(h, at, 4, guard);
             let begin = self.begin_guarded(guard);
             for (op, v) in [(1, keep), (2, x)] {
                 let args = [h, self.s.m.i32(op), at, iu, iu, v];

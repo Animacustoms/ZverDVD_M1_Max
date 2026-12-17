@@ -3619,7 +3619,7 @@ static void conc_drop(u64 handle)
 // VICTORY_METAL_AB=rcp and =loops (with VICTORY_RCP_FAST=1 and VICTORY_LOOP_CONSTANTS): a compute program translated
 // with the switch is another container; its pipeline is the second one of the same program's without it, in the
 // same table (`ab`: NB_BOUNDS, NB_RCP, NB_LOOPS), and runs in its place in the command buffers begun in a B window.
-#define NB_MAX 4096
+#define NB_MAX 8192 // (a long drive makes 3,900 compute pipelines, VICTORY_METAL_AB=bounds_all a second of nearly each)
 enum { NB_BOUNDS, NB_RCP, NB_LOOPS, NB_NOFENCE, NB_SLOTS }; // (`Second` of victory-gpu `mac_switches`)
 static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used, ab; } nb[NB_MAX];
 // By the first pipeline's handle, its place in `nb` plus one (open addressing; made again when one goes).
@@ -3627,7 +3627,8 @@ static uint16_t nb_at[4 * NB_MAX];
 // The compute programs with no second pipeline, by why (victory-gpu `mac_switches::SecondMade`): the switch changes
 // nothing in them, they could not be made, VICTORY_METAL_NOBOUNDS has them, the switch's list leaves them out.
 static _Atomic u64 nb_none[4];
-static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 50); } // of 4 * NB_MAX
+static _Atomic u64 nb_first; // first pipelines asked for without bounds checks (VICTORY_METAL_NOBOUNDS_ALL)
+static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 49); } // of 4 * NB_MAX
 static void nb_enter(int i)
 {
     uint32_t k = nb_hash(nb[i].plain);
@@ -3744,9 +3745,12 @@ static NTSTATUS make_pipeline(void *p)
     // 0x400: its second pipeline, of another container (`threads_x` NB_RCP and on, `threads_y` as above; `threads_z`:
     // it too without bounds checks, as the first one's that runs in the other half).
     const int nobounds = a->kind == 0x100, second = a->kind == 0x400, second_ab = second ? (int)a->threads_x : NB_BOUNDS;
-    const int unchecked = nobounds || (second && a->threads_z && (msc_compat_flags() & 1));
+    // (Kind 0 with 1 in `threads_x`: a first pipeline without them, VICTORY_METAL_NOBOUNDS_ALL.)
+    const int unchecked = nobounds || (a->kind == 0 && a->threads_x == 1 && (msc_compat_flags() & 1)) || (second && a->threads_z && (msc_compat_flags() & 1));
+    if (a->kind == 0 && unchecked) atomic_fetch_add(&nb_first, 1);
     const u64 plain = a->handle, title = a->threads_y;
-    if (nobounds) nb_listed = (int)a->threads_x;
+    const int nb_quiet = nobounds && !a->threads_x; // one of thousands (VICTORY_METAL_AB=bounds_all)
+    if (nobounds && !nb_quiet) nb_listed = (int)a->threads_x;
     // A mask without the checks (VICTORY_METAL_MSC_FLAGS=0x486) builds both alike, under two keys and at two
     // addresses: a comparison of the two would say 0. No program is swapped then.
     if (nobounds && !(msc_compat_flags() & 1)) {
@@ -3826,7 +3830,7 @@ static NTSTATUS make_pipeline(void *p)
             }
             os_unfair_lock_unlock(&nb_lock);
             if (at >= NB_MAX) { SAY(a->err, "more than %d second pipelines", NB_MAX); return 0; }
-            if (second) { a->ok = 1; return 0; }
+            if (second || nb_quiet) { a->ok = 1; return 0; }
             fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS: program %016llx: pipeline %#llx with bounds checks, %#llx without (different); "
                     "IR cache keys %.12s and %.12s\n", title, plain, (u64)(uintptr_t)(__bridge void *)pipeline,
                     ir_cache_key(a->dxil, a->len, PLAIN, 0, 0).UTF8String, ir_cache_key(a->dxil, a->len, PLAIN, 0, 1).UTF8String);
@@ -5347,7 +5351,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5359,7 +5363,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6281,15 +6285,15 @@ static void nb_say(int half)
         os_unfair_lock_unlock(&nb_lock);
         // (Without VICTORY_METAL_AB=bounds no halves: that the programs run so, alone.)
         if (!half)
-            snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu\n",
-                     used, nb_listed, built, atomic_exchange(&nb_runs, 0));
+            snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu; first pipelines without them %llu\n",
+                     used, nb_listed, built, atomic_exchange(&nb_runs, 0), atomic_load(&nb_first));
         else if (strcmp(ab_name(), "bounds") != 0)
             snprintf(line, sizeof line, "victory_metal: ab %s (5 s): programs %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu, all compute %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu, all compute %.3f/%llu; command buffers A %llu, B %llu; second pipelines %d, their dispatches %llu; programs with none: alike %llu, NOT MADE %llu, "
-                 "without bounds checks %llu, not asked %llu\n", ab_name(), used,
+                 "without bounds checks %llu, not asked %llu; first pipelines without them %llu\n", ab_name(), used,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[0][2], nb_ab_n[0][2], nb_ab_ms[1][0], nb_ab_n[1][0],
                  nb_ab_ms[1][1], nb_ab_n[1][1], nb_ab_ms[1][2], nb_ab_n[1][2], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0),
-                 atomic_load(&nb_none[0]), atomic_load(&nb_none[1]), atomic_load(&nb_none[2]), atomic_load(&nb_none[3]));
+                 atomic_load(&nb_none[0]), atomic_load(&nb_none[1]), atomic_load(&nb_none[2]), atomic_load(&nb_none[3]), atomic_load(&nb_first));
         else snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],
@@ -6944,10 +6948,10 @@ static NTSTATUS submit(void *p)
         // `ab_now`: this command buffer's half; AB_ON(name): whether switch `name` works in it (`ab_for`).
         const int ab_now = atomic_load(&ab_b) != 0;
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
-        const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS : 0;
+        const int nb_b = AB_ON("bounds") && AB_ON("bounds_all"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
-                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0);
+                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0 || strcmp(ab_name(), "bounds_all") == 0);
         const int nb_half = nb_named ? 1 + ab_now : 0;
         // VICTORY_METAL_AB=clearpass: the halves of its passes (1 A, 2 B, 3 both); by frames (`ab_by_frames`), its own.
         int cp_of = ab_by_frames() ? 1 + ab_now : 0;
@@ -9215,7 +9219,7 @@ static NTSTATUS submit(void *p)
                     gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of);
                 free(gt_copy);
             }
-            if (nb_half || nb_listed) nb_say(nb_half);
+            if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1400];
                 os_unfair_lock_lock(&gt_lock);

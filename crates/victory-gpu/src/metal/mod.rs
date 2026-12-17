@@ -276,7 +276,14 @@ impl Metal {
         self.pipeline_of_kind(0, dxil, 0, [0; 3])
     }
 
-    /// The bridge's compute pipeline entry: kind 0 makes one; 0x100, 0x200
+    /// [`Metal::compute_pipeline`] without the converter's bounds checks
+    /// (`VICTORY_METAL_NOBOUNDS_ALL`).
+    pub(crate) fn compute_pipeline_unchecked(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.pipeline_of_kind(0, dxil, 0, [1, 0, 0])
+    }
+
+    /// The bridge's compute pipeline entry: kind 0 makes one (without bounds
+    /// checks where the first word of `more` is 1); 0x100, 0x200
     /// and 0x300 are about the one at `plain` ([`Metal::without_bounds`],
     /// [`Metal::time_chain`]), with `more` in the first two thread words.
     fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 3]) -> Result<ComputePipeline, String> {

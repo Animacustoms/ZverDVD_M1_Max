@@ -23,6 +23,7 @@ const ORDER: Mac = Mac {
     mesh_pull_clip: false,
     mesh_pull_merged: false,
     store_guard: false,
+    store_guard_all: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,

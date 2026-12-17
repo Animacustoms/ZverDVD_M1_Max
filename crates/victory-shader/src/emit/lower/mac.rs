@@ -283,6 +283,8 @@ pub(crate) struct Mac {
     /// A store to a heap's buffer view only where it lies inside it
     /// (`emit::Options::store_guard`).
     pub store_guard: bool,
+    /// With it, what it leaves out too (`emit::Options::store_guard_all`).
+    pub store_guard_all: bool,
     /// A legacy multiply is the plain product (`emit::Options::plain_legacy_mul`,
     /// a measurement: not exact for zero times infinity or NaN).
     pub plain_legacy_mul: bool,

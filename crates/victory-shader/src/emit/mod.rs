@@ -1115,6 +1115,11 @@ pub struct Options {
     /// and stores through root views and title memory. The shader cache
     /// keys on it.
     pub store_guard: bool,
+    /// Mac (`VICTORY_METAL_NOBOUNDS_ALL`), with `store_guard`: the atomics
+    /// and the byte and half stores to buffer views of the heap as well; one
+    /// past the end gives 0. (A root view and title memory have no length,
+    /// with the converter's checks either.) The shader cache keys on it.
+    pub store_guard_all: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1848,6 +1853,7 @@ fn emit_form_with(
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
             store_guard: options.store_guard,
+            store_guard_all: options.store_guard && options.store_guard_all,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,

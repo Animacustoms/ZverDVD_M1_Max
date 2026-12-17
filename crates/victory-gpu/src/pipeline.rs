@@ -257,7 +257,7 @@ impl Shader {
         if container.is_empty() {
             return Err("its container is gone".into());
         }
-        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = self.options();
         match which {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
@@ -269,6 +269,15 @@ impl Shader {
         Ok((made.dxil != first.host.dxil).then_some(made))
     }
 
+    /// What it is translated with: its own options or this run's, and with
+    /// what hangs on its stage.
+    fn options(&self) -> victory_shader::emit::Options {
+        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        // mac: a compute program built without bounds checks guards its writes.
+        options.store_guard_all = self.stage == "compute" && crate::mac_switches::nobounds_all_hash(&self.hash);
+        options
+    }
+
     /// mac (`VICTORY_METAL_RECT_VERTEX=1`): vertex program `self` translated to
     /// complete rectangle lists by itself
     /// (`victory_shader::emit::Options::rect_vertices`); `None` where it is not
@@ -278,7 +287,7 @@ impl Shader {
         if container.is_empty() {
             return Err("its container is gone".into());
         }
-        let options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let options = self.options();
         let made = crate::shader_cache::host_shader_with(&container, victory_shader::emit::Options { rect_vertices: true, ..options }).0?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
@@ -299,7 +308,7 @@ impl Shader {
                     }
                     let _ = victory_shader::emit::code_table_loads();
                     let _ = victory_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let done = translate(&container, Some(self.options()));
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the

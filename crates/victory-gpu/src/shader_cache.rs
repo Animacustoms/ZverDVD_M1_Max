@@ -785,6 +785,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the writes that guard leaves out (`VICTORY_METAL_NOBOUNDS_ALL`,
+    // compute programs); off, nothing.
+    let key = if options.store_guard && options.store_guard_all {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"store guard all 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And a lockstep branch outside a loop with slots of its own
     // (`VICTORY_HALVES_SITE_SLOTS=1`); off, nothing.
     let key = if options.halves_site_slots {
@@ -914,6 +924,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         rect_vertices: false,
         // Per program (`host_shader_with`, `VICTORY_METAL_NOBOUNDS`).
         store_guard: false,
+        // Per compute program (`crate::pipeline::Shader::options`,
+        // `VICTORY_METAL_NOBOUNDS_ALL`).
+        store_guard_all: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),
@@ -999,7 +1012,7 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // The depth pyramid's first level from minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     // Stores kept inside their views in the programs built without bounds checks.
-    options.store_guard = crate::mac_switches::nobounds_for(container);
+    options.store_guard = crate::mac_switches::nobounds_for(container) || options.store_guard_all;
     // Reciprocals left exact where the host's own cost registers (mac).
     options.rcp_fast &= !crate::mac_switches::rcp_exact_for(container);
     // Loops' constants shared in the programs asked for, and in none built

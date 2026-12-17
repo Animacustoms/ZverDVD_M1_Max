@@ -950,6 +950,83 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
+/// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
+/// title's is built without the converter's bounds checks, but those
+/// `VICTORY_METAL_BOUNDS_KEEP=<hashes>` names; graphics keep theirs. Their
+/// writes to buffer views of the heap stay inside the view
+/// (`victory_shader::emit::Options::store_guard_all`); their reads are not
+/// checked. One pipeline a program, unchecked. With
+/// `VICTORY_METAL_AB=bounds_all` two, of one translation with those guards:
+/// in half A (64 presents) only `VICTORY_METAL_NOBOUNDS`'s programs run
+/// unchecked, as without the switch, in B all. Read once; said once.
+pub(crate) fn nobounds_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_NOBOUNDS_ALL").ok().as_deref(), false);
+        if on {
+            tracing::info!(kept = ?bounds_kept(), "VICTORY_METAL_NOBOUNDS_ALL=1: compute programs are built without bounds checks, their writes kept inside their views");
+        }
+        on
+    })
+}
+
+/// `VICTORY_METAL_BOUNDS_KEEP`'s programs. An unreadable list keeps every
+/// program's checks (`None`): it was to keep some.
+fn bounds_kept() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BOUNDS_KEEP").unwrap_or_default())
+            .map_err(|bad| tracing::warn!(bad, "VICTORY_METAL_BOUNDS_KEEP: not a list of 16-digit hashes; every program keeps its bounds checks"))
+            .ok()
+    })
+    .as_deref()
+}
+
+/// Whether [`nobounds_all`] takes the compute program of hash `hash`.
+pub(crate) fn nobounds_all_hash(hash: &str) -> bool {
+    nobounds_all() && bounds_kept().is_some_and(|kept| !kept.iter().any(|h| h == hash))
+}
+
+/// `VICTORY_METAL_AB=bounds_all` with [`nobounds_all`].
+pub(crate) fn bounds_all_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_all");
+        if asked && !nobounds_all() {
+            tracing::warn!("VICTORY_METAL_AB=bounds_all does nothing: its switch (VICTORY_METAL_NOBOUNDS_ALL=1) is off");
+        }
+        asked && nobounds_all()
+    })
+}
+
+/// How compute program `hash` is built for its bounds checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bounds {
+    /// With them.
+    Checked,
+    /// Without them, alone.
+    Unchecked,
+    /// With them, and a second pipeline without.
+    Both,
+}
+
+/// [`Bounds`] of program `hash`, with [`nobounds_all`] or without it.
+pub(crate) fn bounds_of(hash: &str) -> Bounds {
+    bounds_by(nobounds_hash(hash), nobounds_all().then(|| nobounds_all_hash(hash)), bounds_all_halves())
+}
+
+/// `listed` by `VICTORY_METAL_NOBOUNDS`; `all`: the other switch, where it is
+/// on, and whether it takes the program; `halves`: the run's are its.
+fn bounds_by(listed: bool, all: Option<bool>, halves: bool) -> Bounds {
+    match all {
+        None if listed => Bounds::Both,
+        None | Some(false) => Bounds::Checked,
+        Some(true) if halves && !listed => Bounds::Both,
+        Some(true) => Bounds::Unchecked,
+    }
+}
+
 /// How many programs `VICTORY_METAL_NOBOUNDS` lists.
 pub(crate) fn nobounds_count() -> usize {
     nobounds_list().len()
@@ -2847,7 +2924,27 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod nobounds_tests {
-    use super::nobounds;
+    use super::{Bounds, bounds_by, nobounds};
+
+    /// Without `VICTORY_METAL_NOBOUNDS_ALL` a listed program has both
+    /// pipelines, the others their checks; with it the programs it takes have
+    /// the unchecked one alone, and both in a run of halves unless listed
+    /// (then they run unchecked in either); one kept has its checks.
+    #[test]
+    fn each_program_is_built_for_what_runs_it() {
+        for (listed, all, halves, want) in [
+            (false, None, false, Bounds::Checked),
+            (true, None, false, Bounds::Both),
+            (false, Some(true), false, Bounds::Unchecked),
+            (true, Some(true), false, Bounds::Unchecked),
+            (false, Some(true), true, Bounds::Both),
+            (true, Some(true), true, Bounds::Unchecked),
+            (false, Some(false), true, Bounds::Checked),
+            (true, Some(false), false, Bounds::Checked),
+        ] {
+            assert_eq!(bounds_by(listed, all, halves), want, "listed {listed}, all {all:?}, halves {halves}");
+        }
+    }
 
     /// `VICTORY_METAL_NOBOUNDS`: a list of hashes, each once; anything else
     /// in it and nobody is listed.
