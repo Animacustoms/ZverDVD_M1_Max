@@ -1240,6 +1240,8 @@ impl MetalHeap {
         // would answer.
         let frame = crate::frame::current();
         let (mut sampled, mut recent) = (0u64, 0u64);
+        // (Only with `VICTORY_HEAP_SYNC_STATS=1`: two exchanges a sampled slot.)
+        let sampling = stats::detail();
         for &(first, last) in ranges {
             let end = last.min(self.count);
             for idx in first..end {
@@ -1256,7 +1258,7 @@ impl MetalHeap {
                 if report && !clears {
                     seen += u64::from(stats::seen_before(key));
                 }
-                if !clears && stats::recent_sampled(key) {
+                if sampling && !clears && stats::recent_sampled(key) {
                     sampled += 1;
                     recent += u64::from(stats::seen_recently(key, frame));
                 }
