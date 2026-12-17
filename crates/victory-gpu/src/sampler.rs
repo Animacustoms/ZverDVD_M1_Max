@@ -56,6 +56,9 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
     let bias = f(11);
+    if words[12] << 1 != 0 {
+        note_second_bias(words);
+    }
     let linear = |x: u32| u32::from(x == 1 || x == 3);
     let aniso = mag >= 2 || min >= 2;
     // The console compares when the instruction says so, with the
@@ -104,6 +107,28 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         BorderColor: [f(17), f(18), f(19), f(20)],
         MinLOD: min_lod,
         MaxLOD: max_lod,
+    }
+}
+
+/// Log only: a sampler whose second LOD bias (word 12, which [`console`]
+/// leaves out) is not 0, once each, the first 32 of them: whether the title
+/// uses it at all. (WinMac #300 adds it to the first.)
+fn note_second_bias(words: &[u32; 27]) {
+    use std::collections::HashSet;
+    static SEEN: std::sync::Mutex<Option<HashSet<[u32; 5]>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    let n = seen.len() + 1;
+    if n <= 4096 && seen.insert([words[1], words[2], words[3], words[11], words[12]]) && (n <= 32 || n.is_power_of_two()) {
+        tracing::info!(
+            n,
+            bias = f32::from_bits(words[11]),
+            second = f32::from_bits(words[12]),
+            mag = words[1],
+            min = words[2],
+            mip = words[3],
+            "a sampler with a second LOD bias (left out)"
+        );
     }
 }
 
