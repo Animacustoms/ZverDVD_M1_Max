@@ -354,6 +354,16 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        // mac, log only: samplers an M1 has no filter for
+                        // (minimum, maximum), the first 64 programs with one.
+                        let extremes: Vec<String> =
+                            t.host.static_samplers.iter().filter(|s| crate::sampler::takes_an_extreme(s.filter)).map(|s| format!("{:#x}", s.filter)).collect();
+                        if !extremes.is_empty() {
+                            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                                tracing::info!(stage = self.stage, hash = %self.hash, filters = ?extremes, "minimum or maximum samplers of its own");
+                            }
+                        }
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error (#132).
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};

@@ -110,6 +110,26 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     }
 }
 
+/// Whether D3D12 filter `filter` takes the minimum or the maximum of the
+/// texels (bits 7 and 8: 2 and 3), which an M1's samplers cannot.
+pub(crate) fn takes_an_extreme(filter: u32) -> bool {
+    filter >> 7 & 3 >= 2
+}
+
+/// Log only: a sampler with such a filter in a heap the title fills, once
+/// each, the first 64 (the programs' own are said where they are
+/// translated): which programs would need the minimum made in the shader.
+#[cfg(windows)]
+pub(crate) fn note_extreme(filter: u32, words: &[u32]) {
+    use std::collections::HashSet;
+    static SEEN: std::sync::Mutex<Option<HashSet<Vec<u32>>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    if seen.len() < 64 && seen.insert(words.to_vec()) {
+        tracing::info!(n = seen.len(), filter = format_args!("{filter:#x}"), "a minimum or maximum sampler in a heap");
+    }
+}
+
 /// Log only: a sampler whose second LOD bias (word 12, which [`console`]
 /// leaves out) is not 0, once each, the first 32 of them: whether the title
 /// uses it at all. (WinMac #300 adds it to the first.)

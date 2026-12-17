@@ -2527,11 +2527,17 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
+            if crate::sampler::takes_an_extreme(words[0]) {
+                crate::sampler::note_extreme(words[0], words);
+            }
             sampler_entry(*words)
         }
         View::ConsoleSampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
             let d = crate::sampler::console(words, true);
+            if crate::sampler::takes_an_extreme(d.Filter.0 as u32) {
+                crate::sampler::note_extreme(d.Filter.0 as u32, words);
+            }
             let b = d.BorderColor;
             sampler_entry([
                 d.Filter.0 as u32,
