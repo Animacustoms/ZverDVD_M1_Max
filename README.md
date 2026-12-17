@@ -161,8 +161,6 @@ Different scenes and outputs from row to row: the table shows the direction of t
 | 16 Dec | 1920x1080 | Owner's driving, 4-minute runs, real frames | 15.1–15.8 | 57.9–62.5 |
 | 17 Dec | 1920x1080 | Classic title gameplay, 28 minutes, real frames | 19.5 | 47.8 |
 
-Sources: 17 Dec — one 28-minute session of the owner's play (driving, races, menus), frames counted over the whole session, 1% low 10.5 fps; 16 Dec — four of the owner's runs of the new base, 63.1–66.1 ms a frame, from the windows after the shader queue emptied, CPU gap 3.6–5.2 ms; driving 13 Dec — three of the owner's runs, 66.3 ms a frame over their first 20 minutes, GPU 59.3–63.9 ms by run; cutscenes — two runs, 58.0 and 58.4 ms a frame; on screen — frame-generation counters of the three drives (real plus generated frames a second): 28.6, 29.2 and 30.0.
-
 ---
 
 ## Stability
