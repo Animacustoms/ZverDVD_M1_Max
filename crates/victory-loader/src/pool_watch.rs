@@ -52,6 +52,8 @@
 //!   the governor's mode word (+0xab44324), and how many requests wait in
 //!   each of the engine's 17 stage lists (heads at engine +0x167b0, a
 //!   request's next at +0x80), as `stage:count`.
+//! - `texture batch limit`: how much texture work the title does in one go:
+//!   limited or not, by its speed; when that turns, and every five seconds.
 //! - `request lists`: the cutscene's streaming request lists
 //!   (crate::srl_slice): how many, their entries in the update, and how many
 //!   of those are time-sliced (entry byte +0x7f), which is what makes the
@@ -137,6 +139,35 @@ const NAMED: usize = 8;
 /// A walk of the waiting list stops here: the list is read without the
 /// title's lock, so a node freed under us can lead anywhere.
 const WALK_LIMIT: u32 = 1 << 16;
+
+/// The title's limit on a batch of texture work: the speed it goes by and the
+/// speed from which the limit is on (floats), and the three limits (dwords:
+/// 128, 512 and 1024 with it on, 1,048,576 each without).
+const BATCH_SPEED: u32 = 0x098d_7810;
+const BATCH_FROM: u32 = 0x098d_7830;
+const BATCH_LIMITS: [u32; 3] = [0x09c3_e1c0, 0x09c3_e1c4, 0x09c3_e1c8];
+
+/// The batch limit as read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Batch {
+    speed: f32,
+    from: f32,
+    limits: [u32; 3],
+}
+
+impl Batch {
+    /// Whether it is another state than `was`: other limits, or the speed on
+    /// the other side.
+    fn turned(&self, was: &Batch) -> bool {
+        self.limits != was.limits || (self.speed >= self.from) != (was.speed >= was.from)
+    }
+
+    fn text(&self) -> String {
+        let [a, b, c] = self.limits;
+        let state = if self.limits == [1 << 20; 3] { "off" } else { "on" };
+        format!("texture batch limit {state}: {a} {b} {c}; speed {:.2}, on from {:.2}", self.speed, self.from)
+    }
+}
 
 /// What the switch's value asks for.
 pub fn watch_wanted(value: Option<&str>) -> bool {
@@ -514,6 +545,12 @@ impl Reader {
         self.bytes::<4>(address).map(u32::from_le_bytes)
     }
 
+    fn batch(&mut self, base: usize) -> Option<Batch> {
+        let mut at = |rva: u32| self.dword(base + rva as usize);
+        let [speed, from] = [at(BATCH_SPEED)?, at(BATCH_FROM)?].map(f32::from_bits);
+        Some(Batch { speed, from, limits: [at(BATCH_LIMITS[0])?, at(BATCH_LIMITS[1])?, at(BATCH_LIMITS[2])?] })
+    }
+
     /// The entries in use of the pool whose pointer is at `at`: each one's
     /// address goes to `each`. `None` if the pool is not there.
     fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize)) -> Option<()> {
@@ -684,6 +721,7 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
             let mut reader = Reader::default();
             let mut second = 0u64;
             let mut moves = Moves::default();
+            let mut batch: Option<Batch> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 second += 1;
@@ -696,6 +734,17 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
                     .and_then(place_of);
                 tracing::info!("{}", focus_line(focus, buildings));
                 moves.look(&reader.requests(base), second);
+                // The limit, when it turns and every five seconds.
+                let now = reader.batch(base);
+                let turned = match (&now, &batch) {
+                    (Some(now), Some(was)) => now.turned(was),
+                    (now, was) => now.is_some() != was.is_some(),
+                };
+                if turned || second.is_multiple_of(5) {
+                    let turned = if turned { " (turned)" } else { "" };
+                    tracing::info!("{}{turned}", now.map_or("texture batch limit: unknown".to_owned(), |b| b.text()));
+                }
+                batch = now;
                 if !second.is_multiple_of(5) {
                     continue;
                 }
@@ -743,6 +792,17 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_batch_limit_turns_with_its_limits_or_its_speed() {
+        let on = Batch { speed: 30.0, from: 28.0, limits: [128, 512, 1024] };
+        assert!(!on.turned(&Batch { speed: 45.0, ..on }));
+        assert!(on.turned(&Batch { speed: 2.0, ..on }));
+        let off = Batch { limits: [1 << 20; 3], ..on };
+        assert!(on.turned(&off));
+        assert_eq!(on.text(), "texture batch limit on: 128 512 1024; speed 30.00, on from 28.00");
+        assert_eq!(off.text(), "texture batch limit off: 1048576 1048576 1048576; speed 30.00, on from 28.00");
+    }
 
     #[test]
     fn only_one_turns_the_watch_on() {
