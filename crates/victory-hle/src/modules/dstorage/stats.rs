@@ -6,7 +6,10 @@
 //! the wait for a worker and staging space, then the read, inflate and
 //! unpack. Reads into physical pages that wait for the title's Submit are
 //! counted from that Submit. The title's own wait shows as its polls of a
-//! status entry still pending (it polls in a `Sleep(1)` loop).
+//! status entry still pending (it polls in a `Sleep(1)` loop), and whole as
+//! the time from its queueing a status entry to our writing it: the reads
+//! before the entry (a batch) and whatever went ahead of them. Batches under
+//! [`SMALL`] are told apart: a piece of map, a dictionary, a model.
 //!
 //! The cost when on: a hash map entry per read and a few integers, all
 //! under the scheduler's lock it already holds; one sort per 5 s.
@@ -38,6 +41,9 @@ pub(super) fn pending_poll() {
     }
 }
 
+/// A batch under this many bytes is a small one.
+const SMALL: u64 = 1 << 20;
+
 /// One 5-second window, kept in the scheduler's state.
 #[derive(Default)]
 pub(super) struct Stats {
@@ -48,6 +54,9 @@ pub(super) struct Stats {
     /// and the worker's own time.
     latency: [Vec<u32>; 3],
     run: Vec<u32>,
+    /// Status entries written in the window, microseconds from queued to
+    /// written: after small batches, and after others.
+    entries: [Vec<u32>; 2],
     source_bytes: u64,
     written_bytes: u64,
     failed: u64,
@@ -57,7 +66,7 @@ pub(super) struct Stats {
     waiting_max: usize,
 }
 
-fn micros(d: Duration) -> u32 {
+pub(super) fn micros(d: Duration) -> u32 {
     d.as_micros().min(u128::from(u32::MAX)) as u32
 }
 
@@ -97,6 +106,14 @@ impl Stats {
         self.written_bytes += u64::from(written);
     }
 
+    /// Status entries written: microseconds since they were queued, and the
+    /// bytes of their batches.
+    pub(super) fn written(&mut self, entries: impl Iterator<Item = (u32, u64)>) {
+        for (took, batch) in entries {
+            self.entries[usize::from(batch >= SMALL)].push(took);
+        }
+    }
+
     pub(super) fn failed(&mut self) {
         self.failed += 1;
     }
@@ -126,6 +143,10 @@ impl Stats {
             v.sort_unstable();
         }
         self.run.sort_unstable();
+        let entries = self.entries.each_mut().map(|v| {
+            v.sort_unstable();
+            format!("{} {:.1}/{:.1}/{:.1}", v.len(), quantile_ms(v, 0.5), quantile_ms(v, 0.95), quantile_ms(v, 1.0))
+        });
         let by_class = |c: usize| {
             let v = &self.latency[c];
             format!(
@@ -141,7 +162,8 @@ impl Stats {
              latency ms p50 {:.1} p95 {:.1} max {:.1}; by class (low, normal, high: n p95/max) {} | {} | {}; \
              worker ms p50 {:.2} p95 {:.2} max {:.1}; waiting {} (most on one queue {}), running {}, held for Submit {}, \
              oldest open {:.0} ms; staging {:.1}/{:.0} MiB, waits for staging {}; failed {}, dropped {}, retried 0 \
-             (no retries); title polls of a pending status {:.0}/s",
+             (no retries); title polls of a pending status {:.0}/s; status entries ms from queued to written (n p50/p95/max): \
+             after batches under 1 MiB {}, after others {}",
             all.len(),
             all.len() as f64 / secs,
             self.source_bytes as f64 / secs / 1e6,
@@ -166,6 +188,8 @@ impl Stats {
             self.failed,
             self.dropped,
             polls as f64 / secs,
+            entries[0],
+            entries[1],
         );
         let open = std::mem::take(&mut self.open);
         *self = Stats {
@@ -199,6 +223,7 @@ mod tests {
         s.finished(1, Duration::from_millis(2), 100, 400);
         s.dropped([2, 99].into_iter());
         s.failed();
+        s.written([(3000, 100), (9000, 4096), (700_000, 2 << 20)].into_iter());
         let now = Now {
             waiting: 0,
             running: 1,
@@ -211,6 +236,8 @@ mod tests {
         assert!(line.contains("reads 1 "), "{line}");
         assert!(line.contains("(most on one queue 5)"), "{line}");
         assert!(line.contains("failed 1, dropped 1"), "{line}");
+        assert!(line.ends_with("under 1 MiB 2 3.0/9.0/9.0, after others 1 700.0/700.0/700.0"), "{line}");
+        assert!(s.entries.iter().all(Vec::is_empty));
         assert!(
             line.contains("| 1 "),
             "the high class holds the one read: {line}"

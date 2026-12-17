@@ -1055,10 +1055,25 @@ fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
     check_untracked(viewed, &untracked_indices, out);
 }
 
+/// The viewed textures with no write watch at the last look, and the most
+/// since [`untracked_line`] (log only).
+static UNTRACKED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// How long a change of such a texture may wait to be seen.
+pub(crate) fn untracked_line() -> String {
+    let (now, most) = (UNTRACKED[0].load(Ordering::Relaxed), UNTRACKED[1].swap(0, Ordering::Relaxed));
+    format!(
+        "{now} at the last look, {most} at most; {CHECKS_PER_FRAME} are checked a look, so each every {} looks",
+        most.div_ceil(CHECKS_PER_FRAME)
+    )
+}
+
 /// Of the viewed textures with no write watch (`untracked`, their places in
 /// `viewed`), the next [`CHECKS_PER_FRAME`] in turn join `out`: their
 /// checksum is taken this frame.
 fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Arc<MetalTexture>>) {
+    UNTRACKED[0].store(untracked.len(), Ordering::Relaxed);
+    UNTRACKED[1].fetch_max(untracked.len(), Ordering::Relaxed);
     if untracked.is_empty() {
         return;
     }

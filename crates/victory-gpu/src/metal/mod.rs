@@ -590,6 +590,9 @@ impl Metal {
             if crate::memory_kinds::on() || crate::delivery_log::on() {
                 tracing::info!("metal guards per frame{}", crate::watch::frame_line(frames));
             }
+            if crate::delivery_log::on() {
+                tracing::info!("metal viewed textures with no write watch: {}", texture::untracked_line());
+            }
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));
             }

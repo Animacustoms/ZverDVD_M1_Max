@@ -364,6 +364,9 @@ struct Scheduler {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
+/// `VICTORY_DSTORAGE_BATCH=1`: how many smaller batches of a class may finish
+/// ahead of one that waits before that one goes first.
+const MAX_BATCH_BYPASS: u64 = 8;
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -403,6 +406,37 @@ struct Lanes {
     overtaken: [u64; 3],
     /// mac: `VICTORY_DSTORAGE_STATS=1`, the lag line ([`stats`]).
     stats: Option<Box<stats::Stats>>,
+    /// mac: batches are read shortest first ([`batch_on`]), and the batches
+    /// whose last read has started, by class: the age of one that waits.
+    batched: bool,
+    batch_completions: [u64; 3],
+}
+
+/// The bytes a request counts for among the queues.
+fn request_size(request: &Request) -> u64 {
+    u64::from(request.destination_size.max(request.source_size)).max(1)
+}
+
+/// mac: whether the reads of one class go batch by batch: a batch is the
+/// reads before a status entry, which is what the title waits for. Only with
+/// `VICTORY_DSTORAGE_BATCH=1`. Without it the queues of a class take turns by
+/// bytes, so with many queues busy every batch ends late; with it the batch
+/// with the fewest bytes left goes first, and one passed by
+/// [`MAX_BATCH_BYPASS`] others before anything else. The same reads by the
+/// same workers; a queue's own order, and the classes' shares, are as they
+/// were. From the WinMac port (525a124, GPL-3.0, `WINMAC_DSTORAGE_BATCH`),
+/// without its queues' own staging of commands.
+fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_BATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_DSTORAGE_BATCH=1: DirectStorage reads the batch with the fewest bytes left first (at most {MAX_BATCH_BYPASS} ahead of one that waits)"
+            );
+        }
+        on
+    })
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
@@ -457,6 +491,17 @@ struct Lane {
     /// Whether the queue submits itself half full (unless the title
     /// disabled that, [`options_on`]).
     auto_submit: bool,
+    /// mac ([`Lanes::batched`]): the first status entry with reads ahead of it
+    /// not started, their bytes, and the class's finished batches when it
+    /// became the first.
+    head_batch_status: Option<u64>,
+    head_batch_remaining: u64,
+    head_batch_epoch: u64,
+    /// mac (`VICTORY_DSTORAGE_STATS=1`): the bytes read since the last status
+    /// entry, and the entries written since the scheduler last took them:
+    /// microseconds from queued to written, and their batch's bytes.
+    batch_bytes: u64,
+    written: Vec<(u32, u64)>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -501,6 +546,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     ordered: order_on(),
                     overtaken: [0; 3],
                     stats: stats::on().then(Box::default),
+                    batched: batch_on(),
+                    batch_completions: [0; 3],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -625,15 +672,33 @@ impl Lanes {
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// its lane that has started the fewest bytes (or, with
+    /// [`Lanes::batched`], whose batch has the fewest left), if the staging
+    /// buffer has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
-            .min()?;
+        let of_class = busy().filter(|(_, l)| l.class == class);
+        let id = if self.batched {
+            let completions = self.batch_completions[class];
+            of_class
+                .filter_map(|(&id, l)| {
+                    let first = *l.reads.keys().next()?;
+                    Some(match l.head_batch_status {
+                        // Passed by enough others: the oldest such first.
+                        Some(status) if completions.saturating_sub(l.head_batch_epoch) >= MAX_BATCH_BYPASS => {
+                            (0u8, status, l.head_batch_remaining, first, id)
+                        }
+                        Some(status) => (1, l.head_batch_remaining, status, first, id),
+                        // Reads nothing waits for (yet), as without the switch.
+                        None => (2, l.clock, first, first, id),
+                    })
+                })
+                .min()?
+                .4
+        } else {
+            of_class.filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id))).min()?.2
+        };
         let lane = self.lanes.get_mut(&id)?;
         let (&seq, &request) = lane.reads.first_key_value()?;
         let staging = staging_bytes(&request);
@@ -645,7 +710,17 @@ impl Lanes {
         lane.reads.pop_first();
         lane.running.insert(seq);
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = request_size(&request);
+        if self.batched
+            && let Some(status) = lane.head_batch_status
+            && seq < status
+        {
+            lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
+            if lane.reads.keys().next().is_none_or(|&next| next > status) {
+                self.batch_completions[class] += 1;
+                lane.recompute_head_batch(self.batch_completions[class]);
+            }
+        }
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -669,6 +744,9 @@ impl Lanes {
                 }
             }
             lane.flush();
+            if let Some(stats) = self.stats.as_deref_mut() {
+                stats.written(lane.written.drain(..));
+            }
         }
     }
 
@@ -751,16 +829,24 @@ impl Lanes {
                         lane.overtaken = true;
                     }
                     lane.reads.insert(seq, request);
+                    lane.batch_bytes += request_size(&request);
                     if let Some(stats) = self.stats.as_deref_mut() {
                         stats.submitted(seq, class, lane.reads.len());
                     }
                 }
-                Command::Status(status) => {
+                Command::Status(mut status) => {
+                    status.batch = std::mem::take(&mut lane.batch_bytes);
                     lane.statuses.insert(seq, status);
                 }
             }
         }
         lane.flush();
+        if let Some(stats) = self.stats.as_deref_mut() {
+            stats.written(lane.written.drain(..));
+        }
+        if self.batched {
+            lane.recompute_head_batch(self.batch_completions[class]);
+        }
     }
 }
 
@@ -779,7 +865,37 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             auto_submit: true,
+            head_batch_status: None,
+            head_batch_remaining: 0,
+            head_batch_epoch: 0,
+            batch_bytes: 0,
+            written: Vec::new(),
         }
+    }
+
+    /// Recomputes the earliest status entry that still has unstarted reads
+    /// ahead of it, plus the total bytes of those reads. Preserves the batch's
+    /// aging epoch if the same status entry remains at the head.
+    fn recompute_head_batch(&mut self, epoch: u64) {
+        let Some((&first_read, _)) = self.reads.first_key_value() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        let Some((&status_seq, _)) = self.statuses.range((first_read + 1)..).next() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        if self.head_batch_status != Some(status_seq) {
+            self.head_batch_status = Some(status_seq);
+            self.head_batch_epoch = epoch;
+        }
+        self.head_batch_remaining = self
+            .reads
+            .range(..status_seq)
+            .map(|(_, r)| request_size(r))
+            .sum();
     }
 
     /// Requests and status entries held, submitted or not.
@@ -820,6 +936,9 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            if let Some(queued) = status.queued {
+                self.written.push((stats::micros(queued.elapsed()), status.batch));
+            }
         }
     }
 }
@@ -930,6 +1049,10 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    /// mac (`VICTORY_DSTORAGE_STATS=1`): when the title queued it, and the
+    /// bytes of the reads queued since the status entry before.
+    queued: Option<std::time::Instant>,
+    batch: u64,
 }
 
 impl Drop for Status {
@@ -939,6 +1062,10 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn new(array: Array, index: u32) -> Status {
+        Status { array, index, queued: stats::on().then(std::time::Instant::now), batch: 0 }
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -1024,7 +1151,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -1975,6 +2102,8 @@ mod tests {
             ordered: false,
             overtaken: [0; 3],
             stats: None,
+            batched: false,
+            batch_completions: [0; 3],
         }
     }
 
@@ -2042,6 +2171,134 @@ mod tests {
     }
 
     #[test]
+    fn same_class_status_batches_drain_to_completion_without_interleaving() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        let mut arrays = Vec::new();
+        for id in 0..8u64 {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..4 {
+                read(&mut l, id, 0, 4096);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status::new(array, 0)));
+            l.submit(id);
+            arrays.push(array);
+        }
+        // Draining one status batch at a time means lane 0 flips after 4 reads,
+        // lane 1 after 8, etc., instead of all 8 stalling until reads 25..32.
+        for step in 1..=32usize {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            let completed = arrays
+                .iter()
+                .filter(|&&a| result(a.cast(), 0) == S_OK)
+                .count();
+            assert_eq!(completed, step / 4, "step {step}");
+        }
+        for array in arrays {
+            release(array);
+        }
+    }
+
+    #[test]
+    fn smaller_status_batch_preempts_larger_without_starving_it() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        let add_batch = |l: &mut Lanes, id: u64, count: usize, size: u32| {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..count {
+                read(l, id, 0, size);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status::new(array, 0)));
+            l.submit(id);
+            array
+        };
+        let large = add_batch(&mut l, 0, 16, 4096);
+        let mut smalls = Vec::new();
+        for i in 1..=(MAX_BATCH_BYPASS + 2) {
+            smalls.push(add_batch(&mut l, i, 2, 1024));
+        }
+        // The first MAX_BATCH_BYPASS urgent small batches finish before the
+        // large preload, then the aging cap promotes the large preload so it
+        // finishes ahead of the remaining small batches (no starvation).
+        let mut completion_order = Vec::new();
+        let mut seen_large = false;
+        let mut seen_small = vec![false; smalls.len()];
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+            if !seen_large && result(large.cast(), 0) == S_OK {
+                seen_large = true;
+                completion_order.push(0u64);
+            }
+            for (idx, &a) in smalls.iter().enumerate() {
+                if !seen_small[idx] && result(a.cast(), 0) == S_OK {
+                    seen_small[idx] = true;
+                    completion_order.push((idx + 1) as u64);
+                }
+            }
+        }
+        assert_eq!(
+            completion_order.iter().position(|&id| id == 0),
+            Some(MAX_BATCH_BYPASS as usize),
+            "completion order: {completion_order:?}"
+        );
+        release(large);
+        for array in smalls {
+            release(array);
+        }
+    }
+
+    /// Without the switch the queues of a class take turns, as before it.
+    #[test]
+    fn without_the_switch_queues_take_turns_by_bytes() {
+        let mut l = lanes(STAGING);
+        for (id, count) in [(0u64, 8), (1, 2)] {
+            l.lanes.insert(id, Lane::new(2, 64));
+            (0..count).for_each(|_| read(&mut l, id, 0, 4096));
+            l.submit(id);
+        }
+        let order: Vec<u64> = std::iter::from_fn(|| l.start().map(|j| j.lane)).collect();
+        assert_eq!(order, [0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// With it, reads no status entry follows yet give way to those of a
+    /// batch, and are started all the same.
+    #[test]
+    fn reads_nothing_waits_for_go_after_batches() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        l.lanes.insert(0, Lane::new(2, 64));
+        (0..3).for_each(|_| read(&mut l, 0, 0, 16));
+        l.submit(0);
+        l.lanes.insert(1, Lane::new(2, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        (0..2).for_each(|_| read(&mut l, 1, 0, 1 << 20));
+        l.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
+        l.submit(1);
+        let order: Vec<u64> = std::iter::from_fn(|| l.start().map(|j| j.lane)).collect();
+        assert_eq!(order, [1, 1, 0, 0, 0]);
+        l.lanes.clear();
+        release(array);
+    }
+
+    #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(0, 64));
@@ -2070,7 +2327,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2413,7 +2670,7 @@ mod tests {
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2446,7 +2703,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();

@@ -258,6 +258,84 @@ fn streaming_line(budget: Option<u32>, mode: Option<u32>, waiting: &[(usize, u32
     )
 }
 
+/// The title's streaming requests followed through its stage lists, looked at
+/// once a second: which list each went to from which, and how long the oldest
+/// has been in its list and waiting at all. By the requests' addresses (one
+/// freed and made again between two looks counts as the same); what passes
+/// through a list between two looks is not seen.
+#[derive(Default)]
+struct Moves {
+    /// By address: its list, and the seconds it entered that and was first seen.
+    seen: std::collections::HashMap<usize, (usize, u64, u64)>,
+    /// Since the last line: requests gone from one list to another, new ones
+    /// by list, gone ones by the list they were last in; the most seconds a
+    /// gone one had waited.
+    moved: std::collections::BTreeMap<(usize, usize), u32>,
+    new: std::collections::BTreeMap<usize, u32>,
+    gone: std::collections::BTreeMap<usize, u32>,
+    longest: u64,
+    cut: bool,
+}
+
+impl Moves {
+    /// A look at second `now`: each list's requests, and whether its walk was
+    /// cut short (those past the cut look gone).
+    fn look(&mut self, lists: &[(usize, Vec<usize>, bool)], now: u64) {
+        let before = std::mem::take(&mut self.seen);
+        for (stage, requests, cut) in lists {
+            self.cut |= cut;
+            for &request in requests {
+                let at = match before.get(&request) {
+                    Some(&(was, since, first)) if was == *stage => (was, since, first),
+                    Some(&(was, _, first)) => {
+                        *self.moved.entry((was, *stage)).or_default() += 1;
+                        (*stage, now, first)
+                    }
+                    None => {
+                        *self.new.entry(*stage).or_default() += 1;
+                        (*stage, now, now)
+                    }
+                };
+                self.seen.insert(request, at);
+            }
+        }
+        for (request, &(was, _, first)) in &before {
+            if !self.seen.contains_key(request) {
+                *self.gone.entry(was).or_default() += 1;
+                self.longest = self.longest.max(now - first);
+            }
+        }
+    }
+
+    /// The line at second `now`; what it counts starts over.
+    fn line(&mut self, now: u64) -> String {
+        let by = |m: &std::collections::BTreeMap<usize, u32>| {
+            let all: Vec<String> = m.iter().map(|(stage, n)| format!("{stage}:{n}")).collect();
+            if all.is_empty() { "none".to_owned() } else { all.join(" ") }
+        };
+        let moved: Vec<String> = self.moved.iter().map(|((a, b), n)| format!("{a}>{b}:{n}")).collect();
+        let mut oldest = std::collections::BTreeMap::<usize, (u64, u64)>::new();
+        for &(stage, since, first) in self.seen.values() {
+            let o = oldest.entry(stage).or_default();
+            *o = (o.0.max(now - since), o.1.max(now - first));
+        }
+        let oldest: Vec<String> = oldest.iter().map(|(stage, (here, all))| format!("{stage}:{here}/{all}")).collect();
+        let or_none = |v: Vec<String>| if v.is_empty() { "none".to_owned() } else { v.join(" ") };
+        let line = format!(
+            "streaming moves (looks a second apart): new by stage {}, moved {}, gone from {} (the longest wait {} s); \
+             the oldest by stage, seconds there/in all {}{}",
+            by(&self.new),
+            or_none(moved),
+            by(&self.gone),
+            self.longest,
+            or_none(oldest),
+            if self.cut { "; some walks cut short" } else { "" },
+        );
+        *self = Moves { seen: std::mem::take(&mut self.seen), ..Moves::default() };
+        line
+    }
+}
+
 /// The class of a piece by its distance from the focus: near, mid, far,
 /// nowhere (no place, or no focus to measure from).
 fn class_of(place: Option<(f32, f32)>, focus: Option<(f32, f32)>) -> usize {
@@ -486,6 +564,25 @@ impl Reader {
         })
     }
 
+    /// The requests in each stage list by address, and whether the walk was
+    /// cut short (as [`Reader::streaming`]'s).
+    fn requests(&mut self, base: usize) -> Vec<(usize, Vec<usize>, bool)> {
+        let Some(engine) = self.pointer(base + ENGINE as usize).filter(|&e| e != 0) else { return Vec::new() };
+        (0..STAGE_COUNT)
+            .map(|stage| {
+                let (mut request, mut all) = (self.pointer(engine + STAGES + 8 * stage).unwrap_or(0), Vec::new());
+                while request != 0 && all.len() < 1 << 14 {
+                    all.push(request);
+                    match self.pointer(request + REQUEST_NEXT) {
+                        Some(next) => request = next,
+                        None => return (stage, all, true),
+                    }
+                }
+                (stage, all, request != 0)
+            })
+            .collect()
+    }
+
     /// The engine's budget, and per stage list the requests waiting (and
     /// whether the walk was cut short: the lists change under us).
     fn streaming(&mut self, base: usize) -> (Option<u32>, Option<u32>, Waiting) {
@@ -586,6 +683,7 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
         .spawn(move || {
             let mut reader = Reader::default();
             let mut second = 0u64;
+            let mut moves = Moves::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 second += 1;
@@ -597,6 +695,7 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
                     .as_ref()
                     .and_then(place_of);
                 tracing::info!("{}", focus_line(focus, buildings));
+                moves.look(&reader.requests(base), second);
                 if !second.is_multiple_of(5) {
                     continue;
                 }
@@ -633,6 +732,7 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
                 }
                 let (budget, mode, stages) = reader.streaming(base);
                 tracing::info!("{}", streaming_line(budget, mode, &stages));
+                tracing::info!("{}", moves.line(second));
                 tracing::info!("{}", crate::srl_slice::line(&crate::srl_slice::seen(&mut reader, base)));
             }
         })
@@ -739,6 +839,23 @@ mod tests {
             "streaming: map placing budget no limit, governor mode unknown, requests waiting by stage none"
         );
         assert!(streaming_line(None, Some(0), &[]).starts_with("streaming: map placing budget unknown, governor mode 0x0"));
+    }
+
+    #[test]
+    fn requests_are_followed_from_list_to_list() {
+        let mut m = Moves::default();
+        m.look(&[(0, vec![0x10, 0x20], false), (3, vec![0x30], false)], 1);
+        m.look(&[(0, vec![0x10], false), (3, vec![0x20, 0x30], false)], 2);
+        m.look(&[(0, vec![0x10], false), (3, vec![], false), (5, vec![0x20], false)], 4);
+        assert_eq!(
+            m.line(5),
+            "streaming moves (looks a second apart): new by stage 0:2 3:1, moved 0>3:1 3>5:1, gone from 3:1 (the longest wait 3 s); \
+             the oldest by stage, seconds there/in all 0:4/4 5:1/4"
+        );
+        m.look(&[(0, vec![0x10], true)], 6);
+        let line = m.line(6);
+        assert!(line.contains("new by stage none, moved none, gone from 5:1 (the longest wait 5 s)"), "{line}");
+        assert!(line.ends_with("0:5/5; some walks cut short"), "{line}");
     }
 
     #[test]
