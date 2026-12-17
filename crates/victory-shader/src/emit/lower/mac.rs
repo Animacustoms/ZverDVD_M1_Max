@@ -324,6 +324,8 @@ pub(crate) struct Mac {
     /// from macbox-gdk a7b3583). Not exact: a zero's sign, and a median with
     /// a NaN among its operands.
     pub fast_minmax: bool,
+    /// A gather at a level reads inside it alone (`emit::Options::gather_clamp`).
+    pub gather_clamp: bool,
     /// With it: a median of a NaN and a zero's sign before a reciprocal are
     /// the console's (`emit::Options::med3_nan`).
     pub med3_nan: bool,

@@ -432,6 +432,20 @@ pub(crate) fn med3_nan() -> bool {
     })
 }
 
+/// mac: a gather at a level gives 0 for a texel outside the level without
+/// reading there (`victory_shader::emit::Options::gather_clamp`). Only with
+/// `VICTORY_GATHER_CLAMP=1` (A2 of the 17 December bundle).
+pub(crate) fn gather_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_GATHER_CLAMP").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_GATHER_CLAMP=1: gathers at a level read no texel outside it");
+        }
+        on
+    })
+}
+
 /// mac: the programs (the title's hashes) that keep exact reciprocals with
 /// `VICTORY_RCP_FAST=1`: compiled with the host's own they take more spill
 /// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program

@@ -1198,6 +1198,13 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// `VICTORY_GATHER_CLAMP=1` (mac): a gather at a level reads no texel
+    /// outside the level (its place is looked at first, and it gives 0, the
+    /// border): Metal leaves what such a read gives undefined, and the
+    /// title's occlusion culling at the screen's edge then changes from
+    /// frame to frame. From WinMac bf755d0 (GPL-3.0). The shader cache keys
+    /// on it.
+    pub gather_clamp: bool,
     /// `VICTORY_MED3_NAN=1` (mac), with [`Options::fast_minmax`]: the host's
     /// own median of a NaN is the least of the others, as the console's (a
     /// title's `clamp(x, 0, 65504)` then makes 0 of a NaN, not the largest
@@ -1870,6 +1877,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
+            gather_clamp: options.gather_clamp,
             med3_nan: options.med3_nan,
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
