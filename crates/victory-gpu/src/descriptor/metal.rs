@@ -5078,6 +5078,62 @@ mod tests {
         }
     }
 
+    /// mac (`VICTORY_HEAP_SYNC_STATS=1`): a heap sync makes the same slots with
+    /// its counts of view records made lately and its timings of every 64th
+    /// slot as without; with it it has counted and timed, without it not.
+    #[test]
+    fn a_heap_sync_makes_the_same_slots_with_its_detail_counted_and_without() {
+        use crate::metal::upload_stats::{DETAIL_TEST, kind_timer};
+        let name = "a_heap_sync_makes_the_same_slots_with_its_detail_counted_and_without";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 700;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records) = (alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        // Constant buffer views, each 64 bytes further in; every seventh slot cleared, every eleventh no view.
+        for slot in 0..u64::from(SLOTS) {
+            let [i, generation] = super::super::inline::words(&View::Constant(data + slot * 64, 64), false).expect("named whole");
+            let record = if slot % 7 == 3 { [VIEW_TAG, 0, 0] } else if slot % 11 == 5 { [0, i, generation] } else { [VIEW_TAG, i, generation] };
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((records + slot * 16) as *mut [u32; 3]).write(record) };
+        }
+        // (On a thread of its own: the switch and the count of makings are a thread's.)
+        let made = |detail: bool| {
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    DETAIL_TEST.set(Some(detail));
+                    let heap = MetalHeap::new(false, 1024).expect("a view heap");
+                    // Twice: the second finds every slot as it is.
+                    heap.sync_ranges(&[(0, SLOTS)], records, 16);
+                    heap.sync_ranges(&[(0, SLOTS)], records, 16);
+                    // SAFETY: inside the heap's entries.
+                    let slots: Vec<(Entry, u64, u64)> = (0..SLOTS as usize)
+                        .map(|s| (unsafe { heap.entries.add(s).read() }, heap.keys[s].load(Ordering::Acquire), heap.slot_wraps[s].load(Ordering::Relaxed)))
+                        .collect();
+                    // Whether this thread's makings were counted for the timing: the next 64 have one timed.
+                    (slots, (0..64).any(|_| kind_timer().is_some()))
+                })
+                .join()
+                .unwrap()
+            })
+        };
+        let (with, timed) = made(true);
+        let (without, untimed) = made(false);
+        assert!(timed && !untimed);
+        assert_eq!(with, without);
+        let views = with.iter().filter(|s| s.1 != 0).count();
+        assert!(views > 500 && views < SLOTS as usize, "{views} views, the rest cleared");
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, records] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn a_placed_buffer_view_is_the_range_of_its_memory() {
         if crate::metal::metal().is_none() {

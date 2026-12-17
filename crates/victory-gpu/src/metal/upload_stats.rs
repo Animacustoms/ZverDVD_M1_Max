@@ -175,8 +175,11 @@ thread_local! {
 
 /// Before a view slot is made: the clock's reading every [`TIMED_EVERY`]th
 /// time on this thread, none otherwise (a reading costs about what a buffer
-/// slot's making does).
+/// slot's making does), and none at all without [`detail`].
 pub(crate) fn kind_timer() -> Option<std::time::Instant> {
+    if !detail() {
+        return None;
+    }
     let n = MAKINGS.with(|c| {
         let n = c.get().wrapping_add(1);
         c.set(n);
@@ -604,6 +607,11 @@ mod tests {
     #[test]
     fn a_making_in_sixty_four_is_timed_by_its_kind() {
         std::thread::spawn(|| {
+            // Without the switch none is, and the thread's count stands still.
+            DETAIL_TEST.set(Some(false));
+            assert!((0..200).all(|_| kind_timer().is_none()));
+            assert_eq!(MAKINGS.get(), 0);
+            DETAIL_TEST.set(Some(true));
             let before = N[C::KindNsBuffer as usize].load(Ordering::Relaxed);
             let timed: Vec<bool> = (0..128).map(|_| kind_timer().is_some()).collect();
             assert_eq!(timed.iter().filter(|&&t| t).count(), 2);
