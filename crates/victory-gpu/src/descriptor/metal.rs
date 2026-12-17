@@ -3684,7 +3684,7 @@ mod tests {
 
     /// Submits what is late, as `crate::metal::queue` does.
     fn submit_late() {
-        crate::metal::queue::execute(std::ptr::null(), &[]);
+        crate::metal::queue::execute(crate::queue::for_test(), &[]);
     }
 
     fn numbered(v: u64) -> Entry {

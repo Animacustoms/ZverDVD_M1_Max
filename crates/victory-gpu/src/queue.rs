@@ -42,6 +42,14 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// A title queue for tests that submit (leaked): what is submitted is asked
+/// its queue's kind (`VICTORY_METAL_QUEUE_STATS=1`).
+#[cfg(test)]
+pub(crate) fn for_test() -> This {
+    let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+    Box::into_raw(Box::new(Queue { object: Object::new(&FUNCTIONS), kind: 0, desc })).cast_const().cast()
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,

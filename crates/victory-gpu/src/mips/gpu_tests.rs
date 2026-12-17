@@ -666,8 +666,9 @@ fn ten_thousand_changes_on_several_threads_end_right() {
         }
         for _ in 0..2 {
             s.spawn(|| {
+                let queue = crate::queue::for_test();
                 while running.load(Relaxed) {
-                    crate::metal::queue::execute(std::ptr::null(), &[]);
+                    crate::metal::queue::execute(queue, &[]);
                 }
             });
         }
