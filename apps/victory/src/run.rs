@@ -364,6 +364,28 @@ pub fn run(
             Err(why) => println!("map evict      not applied: {why}"),
         }
     }
+    // macOS port: the title's mip streaming replaced, streamed texture
+    // levels on the card only, under handles (crate::mips,
+    // victory_gpu::mips); off unless asked for, for the build the table
+    // names and with the native Metal backend only.
+    #[cfg(windows)]
+    if std::env::var(crate::mips::SWITCH).is_ok_and(|v| !v.is_empty() && v != "0") {
+        let metal = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+        let done = if !metal {
+            Err("it needs VICTORY_GPU=metal".to_string())
+        } else if known.is_none() {
+            Err("unknown build".into())
+        } else if !victory_gpu::mips::on() {
+            Err("it needs VICTORY_METAL_RR_FRAG_WAIT unset, 0 or 3".into())
+        } else {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { crate::mips::install(image.base() as usize, victory_game::mips::mips()) }
+        };
+        match done {
+            Ok(n) => println!("mips on card   on: {n} functions of the title's mip streaming replaced, streamed levels live on the GPU only"),
+            Err(why) => println!("mips on card   not applied: {why}"),
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.

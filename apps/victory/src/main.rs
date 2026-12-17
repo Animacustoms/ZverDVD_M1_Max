@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod mips;
+#[cfg(windows)]
 mod prebuild;
 mod replay;
 mod run;

@@ -4,6 +4,8 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod cityhash;
+pub mod hooks;
+pub mod mips;
 pub mod pipelines;
 pub mod sgd5;
 pub mod shaderpack;

@@ -56,6 +56,10 @@ mod tls;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
+mod detour;
+#[cfg(windows)]
+pub use detour::{DetourError, replace};
+#[cfg(windows)]
 pub use clzero::translate_clear_loops;
 #[cfg(windows)]
 mod insertq;
@@ -77,6 +81,8 @@ pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::dump_stacks_on_schedule;
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, in_title_image};
 #[cfg(windows)]
