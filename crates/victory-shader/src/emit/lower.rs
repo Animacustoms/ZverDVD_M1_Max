@@ -11366,7 +11366,7 @@ impl<'a> Lower<'a> {
                             ));
                         }
                         let stay = self
-                            .lockstep_stay(gb)
+                            .lockstep_stay(b, gb)
                             .map_err(|w| unsupported(offset, w))?;
                         (stay, gb.stay, gb.exit)
                     } else {

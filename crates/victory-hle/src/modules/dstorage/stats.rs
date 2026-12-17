@@ -11,12 +11,19 @@
 //! before the entry (a batch) and whatever went ahead of them. Batches under
 //! [`SMALL`] are told apart: a piece of map, a dictionary, a model.
 //!
+//! A second line, "dstorage batches": how long the title took to look at a
+//! status entry once it was written (it takes batches in the order it sent
+//! them, so one done early waits for the older), the slowest reads of the
+//! window with what they were, and how much was read before in this run.
+//!
 //! The cost when on: a hash map entry per read and a few integers, all
-//! under the scheduler's lock it already holds; one sort per 5 s.
+//! under the scheduler's lock it already holds, and 16 bytes for every
+//! place read so far; a lock of its own at a status entry written and at
+//! the title's first look at it; one sort per 5 s.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The switch, read once.
@@ -44,6 +51,60 @@ pub(super) fn pending_poll() {
 /// A batch under this many bytes is a small one.
 const SMALL: u64 = 1 << 20;
 
+/// Status entries written and not looked at since: when, and the bytes of
+/// their batches, by the entry's address.
+static UNSEEN: Mutex<Option<HashMap<usize, (Instant, u64)>>> = Mutex::new(None);
+/// How many those are: with none, a look takes no lock.
+static UNSEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Microseconds from written to the first look, since the last line: after
+/// small batches, and after others.
+static SEEN: Mutex<[Vec<u32>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// The entry at `entry`, behind a batch of `batch` bytes, is about to be
+/// written.
+pub(super) fn entry_written(entry: usize, batch: u64) {
+    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let unseen = unseen.get_or_insert_default();
+    unseen.insert(entry, (Instant::now(), batch));
+    UNSEEN_COUNT.store(unseen.len(), Ordering::Release);
+}
+
+/// The title found the entry at `entry` written.
+pub(super) fn entry_seen(entry: usize) {
+    if UNSEEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let found = {
+        let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(unseen) = unseen.as_mut() else { return };
+        let found = unseen.remove(&entry);
+        UNSEEN_COUNT.store(unseen.len(), Ordering::Release);
+        found
+    };
+    if let Some((at, batch)) = found {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner())[usize::from(batch >= SMALL)].push(micros(at.elapsed()));
+    }
+}
+
+/// A read that is done.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Done {
+    /// Bytes read and written.
+    pub source: u32,
+    pub written: u32,
+    /// The BC format BCPack decoded (0: none), and whether zlib inflated.
+    pub bcpack: u8,
+    pub zlib: bool,
+    /// The file and the place in it, as a hash (`None`: from memory).
+    pub place: Option<u64>,
+}
+
+/// How many slow reads the second line names, and from how long on.
+const SLOW_NAMED: usize = 4;
+const SLOW: Duration = Duration::from_millis(100);
+/// Places kept: past this many the repeats are no longer counted.
+const PLACES: usize = 1 << 20;
+
 /// One 5-second window, kept in the scheduler's state.
 #[derive(Default)]
 pub(super) struct Stats {
@@ -64,6 +125,16 @@ pub(super) struct Stats {
     /// The most reads waiting for a worker on one queue, seen as reads
     /// arrived.
     waiting_max: usize,
+    /// Reads that took [`SLOW`] or more from ours to done: how many, and the
+    /// slowest, first: from ours to done, the worker's own time, the read.
+    slow: usize,
+    slowest: Vec<(Duration, Duration, usize, Done)>,
+    /// The places read so far in the run, and of the window's reads those of
+    /// a place read before: how many, the bytes they wrote, and of those the
+    /// bytes BCPack decoded; and the bytes it decoded in all.
+    places: HashSet<u64>,
+    again: (usize, u64, u64),
+    decoded: u64,
 }
 
 pub(super) fn micros(d: Duration) -> u32 {
@@ -97,13 +168,84 @@ impl Stats {
     }
 
     /// A read's worker is done; `run`: the worker's own time.
-    pub(super) fn finished(&mut self, seq: u64, run: Duration, source: u32, written: u32) {
+    pub(super) fn finished(&mut self, seq: u64, run: Duration, done: Done) {
         if let Some((at, class)) = self.open.remove(&seq) {
-            self.latency[class].push(micros(at.elapsed()));
+            let took = at.elapsed();
+            self.latency[class].push(micros(took));
+            self.note_slow(took, run, class, done);
         }
         self.run.push(micros(run));
-        self.source_bytes += u64::from(source);
-        self.written_bytes += u64::from(written);
+        self.source_bytes += u64::from(done.source);
+        self.written_bytes += u64::from(done.written);
+        let decoded = if done.bcpack != 0 { u64::from(done.written) } else { 0 };
+        self.decoded += decoded;
+        if let Some(place) = done.place
+            && (self.places.len() < PLACES || self.places.contains(&place))
+            && !self.places.insert(place)
+        {
+            self.again.0 += 1;
+            self.again.1 += u64::from(done.written);
+            self.again.2 += decoded;
+        }
+    }
+
+    fn note_slow(&mut self, took: Duration, run: Duration, class: usize, done: Done) {
+        if took < SLOW {
+            return;
+        }
+        self.slow += 1;
+        let at = self.slowest.partition_point(|s| s.0 >= took);
+        if at < SLOW_NAMED {
+            self.slowest.insert(at, (took, run, class, done));
+            self.slowest.truncate(SLOW_NAMED);
+        }
+    }
+
+    /// The second line, of the window so far (before [`Stats::line`], which
+    /// begins the next).
+    pub(super) fn batches_line(&self) -> String {
+        let mut seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let unseen = {
+            let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let oldest = unseen.iter().flat_map(|m| m.values()).map(|(at, _)| at.elapsed()).max().unwrap_or_default();
+            (UNSEEN_COUNT.load(Ordering::Relaxed), oldest)
+        };
+        let [small, others] = seen.each_mut().map(|v| {
+            v.sort_unstable();
+            format!("{} {:.1}/{:.1}/{:.1}", v.len(), quantile_ms(v, 0.5), quantile_ms(v, 0.95), quantile_ms(v, 1.0))
+        });
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let slowest: Vec<String> = self
+            .slowest
+            .iter()
+            .map(|(took, run, class, d)| {
+                let how = match (d.bcpack, d.zlib) {
+                    (0, false) => "plain".to_owned(),
+                    (0, true) => "zlib".to_owned(),
+                    (bc, zlib) => format!("BC{bc}{}", if zlib { " zlib" } else { "" }),
+                };
+                let class = ["low", "normal", "high"][*class];
+                format!("{:.0} ms (worker {:.0}) {how} {} to {} KiB {class}", ms(*took), ms(*run), d.source >> 10, d.written >> 10)
+            })
+            .collect();
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        format!(
+            "dstorage batches: ms from the status entry written to the title's first look (n p50/p95/max): \
+             after batches under 1 MiB {small}, after others {others}; written and not looked at {} (the oldest {:.0} ms); \
+             reads of {} ms or more {}, the slowest: {}; read before in this run {} reads {:.1} MB out, \
+             of them decoded by BCPack {:.1} of {:.1} MB; places read {}{}",
+            unseen.0,
+            ms(unseen.1),
+            SLOW.as_millis(),
+            self.slow,
+            if slowest.is_empty() { "none".to_owned() } else { slowest.join(", ") },
+            self.again.0,
+            mb(self.again.1),
+            mb(self.again.2),
+            mb(self.decoded),
+            self.places.len(),
+            if self.places.len() >= PLACES { " (no more are kept)" } else { "" },
+        )
     }
 
     /// Status entries written: microseconds since they were queued, and the
@@ -192,8 +334,10 @@ impl Stats {
             entries[1],
         );
         let open = std::mem::take(&mut self.open);
+        let places = std::mem::take(&mut self.places);
         *self = Stats {
             open,
+            places,
             ..Stats::default()
         };
         line
@@ -220,7 +364,7 @@ mod tests {
         s.submitted(1, 2, 3);
         s.submitted(2, 0, 5);
         s.submitted(3, 1, 1);
-        s.finished(1, Duration::from_millis(2), 100, 400);
+        s.finished(1, Duration::from_millis(2), Done { source: 100, written: 400, ..Done::default() });
         s.dropped([2, 99].into_iter());
         s.failed();
         s.written([(3000, 100), (9000, 4096), (700_000, 2 << 20)].into_iter());
@@ -246,5 +390,49 @@ mod tests {
         assert_eq!(s.open.len(), 1);
         assert!(s.latency.iter().all(Vec::is_empty) && s.run.is_empty());
         assert_eq!((s.failed, s.dropped, s.waiting_max), (0, 0, 0));
+    }
+
+    /// The slowest reads of a window, the longest first, and the reads of a
+    /// place read before, in this window or an earlier one.
+    #[test]
+    fn the_second_line_names_slow_reads_and_counts_repeats() {
+        let mut s = Stats::default();
+        let ms = Duration::from_millis;
+        let bc7 = Done { source: 300 << 10, written: 4 << 20, bcpack: 7, zlib: true, place: Some(1) };
+        for (took, done) in [(99, bc7), (250, bc7), (120, Done::default()), (400, bc7), (130, bc7), (110, bc7)] {
+            s.note_slow(ms(took), ms(5), 1, done);
+        }
+        let line = s.batches_line();
+        assert!(line.contains("reads of 100 ms or more 5, the slowest: 400 ms (worker 5) BC7 zlib 300 to 4096 KiB normal, 250 ms "), "{line}");
+        assert!(line.contains("120 ms (worker 5) plain 0 to 0 KiB normal; "), "the fourth and last: {line}");
+        s.submitted(1, 1, 1);
+        s.finished(1, ms(1), bc7);
+        s.finished(2, ms(1), Done { place: Some(2), ..bc7 });
+        s.finished(3, ms(1), Done { place: None, ..bc7 });
+        let now = Now { waiting: 0, running: 0, held: 0, staged: 0, staging: 1 << 20, staging_waits: 0 };
+        s.line(Duration::from_secs(5), &now);
+        assert!(s.slowest.is_empty() && s.slow == 0 && s.places.len() == 2, "a new window, the places kept");
+        s.finished(4, ms(1), bc7);
+        s.finished(5, ms(1), Done { bcpack: 0, zlib: false, ..bc7 });
+        let line = s.batches_line();
+        assert!(line.contains("read before in this run 2 reads 8.4 MB out, of them decoded by BCPack 4.2 of 4.2 MB; places read 2"), "{line}");
+    }
+
+    /// Only the title's first look at an entry counts, and one written again
+    /// before it counts from then.
+    #[test]
+    fn the_first_look_at_an_entry_counts() {
+        // (The statics are this test's alone: other tests' entries lie elsewhere.)
+        let entry = 0x10;
+        entry_seen(entry);
+        entry_written(entry, 100);
+        std::thread::sleep(Duration::from_millis(5));
+        entry_seen(entry);
+        entry_seen(entry);
+        let seen = SEEN.lock().unwrap();
+        assert!(seen[0].iter().any(|&us| us >= 5000), "{seen:?}");
+        drop(seen);
+        let unseen = UNSEEN.lock().unwrap();
+        assert!(!unseen.as_ref().unwrap().contains_key(&entry));
     }
 }

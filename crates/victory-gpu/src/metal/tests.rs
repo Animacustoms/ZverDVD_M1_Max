@@ -68,6 +68,177 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
+/// blit encoder's do: after the work before them, before the work behind, and
+/// in their order where one reads what another wrote. Sizes a kernel does not
+/// take go the old way. The same without the switch: run the suite both
+/// ways. (count-test.hlsl adds the groups that ran to the first word of a
+/// page.)
+#[cfg(victory_dxc_metal)]
+#[test]
+fn copies_beside_dispatches_land_in_order() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "copies_beside_dispatches_land_in_order";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let at = |k: usize| (k * PAGE) as u64;
+    for round in 0..60usize {
+        let words = memory.words();
+        words.fill(0);
+        let n = 4 + (round * 377) % (PAGE / 4 - 8);
+        for (i, x) in words[1..PAGE / 4].iter_mut().enumerate() {
+            *x = (round * 1000 + i) as u32;
+        }
+        let bytes = 4 * n as u64;
+        let (first, then) = (1 + round as u32 % 50, 2 + round as u32 % 7);
+        let count = |s: &mut Stream, page: usize, groups: u32| {
+            s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &(w.gpu + at(page)).to_le_bytes(), [groups, 1, 1]);
+        };
+        let mut s = Stream::default();
+        // Counted into page 0; that to 1 and 1 to 2 with no barrier between,
+        // and 0 to 3 beside them; counted into 2; that to 4 by a size for a
+        // blit encoder, and counted again behind it.
+        count(&mut s, 0, first);
+        s.barrier();
+        s.copy((w.handle, at(0)), (w.handle, at(1)), bytes);
+        s.copy((w.handle, at(1)), (w.handle, at(2)), bytes);
+        s.copy((w.handle, at(0)), (w.handle, at(3)), bytes);
+        // Again behind the title's own barriers: 3 to 5, 5 to 6.
+        s.barrier();
+        s.copy((w.handle, at(3)), (w.handle, at(5)), bytes);
+        s.barrier();
+        s.copy((w.handle, at(5)), (w.handle, at(6)), bytes);
+        s.barrier();
+        count(&mut s, 2, then);
+        s.barrier();
+        s.copy((w.handle, at(2)), (w.handle, at(4)), bytes - 2);
+        s.barrier();
+        count(&mut s, 4, 1);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let words = memory.words();
+        let of = |page: usize, i: usize| words[page * PAGE / 4 + i];
+        assert_eq!([0, 1, 2, 3, 4].map(|p| of(p, 0)), [first, first, first + then, first, first + then + 1], "round {round}: the counts");
+        for i in 1..n {
+            let x = of(0, i);
+            assert_eq!([1, 2, 3, 5, 6].map(|p| of(p, i)), [x; 5], "round {round}, word {i}");
+            if i + 1 < n {
+                assert_eq!(of(4, i), x, "round {round}, word {i}, by the odd copy");
+            }
+        }
+        assert_eq!([1, 2, 3, 4, 5, 6].map(|p| of(p, n)), [0; 6], "round {round}: no more than asked");
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// `VICTORY_METAL_LIGHT_EVERY=2`: the light estimate shows each frame's light
+/// without the switch; with it every second frame shows the light of the one
+/// before, never of an older one, and not where the near plane changed. The
+/// radiance is one colour a frame, over a flat depth; the passes mix in no
+/// mean and no floor, so that what they write is what was gathered. (Run the
+/// suite both ways, and with `VICTORY_METAL_AMBIENT_OPT=depth`.)
+#[test]
+fn the_light_estimate_is_gathered_every_frame_or_every_second() {
+    use crate::ambient_estimate_set::{CX, CY, PX, PY, Pass, constants};
+    let name = "the_light_estimate_is_gathered_every_frame_or_every_second";
+    let Some(m) = bridge(name) else { return };
+    let every_second = std::env::var("VICTORY_METAL_LIGHT_EVERY").is_ok_and(|v| v == "2");
+    let texture = |r| crate::metal::texture::texture(r).expect("a texture");
+    let radiance = texture(crate::resource::test_target(64, 64, 26));
+    let depth = texture(crate::resource::test_texture_depth(64, 64));
+    let light = texture(crate::resource::test_texture_written(64, 64, 42));
+    let out = m.new_buffer(65536).expect("readback");
+    let colour = |k: usize| std::array::from_fn::<f32, 4, _>(|c| if c == k || c == 3 { 1.0 } else { 0.0 });
+    // The frames' colours and near planes, the presents before each (two: one
+    // without an estimate between; none: a second estimate of one frame), and
+    // what each shows: without the switch its own; with it, where it is left
+    // out, the frame's before.
+    let frames = [
+        (0, 0.1f32, 1),
+        (1, 0.1, 1),
+        (2, 0.1, 1),
+        (0, 0.1, 1),
+        (1, 0.1, 1),
+        (2, 0.2, 1),
+        (0, 0.2, 1),
+        (1, 0.2, 1),
+        (2, 0.2, 2),
+        (0, 0.2, 0),
+        (1, 0.2, 1),
+    ];
+    let left_out = [1, 3, 6, 10];
+    for (k, &(own, near, presents)) in frames.iter().enumerate() {
+        for _ in 0..presents {
+            // (No window here: the bridge counts it and returns.)
+            let mut shown = PresentArgs::default();
+            // SAFETY: the entry's struct.
+            unsafe { m.bridge.call(Call::Present, &mut shown) };
+        }
+        let given = Pass {
+            level: 1.0,
+            shade: [0.0, 0.6, near, 0.5],
+            follow: 1.0,
+            most: 0.0,
+            size: [64, 64],
+            flat: false,
+            air: 0.0,
+            slices: 0,
+            jump: 0.0,
+            fresh: 0.0,
+            dt: 0.0,
+            held: 0.0,
+            mix: [0.0, 0.0, 0.0, 10.0],
+            sky: [0.0, 0.0, 1.0],
+            floor: [0.0; 3],
+            sky_size: [0, 0],
+            reflect_least: 0.0,
+        };
+        let bytes: Vec<u8> = constants(&given).into_iter().flat_map(u32::to_le_bytes).collect();
+        let cleared = |handle| stream::Attachment { texture: handle, level: 0, slice: 0, load: 1, store: 0 };
+        let mut s = Stream::default();
+        s.pass(&[(cleared(radiance.handle), colour(own))], Some((cleared(depth.handle), 0.02)), None, (64, 64), 1, 1);
+        s.end_pass();
+        s.ambient(0, 0, radiance.handle, 0, [CX / 8, CY / 4, 1], &bytes);
+        s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
+        s.ambient(2, 0, depth.handle, 0, [CX / 8, CY / 4, 1], &bytes);
+        s.ambient(3, 0, depth.handle, 0, [PX / 8, PY / 2, 1], &bytes);
+        s.ambient(4, light.handle, depth.handle, 0, [8, 8, 1], &bytes);
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [64, 64, 1], out.handle, 0, 256, 256 * 64);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the GPU is done; 64 rows of 64 texels.
+        let texels = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 64 * 64) };
+        let shown = if every_second && left_out.contains(&k) { frames[k - 1].0 } else { own };
+        for &t in [texels[0], texels[32 * 64 + 32], texels[64 * 64 - 1]].iter() {
+            let c = [t & 511, t >> 9 & 511, t >> 18 & 511];
+            let most = (0..3).max_by_key(|&i| c[i]).unwrap();
+            assert!(c[most] > 100 && (0..3).all(|i| i == most || c[i] < 8), "frame {k}: one colour, {c:?}");
+            assert_eq!(most, shown, "frame {k}, every second {every_second}: {c:?}");
+        }
+    }
+    m.release(out.handle);
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile
@@ -562,6 +733,207 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     for h in [wrapped.handle, pipeline.handle] {
         m.release(h);
     }
+}
+
+/// The pictures of rectangle lists drawn through the geometry emulation and
+/// by a vertex program that completes them (`VICTORY_METAL_RECT_VERTEX`), as
+/// bytes: two colour targets of four floats a pixel (later over earlier), one
+/// after the other. `arguments` are the vertex stage's; the draw is `count`
+/// vertices from `first`, `instances` from `base`; `indirect` from a buffer.
+#[derive(Clone, Copy)]
+struct RectangleDraw<'a> {
+    pipelines: [(Handle, [u64; 3]); 2],
+    heap: Handle,
+    arguments: &'a [u8],
+    size: u32,
+    count: u32,
+    first: u32,
+    instances: u32,
+    base: u32,
+    indirect: bool,
+}
+
+impl RectangleDraw<'_> {
+    fn pictures(&self, m: &Metal) -> [Vec<u32>; 2] {
+        const RGBA32_FLOAT: u64 = 125;
+        let size = u64::from(self.size);
+        let bytes = 16 * size * size;
+        let out = m.new_buffer((2 * bytes as usize).next_multiple_of(65536)).expect("readback");
+        let records = m.new_buffer(65536).expect("records");
+        // SAFETY: the GPU has not seen the buffer yet.
+        unsafe { (records.cpu as *mut [u32; 4]).write([self.count, self.instances, self.first, self.base]) };
+        let targets = [(); 2].map(|_| {
+            m.texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: size, height: size, usage: 1 | 4, storage: 2, ..Default::default() }).expect("target")
+        });
+        let pictures = [false, true].map(|by_vertices| {
+            let (pipeline, sizes) = self.pipelines[usize::from(by_vertices)];
+            let mut s = Stream::default();
+            let cleared = |texture: Handle| (stream::Attachment { texture, load: 1, ..Default::default() }, [-7.0; 4]);
+            s.pass(&[cleared(targets[0].handle), cleared(targets[1].handle)], None, None, (self.size, self.size), 1, 1);
+            s.render_pipeline(pipeline, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, self.size as f32, self.size as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, self.size, self.size]]);
+            let stage = if by_vertices { stream::RenderStage::Vertex } else { stream::RenderStage::Object };
+            s.args(stage, (self.heap, 0), self.arguments);
+            s.args(stream::RenderStage::Fragment, (self.heap, 0), &[]);
+            match (by_vertices, self.indirect) {
+                (false, false) => s.draw_geometry(sizes, None, self.count, self.instances, self.first, 0, self.base),
+                (true, false) => s.draw(3, 0, self.count / 3 * 6, self.instances, self.base),
+                (false, true) => s.indirect(stream::Indirect::Geometry { sizes: sizes, indices: None }, (records.handle, 0), 16, 1, None, 65535),
+                (true, true) => s.indirect(stream::Indirect::Rectangles, (records.handle, 0), 16, 1, None, 65535),
+            }
+            s.end_pass();
+            s.barrier();
+            for (k, t) in targets.iter().enumerate() {
+                s.download(t.handle, 0, 0, [0; 3], [self.size, self.size, 1], out.handle, k as u64 * bytes, 16 * size, bytes);
+            }
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            // SAFETY: the GPU is done; two pictures.
+            unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (2 * bytes / 4) as usize) }.to_vec()
+        });
+        for h in [targets[0].handle, targets[1].handle, out.handle, records.handle] {
+            m.release(h);
+        }
+        pictures
+    }
+}
+
+/// Targets of two pictures of four floats a pixel.
+fn two_pictures() -> RenderTargets {
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    for k in 0..2 {
+        targets.colors[k] = 125;
+        targets.blend[k] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    }
+    targets
+}
+
+/// `VICTORY_METAL_RECT_VERTEX`: rectangles a vertex program completes are
+/// those of the geometry program, to the bit, in the same order: every pixel
+/// has the same attribute (of all three corners of its triangle), the same
+/// number (of the triangle's first) and is of the same rectangle where they
+/// lie over each other.
+#[test]
+fn rectangles_by_the_vertex_program_are_those_of_the_geometry_program() {
+    use victory_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    use victory_shader::emit::test_programs;
+    let name = "rectangles_by_the_vertex_program_are_those_of_the_geometry_program";
+    let Some(m) = bridge(name).filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let signed = |p: &[u8], v| with_root_signature(p, &layout.for_stage(v).serialize()).expect("root signature");
+    let [first, second] = [false, true].map(|by_itself| signed(&test_programs::rectangles(by_itself), Visibility::Vertex));
+    assert!(first != second, "the program is as it was");
+    let geometry = victory_shader::emit::rectangle_gs(&first).expect("the rectangle geometry shader");
+    let pixel = signed(&test_programs::rectangles_pixel(true), Visibility::Pixel);
+    let made = [crate::metal::Program::Geometry { vertex: &first, geometry: &geometry }, crate::metal::Program::Vertex(&second)]
+        .map(|p| m.render_pipeline(p, Some(&pixel), &two_pictures(), &[]).expect("pipeline"));
+    let draw = RectangleDraw { pipelines: [0, 1].map(|k: usize| (made[k].handle, made[k].threads)), heap: 0, arguments: &[], size: 512, count: 36, first: 0, instances: 1, base: 0, indirect: false };
+    for indirect in [false, true] {
+        for (count, first, instances, base) in [(36, 0, 1, 0), (36, 0, 3, 0), (35, 0, 1, 0), (2, 0, 1, 0), (0, 0, 1, 0), (24, 0, 2, 2), (24, 3, 1, 0), (24, 4, 1, 0)] {
+            let what = format!("indirect {indirect}, {count} from {first}, {instances} from {base}");
+            let [old, new] = RectangleDraw { count, first, instances, base, indirect, ..draw }.pictures(m);
+            let drawn = old[..old.len() / 2].chunks(4).filter(|p| p[0] != (-7.0f32).to_bits()).count();
+            assert!(if count < 3 { drawn == 0 } else { drawn > 5000 }, "{what}: {drawn} pixels");
+            let wrong = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+            assert_eq!(wrong, 0, "{what}: values that differ, of {drawn} pixels drawn");
+        }
+    }
+    for p in made {
+        m.release(p.handle);
+    }
+}
+
+/// The title's rectangle program `name`, translated without and with
+/// `Options::rect_vertices`, drawn both ways over made-up tiles; panics where
+/// the pictures differ. The pixels each drew. (The tiled programs read: from
+/// table `user[8]` at 5696 a screen's constants; from table `user[9]` a list
+/// of tiles and more constants, or three textures of the tiles' depths.)
+#[cfg(windows)]
+pub(crate) fn rectangles_drawn_both_ways(name: &str, plain: &victory_shader::emit::HostShader, whole: &victory_shader::emit::HostShader) -> Vec<usize> {
+    use victory_shader::emit::root::{ParamKind, Visibility, with_root_signature};
+    let m = super::metal().expect("the bridge");
+    let layout = crate::pipeline::layout::layout(&[(plain, Visibility::Vertex)], true, true);
+    assert!(layout == crate::pipeline::layout::layout(&[(whole, Visibility::Vertex)], true, true), "{name}: they bind alike");
+    let sign = |p: &[u8], v| with_root_signature(p, &layout.root.for_stage(v).serialize()).expect("root signature");
+    let vertex = [plain, whole].map(|h| sign(&h.dxil, Visibility::Vertex));
+    let geometry = victory_shader::emit::rectangle_gs(&plain.dxil).expect("the rectangle geometry shader");
+    let pixel = sign(&victory_shader::emit::test_programs::rectangles_pixel(false), Visibility::Pixel);
+    let mut targets = two_pictures();
+    targets.colors[1] = 125;
+    let made = [crate::metal::Program::Geometry { vertex: &vertex[0], geometry: &geometry }, crate::metal::Program::Vertex(&vertex[1])]
+        .map(|p| m.render_pipeline(p, Some(&pixel), &targets, &[]).expect("pipeline"));
+    // The heap (three words a descriptor: a buffer's address, a texture's
+    // view, a buffer's bytes) and the buffers it shows.
+    let (heap, data) = (m.new_buffer(1 << 16).expect("heap"), m.new_buffer(3 << 16).expect("data"));
+    // SAFETY: both are ours, and the GPU is idle whenever they are written.
+    let (slots, words) = unsafe { (std::slice::from_raw_parts_mut(heap.cpu as *mut [u64; 3], 2048), std::slice::from_raw_parts_mut(data.cpu as *mut u32, 3 << 14)) };
+    let textured = ["72c739b61097456d", "25ebc92075b62822", "1d7b30217b395cd8", "1d2c970773ce2183"].contains(&name);
+    let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+    let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+    let depths = crate::metal::texture::texture(crate::resource::test_texture_written(64, 64, 2)).expect("a texture");
+    let view = depths.view((depths.format, kind, 0, 1, 0, 1, 0)).expect("a view");
+    let raw = |at: u64| [data.gpu + (at << 16), 0, 1 << 16];
+    let mut drawn = Vec::new();
+    let mut random = 0x2468_1357u32;
+    for (round, (wide, count, instances)) in [(20u32, 720, 1), (3, 6, 240), (4, 12, 60), (3, 432, 1), (3, 720, 2)].into_iter().enumerate() {
+        let mut next = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            random >> 12
+        };
+        // The textures, by the upload of random texels: masks of lights, as
+        // the tiled lighting takes the first two, and depths, all finite.
+        for w in words.iter_mut() {
+            *w = (next() << 12 ^ next()) & 0xbfff_ffff;
+        }
+        let mut s = Stream::default();
+        s.upload(data.handle, 0, 64 * 16, 64 * 64 * 16, depths.handle, 0, 0, [0; 3], [64, 64, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // The screen's constants; the tiles; the other constants.
+        let high = 240u32.div_ceil(wide).min(12);
+        let [one, two] = [0x4000, 0x8000];
+        let (per, up) = ((1.0 / wide as f32).to_bits(), (1.0 / high as f32).to_bits());
+        words[..8].copy_from_slice(&[per, up, wide, high, high, wide, per, up]);
+        for w in &mut words[one..two] {
+            *w = next() % 20 | (next() % 12) << 16;
+        }
+        words[two + 17..two + 21].copy_from_slice(&[640f32, 384.0, 0.05, 0.083_333].map(f32::to_bits));
+        slots.fill(raw(2));
+        slots[178] = raw(0);
+        slots[256] = raw(1);
+        if textured {
+            slots[256..268].fill([0, view.resource_id, 0]);
+        }
+        let mut user = [0u32; 16];
+        user[8..12].copy_from_slice(&[0, 256 * 32, 240 + 7 * round as u32, round as u32 % 3]);
+        let mut arguments = Vec::new();
+        for p in &layout.root.params {
+            match p.kind {
+                ParamKind::Constants { dwords } => user[..dwords as usize].iter().for_each(|w| arguments.extend(w.to_le_bytes())),
+                _ => {
+                    arguments.resize(arguments.len().next_multiple_of(8), 0);
+                    arguments.extend(data.gpu.to_le_bytes());
+                }
+            }
+        }
+        let pipelines = [0, 1].map(|k: usize| (made[k].handle, made[k].threads));
+        for indirect in [false, true] {
+            let draw = RectangleDraw { pipelines, heap: heap.handle, arguments: &arguments, size: 1024, count, first: 0, instances, base: 0, indirect };
+            let [old, new] = draw.pictures(m);
+            let wrong = old.iter().zip(&new).filter(|(a, b)| a != b).count();
+            assert_eq!(wrong, 0, "{name}, round {round}, indirect {indirect}: values that differ");
+            if !indirect {
+                drawn.push(old.chunks(4).filter(|p| p[0] != (-7.0f32).to_bits()).count());
+            }
+        }
+    }
+    for h in [made[0].handle, made[1].handle, heap.handle, data.handle] {
+        m.release(h);
+    }
+    drawn
 }
 
 #[cfg(victory_dxc_metal)]

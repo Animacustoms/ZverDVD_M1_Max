@@ -59,6 +59,11 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): beside a geometry program's, the
+    /// pipeline whose vertex program completes the rectangles itself, for
+    /// draws of twice the vertices that are not indexed. The same arguments,
+    /// to the vertex stage.
+    pub(crate) rect_vertex: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -120,7 +125,7 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        for h in [self.handle, self.depth, self.rect_vertex.unwrap_or(0)] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -346,6 +351,7 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    rect_vertex: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -420,6 +426,26 @@ impl MetalPipeline {
                 }
             }
         };
+        let rect_vertex = (geometry.is_some() && crate::mac_switches::rect_vertex())
+            .then(|| {
+                let made = || -> Result<Option<Handle>, String> {
+                    let Some(vs) = stages[0].0.translate_rectangles()? else { return Ok(None) };
+                    if !binds_alike(&vs, host[0].0) {
+                        return Err("it does not bind as the first".into());
+                    }
+                    let vs = container(&vs, host[0].1).map_err(|e| e.to_string())?;
+                    m.render_pipeline(Program::Vertex(&vs), fragment, &targets, &[]).map(|p| Some(p.handle))
+                };
+                let made = made();
+                let why = match &made {
+                    Ok(Some(_)) => "made",
+                    Ok(None) => "not a program for it",
+                    Err(e) => e,
+                };
+                tracing::info!(?shaders, why, "VICTORY_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                made.ok().flatten()
+            })
+            .flatten();
         note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
@@ -433,6 +459,7 @@ impl MetalPipeline {
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
+            rect_vertex,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -686,6 +713,7 @@ impl PullPipeline {
             layout,
             stages: vec![(pull, Visibility::All)],
             geometry: None,
+            rect_vertex: None,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
@@ -760,6 +788,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
         geometry: None,
+        rect_vertex: None,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],
@@ -849,8 +878,8 @@ fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::Compu
     if !crate::mac_switches::second_asked(which, &cs.hash) {
         return none(SecondMade::NotAsked);
     }
-    // (A program with a second one without bounds checks has its one place in the bridge's table.)
-    if crate::mac_switches::nobounds_hash(&cs.hash) {
+    let unchecked = crate::mac_switches::nobounds_hash(&cs.hash);
+    if unchecked && !which.with_nobounds() {
         tracing::info!(hash = %cs.hash, ?which, "VICTORY_METAL_AB: VICTORY_METAL_NOBOUNDS lists it; it runs alike in both halves");
         return none(SecondMade::NoBounds);
     }
@@ -861,7 +890,7 @@ fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::Compu
             return Err("it does not bind as the first".into());
         }
         let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).map_err(|e| e.to_string())?;
-        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0)).map(|()| true)
+        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0), unchecked).map(|()| true)
     };
     match made() {
         Ok(false) => none(SecondMade::Alike),
@@ -964,6 +993,31 @@ mod tests {
         second_half(m, &Shader::for_test("compute", super::super::Translated { host: kept[0].stages[0].0.translated().unwrap().host.clone(), used: Vec::new(), format: false }), &crate::metal::ComputePipeline { handle: kept[0].handle, threads: kept[0].threads }, &kept[0].layout);
         assert_eq!(counts()[SecondMade::Failed as usize], before[SecondMade::Failed as usize] + 1);
         assert_eq!(crate::mac_switches::ab_second(), Some(Second::Loops));
+    }
+
+    /// `VICTORY_METAL_AB=nofence` and `=slots` on the title's own programs: what
+    /// their switch takes is built a second way, one `VICTORY_METAL_NOBOUNDS`
+    /// lists too, and what it leaves out is not.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR, VICTORY_METAL_AB=nofence with VICTORY_NOFENCE=1 or =slots with VICTORY_HALVES_SITE_SLOTS=1, the halves' switches, VICTORY_METAL_NOBOUNDS=922e1d0ee1e19a85"]
+    fn a_second_way_is_built_beside_no_bounds_checks() {
+        use crate::mac_switches::{Second, SecondMade, nobounds_hash};
+        let dir = std::env::var_os("VICTORY_TEST_MESH_DIR").expect("the folder");
+        let which = crate::mac_switches::ab_second().expect("the switches");
+        let (taken, left) = match which {
+            Second::NoFence => ("8bbcbda6008eaa37", "922e1d0ee1e19a85"),
+            Second::Slots => ("922e1d0ee1e19a85", "8bbcbda6008eaa37"),
+            other => panic!("{other:?}"),
+        };
+        assert!(nobounds_hash("922e1d0ee1e19a85"));
+        for (hash, want) in [(taken, 4), (left, SecondMade::NotAsked as usize)] {
+            let before: Vec<u64> = SECOND_MADE.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            let p = MetalPipeline::new(&[super::super::shader("compute", &bytes)], None).unwrap_or_else(|| panic!("{hash}"));
+            let moved: Vec<usize> = (0..5).filter(|&k| SECOND_MADE[k].load(Ordering::Relaxed) != before[k]).collect();
+            assert_eq!(moved, [want], "{hash}, {which:?}");
+            drop(p);
+        }
     }
 
     /// `VICTORY_METAL_NOBOUNDS` on the title's own programs: each it lists, and

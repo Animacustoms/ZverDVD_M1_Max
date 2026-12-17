@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 24;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -350,6 +350,10 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// Nanoseconds before this call the title's submission began and was
+    /// queued for the thread that makes it; 0: not known.
+    pub(crate) prepared_ago: u64,
+    pub(crate) queued_ago: u64,
 }
 
 #[repr(C)]

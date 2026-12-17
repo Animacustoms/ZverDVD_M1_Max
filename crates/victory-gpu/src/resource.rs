@@ -3372,6 +3372,12 @@ pub(crate) fn test_targets_in_one_memory(width: u64, height: u32, format: u32) -
     })
 }
 
+/// A texture a program may write (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`).
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_written(width: u64, height: u32, format: u32) -> This {
+    test_texture_flags(width, height, format, 1, 4)
+}
+
 /// A depth target (D32_FLOAT).
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_depth(width: u64, height: u32) -> This {

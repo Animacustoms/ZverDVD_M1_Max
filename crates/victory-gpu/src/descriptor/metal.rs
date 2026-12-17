@@ -4272,6 +4272,82 @@ mod tests {
         }
     }
 
+    /// `VICTORY_NOFENCE` (`Options::own_reads`): a program that reads a texture
+    /// it writes gives the same texels with its first read through a
+    /// read-only view of the same descriptor, and its read after the write
+    /// still sees that write.
+    #[test]
+    fn a_texture_read_before_it_is_written_reads_the_same_without_a_fence() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use victory_shader::emit::test_programs;
+        let name = "a_texture_read_before_it_is_written_reads_the_same_without_a_fence";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let programs = [false, true].map(|own| test_programs::reads_its_own_texture(own));
+        assert!(programs[0] != programs[1], "the read went nowhere else");
+        let pipelines = programs.map(|p| m.compute_pipeline(&with_root_signature(&p, &layout.serialize()).expect("root signature")).expect("pipeline"));
+        const N: usize = 64;
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(1 << 20).expect("buffer"));
+        // SAFETY: both hold 64 x 64 texels of 16 bytes three times; the GPU is idle when they are looked at.
+        let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 3 * N * N * 4)) };
+        let textures = [(); 3].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written(N as u64, N as u32, 2)).expect("a texture"));
+        // (The bridge's own converter flags have every 2D texture read as an
+        // array, 0x200; those the title runs with, 0x487, do not.)
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
+            let entry = Entry { gpu: 0, view: view.resource_id, metadata: 0 };
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(entry) };
+        }
+        let mut random = 0x1357_2468u32;
+        for round in 0..20 {
+            for v in given.iter_mut() {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (random >> 12) as f32 / 64.0;
+            }
+            let results = [0, 1].map(|k: usize| {
+                let mut s = crate::metal::Stream::default();
+                let (row, image, size) = (16 * N as u64, (16 * N * N) as u64, [N as u32, N as u32, 1]);
+                s.upload(from.handle, 0, row, image, textures[1].handle, 0, 0, [0; 3], size);
+                s.dispatch(pipelines[k].handle, pipelines[k].threads, (heap.handle, 0), &[0; 16], [N as u32 / 8, N as u32 / 8, 1]);
+                s.barrier();
+                for (i, t) in textures.iter().enumerate() {
+                    s.download(t.handle, 0, 0, [0; 3], size, out.handle, i as u64 * image, row, image);
+                }
+                let serial = m.submit(&mut s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+                assert_eq!(m.errors(), 0, "{name}: GPU errors");
+                got.to_vec()
+            });
+            for (i, old) in given.iter().enumerate() {
+                let place = [i / 4 % N, i / 4 / N, i / 4 % N, i / 4 / N][i % 4] as f32;
+                let new = 0.5 * old + place;
+                for (k, r) in results.iter().enumerate() {
+                    let of = |t: usize| r[t * N * N * 4 + i];
+                    assert_eq!([of(0), of(1), of(2)], [place, new, old + new], "round {round}, program {k}, value {i}");
+                }
+            }
+        }
+        for p in pipelines {
+            m.release(p.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
     /// A view the program reads in a branch alone, which no run takes: its
     /// slot is as the title left it, here a texture's, with a least level
     /// above 0, which as a buffer's words are some bytes at address 0. The
@@ -4335,10 +4411,10 @@ mod tests {
         let second = with_root_signature(&host.dxil, &views.layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
         // (Many others in the table, one of them gone.)
         let others: Vec<Handle> = (0..40).map(|_| past_views_program(m, true).2.handle).collect();
-        others.iter().for_each(|&p| m.second_pipeline(&second, p, which, 0xB).expect("a second pipeline"));
+        others.iter().for_each(|&p| m.second_pipeline(&second, p, which, 0xB, false).expect("a second pipeline"));
         let (.., first, _) = past_views_program(m, true);
         m.time_chain(first.handle, 1);
-        m.second_pipeline(&second, first.handle, which, 0xA).expect("a second pipeline");
+        m.second_pipeline(&second, first.handle, which, 0xA, false).expect("a second pipeline");
         m.release(others[7]);
         let alone = past_views_program(m, true).2.handle;
         let mut pulled = crate::metal::pull_merge_tests::Pulled::new(m);

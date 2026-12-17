@@ -325,6 +325,11 @@ pub(crate) struct Mac {
     /// `v_rcp_f32` and `v_rcp_iflag_f32` divide with `arcp`
     /// (`emit::Options::rcp_fast`).
     pub rcp_fast: bool,
+    /// A lockstep branch in a block that is on no cycle hands its decision
+    /// over through slots of its own, stored once, and so needs no barrier
+    /// after its loads ([`Lower::lockstep_stay`],
+    /// `emit::Options::halves_site_slots`; from macbox-gdk a7b3583). Exact.
+    pub site_slots: bool,
 }
 
 thread_local! {

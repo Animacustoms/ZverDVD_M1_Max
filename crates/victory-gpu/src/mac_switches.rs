@@ -303,6 +303,32 @@ pub(crate) fn fast_first() -> bool {
     })
 }
 
+/// From the macbox-gdk fork (a7b3583, "per-site lockstep slots"): the
+/// programs in which a group-lockstep branch in a block on no cycle hands its
+/// decision over through slots of its own, with no group barrier after its
+/// loads (`victory_shader::emit::Options::halves_site_slots`). The same
+/// values. `VICTORY_HALVES_SITE_SLOTS` (off by default; C7 of the 17 December
+/// plan): `1` the two of the sun shadows' gather that cost the most, `all`, or
+/// a list of hashes.
+fn site_slots_programs() -> Option<&'static Programs> {
+    static ASKED: OnceLock<Option<Programs>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let own = ["922e1d0ee1e19a85", "be6ce5d849d51127"];
+            Programs::read("VICTORY_HALVES_SITE_SLOTS", &own, "in these compute programs a lockstep branch outside a loop has slots of its own and no barrier after its loads")
+        })
+        .as_ref()
+}
+
+pub(crate) fn site_slots() -> bool {
+    site_slots_programs().is_some()
+}
+
+/// [`site_slots_programs`] of the program in `container`.
+pub(crate) fn site_slots_for(container: &[u8]) -> bool {
+    site_slots_programs().is_some_and(|p| p.take(&blake3::hash(container).to_hex()[..16]))
+}
+
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
@@ -471,6 +497,99 @@ pub(crate) fn loop_constants_for(container: &[u8]) -> bool {
 pub(crate) enum Second {
     Rcp = 1,
     Loops = 2,
+    NoFence = 3,
+    Slots = 4,
+}
+
+impl Second {
+    /// Whether a program `VICTORY_METAL_NOBOUNDS` lists is made the second way
+    /// too (both ways without bounds checks).
+    pub(crate) fn with_nobounds(self) -> bool {
+        matches!(self, Second::NoFence | Second::Slots)
+    }
+}
+
+/// The compute programs a switch takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Programs {
+    All,
+    These(Vec<String>),
+}
+
+impl Programs {
+    /// `value` as a switch over programs has it: unset, empty or `0` none
+    /// (`None`), `1` those of `own`, `all` every one, else a list of the
+    /// title's hashes (16 digits, commas); anything else none, as an error.
+    fn of(value: Option<&str>, own: &[&str]) -> Result<Option<Programs>, String> {
+        match value.map(str::trim) {
+            None | Some("" | "0") => Ok(None),
+            Some("1") => Ok(Some(Programs::These(own.iter().map(|h| (*h).to_owned()).collect()))),
+            Some(all) if all.eq_ignore_ascii_case("all") => Ok(Some(Programs::All)),
+            Some(list) => {
+                let hashes: Vec<String> = list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+                let good = |h: &String| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+                if hashes.iter().all(good) { Ok(Some(Programs::These(hashes))) } else { Err(list.to_owned()) }
+            }
+        }
+    }
+
+    fn take(&self, hash: &str) -> bool {
+        match self {
+            Programs::All => true,
+            Programs::These(l) => l.iter().any(|h| h == hash),
+        }
+    }
+
+    /// The programs of switch `name`, read and said (`what` it does) once.
+    fn read(name: &'static str, own: &[&str], what: &str) -> Option<Programs> {
+        match Programs::of(std::env::var(name).ok().as_deref(), own) {
+            Ok(None) => None,
+            Ok(Some(p)) => {
+                let programs = match &p {
+                    Programs::All => "every one".to_owned(),
+                    Programs::These(l) => l.len().to_string(),
+                };
+                tracing::info!(programs, "{name}: {what}");
+                Some(p)
+            }
+            Err(list) => {
+                tracing::warn!(list, "{name} is neither 0, 1, all nor a list of 16-digit hashes: off");
+                None
+            }
+        }
+    }
+}
+
+/// The programs `VICTORY_NOFENCE=1` takes: the volumetric light's 32 gathers.
+/// Compiled both ways on an M1 Max (17 December) every one of them spills
+/// less, 9744 bytes in all to 4896. Not the 32 of the ray-marched local
+/// lights: they read one of their textures again after they wrote it, so that
+/// a fence stays, and 8 of them spill 16 bytes more. One a line, in order.
+const LIGHT_VOLUME: &str = include_str!("metal/light_volume.txt");
+
+/// mac: `VICTORY_NOFENCE` (off by default; N1 of the 17 December plan): the
+/// compute programs whose reads of a texture they write, before they write
+/// any, go through a read-only view, for which the converter puts no fence
+/// (`victory_shader::emit::Options::own_reads`): `1` those of the volumetric
+/// light ([`LIGHT_VOLUME`]), `all`, or a list of hashes. From the fence-free
+/// programs made by hand on 13 December (the same texels).
+fn nofence_programs() -> Option<&'static Programs> {
+    static ASKED: OnceLock<Option<Programs>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let own: Vec<&str> = LIGHT_VOLUME.lines().collect();
+            Programs::read("VICTORY_NOFENCE", &own, "these compute programs read the textures they write through read-only views, before they write any")
+        })
+        .as_ref()
+}
+
+/// [`nofence_programs`] of the program in `container`.
+pub(crate) fn nofence_for(container: &[u8]) -> bool {
+    nofence_programs().is_some_and(|p| p.take(&blake3::hash(container).to_hex()[..16]))
+}
+
+pub(crate) fn nofence() -> bool {
+    nofence_programs().is_some()
 }
 
 /// What became of a compute program in a run whose halves differ by a
@@ -492,6 +611,8 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
     match which {
         Second::Rcp => !rcp_exact(hash),
         Second::Loops => loop_constants_list().as_ref().is_some_and(|l| l.is_empty() || l.iter().any(|h| h == hash)),
+        Second::NoFence => nofence_programs().is_some_and(|p| p.take(hash)),
+        Second::Slots => site_slots_programs().is_some_and(|p| p.take(hash)),
     }
 }
 
@@ -499,17 +620,39 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
 /// `VICTORY_LOOP_CONSTANTS`: programs are translated without that switch, and
 /// the compute programs it changes a second time with it; the bridge runs
 /// the second pipelines in every other window of the run. (Graphics programs
-/// are without it in both.)
+/// are without it in both.) And so `=nofence` with `VICTORY_NOFENCE`, `=slots`
+/// with `VICTORY_HALVES_SITE_SLOTS`, in every other 64 presents.
 pub(crate) fn ab_second() -> Option<Second> {
     static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
         Some("rcp") if rcp_fast() => Some(Second::Rcp),
         Some("loops") if loop_constants() => Some(Second::Loops),
-        Some(ab @ ("rcp" | "loops")) => {
-            tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS) is off");
+        Some("nofence") if nofence() => Some(Second::NoFence),
+        Some("slots") if site_slots() => Some(Second::Slots),
+        Some(ab @ ("rcp" | "loops" | "nofence" | "slots")) => {
+            tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS, VICTORY_NOFENCE, VICTORY_HALVES_SITE_SLOTS) is off");
             None
         }
         _ => None,
+    })
+}
+
+/// mac: `VICTORY_METAL_RECT_VERTEX=1` (off by default; G1 of the 17 December
+/// plan): rectangle lists whose vertex program allows it (the tiled lighting's
+/// and weathering's) are drawn as triangle lists by a vertex program that
+/// completes each rectangle itself, not through a mesh program behind it. An
+/// indirect mesh draw after compute work costs an M1 Max a gap before its
+/// pass, with or without a rectangle in it (g1bench.m: three passes of 85
+/// draws 3.53 ms, as vertex draws 0.36). With `VICTORY_METAL_AB=rects`, in the
+/// lists recorded in every other 64 frames.
+pub(crate) fn rect_vertex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_RECT_VERTEX").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles");
+        }
+        on
     })
 }
 
@@ -596,6 +739,26 @@ mod fast_minmax_tests {
         }
         assert!(super::rcp_exact("ab5455fc6abb804f"));
         assert!(!super::rcp_exact("8bbcbda6008eaa37") && !super::rcp_exact(""));
+    }
+
+    /// The switches over programs: their own list, every one, a list given.
+    #[test]
+    fn a_switch_over_programs_takes_its_own_all_or_a_list() {
+        use super::Programs::{self, All, These};
+        let own = ["8bbcbda6008eaa37"];
+        for off in [None, Some(""), Some(" 0 ")] {
+            assert_eq!(Programs::of(off, &own), Ok(None), "{off:?}");
+        }
+        assert_eq!(Programs::of(Some("1"), &own), Ok(Some(These(vec!["8bbcbda6008eaa37".into()]))));
+        assert_eq!(Programs::of(Some(" All"), &own), Ok(Some(All)));
+        assert_eq!(Programs::of(Some("776D835da5ffa646,"), &own), Ok(Some(These(vec!["776d835da5ffa646".into()]))));
+        for bad in ["8bbc", "yes", "776d835da5ffa646,x"] {
+            assert_eq!(Programs::of(Some(bad), &own), Err(bad.to_owned()));
+        }
+        assert!(All.take("") && These(vec!["a".into()]).take("a") && !These(vec![]).take("a"));
+        let light: Vec<&str> = super::LIGHT_VOLUME.lines().collect();
+        assert!(light.len() == 32 && light.windows(2).all(|w| w[0] < w[1]) && light.iter().all(|h| h.len() == 16));
+        assert!(light.contains(&"8bbcbda6008eaa37") && light.contains(&"c7feccae4e01e454"));
     }
 
     #[test]

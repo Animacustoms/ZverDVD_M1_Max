@@ -261,8 +261,25 @@ impl Shader {
         match which {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
+            crate::mac_switches::Second::NoFence => options.own_reads = true,
+            crate::mac_switches::Second::Slots => options.halves_site_slots = true,
         }
         let made = crate::shader_cache::host_shader_with(&container, options).0?;
+        let first = self.translated().ok_or("it has no first translation")?;
+        Ok((made.dxil != first.host.dxil).then_some(made))
+    }
+
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): vertex program `self` translated to
+    /// complete rectangle lists by itself
+    /// (`victory_shader::emit::Options::rect_vertices`); `None` where it is not
+    /// a program for that.
+    pub(crate) fn translate_rectangles(&self) -> Result<Option<victory_shader::emit::HostShader>, String> {
+        let container = self.console_container();
+        if container.is_empty() {
+            return Err("its container is gone".into());
+        }
+        let options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let made = crate::shader_cache::host_shader_with(&container, victory_shader::emit::Options { rect_vertices: true, ..options }).0?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
     }
@@ -304,7 +321,10 @@ impl Shader {
                             && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)))
                         // mac: and a compute shader's translated a second way
                         // for the halves of a run ([`translate_second`]).
-                        || (self.stage == "compute" && crate::mac_switches::ab_second().is_some() && done.0.is_ok());
+                        || (self.stage == "compute" && crate::mac_switches::ab_second().is_some() && done.0.is_ok())
+                        // mac: and a vertex shader's, which may be one of
+                        // rectangle lists ([`Shader::translate_rectangles`]).
+                        || (self.stage == "vertex" && crate::mac_switches::rect_vertex() && done.0.is_ok());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -750,6 +770,30 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Tests: a title pipeline of rectangle lists (kept for good) into a depth
+/// target alone, with the vertex program of container `vertex`.
+#[cfg(all(test, windows))]
+pub(crate) fn rectangles_for_test(vertex: &[u8]) -> This {
+    let shaders = vec![shader("vertex", vertex)];
+    let mut state = host::GraphicsState::default();
+    state.topology.0 = host::RECTANGLES;
+    state.depth_format.0 = 40;
+    let metal = metal::MetalPipeline::new(&shaders, Some(&state)).expect("the Metal pipeline");
+    let made = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: make::made_for_test(shaders.clone(), metal),
+        builder: false,
+        threads: None,
+        ambient: 0,
+        ray_pass: 0,
+        alpha_light: false,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    Box::into_raw(made).cast()
 }
 
 /// The Metal pipeline of a title pipeline (`VICTORY_GPU=metal`).

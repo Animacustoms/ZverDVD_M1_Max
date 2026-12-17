@@ -1,7 +1,7 @@
 //! Hand-assembled programs for the tests of other crates (feature
 //! `test-programs`; in no build of the runtime).
 
-use super::bitcode::{Attr, Term};
+use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::container::{self, SigElement};
 use super::shader::Shader;
 use super::{HostShader, Options, emit_with};
@@ -344,6 +344,54 @@ pub fn texture_pixel(index: u32) -> Vec<u8> {
     s.finish()
 }
 
+/// The container of a compute program of 8 x 8 threads a group over three
+/// 2D textures, written through the unordered views at places 1 to 3 of the
+/// resource heap: a thread at (x, y) writes (x, y, x, y) to the first, reads
+/// the second and writes half of what it read plus (x, y, x, y) back, reads
+/// that again and writes the sum of both reads to the third. `own_reads`:
+/// with `Options::own_reads`, for which the second's first read alone will do.
+pub fn reads_its_own_texture(own_reads: bool) -> Vec<u8> {
+    let _reads = super::shader::OwnReadsScope::new(own_reads);
+    let mut s = Shader::new(false);
+    s.threads = Some([8, 8, 1]);
+    s.flags |= super::shader::flags::TYPED_UAV_LOADS;
+    let b = s.entry;
+    let [first, own, sums] = [1, 2, 3].map(|place| {
+        let at = s.m.i32(place);
+        s.heap_handle(b, at, false, false, (2 | 1 << 12, 0x409))
+    });
+    let iu = s.m.undef(s.t.i32);
+    let at = [0, 1].map(|axis| {
+        let axis = s.m.i32(axis);
+        s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[axis])
+    });
+    let place = at.map(|v| s.m.cast(b, Cast::UiToFp, v, s.t.f32));
+    let store = |s: &mut Shader, h: V, v: [V; 4]| {
+        let all = s.m.i8(15);
+        let args = [h, at[0], at[1], iu, v[0], v[1], v[2], v[3], all];
+        s.op(b, "textureStore.f32", Attr::NoUnwind, s.t.void, 67, &args);
+    };
+    let load = |s: &mut Shader, h: V| -> [V; 4] {
+        let ret = s.t.res_ret;
+        let r = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &[h, iu, at[0], at[1], iu, iu, iu, iu]);
+        std::array::from_fn(|c| s.m.extract(b, r, c as u32))
+    };
+    let xy = [place[0], place[1], place[0], place[1]];
+    store(&mut s, first, xy);
+    let old = load(&mut s, own);
+    let half = s.m.f32(0.5f32.to_bits());
+    let new = std::array::from_fn(|c| {
+        let h = s.m.bin(b, Bin::Mul, old[c], half);
+        s.m.bin(b, Bin::Add, h, xy[c])
+    });
+    store(&mut s, own, new);
+    let again = load(&mut s, own);
+    let sum = std::array::from_fn(|c| s.m.bin(b, Bin::Add, old[c], again[c]));
+    store(&mut s, sums, sum);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 /// The container of a pixel program whose colour is [`mesh`]'s attribute.
 pub fn pixel() -> Vec<u8> {
     let mut s = Shader::new(true);
@@ -355,6 +403,104 @@ pub fn pixel() -> Vec<u8> {
         let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
         s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+fn system(name: &str, kind: u8, row: u32) -> SigElement {
+    SigElement { comp: 5, cols: 1, usage: 1, ..element(name, kind, 0, row) }
+}
+
+/// The container of a vertex program of rectangle lists: vertex `n` of
+/// instance `i` is corner `n % 3` of rectangle `n / 3`, the right angle at
+/// each of the three in turn, with places, a depth, a `w` and an attribute
+/// that no float holds exactly, and its own number, flat. `by_itself`: with
+/// `Options::rect_vertices`.
+pub fn rectangles(by_itself: bool) -> Vec<u8> {
+    let _rects = super::shader::RectVerticesScope::new(by_itself);
+    let mut s = Shader::new(false);
+    s.inputs.push(system("SV_VertexID", 1, 0));
+    s.inputs.push(system("SV_InstanceID", 2, 1));
+    s.outputs.push(element("SV_Position", 3, 4, 0));
+    s.outputs.push(element("TEXCOORD", 0, 2, 1));
+    s.outputs.push(SigElement { interp: 1, ..system("NUMBER", 0, 2) });
+    let b = s.entry;
+    let [n, instance] = [0, 1].map(|id| {
+        let args = [s.m.i32(id), s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32)];
+        s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args)
+    });
+    let three = s.m.i32(3);
+    let rect = s.m.bin(b, Bin::UDiv, n, three);
+    // Corner (n + n / 3) % 3: 0 the right angle, 1 beside it, 2 above it.
+    let turned = s.m.bin(b, Bin::Add, n, rect);
+    let turns = s.m.bin(b, Bin::UDiv, turned, three);
+    let whole = s.m.bin(b, Bin::Mul, turns, three);
+    let corner = s.m.bin(b, Bin::Sub, turned, whole);
+    let [rect, instance, number] = [rect, instance, n].map(|v| s.m.cast(b, Cast::UiToFp, v, s.t.f32));
+    // `at + rect * step + instance * shift`, and the far side `size` on.
+    let mut line = |at: f32, step: f32, shift: f32| {
+        let [at, step, shift] = [at, step, shift].map(|x| s.m.f32(x.to_bits()));
+        let x = s.m.bin(b, Bin::Mul, rect, step);
+        let y = s.m.bin(b, Bin::Mul, instance, shift);
+        let x = s.m.bin(b, Bin::Add, x, at);
+        s.m.bin(b, Bin::Add, x, y)
+    };
+    let (x0, y0) = (line(-0.91, 0.1037, 0.0313), line(-0.83, 0.0719, 0.2171));
+    let (w, h) = (line(0.313, 0.0171, 0.0), line(0.117, 0.0293, 0.0));
+    let (x1, y1) = (s.m.bin(b, Bin::Add, x0, w), s.m.bin(b, Bin::Add, y0, h));
+    let [beside, above] = [1, 2].map(|k| {
+        let k = s.m.i32(k);
+        s.m.cmp(b, super::bitcode::pred::EQ, corner, k)
+    });
+    let (x, y) = (s.m.select(b, beside, x1, x0), s.m.select(b, above, y1, y0));
+    let mut by = |v: V, k: f32, plus: f32| {
+        let [k, plus] = [k, plus].map(|x| s.m.f32(x.to_bits()));
+        let v = s.m.bin(b, Bin::Mul, v, k);
+        s.m.bin(b, Bin::Add, v, plus)
+    };
+    let (z, wide) = (by(number, 0.00713, 0.0371), by(number, 0.00317, 1.0));
+    let of = [by(x, 1.37, 0.11), by(y, 0.77, 0.0), by(number, 0.1, 0.0)];
+    let product = s.m.bin(b, Bin::Mul, x, y);
+    for (id, v) in [[x, y, z, wide], [of[0], of[1], of[2], product]].into_iter().enumerate() {
+        for (c, v) in v.into_iter().enumerate() {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(c as u8), v];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+    }
+    let args = [s.m.i32(2), s.m.i32(0), s.m.i8(0), n];
+    s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The container of a pixel program whose first colour is [`rectangles`]'
+/// attribute and whose second is its number; without `attributes`, for any
+/// program: a single colour, the pixel's place and depth.
+pub fn rectangles_pixel(attributes: bool) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    if attributes {
+        s.inputs.push(element("TEXCOORD", 0, 2, 1));
+        s.inputs.push(SigElement { interp: 1, ..system("NUMBER", 0, 2) });
+        s.outputs.push(element("SV_Target", 16, 0, 0));
+        s.outputs.push(SigElement { index: 1, ..element("SV_Target", 16, 0, 1) });
+    } else {
+        s.inputs.push(element("SV_Position", 3, 4, 0));
+        s.outputs.push(element("SV_Target", 16, 0, 0));
+    }
+    let b = s.entry;
+    for c in 0..4u8 {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+        let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        if attributes {
+            let args = [s.m.i32(1), s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32)];
+            let n = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args);
+            let n = s.m.cast(b, Cast::UiToFp, n, s.t.f32);
+            let args = [s.m.i32(1), s.m.i32(0), s.m.i8(c), n];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
     }
     s.m.terminate(b, Term::Ret);
     s.finish()

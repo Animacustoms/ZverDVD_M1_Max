@@ -104,8 +104,9 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
     // Rosetta cannot resume these when they fault partway (#14, #50).
-    let masked = victory_loader::masked::masked_stores(&prepared.info, &original);
+    let (masked, refused) = victory_loader::masked::scan(&prepared.info, &original);
     println!("masked stores  {}", victory_loader::masked::summary(&masked));
+    println!("masked stores  {}", victory_loader::masked::refused_summary(&refused));
     // Under Rosetta, tracking is off unless asked for, and the stores it
     // cannot resume are patched when it is on (`victory_gpu::fault_tracking`).
     println!(
