@@ -346,6 +346,13 @@ impl Title {
         asked()
     }
 
+    /// The title puts a drop to `wanted` levels on a job: one more change
+    /// pending, and no more levels resident than wanted.
+    fn ask_drop(&self, slot: Slot, wanted: u32) {
+        slot.pending().fetch_add(1, Ordering::SeqCst);
+        slot.set_resident(u32::from(slot.resident()).min(wanted));
+    }
+
     fn release_levels(&self, texinfo: usize, j: &Job) -> Vec<Asked> {
         self.call(self.m.release_levels, texinfo as u64, j.entry().0 as u64, 0);
         asked()
@@ -404,7 +411,9 @@ fn counts(s: Slot) -> (u8, u8, u8) {
 /// A texture through every change of its level set: none to whole, whole to
 /// whole, whole to in place, grown and dropped in place, in place to whole,
 /// and to none. At each: the handle in its memory field, the reads asked,
-/// the slot's counts, the views' first level and the pool's count.
+/// the slot's counts, the views' first level and the pool's count. The calls
+/// come as the title makes them: the residency update, the reads, the
+/// swap-in, then the old memory's release where the job holds some.
 #[test]
 fn a_texture_goes_through_every_change_of_its_levels() {
     let t = one();
@@ -470,10 +479,14 @@ fn a_texture_goes_through_every_change_of_its_levels() {
     // Four to three in place: no read, the pool given the job's bytes.
     let mut j = t.job(texinfo, 4, 3);
     j.job[0x78 / 8] = (-16i32 as u32 as u64) << 32;
-    t.swap_in(texinfo, &j);
+    t.ask_drop(slot, 3);
+    assert!(t.drop_ready(texinfo, &j));
     let a = t.update(&j);
     assert_eq!((reads(&a), pool(&a)), (vec![], 0x10_0000));
-    assert_eq!((memory(texture), counts(slot)), (placed, (3, 3, 0)));
+    assert_eq!((memory(texture), counts(slot)), (placed, (4, 3, 1)));
+    slot.pending().fetch_sub(1, Ordering::SeqCst);
+    assert_eq!(t.swap_in(texinfo, &j), [Asked::MinMip { texture, first: 1 }]);
+    assert_eq!((memory(texture), counts(slot), j.entry().memory()), (placed, (3, 3, 0), 0));
 
     // Three to two: in place to whole.
     let j = t.job(texinfo, 3, 2);
@@ -489,12 +502,20 @@ fn a_texture_goes_through_every_change_of_its_levels() {
     assert_eq!(counts(slot), (2, 2, 0));
     assert_eq!(layer::outstanding().1, before + 1, "one range held");
 
-    // To none: the range given back and the texture released.
+    // To none: the range given back; the texture, which the drop pending
+    // keeps, emptied; then the slot freed, its memory field empty already.
     let j = t.job(texinfo, 2, 0);
+    t.ask_drop(slot, 0);
+    assert!(t.drop_ready(texinfo, &j));
     let a = t.update(&j);
-    assert!(a.contains(&Asked::ReleaseRef(texture)), "{a:?}");
-    assert_eq!((slot.texture(), slot.resident()), (0, 0));
-    assert_eq!(layer::outstanding().1, before);
+    assert!(a.contains(&Asked::TakeStorage { texture, from: 0 }), "{a:?}");
+    assert!(a.contains(&Asked::MinMip { texture, first: 0 }), "{a:?}");
+    assert_eq!((slot.texture(), memory(texture), counts(slot)), (texture, 0, (2, 0, 1)));
+    assert_eq!((pool(&a), layer::outstanding().1), (0, before));
+    slot.pending().fetch_sub(1, Ordering::SeqCst);
+    assert_eq!(t.call(t.m.slot_free_memory, texinfo as u64, slot.0 as u64, 0), texture, "the title's to release");
+    assert_eq!(asked(), [Asked::PushFree], "the pool untouched");
+    assert_eq!((slot.texture(), layer::outstanding().1), (0, before));
 }
 
 /// None to three levels at once, in place; to none, with the slot still used
@@ -567,8 +588,11 @@ fn small_ranges_are_counted_at_their_size() {
     land(&a);
     t.swap_in(texinfo, &j);
     assert_eq!(pool(&t.release_levels(texinfo, &j)), 0x1000);
+    // (With nothing pending on the slot, the texture itself is released.)
+    let texture = slot.texture();
     let a = t.update(&t.job(texinfo, 3, 0));
     assert_eq!(pool(&a), 0x4000);
+    assert!(a.contains(&Asked::ReleaseRef(texture)), "{a:?}");
     assert_eq!((slot.texture(), layer::outstanding().1), (0, before));
 }
 

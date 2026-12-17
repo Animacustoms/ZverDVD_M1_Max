@@ -1449,8 +1449,10 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
         let Some(image) = layer::cpu_image(handle) else {
-            if NO_IMAGE.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::debug!("mips: the CPU reader's texture has no plain image yet; it is asked again at the next call");
+            match NO_IMAGE.fetch_add(1, Ordering::Relaxed) {
+                0 => tracing::info!("mips: the CPU reader's texture has no plain image yet; it is asked again at the next call"),
+                599 => tracing::warn!("mips: the CPU reader's texture still has no plain image after 600 calls; its table stays empty"),
+                _ => {}
             }
             return 0;
         };
@@ -1535,7 +1537,7 @@ extern "system" fn readback_once() -> u64 {
         }
         drop(plain);
         finish_readback(t, item);
-        tracing::debug!(
+        tracing::info!(
             "mips: the CPU reader's texture read ({width}x{height}) after {} calls with no image",
             NO_IMAGE.load(Ordering::Relaxed)
         );
