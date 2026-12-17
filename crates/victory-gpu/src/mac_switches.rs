@@ -637,6 +637,25 @@ pub(crate) fn ab_second() -> Option<Second> {
     })
 }
 
+/// mac: `VICTORY_METAL_RECT_VERTEX=1` (off by default; G1 of the 17 December
+/// plan): rectangle lists whose vertex program allows it (the tiled lighting's
+/// and weathering's) are drawn as triangle lists by a vertex program that
+/// completes each rectangle itself, not through a mesh program behind it. An
+/// indirect mesh draw after compute work costs an M1 Max a gap before its
+/// pass, with or without a rectangle in it (g1bench.m: three passes of 85
+/// draws 3.53 ms, as vertex draws 0.36). With `VICTORY_METAL_AB=rects`, in the
+/// lists recorded in every other 64 frames.
+pub(crate) fn rect_vertex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_RECT_VERTEX").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles");
+        }
+        on
+    })
+}
+
 /// mac: the title's reciprocals may use the host's own
 /// (`victory_shader::emit::Options::rcp_fast`). Only with
 /// `VICTORY_RCP_FAST=1`, until measured.

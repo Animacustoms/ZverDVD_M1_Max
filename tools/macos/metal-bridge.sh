@@ -4307,6 +4307,8 @@ static const char *CLAMP_SOURCE =
     "    if (kind <= 1 || kind >= 4) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
     "        uint count = min(a[0], 1u << 24);\n"
+    // (Rectangles for a vertex program that makes six vertices of three: VICTORY_METAL_RECT_VERTEX.)
+    "        if (kind == 0 && vertices == 1u) count = count / 3u * 6u;\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
     "        if (kind >= 4) {\n"
@@ -5345,7 +5347,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5396,7 +5398,8 @@ static u64 tile16_max(void)
     return (u64)v;
 }
 static _Atomic u64 tile16_passes; // in the mesh pull window
-// VICTORY_METAL_AB=clearpass (with VICTORY_METAL_CLEAR_PAST_PASS=1; needs VICTORY_METAL_GPU_TIMES): the halves are
+// VICTORY_METAL_AB=clearpass (with VICTORY_METAL_CLEAR_PAST_PASS=1) and =rects (with VICTORY_METAL_RECT_VERTEX=1), which
+// need VICTORY_METAL_GPU_TIMES: the halves are
 // victory-gpu's (`HALF_FRAMES`, 64 each), and not the mesh pull windows: every pass says its own (K_PASS_HALF_B), and a
 // command buffer is of its passes' half. Every 5 s a line with, for each half: the frames, its command buffers and
 // their GPU time, the time of their compute encoders, the passes' vertex and fragment stages, the gaps between
@@ -5406,7 +5409,7 @@ static _Atomic u64 tile16_passes; // in the mesh pull window
 static int ab_clearpass(void)
 {
     static int on = -1;
-    if (on < 0) on = ab_name() && strcmp(ab_name(), "clearpass") == 0;
+    if (on < 0) on = ab_name() && (strcmp(ab_name(), "clearpass") == 0 || strcmp(ab_name(), "rects") == 0);
     return on;
 }
 static struct cp_half { double gpu, compute, vertex, fragment, gaps, gaps_pull, gaps_blit, gaps_pass, empty_ms; u64 cbs, passes, empty, empty_timed; } cp[2];
@@ -5433,6 +5436,7 @@ static int light_every(void)
 // encoded is left out.
 static struct { uint32_t of[4]; u64 in; int depth, now; } light_last;
 static _Atomic u64 light_n[2]; // gatherings run and left out since the mesh pull line before
+static _Atomic u64 rect_n[2]; // indirect draws of rectangle lists since then: through the geometry emulation, by their vertex program (VICTORY_METAL_RECT_VERTEX)
 // VICTORY_METAL_PULL_ONE_ENC=1 (off by default; G4 of the 17 December gap review, R4 of 16 December's, from eed3c3ac of
 // arch/gpu): a pass's mesh pull kernels go into the encoder of its prep, after a buffer and texture memory barrier, not
 // into one of their own after it (one encoder boundary less before the pass). The barrier orders the prep's writes
@@ -6305,7 +6309,7 @@ static int cp_note(int half, char *line, size_t size)
     if (!cp_said_ns) cp_said_ns = now;
     if (now - cp_said_ns < 5000000000ull) return 0;
     cp_said_ns = now;
-    int n = ab_clearpass() ? snprintf(line, size, "victory_metal: ab clearpass (5 s):") : snprintf(line, size, "victory_metal: ab frames %s (5 s):", ab_name());
+    int n = ab_clearpass() ? snprintf(line, size, "victory_metal: ab %s (5 s):", ab_name()) : snprintf(line, size, "victory_metal: ab frames %s (5 s):", ab_name());
     for (int h = 0; h < 2; h++) {
         const struct cp_half *c = &cp[h];
         n += snprintf(line + n, size - (size_t)n, " %c frames %llu, command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
@@ -6852,6 +6856,10 @@ static void pull_say(void)
     if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
                                       atomic_exchange(&pull_one, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    {
+        const u64 by_mesh = atomic_exchange(&rect_n[0], 0), by_vertex = atomic_exchange(&rect_n[1], 0);
+        if (by_mesh || by_vertex) n += snprintf(line + n, sizeof line - n, "; indirect rectangle lists by geometry %llu, by vertex program (VICTORY_METAL_RECT_VERTEX=1) %llu", by_mesh, by_vertex);
+    }
     if (light_every()) n += snprintf(line + n, sizeof line - n, "; light estimates gathered (VICTORY_METAL_LIGHT_EVERY=2) %llu, left out %llu",
                                      atomic_exchange(&light_n[0], 0), atomic_exchange(&light_n[1], 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
@@ -7330,6 +7338,7 @@ static NTSTATUS submit(void *p)
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
                 if (!records) break;
+                if (o[0] >= 4 || (o[0] == 0 && o[9] == 1)) atomic_fetch_add(&rect_n[o[0] == 0], 1);
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
@@ -8179,7 +8188,7 @@ static NTSTATUS submit(void *p)
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
+                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
                                         ._pad = 0,
                                     };
                                     clamped_at[k] = out_off;

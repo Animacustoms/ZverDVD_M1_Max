@@ -1214,6 +1214,12 @@ pub struct Options {
     /// (`bitcode::own_reads`): the converter then puts no fence before those
     /// reads. The same values. The shader cache keys on it.
     pub own_reads: bool,
+    /// `VICTORY_METAL_RECT_VERTEX=1` (mac): a vertex program of rectangle
+    /// lists makes the six vertices of each rectangle's two triangles itself
+    /// (`bitcode::rect_vertices`), for a draw of twice the vertices with no
+    /// geometry program. The same container as without it where the program is
+    /// not for that. The shader cache keys on it.
+    pub rect_vertices: bool,
     /// macOS port: the screen effects left out of the title's programs
     /// before they are translated ([`postfx`]; `VICTORY_POSTFX_VIGNETTE`,
     /// `VICTORY_POSTFX_DARK_EDGES`, `VICTORY_POSTFX_DOF`,
@@ -1690,6 +1696,7 @@ fn emit_pruned(
     let _loops = shader::LoopConstantsScope::new(options.loop_constants && !options.mesh_pull);
     // And its first reads of the textures it writes made read-only.
     let _reads = shader::OwnReadsScope::new(options.own_reads && !options.mesh_pull);
+    let _rects = shader::RectVerticesScope::new(options.rect_vertices && !options.mesh_pull);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {

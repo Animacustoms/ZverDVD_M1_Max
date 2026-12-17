@@ -124,7 +124,7 @@ impl Module {
     }
 
     /// Per block, whether it can be reached from itself.
-    fn in_loops(&self, forward: &[usize]) -> Vec<bool> {
+    pub(super) fn in_loops(&self, forward: &[usize]) -> Vec<bool> {
         let n = self.blocks.len();
         let mut preds = vec![Vec::new(); n];
         for &b in forward {
@@ -157,7 +157,7 @@ impl Module {
 
     /// Whether every path from the entry to the program's end goes through
     /// block `b`.
-    fn always_runs(&self, b: usize) -> bool {
+    pub(super) fn always_runs(&self, b: usize) -> bool {
         if b == 0 {
             return true;
         }

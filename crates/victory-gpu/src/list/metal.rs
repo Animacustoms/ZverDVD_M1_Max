@@ -387,6 +387,11 @@ pub(crate) struct Recording {
     /// wait past other passes, the same from its first command to its last
     /// ([`Recording::clears_past_passes`]).
     past_pass: Option<bool>,
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): whether this list's rectangle lists
+    /// are drawn by their vertex programs ([`Recording::rects_by_vertices`]),
+    /// and whether the draw being bound is.
+    rect_vertex: Option<bool>,
+    rect_draw: bool,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -438,6 +443,19 @@ const HALF_FRAMES: u64 = 64;
 /// Whether frame `frame` is of half B, the one with the switch.
 fn half_b(frame: u64) -> bool {
     frame / HALF_FRAMES % 2 == 1
+}
+
+/// Whether the halves of this run differ by `VICTORY_METAL_RECT_VERTEX`
+/// (`VICTORY_METAL_AB=rects`).
+fn rect_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "rects");
+        if asked && !crate::mac_switches::rect_vertex() {
+            tracing::warn!("VICTORY_METAL_AB=rects does nothing: its switch (VICTORY_METAL_RECT_VERTEX=1) is off");
+        }
+        asked && crate::mac_switches::rect_vertex()
+    })
 }
 
 /// Whether the halves of this run differ by [`clear_past_pass`].
@@ -925,12 +943,24 @@ impl Recording {
         usize::from(self.clears_past_passes())
     }
 
-    /// With `VICTORY_METAL_AB=clearpass`, has the passes recorded from here
-    /// on say their half.
+    /// `VICTORY_METAL_RECT_VERTEX=1`: whether this list's rectangle lists are
+    /// drawn by their vertex programs. Decided once a list, with
+    /// `VICTORY_METAL_AB=rects` by the frame now.
+    fn rects_by_vertices(&mut self) -> bool {
+        *self
+            .rect_vertex
+            .get_or_insert_with(|| crate::mac_switches::rect_vertex() && (!rect_halves() || half_b(crate::frame::current())))
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass` or `=rects`, has the passes recorded
+    /// from here on say their half.
     #[inline]
     fn mark_half(&mut self) {
         if clear_past_pass() == PastPass::Halves {
             let b = self.clears_past_passes();
+            self.current.stream.set_half_b(b);
+        } else if rect_halves() {
+            let b = self.rects_by_vertices();
             self.current.stream.set_half_b(b);
         }
     }
@@ -2126,7 +2156,7 @@ impl Recording {
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() && !self.rect_draw => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -2196,7 +2226,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let handle = pull.map_or(p.handle, |q| q.render);
+        let handle = match p.rect_vertex {
+            Some(h) if self.rect_draw => h,
+            _ => pull.map_or(p.handle, |q| q.render),
+        };
         if self.pass_rpipe != Some((handle, p.depth)) {
             s.render_pipeline(handle, p.depth);
             self.pass_rpipe = Some((handle, p.depth));
@@ -2791,6 +2824,45 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
+    /// Whether a draw of the bound pipeline's rectangle lists that is not
+    /// indexed goes through its vertex program for them.
+    fn rectangles_by_vertices(&mut self) -> bool {
+        self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| p.rect_vertex.is_some())
+            && self.rects_by_vertices()
+    }
+
+    /// DrawInstanced.
+    fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        if self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
+        {
+            let rects = vertices / 3;
+            if rects > 0 && instances > 0 && self.bind_draw_rects(Some((rects, first))).is_some() {
+                self.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+            }
+            return;
+        }
+        let Ok(geometry) = self.geometry_draw() else {
+            return;
+        };
+        let Some(kind) = primitive(self.topology).or(geometry.map(|_| 3)) else {
+            return;
+        };
+        self.rect_draw = geometry.is_some() && self.rectangles_by_vertices();
+        let bound = self.bind_draw().is_some();
+        if std::mem::take(&mut self.rect_draw) {
+            if bound && vertices >= 3 && instances > 0 {
+                self.current.stream.draw(3, 0, vertices / 3 * 6, instances, first_instance);
+            }
+        } else if bound {
+            match geometry {
+                Some(sizes) => self.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
+                None => self.current.stream.draw(kind, first, vertices, instances, first_instance),
+            }
+        }
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
@@ -2809,29 +2881,7 @@ impl Recording {
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
     super::count_masked(this);
-    with(this, |r| {
-        if r.topology == RECTANGLE_LIST
-            && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
-        {
-            let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
-                r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
-            }
-            return;
-        }
-        let Ok(geometry) = r.geometry_draw() else {
-            return;
-        };
-        let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
-            return;
-        };
-        if r.bind_draw().is_some() {
-            match geometry {
-                Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
-            }
-        }
-    });
+    with(this, |r| r.draw(vertices, instances, first, first_instance));
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
@@ -3401,11 +3451,15 @@ impl Recording {
             },
             _ => None,
         };
-        let Some((p, pulled)) = self.bind_mesh(kind == 3 && count.is_null() && max == 1) else { return true };
+        self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
+        let bound = self.bind_mesh(kind == 3 && count.is_null() && max == 1);
+        let rects = std::mem::take(&mut self.rect_draw);
+        let Some((p, pulled)) = bound else { return true };
         if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && crate::pipeline::merge_draws() {
             self.merge_args();
         }
         let what = match (kind, geometry, primitive, index) {
+            _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
                 Indirect::Geometry { sizes, indices: Some(crate::metal::stream::GeometryIndices { wide, address: gpu }) }
@@ -4492,6 +4546,46 @@ mod tests {
         m.release(out.handle);
     }
 
+    /// `VICTORY_METAL_RECT_VERTEX`: a rectangle list is drawn by its second
+    /// pipeline with twice the vertices where the list is of the half that
+    /// does, else through the geometry program; an indexed one always through
+    /// that. The program is the title's own.
+    #[test]
+    #[ignore = "needs VICTORY_METAL_RECT_VERTEX=1 and VICTORY_TEST_DUMP_DIR, the title's programs"]
+    fn rectangle_lists_are_drawn_by_either_pipeline() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let bytes = std::fs::read(std::path::Path::new(&dir).join("30ee260ef303ac7b.vertex.cdxil")).expect("the program");
+        let pipeline = crate::pipeline::rectangles_for_test(&bytes);
+        let p = crate::pipeline::metal_pipeline(pipeline).expect("made");
+        let (second, sizes) = (p.rect_vertex.expect("a second pipeline"), p.geometry.expect("a geometry program"));
+        assert!(second != p.handle);
+        let depth = crate::resource::test_texture_depth(64, 64);
+        let mut recorded = Vec::new();
+        for by_vertices in [true, false] {
+            let mut r = Recording { rect_vertex: Some(by_vertices), topology: RECTANGLE_LIST, pipeline: pipeline as usize, ..Recording::default() };
+            r.depth = Some(RtvRecord::whole(depth));
+            assert!(r.pass());
+            for (vertices, instances) in [(3, 1), (7, 5), (2, 1), (6, 0)] {
+                r.draw(vertices, instances, 0, 9);
+            }
+            assert!(!r.rect_draw);
+            r.end_pass();
+            let of = |kind: Kind| r.current.stream.operands(kind);
+            if by_vertices {
+                assert_eq!(of(Kind::RenderPipeline).iter().map(|o| o[0]).collect::<Vec<_>>(), [second]);
+                assert_eq!(of(Kind::Draw), [[3, 0, 6, 1, 9], [3, 0, 12, 5, 9]]);
+                assert!(of(Kind::DrawGeometry).is_empty());
+            } else {
+                assert_eq!(of(Kind::RenderPipeline).iter().map(|o| o[0]).collect::<Vec<_>>(), [p.handle]);
+                assert!(of(Kind::Draw).is_empty());
+                let drawn = of(Kind::DrawGeometry);
+                assert_eq!(drawn[0][2..], [3, 1, 0, 0, 9, sizes[0], sizes[1], sizes[2]]);
+            }
+            recorded.push(r);
+        }
+    }
+
     /// `VICTORY_METAL_AB=clearpass`: the halves by frames, and the setting.
     #[test]
     fn the_halves_of_a_run_are_blocks_of_frames() {
@@ -4946,12 +5040,13 @@ mod tests {
 
     /// With VICTORY_METAL_CLEAR_PAST_PASS=1, VICTORY_METAL_AB=clearpass and
     /// VICTORY_METAL_GPU_TIMES=1: seven seconds of command buffers of one half,
-    /// the other, both and neither, for the bridge's "ab clearpass" line.
+    /// the other, both and neither, for the bridge's "ab clearpass" (or "ab
+    /// rects") line.
     #[test]
     #[ignore = "seven seconds, for the bridge's line; needs the switches"]
     fn the_bridge_tells_the_halves_of_passes_apart() {
         let m = crate::metal::metal().expect("the bridge");
-        assert!(clear_halves(), "the switches");
+        assert!(clear_halves() || rect_halves(), "the switches");
         let [a, b] = [(); 2].map(|_| crate::resource::test_target(512, 512, 28));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
         let mut counts = [0u64; 4];

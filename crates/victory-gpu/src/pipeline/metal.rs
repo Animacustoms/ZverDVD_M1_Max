@@ -59,6 +59,11 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): beside a geometry program's, the
+    /// pipeline whose vertex program completes the rectangles itself, for
+    /// draws of twice the vertices that are not indexed. The same arguments,
+    /// to the vertex stage.
+    pub(crate) rect_vertex: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -120,7 +125,7 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        for h in [self.handle, self.depth, self.rect_vertex.unwrap_or(0)] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -346,6 +351,7 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    rect_vertex: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -420,6 +426,26 @@ impl MetalPipeline {
                 }
             }
         };
+        let rect_vertex = (geometry.is_some() && crate::mac_switches::rect_vertex())
+            .then(|| {
+                let made = || -> Result<Option<Handle>, String> {
+                    let Some(vs) = stages[0].0.translate_rectangles()? else { return Ok(None) };
+                    if !binds_alike(&vs, host[0].0) {
+                        return Err("it does not bind as the first".into());
+                    }
+                    let vs = container(&vs, host[0].1).map_err(|e| e.to_string())?;
+                    m.render_pipeline(Program::Vertex(&vs), fragment, &targets, &[]).map(|p| Some(p.handle))
+                };
+                let made = made();
+                let why = match &made {
+                    Ok(Some(_)) => "made",
+                    Ok(None) => "not a program for it",
+                    Err(e) => e,
+                };
+                tracing::info!(?shaders, why, "VICTORY_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                made.ok().flatten()
+            })
+            .flatten();
         note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
@@ -433,6 +459,7 @@ impl MetalPipeline {
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
+            rect_vertex,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -686,6 +713,7 @@ impl PullPipeline {
             layout,
             stages: vec![(pull, Visibility::All)],
             geometry: None,
+            rect_vertex: None,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
@@ -760,6 +788,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
         geometry: None,
+        rect_vertex: None,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],

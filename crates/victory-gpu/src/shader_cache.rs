@@ -728,6 +728,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a vertex program that completes rectangle lists by itself (mac,
+    // `VICTORY_METAL_RECT_VERTEX=1`, its second translation); else nothing.
+    let key = if options.rect_vertices {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rect vertices 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the screen effects left out of the title's programs (mac,
     // `VICTORY_POSTFX_*`); none left out, nothing.
     let key = if options.postfx.any() {
@@ -899,6 +909,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         mesh_pull: false,
         mesh_pull_clip: false,
         mesh_pull_merged: false,
+        // Only for a rectangle list's second vertex program
+        // (`crate::pipeline::Shader::translate_rectangles`).
+        rect_vertices: false,
         // Per program (`host_shader_with`, `VICTORY_METAL_NOBOUNDS`).
         store_guard: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
@@ -1487,7 +1500,8 @@ mod tests {
 
     /// Writes the translations (this run's settings) of the programs
     /// `VICTORY_TEST_DUMP_LIST` names (16-digit hashes, commas), from
-    /// `VICTORY_TEST_DUMP_DIR` (`<hash>.compute.cdxil`), to
+    /// `VICTORY_TEST_DUMP_DIR` (`<hash>.<stage>.cdxil`,
+    /// `VICTORY_TEST_DUMP_STAGE`, else compute), to
     /// `VICTORY_TEST_DUMP_OUT` as bitcode for `llvm-dis`.
     #[cfg(windows)]
     #[test]
@@ -1495,8 +1509,9 @@ mod tests {
     fn dump_translations() {
         let Ok(list) = std::env::var("VICTORY_TEST_DUMP_LIST") else { return };
         let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let stage = std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into());
         for hash in list.split(',') {
-            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.{stage}.cdxil"))).expect(hash);
             assert_eq!(&blake3::hash(&c).to_hex()[..16], hash, "the title's hash");
             let host = host_shader_with(&c, runtime_options()).0.expect(hash);
             let at = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE").expect("bitcode");
@@ -1567,6 +1582,36 @@ mod tests {
             }
         });
         println!("dump_both_ways: of {} programs {} change, {} are not translated", files.len(), changed.into_inner(), failed.into_inner());
+    }
+
+    /// The vertex programs of rectangle lists `VICTORY_TEST_DUMP_LIST` names,
+    /// of `VICTORY_TEST_DUMP_DIR`, translated both ways of
+    /// `VICTORY_METAL_RECT_VERTEX` and drawn over made-up tiles: each picture
+    /// by the geometry program and by the vertex program, to the bit
+    /// (`crate::metal::tests::rectangles_drawn_both_ways`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_LIST, _DIR"]
+    fn rectangle_programs_draw_the_same_both_ways() {
+        let [list, from] = ["LIST", "DIR"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let (mut same, mut left) = (0, Vec::new());
+        for hash in list.split(',') {
+            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.vertex.cdxil"))).expect(hash);
+            let [plain, whole] = [false, true].map(|rect_vertices| {
+                let options = victory_shader::emit::Options { rect_vertices, ..options_of(&c, runtime_options()) };
+                victory_shader::emit::translate_with(&c, options).expect("translated")
+            });
+            if plain.dxil == whole.dxil {
+                println!("{hash}: not a program for it");
+                left.push(hash);
+                continue;
+            }
+            let drawn = crate::metal::tests::rectangles_drawn_both_ways(hash, &plain, &whole);
+            println!("{hash}: the same, pixels drawn {drawn:?}");
+            assert!(drawn.iter().any(|&n| n > 1000), "{hash}: nothing to compare");
+            same += 1;
+        }
+        println!("rectangle programs: {same} draw the same both ways, left as they are {left:?}");
     }
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
@@ -1641,6 +1686,8 @@ mod tests {
         let off = Options::default();
         assert_ne!(translation_build(off), translation_build(Options { own_reads: true, ..off }));
         assert_eq!(translation_build(off), translation_build(Options { own_reads: false, ..off }));
+        // And `VICTORY_METAL_RECT_VERTEX`.
+        assert_ne!(translation_build(off), translation_build(Options { rect_vertices: true, ..off }));
     }
 
     /// `VICTORY_RCP_FAST` and `VICTORY_LOOP_CONSTANTS` change translations, so

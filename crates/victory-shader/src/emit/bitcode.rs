@@ -16,6 +16,8 @@ pub(crate) mod opt;
 pub(crate) mod loop_constants;
 /// Mac: reads of textures a program writes, before it writes any.
 pub(crate) mod own_reads;
+/// Mac: a vertex program that completes rectangle lists by itself.
+pub(crate) mod rect_vertices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

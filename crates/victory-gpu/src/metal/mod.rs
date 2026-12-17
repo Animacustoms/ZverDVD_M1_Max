@@ -30,7 +30,7 @@ pub(crate) mod texture;
 pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod pull_merge_tests;
 pub(crate) mod waits;

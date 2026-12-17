@@ -302,6 +302,14 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
     p.metal.get()?.as_ref()
 }
 
+/// Tests: a pipeline whose Metal pipeline is `metal`, made already.
+#[cfg(test)]
+pub(super) fn made_for_test(shaders: Vec<Arc<Shader>>, metal: super::metal::MetalPipeline) -> Arc<Pending> {
+    let p = Pending::new(shaders, None, &[]);
+    let _ = (p.made.set(None), p.metal.set(Some(metal)));
+    Arc::new(p)
+}
+
 /// `p`'s merged-draw variant (`VICTORY_MERGE_DRAWS`), once made.
 pub(crate) fn ready_merged(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     p.merged.get()?.as_ref()
