@@ -1559,7 +1559,9 @@ mod tests {
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
     /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
-    /// `slots`: `Options::halves_site_slots`), without it to
+    /// `slots`: `Options::halves_site_slots`; `med3`: `Options::med3_nan`;
+    /// `gather`: `Options::gather_clamp`; `guard_all`:
+    /// `Options::store_guard_all`), without it to
     /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
     /// list of `crate::mac_switches::RCP_EXACT` is made from what they compile
     /// to.
@@ -1594,6 +1596,10 @@ mod tests {
                                 "nofence" => victory_shader::emit::Options { own_reads: with, ..base },
                                 "slots" => victory_shader::emit::Options { halves_site_slots: with, ..base },
                                 "rcp" => victory_shader::emit::Options { rcp_fast: with, ..base },
+                                "med3" => victory_shader::emit::Options { med3_nan: with, ..base },
+                                "gather" => victory_shader::emit::Options { gather_clamp: with, ..base },
+                                // (`VICTORY_METAL_NOBOUNDS_ALL`'s translation; the second is built without bounds checks.)
+                                "guard_all" => victory_shader::emit::Options { store_guard: with || base.store_guard, store_guard_all: with, ..base },
                                 other => panic!("VICTORY_TEST_DUMP_WHICH={other}"),
                             };
                             victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)
