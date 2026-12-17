@@ -1780,7 +1780,11 @@ impl MetalHeap {
                 }
                 None => false,
             };
-        MIP_KEPT.fetch_add(u64::from(keep), Ordering::Relaxed);
+        // (Not for nothing to add: the heap sync's threads share its cache
+        // line, and wrote it for every slot they made.)
+        if keep {
+            MIP_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
         let mip_ident = if keep || !meta.mip_null { meta.mip_ident } else { 0 };
         let late = meta.mip;
         // mac: by what it was made, for the heap sync split's line (log only).
