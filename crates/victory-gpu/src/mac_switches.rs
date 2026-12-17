@@ -979,6 +979,21 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// mac: `VICTORY_METAL_UNORM_CLEARS=1` (off by default; E3 of the 17 December
+/// bundle): whole numbers cleared into a normalized texture are its channels'
+/// bits, as in D3D12 (255 into R8 is 1.0), not floats of that size (which all
+/// but 0 fill the channel). `crate::list::metal`'s `uint_clear_words`.
+pub(crate) fn unorm_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_UNORM_CLEARS").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_UNORM_CLEARS=1: whole numbers cleared into a normalized texture are its channels' bits");
+        }
+        on
+    })
+}
+
 /// mac: `VICTORY_METAL_BARRIER_AFTER_PIPES=<hash,...>` (unset: none; A3 of the
 /// 17 December bundle, from WinMac #254, 3056cd6, GPL-3.0): the compute
 /// programs, by the title's hashes, each of whose dispatches is followed by a

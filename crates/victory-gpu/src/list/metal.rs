@@ -3982,6 +3982,34 @@ extern "system" fn clear_unordered_float(
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
+/// `ClearUnorderedAccessViewUint`'s values for a texture of Metal format
+/// `format` that holds no integers, as the floats whose writing leaves the
+/// bits D3D12 does: the low bits of each value are the channel's. A format
+/// that is not normalized takes the number itself. (From WinMac #234,
+/// ef69b38, GPL-3.0; the 10-10-10-2 one's alpha of two bits as in macbox-gdk
+/// #67.)
+fn uint_clear_words(format: u64, values: [u32; 4]) -> [u32; 4] {
+    use format::mtl::*;
+    let unorm = |v: u32, bits: u32| {
+        let most = (1u32 << bits) - 1;
+        (v & most) as f32 / most as f32
+    };
+    let snorm = |v: u32, bits: u32| {
+        let left = 32 - bits;
+        (((v << left) as i32 >> left) as f32 / ((1u32 << (bits - 1)) - 1) as f32).max(-1.0)
+    };
+    let [r, g, b, a] = values;
+    let floats = match format {
+        A8_UNORM | R8_UNORM | RG8_UNORM | RGBA8_UNORM | RGBA8_UNORM_SRGB | BGRA8_UNORM | BGRA8_UNORM_SRGB => values.map(|v| unorm(v, 8)),
+        R8_SNORM | RG8_SNORM | RGBA8_SNORM => values.map(|v| snorm(v, 8)),
+        R16_UNORM | RG16_UNORM | RGBA16_UNORM => values.map(|v| unorm(v, 16)),
+        R16_SNORM | RG16_SNORM | RGBA16_SNORM => values.map(|v| snorm(v, 16)),
+        RGB10A2_UNORM => [unorm(r, 10), unorm(g, 10), unorm(b, 10), unorm(a, 2)],
+        _ => values.map(|v| v as f32),
+    };
+    floats.map(f32::to_bits)
+}
+
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
@@ -4140,7 +4168,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(false) => 1,
             Some(true) => 2,
         };
-        let clear_vals = if !float && int_kind.is_none() {
+        let clear_vals = if !float && int_kind.is_none() && crate::mac_switches::unorm_clears() {
+            uint_clear_words(view_format, vals)
+        } else if !float && int_kind.is_none() {
             vals.map(|u| (u as f32).to_bits())
         } else {
             vals
@@ -4550,6 +4580,20 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// Whole numbers cleared into a normalized texture: each channel's bits.
+    #[test]
+    fn whole_numbers_clear_a_normalized_texture_by_its_channels_bits() {
+        use crate::metal::format::mtl;
+        let of = |format, values| uint_clear_words(format, values).map(f32::from_bits);
+        assert_eq!(of(mtl::RGBA8_UNORM, [0, 1, 255, u32::MAX]), [0.0, 1.0 / 255.0, 1.0, 1.0]);
+        assert_eq!(of(mtl::RGBA8_SNORM, [0, 0x7F, 0x80, 0xFF]), [0.0, 1.0, -1.0, -1.0 / 127.0]);
+        assert_eq!(of(mtl::RGBA16_UNORM, [0, 1, 0x1_8000, 0xFFFF]), [0.0, 1.0 / 65535.0, 32768.0 / 65535.0, 1.0]);
+        assert_eq!(of(mtl::RGBA16_SNORM, [0, 0x7FFF, 0x8000, 0xFFFF]), [0.0, 1.0, -1.0, -1.0 / 32767.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 1023, 511, 3]), [0.0, 1.0, 511.0 / 1023.0, 1.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 0, 0, 1])[3], 1.0 / 3.0);
+        assert_eq!(of(mtl::R32_FLOAT, [0, 2, 5, 10]), [0.0, 2.0, 5.0, 10.0]);
     }
 
     /// `VICTORY_METAL_RECT_VERTEX`: a rectangle list is drawn by its second
