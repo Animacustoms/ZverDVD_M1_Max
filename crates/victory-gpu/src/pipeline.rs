@@ -263,6 +263,7 @@ impl Shader {
             crate::mac_switches::Second::Loops => options.loop_constants = true,
             crate::mac_switches::Second::NoFence => options.own_reads = true,
             crate::mac_switches::Second::Slots => options.halves_site_slots = true,
+            crate::mac_switches::Second::Bounds => options.store_guard_all = true,
         }
         let made = crate::shader_cache::host_shader_with(&container, options).0?;
         let first = self.translated().ok_or("it has no first translation")?;

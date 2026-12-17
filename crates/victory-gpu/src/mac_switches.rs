@@ -528,13 +528,15 @@ pub(crate) enum Second {
     Loops = 2,
     NoFence = 3,
     Slots = 4,
+    /// Built without bounds checks, its writes guarded ([`nobounds_all`]).
+    Bounds = 5,
 }
 
 impl Second {
     /// Whether a program `VICTORY_METAL_NOBOUNDS` lists is made the second way
     /// too (both ways without bounds checks).
     pub(crate) fn with_nobounds(self) -> bool {
-        matches!(self, Second::NoFence | Second::Slots)
+        matches!(self, Second::NoFence | Second::Slots | Second::Bounds)
     }
 }
 
@@ -642,6 +644,7 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
         Second::Loops => loop_constants_list().as_ref().is_some_and(|l| l.is_empty() || l.iter().any(|h| h == hash)),
         Second::NoFence => nofence_programs().is_some_and(|p| p.take(hash)),
         Second::Slots => site_slots_programs().is_some_and(|p| p.take(hash)),
+        Second::Bounds => nobounds_all_takes(hash),
     }
 }
 
@@ -650,7 +653,8 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
 /// the compute programs it changes a second time with it; the bridge runs
 /// the second pipelines in every other window of the run. (Graphics programs
 /// are without it in both.) And so `=nofence` with `VICTORY_NOFENCE`, `=slots`
-/// with `VICTORY_HALVES_SITE_SLOTS`, in every other 64 presents.
+/// with `VICTORY_HALVES_SITE_SLOTS`, `=bounds_all` with [`nobounds_all`], in
+/// every other 64 presents.
 pub(crate) fn ab_second() -> Option<Second> {
     static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
@@ -658,6 +662,7 @@ pub(crate) fn ab_second() -> Option<Second> {
         Some("loops") if loop_constants() => Some(Second::Loops),
         Some("nofence") if nofence() => Some(Second::NoFence),
         Some("slots") if site_slots() => Some(Second::Slots),
+        Some("bounds_all") if nobounds_all() => Some(Second::Bounds),
         Some(ab @ ("rcp" | "loops" | "nofence" | "slots")) => {
             tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS, VICTORY_NOFENCE, VICTORY_HALVES_SITE_SLOTS) is off");
             None
@@ -1057,9 +1062,10 @@ pub(crate) fn barrier_after(hash: &str) -> bool {
 /// writes to buffer views of the heap stay inside the view
 /// (`victory_shader::emit::Options::store_guard_all`); their reads are not
 /// checked. One pipeline a program, unchecked. With
-/// `VICTORY_METAL_AB=bounds_all` two, of one translation with those guards:
-/// in half A (64 presents) only `VICTORY_METAL_NOBOUNDS`'s programs run
-/// unchecked, as without the switch, in B all. Read once; said once.
+/// `VICTORY_METAL_AB=bounds_all` two ([`Second::Bounds`]): in half A (64
+/// presents) each is translated and built as without the switch, with the
+/// checks and no guard (`VICTORY_METAL_NOBOUNDS`'s programs as ever), in B
+/// with the guards and without the checks. Read once; said once.
 pub(crate) fn nobounds_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1084,12 +1090,18 @@ fn bounds_kept() -> Option<&'static [String]> {
 }
 
 /// Whether [`nobounds_all`] takes the compute program of hash `hash`.
-pub(crate) fn nobounds_all_hash(hash: &str) -> bool {
+fn nobounds_all_takes(hash: &str) -> bool {
     nobounds_all() && bounds_kept().is_some_and(|kept| !kept.iter().any(|h| h == hash))
 }
 
+/// [`nobounds_all_takes`] for a program's first translation and pipeline: in
+/// a run of halves those are as without the switch.
+pub(crate) fn nobounds_all_hash(hash: &str) -> bool {
+    !bounds_all_halves() && nobounds_all_takes(hash)
+}
+
 /// `VICTORY_METAL_AB=bounds_all` with [`nobounds_all`].
-pub(crate) fn bounds_all_halves() -> bool {
+fn bounds_all_halves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_all");
@@ -1111,18 +1123,18 @@ pub(crate) enum Bounds {
     Both,
 }
 
-/// [`Bounds`] of program `hash`, with [`nobounds_all`] or without it.
+/// [`Bounds`] of program `hash`, with [`nobounds_all`] or without it (and in
+/// a run of its halves as without it: the other half's is [`Second::Bounds`]).
 pub(crate) fn bounds_of(hash: &str) -> Bounds {
-    bounds_by(nobounds_hash(hash), nobounds_all().then(|| nobounds_all_hash(hash)), bounds_all_halves())
+    bounds_by(nobounds_hash(hash), (nobounds_all() && !bounds_all_halves()).then(|| nobounds_all_hash(hash)))
 }
 
 /// `listed` by `VICTORY_METAL_NOBOUNDS`; `all`: the other switch, where it is
-/// on, and whether it takes the program; `halves`: the run's are its.
-fn bounds_by(listed: bool, all: Option<bool>, halves: bool) -> Bounds {
+/// on, and whether it takes the program.
+fn bounds_by(listed: bool, all: Option<bool>) -> Bounds {
     match all {
         None if listed => Bounds::Both,
         None | Some(false) => Bounds::Checked,
-        Some(true) if halves && !listed => Bounds::Both,
         Some(true) => Bounds::Unchecked,
     }
 }
@@ -3026,23 +3038,20 @@ pub(crate) mod tests {
 mod nobounds_tests {
     use super::{Bounds, bounds_by, nobounds};
 
-    /// Without `VICTORY_METAL_NOBOUNDS_ALL` a listed program has both
-    /// pipelines, the others their checks; with it the programs it takes have
-    /// the unchecked one alone, and both in a run of halves unless listed
-    /// (then they run unchecked in either); one kept has its checks.
+    /// Without `VICTORY_METAL_NOBOUNDS_ALL` (and in a run of its halves) a
+    /// listed program has both pipelines, the others their checks; with it the
+    /// programs it takes have the unchecked one alone, one kept its checks.
     #[test]
     fn each_program_is_built_for_what_runs_it() {
-        for (listed, all, halves, want) in [
-            (false, None, false, Bounds::Checked),
-            (true, None, false, Bounds::Both),
-            (false, Some(true), false, Bounds::Unchecked),
-            (true, Some(true), false, Bounds::Unchecked),
-            (false, Some(true), true, Bounds::Both),
-            (true, Some(true), true, Bounds::Unchecked),
-            (false, Some(false), true, Bounds::Checked),
-            (true, Some(false), false, Bounds::Checked),
+        for (listed, all, want) in [
+            (false, None, Bounds::Checked),
+            (true, None, Bounds::Both),
+            (false, Some(true), Bounds::Unchecked),
+            (true, Some(true), Bounds::Unchecked),
+            (false, Some(false), Bounds::Checked),
+            (true, Some(false), Bounds::Checked),
         ] {
-            assert_eq!(bounds_by(listed, all, halves), want, "listed {listed}, all {all:?}, halves {halves}");
+            assert_eq!(bounds_by(listed, all), want, "listed {listed}, all {all:?}");
         }
     }
 
