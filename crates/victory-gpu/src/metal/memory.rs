@@ -1618,33 +1618,72 @@ pub(crate) fn wait_for_serial(token: u64) {
         super::queue::advance_finished_tokens();
         return;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed()`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
-            }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
-            break;
-        }
-        if m.errors() != errors {
-            break;
-        }
-    }
+    let started = std::time::Instant::now();
+    let ended = wait_until(serial, || m.completed(), || m.errors(), |timeout| m.wait(serial, timeout), GIVE_UP);
     super::queue::advance_finished_tokens();
     let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
+    if ended == Ended::GaveUp {
+        static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+        if GAVE_UP.fetch_add(1, Ordering::Relaxed) < 10 {
+            tracing::warn!(
+                ms = waited.as_secs_f64() * 1e3,
+                serial,
+                completed = m.completed(),
+                "metal: an unmapping gave up waiting for the GPU, which has failed a command buffer before and does not finish this one"
+            );
+        }
+    } else if waited > std::time::Duration::from_secs(2) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
             tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
         }
     }
+}
+
+/// The longest [`wait_until`] polls a queue that failed a command buffer before
+/// the wait began.
+const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How [`wait_until`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Finished,
+    /// A command buffer failed while it waited: the queue may not move.
+    Failed,
+    /// After an earlier failure, nothing finished for `give_up`.
+    GaveUp,
+}
+
+/// Waits until `completed` reaches `serial`. A queue that failed a command
+/// buffer at some time before (`errors`, a count for the whole run) is polled
+/// every millisecond: after a failure the event `wait` sleeps on may not come,
+/// though the count of what is finished still moves. The wait is left only
+/// for a failure since it began, or after `give_up` of such polling. (It used
+/// to be left after 200 ms once any command buffer of the run had failed:
+/// work the GPU was still to do in the memory unmapped. From the review of 17
+/// December.)
+fn wait_until(
+    serial: u64,
+    completed: impl Fn() -> u64,
+    errors: impl Fn() -> u64,
+    wait: impl Fn(std::time::Duration) -> u64,
+    give_up: std::time::Duration,
+) -> Ended {
+    let (started, before) = (std::time::Instant::now(), errors());
+    while completed() < serial {
+        if errors() != before {
+            return Ended::Failed;
+        }
+        if before > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if started.elapsed() > give_up {
+                return Ended::GaveUp;
+            }
+        } else if wait(std::time::Duration::from_secs(2)) >= serial {
+            break;
+        }
+    }
+    Ended::Finished
 }
 
 #[derive(Default)]
@@ -1920,6 +1959,39 @@ mod tests {
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 68188b2): the bytes
     /// of a range that wraps hold are runs cut to the range, wraps that touch
     /// joined, a gap between wraps left out, and none where no wrap is.
+    /// An unmapping's wait for the GPU: with a command buffer failed long
+    /// before, it still waits for the work to finish, however long past the
+    /// 200 ms it used to give up after; it is left for a failure that comes
+    /// while it waits, and after its limit if nothing finishes.
+    #[test]
+    fn a_wait_for_the_gpu_is_not_left_for_an_old_failure() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let done_after = |ms: u64| move || if started.elapsed() >= Duration::from_millis(ms) { 7 } else { 6 };
+        let never = |_: Duration| -> u64 { panic!("the event is not waited for after a failure") };
+        // One failure, before the wait: polled until the work is done.
+        assert_eq!(wait_until(7, done_after(350), || 1, never, Duration::from_secs(2)), Ended::Finished);
+        assert!(started.elapsed() >= Duration::from_millis(350));
+        // A failure while it waits.
+        let from = Instant::now();
+        let failing = || if from.elapsed() >= Duration::from_millis(30) { 2 } else { 1 };
+        assert_eq!(wait_until(9, || 6, failing, never, Duration::from_secs(2)), Ended::Failed);
+        assert!(from.elapsed() < Duration::from_millis(500));
+        // Nothing finishes: the limit.
+        let from = Instant::now();
+        assert_eq!(wait_until(9, || 6, || 1, never, Duration::from_millis(60)), Ended::GaveUp);
+        assert!(from.elapsed() >= Duration::from_millis(60));
+        // No failure ever: by the event, as long as it takes.
+        let waits = std::cell::Cell::new(0);
+        let by_event = |_: Duration| {
+            waits.set(waits.get() + 1);
+            if waits.get() == 3 { 9 } else { 6 }
+        };
+        assert_eq!(wait_until(9, || 6, || 0, by_event, Duration::ZERO), Ended::Finished);
+        assert_eq!(waits.get(), 3);
+        assert_eq!(wait_until(5, || 6, || 3, never, Duration::ZERO), Ended::Finished, "done already");
+    }
+
     #[test]
     fn the_wrapped_spans_of_a_range_are_its_wraps_joined_and_cut_to_it() {
         const P: usize = 0x1_0000;
