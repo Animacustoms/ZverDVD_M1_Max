@@ -940,6 +940,19 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: victory_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let options = options_of(container, options);
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    let build = translation_build(options);
+    match CACHE.get() {
+        Some(cache) => cached(cache, build, container, translate),
+        None => (translate(container), false),
+    }
+}
+
+/// `options` for the program in `container`: with what the switches say of it
+/// by its hash.
+fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victory_shader::emit::Options {
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -961,13 +974,7 @@ pub(crate) fn host_shader_with(
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
-    let build = translation_build(options);
-    match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
-    }
+    options
 }
 
 /// Linked translation of a mesh shader and optional paired pixel shader,
@@ -1484,6 +1491,8 @@ mod tests {
         let ending = format!(".{}.cdxil", std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into()));
         let loops = std::env::var("VICTORY_TEST_DUMP_WHICH").is_ok_and(|w| w == "loops");
         let only = std::env::var("VICTORY_TEST_DUMP_LIST").ok();
+        // (One takes minutes: f133e35efed2a48a, 93 s on every core in a run.)
+        let skip = std::env::var("VICTORY_TEST_DUMP_SKIP").unwrap_or_default();
         let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
         let files: Vec<_> = std::fs::read_dir(&from).expect("the folder").flatten().map(|f| f.path()).filter(|p| p.to_string_lossy().ends_with(&ending)).collect();
         let (next, changed, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -1493,15 +1502,16 @@ mod tests {
                     while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
                         let c = std::fs::read(path).expect("read");
                         let name = path.file_name().unwrap().to_string_lossy()[..16].to_owned();
-                        if only.as_ref().is_some_and(|o| !o.contains(&name)) {
+                        if only.as_ref().is_some_and(|o| !o.contains(&name)) || skip.contains(&name) {
                             continue;
                         }
                         println!("begins {name}");
                         let made = [false, true].map(|with| {
                             println!("{name} {with}");
-                            let base = runtime_options();
+                            // (Its own switches too, but the lists of these two.)
+                            let base = options_of(&c, runtime_options());
                             let options = match loops {
-                                true => victory_shader::emit::Options { loop_constants: with, ..base },
+                                true => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
                                 false => victory_shader::emit::Options { rcp_fast: with, ..base },
                             };
                             victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)
@@ -1558,6 +1568,37 @@ mod tests {
         let bvh = victory_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(bvh), translation_build(victory_shader::emit::Options { descriptor_as_data: true, ..bvh }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { descriptor_as_data: false, ..off }));
+    }
+
+    /// `Options::rcp_fast` on the title's own programs: it changes compute
+    /// and pixel ones, and no mesh or vertex program, nor a mesh program's
+    /// compute form.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs VICTORY_TEST_DUMP_DIR"]
+    fn fast_reciprocals_leave_programs_of_positions_alone() {
+        use victory_shader::emit::{Options, translate_with};
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let mut changed = std::collections::BTreeMap::<String, [usize; 2]>::new();
+        let mut files: Vec<_> = std::fs::read_dir(dir).expect("the folder").flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "cdxil")).collect();
+        files.sort();
+        for path in files.iter().step_by(12) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let stage = name.split('.').nth(1).unwrap_or_default().to_owned();
+            let c = std::fs::read(path).expect("read");
+            if c.len() > 40_000 {
+                continue; // (the large ones take long)
+            }
+            for pull in if stage == "mesh" { vec![false, true] } else { vec![false] } {
+                let of = |rcp_fast| translate_with(&c, Options { rcp_fast, mesh_pull: pull, ..Options::default() }).map(|h| h.dxil);
+                if let (Ok(exact), Ok(fast)) = (of(false), of(true)) {
+                    changed.entry(stage.clone()).or_default()[usize::from(exact != fast)] += 1;
+                }
+            }
+        }
+        println!("by stage, the same and changed: {changed:?}");
+        assert!(changed["compute"][1] > 0 && changed["pixel"][1] > 0);
+        assert!(changed["mesh"][0] > 0 && changed["mesh"][1] + changed["vertex"][1] == 0);
     }
 
     /// `VICTORY_RCP_FAST` and `VICTORY_LOOP_CONSTANTS` change translations, so

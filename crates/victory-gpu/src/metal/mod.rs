@@ -257,6 +257,11 @@ impl Metal {
         self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title]).map(|_| ())
     }
 
+    /// And a program that has none, and why, for the bridge's line.
+    pub(crate) fn no_second_pipeline(&self, why: crate::mac_switches::SecondMade) {
+        let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {

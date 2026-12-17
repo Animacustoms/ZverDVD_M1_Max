@@ -4272,6 +4272,50 @@ mod tests {
         }
     }
 
+    /// A view the program reads in a branch alone, which no run takes: its
+    /// slot is as the title left it, here a texture's, with a least level
+    /// above 0, which as a buffer's words are some bytes at address 0. The
+    /// reads stay in the branch (`bitcode::loop_constants`' own tests see to
+    /// where); here the rest is shared, gives the same, and the GPU goes on.
+    /// (An M1 Max gives zeros for a read through such a slot, at any address
+    /// tried up to 256 MiB, and no error, 17 Dec 2026; that is not promised.)
+    #[test]
+    fn a_stale_texture_behind_a_branch_is_not_read_for_the_group() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs};
+        let name = "a_stale_texture_behind_a_branch_is_not_read_for_the_group";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let args = crate::metal::TextureArgs { kind: 2, format: 70, width: 64, height: 64, depth: 1, layers: 1, levels: 7, samples: 1, usage: 1, storage: 2, ..Default::default() };
+        let texture = m.texture(args).expect("a texture");
+        // SAFETY: the GPU is idle; the heap's fourth entry, after the raw view's.
+        unsafe { (views.memory[3] as *mut Entry).add(3).write(Entry { gpu: 0, view: texture.resource_id, metadata: u64::from(2.5f32.to_bits()) }) };
+        for k in 0..16u64 {
+            // SAFETY: inside `data`.
+            unsafe { ((views.memory[0] + 4 * k) as *mut u32).write(if k == 15 { 8 } else { (k as f32 * 1.25).to_bits() }) };
+        }
+        let made = [false, true].map(|loop_constants| {
+            let host = test_programs::loop_constants_and_a_stale_view(Options { loop_constants, store_guard: true, ..Options::default() }).expect("translated");
+            let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+            assert!(layout == views.layout);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+            (host.dxil, m.compute_pipeline(&container).expect("pipeline").handle)
+        });
+        assert!(made[0].0 != made[1].0, "nothing was shared");
+        let errors = m.errors();
+        let [plain, shared] = [0, 1].map(|k: usize| views.run(made[k].1, 0, 0));
+        assert_eq!(plain, shared);
+        assert!(plain[0][0] != 0.0 && plain[0] != [-1.0; 4]);
+        assert_eq!(m.errors(), errors);
+        for (_, p) in made {
+            m.release(p);
+        }
+        m.release(texture.handle);
+    }
+
     /// `VICTORY_METAL_AB=rcp` and `=loops` over its windows: a program with a
     /// second pipeline of another container runs as the first in one half and
     /// as the second in the other, in turn; released, it leaves the others'.

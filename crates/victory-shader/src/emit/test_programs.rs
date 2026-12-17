@@ -120,6 +120,29 @@ pub fn reciprocals(chain: usize, options: Options) -> Result<HostShader, ShaderE
 /// fourth pass alone, the one at byte 256, past a view of 64. Its every
 /// field is that float.
 pub fn loop_constants(options: Options) -> Result<HostShader, ShaderError> {
+    loop_constants_and(&[], options)
+}
+
+/// [`loop_constants`] with, in a branch no pass takes, reads through the raw
+/// view after that one in its table.
+pub fn loop_constants_and_a_stale_view(options: Options) -> Result<HostShader, ShaderError> {
+    let stale = [
+        0xBF06_BF14u32, // s_cmp_eq_u32 s20, 63
+        0xBF84_0009,    // s_cbranch_scc0 over the nine words
+        0xF408_0706,
+        0xFA00_0010, // s_load_dwordx4 s[28:31], s[12:13], 0x10
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_058E,
+        0xFA00_0010, // s_buffer_load_dword s22, s[28:31], 16
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x1004_04F0, // v_mul_f32 v2, 0.5, v2
+        0x0604_0416, // v_add_f32 v2, s22, v2
+        0xBF80_0000, // s_nop 0
+    ];
+    loop_constants_and(&stale, options)
+}
+
+fn loop_constants_and(more: &[u32], options: Options) -> Result<HostShader, ShaderError> {
     let mut words = vec![
         0x7E04_0D00u32, // v_cvt_f32_u32 v2, v0
         0xBE94_0380,    // s_mov_b32 s20, 0
@@ -149,8 +172,11 @@ pub fn loop_constants(options: Options) -> Result<HostShader, ShaderError> {
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x1004_04F0, // v_mul_f32 v2, 0.5, v2
         0x0604_0416, // v_add_f32 v2, s22, v2
-        0x8014_8114, // s_add_u32 s20, s20, 1
-        0xBF0A_8514, // s_cmp_lt_u32 s20, 5
+    ]);
+    words.extend(more);
+    words.extend([
+        0x8014_8114u32, // s_add_u32 s20, s20, 1
+        0xBF0A_8514,    // s_cmp_lt_u32 s20, 5
     ]);
     let back = head as i32 - (words.len() as i32 + 1);
     words.extend([

@@ -396,11 +396,15 @@ pub(crate) fn fast_minmax() -> bool {
 /// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program
 /// at hand, translated with the owner's switches both ways
 /// (`shader_cache`'s `dump_both_ways`) and compiled with the converter's flags
-/// 0x487: the spill field of the compiled code's metadata, larger by any
-/// amount, and those it was not read for. One a line, in order.
+/// 0x487 (four shadow programs 0x486, as `VICTORY_METAL_NOBOUNDS` runs them):
+/// the spill bytes of the compiled code's metadata (its field 14, not the
+/// registers, field 0), larger by any amount, and those not compared. One a
+/// line, in order.
 const RCP_EXACT: &str = include_str!("metal/rcp_exact.txt");
+/// And two that spill less with them without bounds checks, and more with.
+const RCP_EXACT_CHECKED: [&str; 2] = ["922e1d0ee1e19a85", "be6ce5d849d51127"];
 
-/// Whether the program in `container` is one of [`RCP_EXACT`] (asked only
+/// Whether the program in `container` keeps exact reciprocals (asked only
 /// with the switch on).
 pub(crate) fn rcp_exact_for(container: &[u8]) -> bool {
     rcp_fast() && rcp_exact(&blake3::hash(container).to_hex()[..16])
@@ -408,7 +412,7 @@ pub(crate) fn rcp_exact_for(container: &[u8]) -> bool {
 
 fn rcp_exact(hash: &str) -> bool {
     static LIST: OnceLock<Vec<&str>> = OnceLock::new();
-    LIST.get_or_init(|| RCP_EXACT.lines().collect()).binary_search(&hash).is_ok()
+    LIST.get_or_init(|| RCP_EXACT.lines().collect()).binary_search(&hash).is_ok() || (RCP_EXACT_CHECKED.contains(&hash) && !nobounds_hash(hash))
 }
 
 /// mac: which compute programs read the constants of their loops once a
@@ -467,6 +471,28 @@ pub(crate) fn loop_constants_for(container: &[u8]) -> bool {
 pub(crate) enum Second {
     Rcp = 1,
     Loops = 2,
+}
+
+/// What became of a compute program in a run whose halves differ by a
+/// translation switch, counted in the bridge's "ab" line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecondMade {
+    /// The switch changes nothing in it.
+    Alike = 0,
+    /// It could not be made the second way: alike in both halves.
+    Failed = 1,
+    /// `VICTORY_METAL_NOBOUNDS` lists it: alike in both halves.
+    NoBounds = 2,
+    /// The switch's list leaves it out.
+    NotAsked = 3,
+}
+
+/// Whether switch `which` is asked for program `hash`, by its list.
+pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
+    match which {
+        Second::Rcp => !rcp_exact(hash),
+        Second::Loops => loop_constants_list().as_ref().is_some_and(|l| l.is_empty() || l.iter().any(|h| h == hash)),
+    }
 }
 
 /// mac: `VICTORY_METAL_AB=rcp` with `VICTORY_RCP_FAST=1`, or `=loops` with
@@ -557,14 +583,18 @@ mod postfx_tests {
 mod fast_minmax_tests {
     use super::fast_minmax_rule;
 
-    /// The programs that keep exact reciprocals are hashes in order, and the
-    /// two known first are among them.
+    /// The programs that keep exact reciprocals are hashes in order; the two
+    /// that depend on their bounds checks are not among them.
     #[test]
     fn the_programs_with_exact_reciprocals_are_a_list_in_order() {
         let list: Vec<&str> = super::RCP_EXACT.lines().collect();
         assert!(list.windows(2).all(|w| w[0] < w[1]), "in order, each once");
         assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))));
-        assert!(super::rcp_exact("922e1d0ee1e19a85") && super::rcp_exact("be6ce5d849d51127"));
+        for h in super::RCP_EXACT_CHECKED {
+            assert!(!list.contains(&h));
+            assert_eq!(super::rcp_exact(h), !super::nobounds_hash(h), "{h}");
+        }
+        assert!(super::rcp_exact("ab5455fc6abb804f"));
         assert!(!super::rcp_exact("8bbcbda6008eaa37") && !super::rcp_exact(""));
     }
 

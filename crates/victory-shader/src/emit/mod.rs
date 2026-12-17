@@ -1196,8 +1196,10 @@ pub struct Options {
     /// `VICTORY_RCP_FAST=1` (mac): the title's reciprocals (`v_rcp_f32`,
     /// `v_rcp_iflag_f32`, approximate on the console's GPU to one unit in the
     /// last place) are divisions that may be by the host's own reciprocal
-    /// (`arcp`), not exact ones. An infinity for zero and its sign stay. The
-    /// shader cache keys on it.
+    /// (`arcp`), not exact ones. An infinity for zero and its sign stay. In
+    /// compute and pixel programs alone: a depth pass and a colour pass draw
+    /// one surface by two programs, whose positions must be the same to the
+    /// last bit. The shader cache keys on it.
     pub rcp_fast: bool,
     /// `VICTORY_LOOP_CONSTANTS` (mac): a compute program that reads 20
     /// constants or more inside its loops, and has something that keeps the
@@ -1828,7 +1830,9 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
-            rcp_fast: options.rcp_fast,
+            // (Not where positions are made: two passes' programs must give the
+            // same ones, which only the exact division promises.)
+            rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

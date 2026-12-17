@@ -823,6 +823,10 @@ fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8
     }
 }
 
+/// Compute programs by what became of their second translation: by
+/// [`crate::mac_switches::SecondMade`], then those built.
+static SECOND_MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// `VICTORY_METAL_AB=rcp` and `=loops`: for compute program `cs` just made as
 /// `plain`, its second pipeline, of its translation with the switch, if that
 /// is another program and takes the same arguments; and the programs whose
@@ -836,22 +840,39 @@ fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::Compu
             _ => {}
         }
     }
+    use crate::mac_switches::SecondMade;
+    let none = |why: SecondMade| {
+        SECOND_MADE[why as usize].fetch_add(1, Ordering::Relaxed);
+        m.no_second_pipeline(why);
+    };
+    // (Before any translation: a list names few of thousands.)
+    if !crate::mac_switches::second_asked(which, &cs.hash) {
+        return none(SecondMade::NotAsked);
+    }
     // (A program with a second one without bounds checks has its one place in the bridge's table.)
     if crate::mac_switches::nobounds_hash(&cs.hash) {
-        return;
+        tracing::info!(hash = %cs.hash, ?which, "VICTORY_METAL_AB: VICTORY_METAL_NOBOUNDS lists it; it runs alike in both halves");
+        return none(SecondMade::NoBounds);
     }
-    let Some(host) = cs.translate_second(which) else { return };
-    let made = || -> Result<(), String> {
+    let made = || -> Result<bool, String> {
+        let Some(host) = cs.translate_second(which)? else { return Ok(false) };
         let first = cs.translated().ok_or("no first translation")?;
         if !binds_alike(&host, &first.host) {
             return Err("it does not bind as the first".into());
         }
         let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).map_err(|e| e.to_string())?;
-        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0))
+        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0)).map(|()| true)
     };
     match made() {
-        Ok(()) => tracing::info!(hash = %cs.hash, ?which, plain = format_args!("{:#x}", plain.handle), "VICTORY_METAL_AB: also built the second way"),
-        Err(e) => tracing::warn!(hash = %cs.hash, ?which, error = %e, "VICTORY_METAL_AB: not built the second way; it runs alike in both halves"),
+        Ok(false) => none(SecondMade::Alike),
+        Ok(true) => {
+            SECOND_MADE[4].fetch_add(1, Ordering::Relaxed);
+            tracing::info!(hash = %cs.hash, ?which, plain = format_args!("{:#x}", plain.handle), "VICTORY_METAL_AB: also built the second way");
+        }
+        Err(e) => {
+            tracing::warn!(hash = %cs.hash, ?which, error = %e, "VICTORY_METAL_AB: not built the second way; it runs alike in both halves");
+            none(SecondMade::Failed);
+        }
     }
 }
 
@@ -909,6 +930,41 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_METAL_AB=loops` on the title's own programs, each once by each
+    /// of its outcomes: the light's gather in the switch's list is built a
+    /// second way; a program of the list with no loop is alike; one the list
+    /// leaves out is not translated again; one `VICTORY_METAL_NOBOUNDS` has is
+    /// left to that. The counts are the bridge's line's.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR, VICTORY_METAL_AB=loops, VICTORY_LOOP_CONSTANTS=8bbcbda6008eaa37,4e65e4280be47b4b,191ecaed66eea3b1,af1349b9f5f9a1a6, VICTORY_METAL_NOBOUNDS=191ecaed66eea3b1"]
+    fn each_outcome_of_the_second_translation_is_counted() {
+        let dir = std::env::var_os("VICTORY_TEST_MESH_DIR").expect("the folder");
+        let m = crate::metal::metal().expect("the bridge");
+        use crate::mac_switches::{Second, SecondMade};
+        let counts = || SECOND_MADE.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        let mut kept = Vec::new();
+        for (hash, what, want) in [
+            ("8bbcbda6008eaa37", "listed", None),
+            ("4e65e4280be47b4b", "listed, no loop", Some(SecondMade::Alike)),
+            ("c7feccae4e01e454", "not listed", Some(SecondMade::NotAsked)),
+            ("191ecaed66eea3b1", "listed, and without bounds checks", Some(SecondMade::NoBounds)),
+        ] {
+            let before = counts();
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            let p = MetalPipeline::new(&[super::super::shader("compute", &bytes)], None).unwrap_or_else(|| panic!("{hash}"));
+            let after = counts();
+            let moved: Vec<usize> = (0..5).filter(|&k| after[k] != before[k]).collect();
+            assert_eq!(moved, [want.map_or(4, |w| w as usize)], "{hash}: {what}");
+            kept.push(p);
+        }
+        // One that cannot be made the second way says so (its container is
+        // gone; the hash is that of no bytes).
+        let before = counts();
+        second_half(m, &Shader::for_test("compute", super::super::Translated { host: kept[0].stages[0].0.translated().unwrap().host.clone(), used: Vec::new(), format: false }), &crate::metal::ComputePipeline { handle: kept[0].handle, threads: kept[0].threads }, &kept[0].layout);
+        assert_eq!(counts()[SecondMade::Failed as usize], before[SecondMade::Failed as usize] + 1);
+        assert_eq!(crate::mac_switches::ab_second(), Some(Second::Loops));
+    }
 
     /// `VICTORY_METAL_NOBOUNDS` on the title's own programs: each it lists, and
     /// the two whose encoders are timed, made from a folder of them

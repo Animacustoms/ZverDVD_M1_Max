@@ -3541,6 +3541,9 @@ enum { NB_BOUNDS, NB_RCP, NB_LOOPS };
 static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used, ab; } nb[NB_MAX];
 // By the first pipeline's handle, its place in `nb` plus one (open addressing; made again when one goes).
 static uint16_t nb_at[4 * NB_MAX];
+// The compute programs with no second pipeline, by why (victory-gpu `mac_switches::SecondMade`): the switch changes
+// nothing in them, they could not be made, VICTORY_METAL_NOBOUNDS has them, the switch's list leaves them out.
+static _Atomic u64 nb_none[4];
 static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 50); } // of 4 * NB_MAX
 static void nb_enter(int i)
 {
@@ -3639,6 +3642,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x500) { // a program has no second pipeline: why (`nb_none`)
+        atomic_fetch_add(&nb_none[a->threads_x & 3], 1);
         a->ok = 1;
         return 0;
     }
@@ -6007,7 +6015,7 @@ static double nb_ab_ms[2][3];
 static u64 nb_ab_n[2][3], nb_ab_cbs[2], nb_said_ns;
 static void nb_say(int half)
 {
-    char line[512];
+    char line[768];
     os_unfair_lock_lock(&gt_lock);
     if (half) nb_ab_cbs[half - 1]++;
     const u64 now = now_ns();
@@ -6030,9 +6038,11 @@ static void nb_say(int half)
                      used, nb_listed, built, atomic_exchange(&nb_runs, 0));
         else if (strcmp(ab_name(), "bounds") != 0)
             snprintf(line, sizeof line, "victory_metal: ab %s (5 s): programs %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu, all compute %.3f/%llu; B 2815 %.3f/%llu, "
-                 "4e65 %.3f/%llu, all compute %.3f/%llu; command buffers A %llu, B %llu; second pipelines %d, their dispatches %llu\n", ab_name(), used,
+                 "4e65 %.3f/%llu, all compute %.3f/%llu; command buffers A %llu, B %llu; second pipelines %d, their dispatches %llu; programs with none: alike %llu, NOT MADE %llu, "
+                 "without bounds checks %llu, not asked %llu\n", ab_name(), used,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[0][2], nb_ab_n[0][2], nb_ab_ms[1][0], nb_ab_n[1][0],
-                 nb_ab_ms[1][1], nb_ab_n[1][1], nb_ab_ms[1][2], nb_ab_n[1][2], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0));
+                 nb_ab_ms[1][1], nb_ab_n[1][1], nb_ab_ms[1][2], nb_ab_n[1][2], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0),
+                 atomic_load(&nb_none[0]), atomic_load(&nb_none[1]), atomic_load(&nb_none[2]), atomic_load(&nb_none[3]));
         else snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],

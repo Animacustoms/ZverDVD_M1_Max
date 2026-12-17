@@ -252,19 +252,19 @@ impl Shader {
     /// compute program `self` translated with the switch the run's halves
     /// differ by, which its plain translation is made without. `None` where
     /// the switch changes nothing in it.
-    pub(crate) fn translate_second(&self, which: crate::mac_switches::Second) -> Option<victory_shader::emit::HostShader> {
+    pub(crate) fn translate_second(&self, which: crate::mac_switches::Second) -> Result<Option<victory_shader::emit::HostShader>, String> {
         let container = self.console_container();
         if container.is_empty() {
-            tracing::info!(compute = %self.hash, "VICTORY_METAL_AB: the container is gone; it runs alike in both halves");
-            return None;
+            return Err("its container is gone".into());
         }
         let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
         match which {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
         }
-        let made = crate::shader_cache::host_shader_with(&container, options).0.ok()?;
-        (made.dxil != self.translated()?.host.dxil).then_some(made)
+        let made = crate::shader_cache::host_shader_with(&container, options).0?;
+        let first = self.translated().ok_or("it has no first translation")?;
+        Ok((made.dxil != first.host.dxil).then_some(made))
     }
 
     /// The translation, made on first use (or taken from the cache); a
