@@ -4483,7 +4483,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
-        crate::texback::force(true);
+        let forced = crate::texback::force();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const UNORDERED_ACCESS: u32 = 0x8;
@@ -4561,7 +4561,7 @@ mod tests {
         // The title lets the second texture go before it submits the list.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap; the
         // submission has run.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
@@ -4595,7 +4595,7 @@ mod tests {
             eprintln!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
             return;
         };
-        crate::texback::force(true);
+        let forced = crate::texback::force();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 3) };
@@ -4652,7 +4652,7 @@ mod tests {
         // Release the second texture before landing: its ticket must prevent any write.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         crate::texback::land_all_metal(&backs);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
         let landed = memory(at);

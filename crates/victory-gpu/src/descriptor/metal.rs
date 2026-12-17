@@ -3692,7 +3692,7 @@ mod tests {
         // SAFETY: inside the entries.
         let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
         // (Kept from the other tests' submissions until it goes.)
-        let alone = crate::metal::queue::hold_late();
+        let alone = crate::metal::queue::hold_late_alone();
         h.set(5, numbered(10), false, None);
         assert_eq!(read(5), numbered(10), "written at once");
         h.set(5, numbered(20), true, None);
@@ -3715,7 +3715,7 @@ mod tests {
             println!("SKIPPED a_heap_that_goes_drops_its_late_entries: no Metal bridge");
             return;
         };
-        let _alone = crate::metal::queue::hold_late();
+        let _alone = crate::metal::queue::hold_late_alone();
         let at = Arc::as_ptr(&h) as usize;
         h.set(2, Entry::default(), true, None);
         drop(h);
@@ -3732,7 +3732,7 @@ mod tests {
             println!("SKIPPED every_writer_of_slots_goes_behind_a_late_entry: no Metal bridge");
             return;
         };
-        let alone = crate::metal::queue::hold_late();
+        let alone = crate::metal::queue::hold_late_alone();
         // SAFETY: inside the entries.
         let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
         // SAFETY: a fresh allocation of ours.
@@ -3777,7 +3777,7 @@ mod tests {
             println!("SKIPPED a_promoted_id_is_changed_where_it_waits: no Metal bridge");
             return;
         };
-        let alone = crate::metal::queue::hold_late();
+        let alone = crate::metal::queue::hold_late_alone();
         // SAFETY: inside the entries.
         let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
         // Ids no texture has.
@@ -3824,7 +3824,7 @@ mod tests {
             println!("SKIPPED a_slot_keeps_its_last_entry_however_submissions_are_settled: no Metal bridge");
             return;
         };
-        let _alone = crate::metal::queue::hold_late();
+        let _alone = crate::metal::queue::hold_late_alone();
         // SAFETY: inside the entries.
         let read = |i: usize| unsafe { h.entries.add(i).read_volatile() };
         let missed = || h.late_missed.load(Ordering::Relaxed);
@@ -3906,7 +3906,7 @@ mod tests {
         h.set(1, typed(0), false, None);
         h.set(3, typed(32), false, None);
         for round in 0..8 {
-            let alone = crate::metal::queue::hold_late();
+            let alone = crate::metal::queue::hold_late_alone();
             h.set(2, raw(0), false, None);
             // SAFETY: the GPU is idle; `out`'s 64 KiB.
             unsafe { std::slice::from_raw_parts_mut(out as *mut f32, 1 << 14) }.fill(-1.0);
@@ -4809,8 +4809,16 @@ mod tests {
         assert!(h.put_off.lock().unwrap().is_empty());
         assert!(!h.needs_mirror(3, at(0)));
         // With the lock free: made at once, nothing put off.
-        h.keys[3].store(79, Ordering::Release);
-        assert!(h.sync_indices_with(&mut [(3, at(0))], true).is_none());
+        // (Another test may make or release a wrap just then: looked again.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            h.keys[3].store(79, Ordering::Release);
+            if h.sync_indices_with(&mut [(3, at(0))], true).is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "put off with the lock free");
+            h.sync_put_off();
+        }
         assert_eq!(h.keys[3].load(Ordering::Acquire), 0);
         assert!(h.put_off.lock().unwrap().is_empty());
     }
@@ -4873,7 +4881,11 @@ mod tests {
         }
         assert_eq!(h.keys[4].load(Ordering::Acquire), 77, "another thread making them: left");
         assert_eq!(h.put_off.lock().unwrap().len(), 1);
-        h.sync_put_off_now();
+        // (Another test may make or release a wrap just then: looked again.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.keys[4].load(Ordering::Acquire) != 0 && std::time::Instant::now() < until {
+            h.sync_put_off_now();
+        }
         assert_eq!(h.keys[4].load(Ordering::Acquire), 0, "nothing in the way: made at Close");
         assert!(h.put_off.lock().unwrap().is_empty());
     }
@@ -4903,7 +4915,7 @@ mod tests {
         assert!(present(id), "named by a slot: kept");
         // Named by an entry the GPU is yet to write alone, then by one before such a slot's last.
         {
-            let _held = crate::metal::queue::hold_late();
+            let _held = crate::metal::queue::hold_late_alone();
             h.set(3, Entry::default(), false, None);
             h.set(3, Entry { gpu: 0, view: id, metadata: 0 }, true, None);
             sweep_shadows();

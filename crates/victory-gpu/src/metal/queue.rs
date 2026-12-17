@@ -587,6 +587,16 @@ pub(crate) fn hold_late() -> std::sync::MutexGuard<'static, ()> {
     LATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// [`hold_late`] for a test that takes the late entries and submits them
+/// itself, not through the worker: once what the worker has is submitted, or
+/// the test's would run before other tests' older entries there.
+#[cfg(test)]
+pub(crate) fn hold_late_alone() -> std::sync::MutexGuard<'static, ()> {
+    let held = hold_late();
+    flush_submits();
+    held
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound

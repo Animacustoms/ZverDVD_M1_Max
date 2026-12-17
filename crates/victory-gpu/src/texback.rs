@@ -135,20 +135,34 @@ fn start_line(kinds: &[Kind]) -> String {
     )
 }
 
-/// Tests: the water's kinds, whatever the environment.
+/// Tests: the water's kinds, whatever the environment, while any test that
+/// asked for them runs (two did at once, and the one done first turned them
+/// off under the other).
 #[cfg(test)]
-static FORCED: AtomicBool = AtomicBool::new(false);
+static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Turns the water's kinds on for a test, or back to the environment's.
+/// Turns the water's kinds on for a test until what this gives is dropped.
 #[cfg(test)]
-pub(crate) fn force(on: bool) {
-    FORCED.store(on, Ordering::Relaxed);
+pub(crate) fn force() -> Forced {
+    FORCED.fetch_add(1, Ordering::Relaxed);
+    Forced
+}
+
+/// [`force`].
+#[cfg(test)]
+pub(crate) struct Forced;
+
+#[cfg(test)]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        FORCED.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The kinds copied back, read once.
 fn kinds() -> &'static [Kind] {
     #[cfg(test)]
-    if FORCED.load(Ordering::Relaxed) {
+    if FORCED.load(Ordering::Relaxed) != 0 {
         static WATER_KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
         return WATER_KINDS.get_or_init(|| parse(Some(WATER)).unwrap_or_default());
     }

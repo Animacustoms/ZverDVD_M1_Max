@@ -114,10 +114,23 @@ impl Image {
     }
 }
 
+/// What keeps other tests' submissions from draining this one's changes: held
+/// from before their bytes land to [`submit_held`], where a test says when
+/// they show.
+type Held = std::sync::MutexGuard<'static, ()>;
+
+fn hold() -> Held {
+    crate::metal::queue::hold_late_alone()
+}
+
+/// [`submit_held`], held here.
+fn submit(m: &Metal, lists: impl FnOnce(&mut Stream)) {
+    submit_held(m, hold(), lists);
+}
+
 /// One submission: what waits for the handles, the slots' late entries, then
 /// `lists`.
-fn submit(m: &Metal, lists: impl FnOnce(&mut Stream)) {
-    let alone = crate::metal::queue::hold_late();
+fn submit_held(m: &Metal, alone: Held, lists: impl FnOnce(&mut Stream)) {
     let mut s = Stream::default();
     let (staging, drained) = mipcard::drain(&mut s);
     let (late, taken) = take_late(&mut s);
@@ -213,10 +226,11 @@ fn every_level_shown_is_the_images_through_growths_and_drops() {
                 let handle = hand_out(&image.range(Kind::InPlace, mips - 3, None));
                 let reads = image.reads(handle, mips - 3, mips);
                 issued(handle);
+                let held = hold();
                 image.land(&reads, &mut random);
                 assert!(!reads_pending(handle));
                 assert!(mipcard::shown_and_ident(handle, false).0.is_none(), "{what}: shown before its uploads are recorded");
-                submit(m, |_| {});
+                submit_held(m, held, |_| {});
                 check(m, handle, &image, mips - 3, &what);
                 let mut before = mips - 3;
                 for first in [mips - 6, mips - 2, 0, 1] {
@@ -430,11 +444,14 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
     assert_eq!((picture.colours(0, name), picture.colours(1, name)), ([[0; 4]; 2], [[0; 4]; 2]), "nothing to show yet");
     let reads = image.reads(handle, 6, 10);
     issued(handle);
+    let mut first_held = Some(hold());
     image.land(&reads, &mut random);
     let mut shown = [0u8; 4];
     let mut before = 6;
     for (round, first) in [6u32, 3, 7, 1, 0, 5, 2].into_iter().enumerate() {
         let what = format!("{name}: round {round}, from level {first}");
+        // (A drop is complete once it is issued: held from here.)
+        let held = first_held.take().unwrap_or_else(hold);
         if round > 0 {
             set_levels(handle, first);
             let reads = image.reads(handle, first, before.max(first));
@@ -444,14 +461,12 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
             image.land(&reads, &mut random);
         }
         // Work before: many passes, still to run when the change is recorded.
-        let alone = crate::metal::queue::hold_late();
         let mut s = Stream::default();
         for _ in 0..200 {
             picture.draw(&mut s, round % 2 == 0, 2);
         }
         let old = m.submit(&mut s).expect("submitted");
-        drop(alone);
-        submit(m, |s| {
+        submit_held(m, held, |s| {
             picture.draw(s, false, 0);
             picture.draw(s, true, 1);
         });

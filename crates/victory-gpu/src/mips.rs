@@ -2129,7 +2129,7 @@ mod tests {
 
     fn alone() -> Alone {
         #[cfg(windows)]
-        return Alone(vec![gpu_tests::ONE.lock().unwrap_or_else(|e| e.into_inner()), crate::metal::queue::hold_late()]);
+        return Alone(vec![gpu_tests::ONE.lock().unwrap_or_else(|e| e.into_inner()), crate::metal::queue::hold_late_alone()]);
         #[cfg(not(windows))]
         {
             static QUEUE: Mutex<()> = Mutex::new(());
