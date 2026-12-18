@@ -4303,6 +4303,34 @@ static int merge_passes_level(void)
     }
     return level;
 }
+// The light line, every 5 s while the light estimate runs (VICTORY_AMBIENT=estimate), from a completed handler: a
+// mark of the time of day for comparing runs, read from the estimate's own buffer as it stands (shared memory the
+// GPU writes; a value of a frame ago or a torn one is as good here). Three colours with their luma (0.2126, 0.7152,
+// 0.0722): the slow mean of the light visible surfaces send out (`cells[CELLS]`, with its age in seconds); the
+// sky dome's mean, 64 texels of it clamped to 8 (`cells[SKY_AT]`, written for this line; "none" until the title
+// has drawn the dome with the floor following it, VICTORY_AMBIENT_SKY); the least light made of it
+// (`cells[FLOOR_AT]`). Nothing of the title's is read and nothing changes what is drawn.
+static _Atomic u64 light_said_ns;
+static void light_say(void)
+{
+    if (!ambient_cells) return;
+    u64 now = now_ns(), last = atomic_load(&light_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&light_said_ns, &last, now)) return;
+    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2 };
+    float mean[4], sky[4], least[4];
+    const float *cells = ambient_cells.contents;
+    memcpy(mean, cells + 4 * CELLS, sizeof mean);
+    memcpy(least, cells + 4 * FLOOR_AT, sizeof least);
+    memcpy(sky, cells + 4 * SKY_AT, sizeof sky);
+    #define LUMA(c_) (0.2126 * (double)(c_)[0] + 0.7152 * (double)(c_)[1] + 0.0722 * (double)(c_)[2])
+    char dome[96];
+    if (sky[3] > 0) snprintf(dome, sizeof dome, "%.4f %.4f %.4f (luma %.4f)", sky[0], sky[1], sky[2], LUMA(sky));
+    else snprintf(dome, sizeof dome, "none");
+    fprintf(stderr, "victory_metal: light (5 s): the scene's slow mean %.4f %.4f %.4f (luma %.4f, %.1f s old); the sky dome's mean %s; "
+            "the least light %.4f %.4f %.4f (luma %.4f)\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
+            least[2], LUMA(least));
+    #undef LUMA
+}
 static int bpx_same_targets(const u64 *o, const u64 *p, int *clear);
 // Whether the pass after the K_END_PASS that ends before word `at` continues the open one (`cur`: its K_PASS
 // operands; `vp_set`, `sc_set`: whether the open encoder has a viewport, a scissor set).
@@ -4718,7 +4746,7 @@ static int ambient_keep_cell(void)
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u, SKY_AT = 2u * 2304u + 2u;\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -4810,6 +4838,8 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
+    // (For the light line alone, `light_say`: nothing reads it here.)
+    "        cells[SKY_AT] = float4(dome, 1.0f);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
     "        least_light = hue * (s.sky_gain * pow(max(m, 0.0f), s.sky_power) + s.sky_least);\n"
@@ -5036,7 +5066,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 3) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -9455,6 +9485,7 @@ static NTSTATUS submit(void *p)
             if (mq_on) pa_say();
             if (pull_ring_buf) pull_say();
             mp_say();
+            light_say();
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
