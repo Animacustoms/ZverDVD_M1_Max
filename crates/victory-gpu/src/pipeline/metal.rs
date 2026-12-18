@@ -1057,10 +1057,10 @@ static PS_NOBOUNDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `VICTORY_METAL_NOBOUNDS_PS`: render pipeline `plain`, just made of `first`
 /// and pixel program `ps` (`fragment` its container as the pipeline has it),
 /// gets its second one without the pixel program's bounds checks, where the
-/// switch lists `ps` and `ps` writes nothing but its targets (a view of the
-/// heap it may write, or a root view: its writes would go unchecked; the
-/// spec's B1 guard is for buffer stores alone, so such a program keeps its
-/// checks, said for the first 16).
+/// switch lists `ps` and `ps` writes nothing but its targets (any unordered
+/// access view it takes, from a table, the heap or a root view, or title
+/// memory: its writes would go unchecked; the spec's B1 guard is for buffer
+/// stores alone, so such a program keeps its checks, said for the first 16).
 fn pixel_without_bounds(
     m: &crate::metal::Metal,
     ps: Option<&Shader>,
@@ -1075,9 +1075,12 @@ fn pixel_without_bounds(
         return;
     }
     let Some(t) = ps.translated() else { return };
-    if t.host.heap_writes || !t.host.root_uavs.is_empty() {
+    // As the translation's own early depth test asks (Timur's review of 18 December): no unordered
+    // access view from anywhere, no root view written, no title memory.
+    let h = &t.host;
+    if h.heap_writes || h.uav_writes || !h.root_uavs.is_empty() || h.memory_writes {
         if PS_NOBOUNDS[1].fetch_add(1, Ordering::Relaxed) < 16 {
-            tracing::info!(pixel = %ps.hash, heap_writes = t.host.heap_writes, root_uavs = t.host.root_uavs.len(), "VICTORY_METAL_NOBOUNDS_PS: it writes more than its targets; it keeps its bounds checks (said for the first 16)");
+            tracing::info!(pixel = %ps.hash, heap_writes = h.heap_writes, uav_writes = h.uav_writes, root_uavs = h.root_uavs.len(), memory_writes = h.memory_writes, "VICTORY_METAL_NOBOUNDS_PS: it may write more than its targets; it keeps its bounds checks (said for the first 16)");
         }
         return;
     }

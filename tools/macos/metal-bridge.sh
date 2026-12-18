@@ -4374,20 +4374,29 @@ struct graphics_args {
 static u64 rb_plain[RB_CAP], rb_title[RB_CAP];
 static __strong id<MTLRenderPipelineState> rb_pipe[RB_CAP];
 static _Atomic int rb_n;             // seconds made (and not gone)
-static int rb_used;                  // slots taken, gone ones too (the table is full at 3/4)
+static int rb_used;                  // slots ever taken, gone ones too (taken again first; full at 3/4)
 static _Atomic u64 rb_sets, rb_made, rb_said_ns;
 static os_unfair_lock rb_lock = OS_UNFAIR_LOCK_INIT;
 static uint32_t rb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 51) % RB_CAP; }
 static int rb_add(u64 plain, id<MTLRenderPipelineState> pipe, u64 title)
 {
     os_unfair_lock_lock(&rb_lock);
-    int ok = rb_used < RB_CAP / 4 * 3;
-    if (ok) {
-        uint32_t k = rb_hash(plain);
-        while (rb_plain[k] && rb_plain[k] != plain) k = (k + 1) % RB_CAP;
-        if (!rb_plain[k]) { rb_used++; atomic_fetch_add(&rb_n, 1); }
-        rb_plain[k] = plain; rb_pipe[k] = pipe; rb_title[k] = title;
+    // Its own slot if it has one; else the first slot gone on its way, taken again; else the empty one at the end
+    // (only these count toward the table's 3/4, so a long drive of pipelines made and dropped does not fill it).
+    uint32_t k = rb_hash(plain);
+    int64_t gone = -1;
+    while (rb_plain[k] && rb_plain[k] != plain) {
+        if (rb_plain[k] == RB_GONE && gone < 0) gone = k;
+        k = (k + 1) % RB_CAP;
     }
+    int ok = 1;
+    if (!rb_plain[k]) {
+        if (gone >= 0) k = (uint32_t)gone;
+        else if (rb_used >= RB_CAP / 4 * 3) ok = 0;
+        else rb_used++;
+        if (ok) atomic_fetch_add(&rb_n, 1);
+    }
+    if (ok) { rb_plain[k] = plain; rb_pipe[k] = pipe; rb_title[k] = title; }
     os_unfair_lock_unlock(&rb_lock);
     if (ok) atomic_fetch_add(&rb_made, 1);
     return ok;

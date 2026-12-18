@@ -117,6 +117,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            uav_writes: false,
             view_marks: false,
             host_reads: Default::default(),
         }

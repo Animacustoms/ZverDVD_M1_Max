@@ -127,6 +127,7 @@ fn build_with(words: &[u32], wave64: bool, mac: lower::Mac) -> Result<HostShader
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
     })
@@ -1083,6 +1084,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             view_addresses: l.view_addresses,
             heap: l.heap,
             heap_writes: l.heap_writes,
+            uav_writes: l.uav_writes,
             view_marks: false,
             host_reads: Default::default(),
         }

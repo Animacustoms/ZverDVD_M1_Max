@@ -195,6 +195,7 @@ mod gpu {
             view_addresses: l.view_addresses,
             heap: l.heap,
             heap_writes: l.heap_writes,
+            uav_writes: l.uav_writes,
             view_marks: l.view_marks,
             host_reads: Default::default(),
         };

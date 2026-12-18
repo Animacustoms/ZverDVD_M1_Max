@@ -113,6 +113,9 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
+    /// Takes an unordered access view as a descriptor (from a table, the
+    /// heap or a root view: `Lower::uav_handle`): it may write through it.
+    pub uav_writes: bool,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
@@ -2023,6 +2026,7 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
+            uav_writes: self.uav_handle,
             view_marks: self.s.view_writes.is_some(),
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
