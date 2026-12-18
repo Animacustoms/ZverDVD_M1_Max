@@ -17,7 +17,9 @@
 //!   of them the frame waits for). The main one is the thread that closed
 //!   the first list of the process: before the world one thread closes them
 //!   all, and it is the one that then closes 77 to 85 a frame (nine logs of
-//!   series 2);
+//!   series 2). Should another thread have closed that first list, the main
+//!   one becomes, at each line, the thread that closed the most lists since
+//!   the line before; the line says its number;
 //! - `fault`: our handler of writes to guarded blocks (`watch`), once the
 //!   exception is known to be a write, before any lock is taken.
 //!
@@ -133,6 +135,44 @@ static SPUN_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The main recording thread's number, 0 until a list is closed.
 static MAIN: AtomicU32 = AtomicU32::new(0);
 
+/// The threads that closed lists since the last line and how many each:
+/// a thread takes the first free row (number 0) and keeps it; past the rows
+/// a thread is not counted.
+struct Closers {
+    threads: [AtomicU32; 16],
+    lists: [AtomicU64; 16],
+}
+
+static CLOSERS: Closers = Closers::new();
+
+impl Closers {
+    const fn new() -> Closers {
+        Closers { threads: [const { AtomicU32::new(0) }; 16], lists: [const { AtomicU64::new(0) }; 16] }
+    }
+
+    /// `thread` closed a list. No allocation, no lock.
+    fn closed(&self, thread: u32) {
+        for (row, lists) in self.threads.iter().zip(&self.lists) {
+            let at = match row.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => thread,
+                Err(at) => at,
+            };
+            if at == thread {
+                lists.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    /// The thread that closed the most lists since the last call, if any
+    /// closed one; the counts start again.
+    fn most(&self) -> Option<u32> {
+        let counts = self.threads.iter().zip(&self.lists);
+        let (lists, thread) = counts.map(|(t, n)| (n.swap(0, Ordering::Relaxed), t.load(Ordering::Relaxed))).max()?;
+        (lists != 0).then_some(thread)
+    }
+}
+
 /// Whether `thread` is the main recording thread by `main`: the first to
 /// ask is, from then on.
 fn main_thread(main: &AtomicU32, thread: u32) -> bool {
@@ -170,7 +210,11 @@ pub(crate) fn here(place: Place) {
     }
     // (The main recording thread is known from the first list closed,
     // whichever threads the probe is for, and in either half.)
-    let main = place == Place::Close && main_thread(&MAIN, thread());
+    let main = place == Place::Close && {
+        let thread = thread();
+        CLOSERS.closed(thread);
+        main_thread(&MAIN, thread)
+    };
     if (on.who == Who::Main && !main) || (on.who == Who::Rest && main) {
         return;
     }
@@ -230,6 +274,14 @@ pub(crate) fn report() {
     }
     let secs = now.duration_since(said.last).as_secs_f64();
     said.last = now;
+    // The main recording thread from here on: the one that closed the most
+    // lists in this window (the same one, where the first to close was it).
+    if let Some(most) = CLOSERS.most() {
+        let was = MAIN.swap(most, Ordering::Relaxed);
+        if was != most {
+            tracing::warn!(was, now = most, "VICTORY_DEBUG_DELAY_US: the main recording thread is another: the one that closed the most lists since the last line");
+        }
+    }
     let calls = [0, 1].map(|by| CALLS[by].swap(0, Ordering::Relaxed));
     let ms = [0, 1].map(|by| format!("{:.1}", SPUN_NS[by].swap(0, Ordering::Relaxed) as f64 / 1e6));
     let (ns, frames) = (std::mem::take(&mut said.ns), std::mem::take(&mut said.frames));
@@ -285,6 +337,26 @@ mod tests {
         assert_eq!(parse(Some("close_rest:430")), Some((Place::Close, Who::Rest, 430)));
         let named = |who| Setting { place: Place::Close, who, us: 430, halves: false }.name();
         assert_eq!([named(Who::All), named(Who::Main), named(Who::Rest)], ["close", "close_main", "close_rest"]);
+    }
+
+    #[test]
+    fn the_thread_that_closed_the_most_lists_is_found_and_the_counts_start_again() {
+        let closers = Closers::new();
+        assert_eq!(closers.most(), None);
+        for thread in [472, 468, 468, 560, 468, 560] {
+            closers.closed(thread);
+        }
+        assert_eq!(closers.most(), Some(468));
+        assert_eq!(closers.most(), None, "counted anew");
+        closers.closed(560);
+        assert_eq!(closers.most(), Some(560));
+        // Past the rows a thread is not counted, and those in them still are.
+        for thread in 1..=40 {
+            closers.closed(thread);
+        }
+        closers.closed(468);
+        closers.closed(468);
+        assert_eq!(closers.most(), Some(468));
     }
 
     #[test]
