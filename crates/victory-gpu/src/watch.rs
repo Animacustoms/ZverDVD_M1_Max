@@ -746,6 +746,7 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
     let bit = if untracked.is_empty() { dirty_bit() } else { None };
     set_dirty(bit, true);
     let changed = Arc::new(Changed(Mutex::new(pages.iter().copied().collect()), Mutex::default(), bit, copy, Mutex::default(), kind));
+    let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::NewTracker);
     let mut g = guards();
     for &page in &pages {
         g.holders.entry(page).or_default().push(changed.clone());
@@ -969,6 +970,7 @@ impl Drop for Tracked {
     /// was set when that tracker took its page), and with it opened a write
     /// here went unseen there.
     fn drop(&mut self) {
+        let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::TrackerGone);
         let mut g = guards();
         let mut free = Vec::new();
         for page in self.start / PAGE..self.end.div_ceil(PAGE) {
@@ -2156,7 +2158,22 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // is let finish, and none pending lands after (`crate::texback`).
     crate::texback::remapped(at, len);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Remap);
     let mut g = guards();
+    // mac: how often there is nothing of ours in the range, and the lock was
+    // taken for nothing (`VICTORY_METAL_DELIVERY_LOG=1`, log only).
+    if crate::delivery_log::on() {
+        let none = |pages: Option<&usize>| pages.is_none();
+        if none(g.protected.range(first..last).next())
+            && none(g.holders.range(first..last).next().map(|(page, _)| page))
+            && none(g.open.range(first..last).next().map(|(page, _)| page))
+            && none(g.vetted.range(first..last).next().map(|(page, _)| page))
+            && none(g.alias_of.range(first..last).next().map(|(page, _)| page))
+            && !g.busy.iter().any(|&(a, b)| a < last && first < b)
+        {
+            crate::delivery_log::remap_empty();
+        }
+    }
     // What it showed is gone already: nothing to keep.
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);
     changed(&mut g, first, last, false);
@@ -2257,6 +2274,7 @@ fn mark_copies(g: &Guards, first: usize, last: usize) {
 /// too (a write through the new mapping must not go unseen by the trackers
 /// there).
 pub fn title_memory_aliased(at: usize, others: &[usize]) {
+    let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Link);
     let mut g = guards();
     let page = at / PAGE;
     // mac: a page shown twice is guarded again (`VICTORY_HOT_OPEN`).

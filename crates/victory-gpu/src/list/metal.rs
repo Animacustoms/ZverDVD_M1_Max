@@ -2659,6 +2659,8 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     crate::debug_delay::here(crate::debug_delay::Place::Close);
     // mac: the threads that close lists (`VICTORY_METAL_FRAME_THREAD=1`, log only).
     crate::metal::frame_thread::closed();
+    // mac: and for the write faults' waits by thread (`VICTORY_METAL_DELIVERY_LOG=1`, log only).
+    crate::delivery_log::closed_list();
     let uploads = list_uploads(this);
     let mut put_off = false;
     let mut reset_at = None;

@@ -23,7 +23,13 @@
 //!   submits command lists and never presented, the others (the title's
 //!   workers). A thread is known by what it called last on the queue
 //!   ([`role`], set in `crate::queue`): whether the frame's own thread waits
-//!   for the lock, or only those around it.
+//!   for the lock, or only those around it. Of the others, the threads that
+//!   closed a command list in this frame or the one before (the title's
+//!   recording threads: [`closed_list`]) are counted apart (series 5,
+//!   report_eva_delivery.md, instruments 1 and 3), and so are the takes that
+//!   were "other": a view's memory mapped anew (with how many found nothing
+//!   of the guards' in its range), a tracker made, a tracker gone, two
+//!   addresses linked.
 //! - With the switch on, the "metal guards per frame" line too
 //!   (`crate::watch::frame_line`: faults on blocks found open and the like).
 //!
@@ -88,10 +94,28 @@ pub(crate) enum Who {
     Take,
     Writing,
     Worker,
+    /// `watch::title_memory_remapped`: a view's memory mapped anew or unmapped.
+    Remap,
+    /// `watch::track_as`: a tracker made.
+    NewTracker,
+    /// A tracker dropped.
+    TrackerGone,
+    /// `watch::title_memory_aliased`: two addresses of one memory linked.
+    Link,
     Other,
 }
-const WHOS: usize = 5;
-const WHO_NAMES: [&str; WHOS] = ["write faults", "takes", "writes said before", "texture workers", "other"];
+const WHOS: usize = 9;
+const WHO_NAMES: [&str; WHOS] = [
+    "write faults",
+    "takes",
+    "writes said before",
+    "texture workers",
+    "view remaps",
+    "new trackers",
+    "trackers gone",
+    "address links",
+    "other",
+];
 
 static STEP_NS: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
 static STEP_BYTES: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
@@ -127,12 +151,52 @@ pub(crate) enum Role {
     Presents,
 }
 const ROLES: usize = 3;
-const ROLE_NAMES: [&str; ROLES] = ["other threads", "submitting", "presenting"];
-/// Per role: write faults that took the lock, ns waited, longest wait (ns).
-static FAULT_BY: [[AtomicU64; 3]; ROLES] = [const { [const { AtomicU64::new(0) }; 3] }; ROLES];
+/// The rows of [`FAULT_BY`]: the roles, then the threads of no role that
+/// closed a command list lately ([`closing`]).
+const FAULT_ROWS: usize = ROLES + 1;
+const CLOSING: usize = ROLES;
+const ROW_NAMES: [&str; FAULT_ROWS] = ["other threads", "submitting", "presenting", "threads closing lists"];
+/// The rows in the line's order: the frame's own thread first, the rest last.
+const ROW_ORDER: [usize; FAULT_ROWS] = [Role::Presents as usize, Role::Submits as usize, CLOSING, Role::Other as usize];
+/// Per row: write faults that took the lock, ns waited, longest wait (ns).
+static FAULT_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
+/// Remaps of a view's memory that found nothing of the guards' in their range.
+static REMAPS_EMPTY: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static ROLE: Cell<Role> = const { Cell::new(Role::Other) };
+    /// The frame (plus one) this thread last closed a command list in; 0: never.
+    static CLOSED_IN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// This thread closed a command list (`crate::list::metal`'s Close).
+#[inline]
+pub(crate) fn closed_list() {
+    if on() {
+        CLOSED_IN.with(|c| c.set(crate::frame::current() + 1));
+    }
+}
+
+/// Whether this thread closed a command list in frame `now` or the one
+/// before: one of the title's threads that record the frame.
+fn closing(now: u64) -> bool {
+    let closed = CLOSED_IN.with(Cell::get);
+    closed != 0 && now + 1 - closed.min(now + 1) <= 1
+}
+
+/// The row of [`FAULT_BY`] for this thread in frame `now`.
+fn fault_row(now: u64) -> usize {
+    match ROLE.with(Cell::get) {
+        Role::Other if closing(now) => CLOSING,
+        role => role as usize,
+    }
+}
+
+/// A remap of a view's memory found nothing of the guards' in its range
+/// (no page guarded, held by a tracker, open, vetted or linked): it took
+/// the lock for nothing.
+pub(crate) fn remap_empty() {
+    REMAPS_EMPTY.fetch_add(1, Relaxed);
 }
 
 /// This thread did `role` on the queue (presenting outranks submitting).
@@ -148,7 +212,14 @@ pub(crate) fn who(in_fault: bool) -> Who {
     if in_fault {
         return Who::Fault;
     }
-    WHO.with(Cell::get).unwrap_or_else(|| if rayon::current_thread_index().is_some() { Who::Worker } else { Who::Other })
+    let worker = || rayon::current_thread_index().is_some();
+    match WHO.with(Cell::get) {
+        // The kinds taken out of "other" stay a texture worker's on its threads, as they were.
+        Some(Who::Remap | Who::NewTracker | Who::TrackerGone | Who::Link) if worker() => Who::Worker,
+        Some(who) => who,
+        None if worker() => Who::Worker,
+        None => Who::Other,
+    }
 }
 
 /// A hold of the guard lock by `who`: waited `waited_ns` for it, held it `held_ns`.
@@ -159,7 +230,7 @@ pub(crate) fn guard_held(who: Who, waited_ns: u64, held_ns: u64) {
     g[2].fetch_add(held_ns, Relaxed);
     g[3].fetch_max(held_ns, Relaxed);
     if who == Who::Fault {
-        let f = &FAULT_BY[ROLE.with(Cell::get) as usize];
+        let f = &FAULT_BY[fault_row(crate::frame::current())];
         f[0].fetch_add(1, Relaxed);
         f[1].fetch_add(waited_ns, Relaxed);
         f[2].fetch_max(waited_ns, Relaxed);
@@ -214,20 +285,22 @@ pub(crate) fn log(frames: f64) {
             format!("{} {:.1} takes, waited {:.2} ms, held {:.2} ms, longest {:.2} ms", WHO_NAMES[i], n as f64 / f, ms(w), ms(h), m as f64 / 1e6)
         })
         .collect();
-    let faults: Vec<String> = (0..ROLES)
-        .rev()
+    let faults: Vec<String> = ROW_ORDER
+        .into_iter()
         .map(|i| {
             let g = &FAULT_BY[i];
             let (n, w, m) = (g[0].swap(0, Relaxed), g[1].swap(0, Relaxed), g[2].swap(0, Relaxed));
-            format!("{} {:.1} faults, waited {:.2} ms, longest wait {:.2} ms", ROLE_NAMES[i], n as f64 / f, ms(w), m as f64 / 1e6)
+            format!("{} {:.1} faults, waited {:.2} ms, longest wait {:.2} ms", ROW_NAMES[i], n as f64 / f, ms(w), m as f64 / 1e6)
         })
         .collect();
     tracing::info!(
         "metal delivery split (per frame): second phase, thread time: {}; written pages hashed by what marked them \
-         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; write faults' waits by thread: {}",
+         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; view remaps that found nothing of the guards' in their range {:.1}; \
+         write faults' waits by thread: {}",
         steps.join(", "),
         marks.join(", "),
         guards.join("; "),
+        REMAPS_EMPTY.swap(0, Relaxed) as f64 / f,
         faults.join("; ")
     );
 }
@@ -262,6 +335,9 @@ mod tests {
             assert!(who(false) == Who::Writing);
         }
         assert!(who(false) == Who::Other);
+        // A kind taken out of "other" (this is no texture worker's thread).
+        let _c = taking_as(Who::Remap);
+        assert!(who(false) == Who::Remap && who(true) == Who::Fault);
     }
 
     #[test]
@@ -280,6 +356,24 @@ mod tests {
         assert_eq!([n(Role::Other), n(Role::Submits), n(Role::Presents)], [before[0] + 1, before[1] + 1, before[2] + 1]);
         assert!(FAULT_BY[Role::Presents as usize][2].load(Relaxed) >= 9);
         ROLE.with(|r| r.set(Role::Other));
+    }
+
+    /// A thread of no role that closed a list in this frame or the one
+    /// before has a row of its own; a submitting or presenting one keeps its.
+    #[test]
+    fn a_thread_that_closed_a_list_lately_has_its_own_row() {
+        std::thread::spawn(|| {
+            assert_eq!(fault_row(100), Role::Other as usize, "it never closed one");
+            // Closed in frame 100 (kept as the frame plus one).
+            CLOSED_IN.with(|c| c.set(101));
+            assert_eq!([fault_row(100), fault_row(101), fault_row(102)], [CLOSING, CLOSING, Role::Other as usize]);
+            assert_eq!(fault_row(99), CLOSING, "a frame number read a moment before the Close");
+            ROLE.with(|r| r.set(Role::Submits));
+            assert_eq!(fault_row(100), Role::Submits as usize);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ROW_ORDER.map(|i| ROW_NAMES[i]), ["presenting", "submitting", "threads closing lists", "other threads"]);
     }
 
     #[test]
