@@ -355,6 +355,10 @@ fn cases(merging: bool) {
     );
     let args = |other| Draw { other, ..d(2) };
     b.check("other arguments", &[args(1), args(1), args(2), args(3), args(3)], &[merging, merging, false, merging, merging]);
+    // Two pipelines in turns: with `VICTORY_METAL_MESH_PULL_SORT=1` their kernels
+    // run by pipeline, each draw's bytes where they were.
+    let turns: Vec<Draw> = (0..6).map(|i| Draw { pipe: i % 2, ..d([2, 1, 3][i % 3]) }).collect();
+    b.check("pipelines in turns", &turns, &[false; 6]);
     let many: Vec<Draw> = (0..128).map(|i| d([1, 0, 3, 2, 0, 7][i % 6])).collect();
     b.check("128 draws", &many, &all(128));
     let many: Vec<Draw> = (0..129).map(|i| d([2, 0, 1][i % 3])).collect();

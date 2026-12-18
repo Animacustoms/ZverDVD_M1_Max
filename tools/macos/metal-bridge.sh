@@ -5400,6 +5400,10 @@ static int n00_count(void)
     }
     return on;
 }
+// VICTORY_METAL_MESH_PULL_SORT=1 (off by default): a pass's mesh pull kernels run by compute pipeline, not in the draws'
+// order (`pull_next` in `submit`). With VICTORY_METAL_AB=sort (C6 of series 3), in every other AB_FRAMES presents; the
+// "ab frames" line then has the compute pipelines the kernels set, by half.
+static _Atomic u64 pull_psets_ab[2];
 static int pull_sort(void)
 {
     static int on = -1;
@@ -5407,7 +5411,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5419,7 +5423,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6377,6 +6381,9 @@ static int cp_note(int half, char *line, size_t size)
                       c->vertex, c->fragment, c->gaps, c->gaps_pull, c->gaps_blit, c->gaps_pass, (double)atomic_exchange(&cp_idle_ns[h], 0) * 1e-6,
                       (double)atomic_exchange(&cp_hole_ns[h], 0) * 1e-6, c->passes, c->empty, c->empty_ms, c->empty_timed);
     }
+    if (pull_sort())
+        n += snprintf(line + n, size - (size_t)n, " compute pipelines set by mesh pull kernels: A %llu, B %llu;", atomic_exchange(&pull_psets_ab[0], 0),
+                      atomic_exchange(&pull_psets_ab[1], 0));
     snprintf(line + n, size - (size_t)n, " command buffers of both halves %llu, with no pass %llu\n", cp_mixed, cp_none);
     memset(cp, 0, sizeof cp);
     cp_mixed = cp_none = 0;
@@ -8444,7 +8451,7 @@ static NTSTATUS submit(void *p)
                     // prep's, by the draw's place among the jobs: the order of the dispatches changes neither.
                     // Past PG_MAX pipelines in a pass the draws run in their own order.
                     enum { PG_MAX = 256, PG_HASH = 1024 };
-                    int grouped = pull_next != NULL, pg_n = 0;
+                    int grouped = pull_next != NULL && AB_ON("sort"), pg_n = 0;
                     u64 pg_pipe[PG_MAX];
                     uint32_t pg_head[PG_MAX], pg_tail[PG_MAX];
                     if (grouped) {
@@ -8475,6 +8482,7 @@ static NTSTATUS submit(void *p)
                     }
                     #undef PULL_KERNEL
                     atomic_fetch_add(&pull_psets, psets);
+                    atomic_fetch_add(&pull_psets_ab[ab_now], psets);
                     atomic_fetch_add(&pull_merge_n[PM_KERNELS], kernels);
                     if (pad_on) {
                         atomic_fetch_add(&pad_kernels, kernels);
