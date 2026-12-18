@@ -56,7 +56,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
     let bias = f(11);
-    if words[12] << 1 != 0 {
+    if has_second_bias(words) {
         note_second_bias(words);
     }
     let linear = |x: u32| u32::from(x == 1 || x == 3);
@@ -110,6 +110,12 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     }
 }
 
+/// Whether the console's description has a second LOD bias (word 12, not 0
+/// nor -0), which [`console`] leaves out.
+pub(crate) fn has_second_bias(words: &[u32; 27]) -> bool {
+    words[12] << 1 != 0
+}
+
 /// Whether D3D12 filter `filter` takes the minimum or the maximum of the
 /// texels (bits 7 and 8: 2 and 3), which an M1's samplers cannot.
 pub(crate) fn takes_an_extreme(filter: u32) -> bool {
@@ -147,6 +153,8 @@ fn note_second_bias(words: &[u32; 27]) {
             mag = words[1],
             min = words[2],
             mip = words[3],
+            anisotropy = words[13],
+            address = format_args!("{} {} {}", words[6], words[7], words[8]),
             "a sampler with a second LOD bias (left out)"
         );
     }
@@ -155,6 +163,19 @@ fn note_second_bias(words: &[u32; 27]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_bias_is_word_12_when_it_is_not_zero() {
+        let mut words = [0u32; 27];
+        assert!(!has_second_bias(&words));
+        words[12] = (-0.0f32).to_bits();
+        assert!(!has_second_bias(&words), "minus zero is none");
+        words[12] = (-1.585f32).to_bits();
+        assert!(has_second_bias(&words));
+        words[11] = 1.0f32.to_bits();
+        words[12] = 0;
+        assert!(!has_second_bias(&words), "the first bias alone");
+    }
 
     #[test]
     fn console_descriptions_decode() {

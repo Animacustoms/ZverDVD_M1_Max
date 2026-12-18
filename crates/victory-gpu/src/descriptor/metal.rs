@@ -2562,7 +2562,8 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 crate::sampler::note_extreme(d.Filter.0 as u32, words);
             }
             let b = d.BorderColor;
-            sampler_entry([
+            let second = crate::sampler::has_second_bias(words);
+            let made = sampler_entry([
                 d.Filter.0 as u32,
                 d.AddressU.0 as u32,
                 d.AddressV.0 as u32,
@@ -2576,7 +2577,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 b[3].to_bits(),
                 d.MinLOD.to_bits(),
                 d.MaxLOD.to_bits(),
-            ])
+            ]);
+            second_bias::written(made.gpu, second);
+            made
         }
         _ => unwritten(sampler),
     }
@@ -3488,6 +3491,159 @@ fn sampler_entry(words: [u32; 13]) -> Entry {
         }
     };
     Entry { gpu: id, view: 0, metadata: u64::from(words[4]) }
+}
+
+/// Log only: where the samplers the title gives a second LOD bias are (word
+/// 12 of its description, which we leave out: `crate::sampler::console`).
+/// Every 5 s in which there was one: how often such a sampler was written to
+/// a heap, and how many written slots of the live sampler heaps hold one.
+/// Which draws sample through them is not known here: a program takes its
+/// sampler from the heap on the GPU, by an index the processor never sees.
+///
+/// A slot is told by the Metal sampler it holds. Our sampler has no second
+/// bias, so a description with one and a description without, alike in all
+/// else, make the same sampler: the slots of such samplers are said apart.
+pub(crate) mod second_bias {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    const PLAIN: u8 = 1;
+    const SECOND: u8 = 2;
+
+    /// Console samplers written to heaps since the last line: all, and those
+    /// with a second bias.
+    static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Each Metal sampler's id with what descriptions it was made for.
+    static MADE: RwLock<Option<HashMap<u64, u8>>> = RwLock::new(None);
+
+    /// A console sampler was written to a heap as Metal sampler `id`.
+    pub(super) fn written(id: u64, second: bool) {
+        WRITES[0].fetch_add(1, Relaxed);
+        if second {
+            WRITES[1].fetch_add(1, Relaxed);
+        }
+        let flag = if second { SECOND } else { PLAIN };
+        let known = MADE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id)).is_some_and(|f| f & flag != 0);
+        if !known {
+            *MADE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(id).or_default() |= flag;
+        }
+    }
+
+    /// What the written slots of the sampler heaps hold.
+    #[derive(Default, Debug, PartialEq, Eq)]
+    pub(super) struct Slots {
+        pub(super) heaps: u64,
+        pub(super) written: u64,
+        /// Those whose sampler was made for a description with a second
+        /// bias, and of them those whose sampler was also made for one
+        /// without.
+        pub(super) second: u64,
+        pub(super) both: u64,
+    }
+
+    impl Slots {
+        /// A written slot holding Metal sampler `id`.
+        pub(super) fn slot(&mut self, made: &HashMap<u64, u8>, id: u64) {
+            self.written += 1;
+            let flags = made.get(&id).copied().unwrap_or(0);
+            self.second += u64::from(flags & SECOND != 0);
+            self.both += u64::from(flags == PLAIN | SECOND);
+        }
+    }
+
+    pub(super) fn line(writes: [u64; 2], slots: &Slots, made: &HashMap<u64, u8>) -> String {
+        format!(
+            "samplers with a second LOD bias (5 s; the bias is left out): written to heaps {} times of {} console sampler writes; \
+             of {} written slots in {} live sampler heaps {} hold one ({} of them a sampler that descriptions without one make too); \
+             {} Metal samplers made for console descriptions, {} of them for ones with a second bias",
+            writes[1],
+            writes[0],
+            slots.written,
+            slots.heaps,
+            slots.second,
+            slots.both,
+            made.len(),
+            made.values().filter(|&&f| f & SECOND != 0).count()
+        )
+    }
+
+    /// A frame was presented: the line when it is due, if the title has made
+    /// such a sampler at all.
+    pub(crate) fn presented() {
+        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now.duration_since(*last.get_or_insert(now)) < Duration::from_secs(5) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let writes = [WRITES[0].swap(0, Relaxed), WRITES[1].swap(0, Relaxed)];
+        let made = MADE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        if !made.values().any(|&f| f & SECOND != 0) {
+            return;
+        }
+        tracing::info!("{}", line(writes, &super::sampler_slots(&made), &made));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_slot_is_told_by_what_its_sampler_was_made_for() {
+            let made = HashMap::from([(10, PLAIN), (11, SECOND), (12, PLAIN | SECOND)]);
+            let mut slots = Slots { heaps: 2, ..Slots::default() };
+            for id in [10, 10, 11, 12, 12, 12, 99] {
+                slots.slot(&made, id);
+            }
+            assert_eq!(slots, Slots { heaps: 2, written: 7, second: 4, both: 3 });
+            assert_eq!(
+                line([40, 3], &slots, &made),
+                "samplers with a second LOD bias (5 s; the bias is left out): written to heaps 3 times of 40 console sampler writes; \
+                 of 7 written slots in 2 live sampler heaps 4 hold one (3 of them a sampler that descriptions without one make too); \
+                 3 Metal samplers made for console descriptions, 2 of them for ones with a second bias"
+            );
+        }
+
+        #[test]
+        fn what_a_sampler_was_made_for_is_kept_by_its_id() {
+            // (Ids no other test's sampler has: the map is the process's.)
+            let (a, b) = (u64::MAX - 7, u64::MAX - 8);
+            written(a, false);
+            written(a, true);
+            written(b, true);
+            written(b, true);
+            let made = MADE.read().unwrap().clone().expect("made");
+            assert_eq!((made[&a], made[&b]), (PLAIN | SECOND, SECOND));
+        }
+    }
+}
+
+/// [`second_bias`]: the written slots of the live sampler heaps, each by the
+/// sampler it holds now (read as it stands: a slot written meanwhile is
+/// counted as either).
+fn sampler_slots(made: &HashMap<u64, u8>) -> second_bias::Slots {
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flat_map(|m| m.values()).filter_map(Weak::upgrade).collect()
+    };
+    let mut slots = second_bias::Slots::default();
+    for heap in heaps.iter().filter(|h| h.sampler) {
+        slots.heaps += 1;
+        for i in 0..heap.count as usize {
+            if heap.keys[i].load(Ordering::Relaxed) != 0 {
+                // SAFETY: the twin has `count` entries or more; plain words
+                // another thread may write meanwhile.
+                let id = unsafe { std::ptr::addr_of!((*heap.entries.add(i)).gpu).read_volatile() };
+                slots.slot(made, id);
+            }
+        }
+    }
+    slots
 }
 
 /// The table Apple's converter adds after a root signature's parameters
@@ -5010,6 +5166,12 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         };
+        // (Its second half is "without the switch", which the test turns on
+        // and off itself: with the switch in the environment there is none.)
+        if crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK") {
+            println!("SKIPPED {name}: VICTORY_MIRROR_VIEW_NOLOCK=1 is set for the whole run");
+            return;
+        }
         // SAFETY: fresh allocations of ours; the view's addresses are reserved only (nothing reads them here).
         let alloc = |kind| unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, kind, PAGE_READWRITE) } as u64;
         let (backing, records, view) = (alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE | MEM_COMMIT), alloc(MEM_RESERVE));
