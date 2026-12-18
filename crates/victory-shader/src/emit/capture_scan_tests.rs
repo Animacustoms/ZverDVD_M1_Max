@@ -1196,7 +1196,8 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
     let mut plains: HashMap<String, Option<(Options, Vec<u8>, u32)>> = HashMap::new();
     let mut pixels: HashMap<String, Option<Vec<u8>>> = HashMap::new();
     let mut leans: HashMap<(String, PullKeep), Option<u32>> = HashMap::new();
-    let (mut whole, mut lean, mut no_form, mut no_pixel) = (0u64, 0u64, 0u64, 0u64);
+    let (mut whole, mut lean, mut no_form, mut no_pixel, mut absent) = (0u64, 0u64, 0u64, 0u64, [0u64; 2]);
+    let there = |hash: &str, stage: &str| dir.join(format!("{hash}.{stage}.cdxil")).exists();
     let mut refused: BTreeMap<&'static str, u64> = BTreeMap::new();
     // Bytes of a vertex: of the pairs with a lean form before and after,
     // and of every pair with a form before.
@@ -1209,6 +1210,15 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
             Some((m, p)) => (m.trim(), Some(p.trim())),
             None => (line, None),
         };
+        // (A folder of another day's programs has not all of a run's.)
+        if !there(mesh, "mesh") {
+            absent[0] += 1;
+            continue;
+        }
+        if pixel.is_some_and(|p| !there(p, "pixel")) {
+            absent[1] += 1;
+            continue;
+        }
         let plain = plains.entry(mesh.to_owned()).or_insert_with(|| {
             let pull = Options { mesh_pull: true, ..metal_run_options(mesh) };
             // (With clip distances only where the program has no form without.)
@@ -1254,7 +1264,12 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
             }
         }
     }
-    println!("pull_lean_pairs: {total} pairs; no pull form {no_form}, pixel program not translated {no_pixel}");
+    let looked = total - absent[0] - absent[1];
+    println!(
+        "pull_lean_pairs: {total} pairs, {looked} looked at (not in the folder: the mesh program of {}, the pixel program of {}); \
+         no pull form {no_form}, pixel program not translated {no_pixel}",
+        absent[0], absent[1]
+    );
     println!("pull_lean_pairs: a lean form {lean}, every channel read {whole}, refused {}", refused.values().sum::<u64>());
     for (why, n) in &refused {
         println!("pull_lean_pairs:   refused, {why}: {n}");
@@ -1265,7 +1280,7 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
         per(after, lean),
         per(before, lean),
         if before == 0 { 0.0 } else { 100.0 * (before - after) as f64 / before as f64 },
-        per(all, total - no_form)
+        per(all, looked - no_form)
     );
     println!(
         "pull_lean_pairs: plain forms {}, lean forms {} (different sets of channels of a program)",
