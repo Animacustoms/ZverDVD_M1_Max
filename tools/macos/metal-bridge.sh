@@ -4043,9 +4043,11 @@ static int bf_check(void)
     }
     return on;
 }
+static void rb_drop(u64 plain);
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
+    rb_drop(handle);
     skip_drop(handle);
     bf_drop(handle);
     if (!conc_n && !split_n) return;
@@ -4360,9 +4362,80 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// VICTORY_METAL_NOBOUNDS_PS=<title hashes> (series 3's C2; victory-gpu `mac_switches::nobounds_ps`): a render
+// pipeline whose pixel program is listed has a second one, made alike with the pixel program converted without
+// bounds checks (`make_graphics` with kind bit 0x10, the first's handle in `handle`, the program's hash in
+// `threads[0]`), which a draw sets in its place: always, or with VICTORY_METAL_AB=bounds_ps in the command buffers of
+// half B (`ab_by_frames`). The container is the same, so the IR cache tells the two apart by its key, as for
+// VICTORY_METAL_NOBOUNDS; the binary archive keeps both (another fragment function). By the first's handle, open
+// addressing, a slot gone keeps RB_GONE; under rb_lock. Every 5 s a line (`rb_say`).
+#define RB_CAP 8192
+#define RB_GONE 1ull
+static u64 rb_plain[RB_CAP], rb_title[RB_CAP];
+static __strong id<MTLRenderPipelineState> rb_pipe[RB_CAP];
+static _Atomic int rb_n;             // seconds made (and not gone)
+static int rb_used;                  // slots taken, gone ones too (the table is full at 3/4)
+static _Atomic u64 rb_sets, rb_made, rb_said_ns;
+static os_unfair_lock rb_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t rb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 51) % RB_CAP; }
+static int rb_add(u64 plain, id<MTLRenderPipelineState> pipe, u64 title)
+{
+    os_unfair_lock_lock(&rb_lock);
+    int ok = rb_used < RB_CAP / 4 * 3;
+    if (ok) {
+        uint32_t k = rb_hash(plain);
+        while (rb_plain[k] && rb_plain[k] != plain) k = (k + 1) % RB_CAP;
+        if (!rb_plain[k]) { rb_used++; atomic_fetch_add(&rb_n, 1); }
+        rb_plain[k] = plain; rb_pipe[k] = pipe; rb_title[k] = title;
+    }
+    os_unfair_lock_unlock(&rb_lock);
+    if (ok) atomic_fetch_add(&rb_made, 1);
+    return ok;
+}
+// The pipeline to set for `plain`: its second, if it has one.
+static u64 rb_swap(u64 plain)
+{
+    u64 to = plain;
+    os_unfair_lock_lock(&rb_lock);
+    for (uint32_t k = rb_hash(plain); rb_plain[k]; k = (k + 1) % RB_CAP) {
+        if (rb_plain[k] == plain) { to = (u64)(uintptr_t)(__bridge void *)rb_pipe[k]; break; }
+    }
+    os_unfair_lock_unlock(&rb_lock);
+    if (to != plain) atomic_fetch_add(&rb_sets, 1);
+    return to;
+}
+// The first pipeline goes: its second with it.
+static void rb_drop(u64 plain)
+{
+    if (!atomic_load(&rb_n)) return;
+    os_unfair_lock_lock(&rb_lock);
+    for (uint32_t k = rb_hash(plain); rb_plain[k]; k = (k + 1) % RB_CAP) {
+        if (rb_plain[k] == plain) { rb_plain[k] = RB_GONE; rb_pipe[k] = nil; rb_title[k] = 0; atomic_fetch_sub(&rb_n, 1); break; }
+    }
+    os_unfair_lock_unlock(&rb_lock);
+}
+// Every 5 s, from a completed handler: the seconds standing, made and set since.
+static void rb_say(void)
+{
+    const u64 now = now_ns();
+    u64 was = atomic_load(&rb_said_ns);
+    if (!was) { atomic_compare_exchange_strong(&rb_said_ns, &was, now); return; }
+    if (now - was < 5000000000ull || !atomic_compare_exchange_strong(&rb_said_ns, &was, now)) return;
+    fprintf(stderr, "victory_metal: nobounds_ps (5 s): render pipelines with a second without the pixel program's bounds checks %d "
+            "(made since the last line %llu), set in place of the first %llu times\n",
+            atomic_load(&rb_n), atomic_exchange(&rb_made, 0), atomic_exchange(&rb_sets, 0));
+}
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // VICTORY_METAL_NOBOUNDS_PS: a second without the pixel program's bounds checks (kind bit 0x10).
+    const int rb_second = (a->kind & 0x10) != 0;
+    const u64 rb_of = rb_second ? a->handle : 0, rb_program = rb_second ? a->threads[0] : 0;
+    a->kind &= ~(u64)0x10;
+    if (rb_second && (!a->fragment || !(msc_compat_flags() & 1))) {
+        SAY(a->err, a->fragment ? "the converter's mask has no bounds checks to leave out" : "no pixel program");
+        return 0;
+    }
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4383,7 +4456,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, 0, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, rb_second, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
@@ -4552,6 +4625,14 @@ static NTSTATUS make_graphics(void *p)
             a->build_us = (now_ns() - t) / 1000;
             if (!pipeline) {
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                return 0;
+            }
+            if (rb_second) {
+                // Never the checked one again, from whatever cache: that would measure nothing.
+                if ((u64)(uintptr_t)(__bridge void *)pipeline == rb_of) { SAY(a->err, "the first pipeline came back"); return 0; }
+                if (!rb_add(rb_of, pipeline, rb_program)) { SAY(a->err, "more than %d second render pipelines", RB_CAP / 4 * 3); return 0; }
+                a->handle = 0;
+                a->ok = 1;
                 return 0;
             }
             a->handle = hand_out(pipeline);
@@ -5922,7 +6003,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -7695,6 +7776,10 @@ static NTSTATUS submit(void *p)
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        // VICTORY_METAL_NOBOUNDS_PS: the pipeline set for `cur_rpipe` (its second where this command buffer swaps it),
+        // and whether it does.
+        u64 cur_rrun = 0;
+        const int rb_now = atomic_load(&rb_n) && AB_ON("bounds_ps");
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
@@ -8320,7 +8405,7 @@ static NTSTATUS submit(void *p)
                                          threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                     MQ_ADD(mr->args_off, MQ_MERGED, o[8] * o[9] * o[10]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rrun)];
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -9376,7 +9461,12 @@ static NTSTATUS submit(void *p)
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
+                if (cur_rpipe != o[0]) {
+                    cur_rrun = rb_now ? rb_swap(o[0]) : o[0];
+                    [render setRenderPipelineState:OBJ(cur_rrun)];
+                    cur_rpipe = o[0];
+                    ED_POST(render, "draws", o[0]);
+                }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -9591,7 +9681,7 @@ static NTSTATUS submit(void *p)
                            threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
                     if (mq_on) mq_note(MQ_MERGED, mr->groups, o[3] * o[4] * o[5]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rrun)];
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -10072,6 +10162,7 @@ static NTSTATUS submit(void *p)
                 free(gt_copy);
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
+            if (atomic_load(&rb_n) || atomic_load(&rb_sets)) rb_say();
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1900];
                 os_unfair_lock_lock(&gt_lock);

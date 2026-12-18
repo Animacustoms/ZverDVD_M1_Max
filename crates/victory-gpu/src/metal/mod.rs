@@ -357,6 +357,39 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
+        self.render_pipeline_as(first, fragment, targets, inputs, None)
+    }
+
+    /// `VICTORY_METAL_NOBOUNDS_PS` (series 3's C2): the render pipeline
+    /// `plain` was made as, its pixel program `fragment` built once more
+    /// without the converter's bounds checks, for the bridge to set in
+    /// `plain`'s place (always, or with `VICTORY_METAL_AB=bounds_ps` in the
+    /// command buffers of half B). The bridge owns it; it goes with `plain`.
+    /// `title`: the pixel program's hash, for the bridge's lines.
+    pub(crate) fn render_without_bounds(
+        &self,
+        first: Program<'_>,
+        fragment: &[u8],
+        targets: &RenderTargets,
+        inputs: &[VertexInput],
+        plain: Handle,
+        title: u64,
+    ) -> Result<(), String> {
+        self.render_pipeline_as(first, Some(fragment), targets, inputs, Some((plain, title))).map(|_| ())
+    }
+
+    /// [`Metal::render_pipeline`]; `second`: the first pipeline's handle and
+    /// the pixel program's hash, for one without the pixel program's bounds
+    /// checks (kind bit 0x10, the handle and hash in `handle` and
+    /// `threads[0]`).
+    fn render_pipeline_as(
+        &self,
+        first: Program<'_>,
+        fragment: Option<&[u8]>,
+        targets: &RenderTargets,
+        inputs: &[VertexInput],
+        second: Option<(Handle, u64)>,
+    ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
@@ -368,7 +401,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind,
+            kind: kind | if second.is_some() { 0x10 } else { 0 },
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -385,8 +418,8 @@ impl Metal {
             inputs: inputs.len().min(16) as u64,
             input,
             ok: 0,
-            handle: 0,
-            threads: [0; 3],
+            handle: second.map_or(0, |(plain, _)| plain),
+            threads: [second.map_or(0, |(_, title)| title), 0, 0],
             convert_us: 0,
             build_us: 0,
             err: [0; 256],

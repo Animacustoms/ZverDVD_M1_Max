@@ -448,6 +448,9 @@ impl MetalPipeline {
                 }
             }
         };
+        // mac (`VICTORY_METAL_NOBOUNDS_PS`): its second without the pixel program's bounds checks (not for a merged variant's).
+        let pixel_stage = stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps.as_ref()).filter(|_| !merged);
+        pixel_without_bounds(m, pixel_stage, pipeline.handle, first, fragment, &targets, &inputs);
         let rect_vertex = (geometry.is_some() && crate::mac_switches::rect_vertex())
             .then(|| {
                 let made = || -> Result<Option<Handle>, String> {
@@ -456,7 +459,9 @@ impl MetalPipeline {
                         return Err("it does not bind as the first".into());
                     }
                     let vs = container(&vs, host[0].1).map_err(|e| e.to_string())?;
-                    m.render_pipeline(Program::Vertex(&vs), fragment, &targets, &[]).map(|p| Some(p.handle))
+                    let made = m.render_pipeline(Program::Vertex(&vs), fragment, &targets, &[])?.handle;
+                    pixel_without_bounds(m, pixel_stage, made, Program::Vertex(&vs), fragment, &targets, &[]);
+                    Ok(Some(made))
                 };
                 let made = made();
                 let why = match &made {
@@ -841,6 +846,8 @@ impl PullPipeline {
         };
         PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
         note_graphics(shaders, render, "mesh pull", false);
+        // mac (`VICTORY_METAL_NOBOUNDS_PS`): its second without the pixel program's bounds checks.
+        pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
         let mut made = PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, lean: None };
         // The lean variant beside the plain one, for the lists of half B.
         if let Some(lean) = lean.filter(|_| halves) {
@@ -853,6 +860,7 @@ impl PullPipeline {
                 let vertex = with_root_signature(&lean.vertex, &vertex_root.serialize()).map_err(|e| e.to_string())?;
                 let render = m.render_pipeline(Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]).map_err(|e| e.to_string())?.handle;
                 note_graphics(shaders, render, "mesh pull (lean)", false);
+                pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
                 Ok(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(lean.stride), merged: None, user, lean: None })
             };
             match beside() {
@@ -1037,6 +1045,50 @@ fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8
         match m.without_bounds(container, plain, listed, u64::from_str_radix(hash, 16).unwrap_or(0)) {
             Ok(()) => tracing::info!(hash, plain = format_args!("{plain:#x}"), "VICTORY_METAL_NOBOUNDS: also built without bounds checks"),
             Err(e) => tracing::warn!(hash, error = %e, "VICTORY_METAL_NOBOUNDS: not built without bounds checks; it runs with them"),
+        }
+    }
+}
+
+/// `VICTORY_METAL_NOBOUNDS_PS`: render pipelines given a second one without
+/// their pixel program's bounds checks, pixel programs left with them as
+/// they write more than their targets, and seconds the bridge did not make.
+static PS_NOBOUNDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_METAL_NOBOUNDS_PS`: render pipeline `plain`, just made of `first`
+/// and pixel program `ps` (`fragment` its container as the pipeline has it),
+/// gets its second one without the pixel program's bounds checks, where the
+/// switch lists `ps` and `ps` writes nothing but its targets (a view of the
+/// heap it may write, or a root view: its writes would go unchecked; the
+/// spec's B1 guard is for buffer stores alone, so such a program keeps its
+/// checks, said for the first 16).
+fn pixel_without_bounds(
+    m: &crate::metal::Metal,
+    ps: Option<&Shader>,
+    plain: Handle,
+    first: Program<'_>,
+    fragment: Option<&[u8]>,
+    targets: &RenderTargets,
+    inputs: &[crate::metal::VertexInput],
+) {
+    let (Some(ps), Some(fragment)) = (ps, fragment) else { return };
+    if !crate::mac_switches::nobounds_ps(&ps.hash) {
+        return;
+    }
+    let Some(t) = ps.translated() else { return };
+    if t.host.heap_writes || !t.host.root_uavs.is_empty() {
+        if PS_NOBOUNDS[1].fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(pixel = %ps.hash, heap_writes = t.host.heap_writes, root_uavs = t.host.root_uavs.len(), "VICTORY_METAL_NOBOUNDS_PS: it writes more than its targets; it keeps its bounds checks (said for the first 16)");
+        }
+        return;
+    }
+    match m.render_without_bounds(first, fragment, targets, inputs, plain, u64::from_str_radix(&ps.hash, 16).unwrap_or(0)) {
+        Ok(()) => {
+            PS_NOBOUNDS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            if PS_NOBOUNDS[2].fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(pixel = %ps.hash, error = %e, "VICTORY_METAL_NOBOUNDS_PS: not built without bounds checks; it runs with them (said for the first 16)");
+            }
         }
     }
 }
