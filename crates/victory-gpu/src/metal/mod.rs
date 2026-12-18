@@ -595,9 +595,12 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let presenting = Instant::now();
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
+        // mac: a slow frame's parts (log only).
+        crate::slow_frame::presented(now - presenting);
         let since = *p.since.get_or_insert(now);
         if let Some(last) = p.last.replace(now) {
             let ns = (now - last).as_nanos() as u64;

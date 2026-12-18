@@ -681,6 +681,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::debug_delay::report();
     // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`).
     crate::mirror_cover::report();
+    // mac: a slow frame's parts (log only): this execute, from here (the frame may have changed just above).
+    let _in_execute = crate::slow_frame::execute();
     // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
     crate::put_off::report();
     // mac: unmappings that met our writes to come (`VICTORY_PAID_BEFORE_UNMAP`).
@@ -702,12 +704,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     crate::put_off::synced(synced.elapsed());
     super::frame_thread::add(super::frame_thread::Part::HeapSync, synced.elapsed());
+    crate::slow_frame::heap_synced(synced.elapsed());
     if let Some(r) = &mut report {
         r.synced();
     }
     let viewed = std::time::Instant::now();
     upload_viewed();
     super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
+    crate::slow_frame::uploaded(viewed.elapsed());
     if let Some(r) = &mut report {
         r.uploaded();
     }

@@ -129,6 +129,8 @@ mod ab_frames;
 mod barrier_classes;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
 mod mirror_cover;
+// mac: what a frame of 100 ms or more was made of; a line.
+mod slow_frame;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).
 mod put_off;
 // mac: how many of rayon's workers a heap sync shares its slots among.

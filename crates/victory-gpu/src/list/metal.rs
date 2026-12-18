@@ -411,6 +411,9 @@ pub(crate) struct Recording {
     /// this list's pulled draws take their pipelines' lean variants
     /// ([`Recording::lean_pulls`]).
     lean_pulls: Option<bool>,
+    /// mac (`crate::slow_frame`, with `VICTORY_METAL_FRAME_THREAD=1`): when
+    /// the list was Reset, for its time by the clock at its Close.
+    reset_at: Option<std::time::Instant>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -2654,10 +2657,18 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     crate::metal::frame_thread::closed();
     let uploads = list_uploads(this);
     let mut put_off = false;
+    let mut reset_at = None;
     with_state(this, |r| {
         put_off = std::mem::take(&mut r.put_off_any);
+        reset_at = r.reset_at.take();
         r.close_with(uploads);
     });
+    // mac: a slow frame's parts (log only): the list's time by the clock, on this thread.
+    if let Some(reset_at) = reset_at {
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        crate::slow_frame::recorded(thread, reset_at.elapsed());
+    }
     // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`).
     if put_off {
         crate::descriptor::sync_put_off_at_close();
@@ -2674,7 +2685,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::new_list() };
+        // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
+        let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).

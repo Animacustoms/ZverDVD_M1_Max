@@ -501,12 +501,16 @@ fn fold_exclusive(was: u64, shared_ns: Option<[u64; 3]>) {
         window.0.add(&frame);
         window.1 += 1;
     }
+    // mac: the frame's parts (`crate::slow_frame`), taken at every change so
+    // that each frame has its own.
+    let parts = crate::slow_frame::changed();
     let Some(lasted) = lasted.filter(|&d| d >= SLOW_FRAME) else { return };
     if SLOW_SAID.fetch_add(1, Relaxed) >= SLOW_LINES {
         SLOW_UNSAID.fetch_add(1, Relaxed);
         return;
     }
     tracing::info!("{}", slow_line(was, lasted, shared_ns, &frame));
+    tracing::info!("{}", parts.text(was, lasted));
 }
 
 fn slow_line(frame: u64, lasted: Duration, shared_ns: Option<[u64; 3]>, excl: &Excl) -> String {
