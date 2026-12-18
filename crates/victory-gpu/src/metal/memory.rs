@@ -1196,21 +1196,57 @@ fn overlapped(map: &WrapsTable, at: usize, len: usize) -> bool {
 /// What stays: a view that overlaps a wrap or a span (the memory was mapped
 /// anew) takes them out first, under `BUILDING` alone as before; every
 /// release still takes it alone.
+///
+/// `VICTORY_METAL_AB=view_nolock`: only in every other 64 frames (half B);
+/// in the others a view takes `BUILDING` alone as without the switch. Each
+/// entry is whole either way, so the halves may follow each other in a run.
 fn view_nolock() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<ViewNolock> = std::sync::OnceLock::new();
     if cfg!(test) && VIEW_NOLOCK_TEST.load(Ordering::Relaxed) {
         return true;
     }
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK");
-        if on {
-            tracing::info!(
+    let set = *ON.get_or_init(|| {
+        let ab = std::env::var("VICTORY_METAL_AB").ok();
+        let set = view_nolock_rule(crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK"), ab.as_deref());
+        match set {
+            ViewNolock::On => tracing::info!(
                 "VICTORY_MIRROR_VIEW_NOLOCK=1: a mapped view that takes no wrap's place enters without BUILDING taken alone \
                  (the \"building holds\" line counts them)"
-            );
+            ),
+            ViewNolock::Halves => tracing::info!(
+                "VICTORY_MIRROR_VIEW_NOLOCK=1 with VICTORY_METAL_AB=view_nolock: a mapped view that takes no wrap's place enters \
+                 without BUILDING taken alone in every other 64 frames (half B; the \"ab frames view_nolock\" line has both halves' frames)"
+            ),
+            ViewNolock::Off if ab.as_deref().map(str::trim) == Some("view_nolock") => {
+                tracing::warn!("VICTORY_METAL_AB=view_nolock does nothing: its switch (VICTORY_MIRROR_VIEW_NOLOCK=1) is off")
+            }
+            ViewNolock::Off => {}
         }
-        on
-    })
+        set
+    });
+    match set {
+        ViewNolock::Off => false,
+        ViewNolock::On => true,
+        ViewNolock::Halves => crate::list::metal::half_b(crate::frame::current()),
+    }
+}
+
+/// How `VICTORY_MIRROR_VIEW_NOLOCK` is set ([`view_nolock`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ViewNolock {
+    Off,
+    On,
+    /// On in every other 64 frames (`VICTORY_METAL_AB=view_nolock`).
+    Halves,
+}
+
+/// The setting for the switch and `VICTORY_METAL_AB`.
+fn view_nolock_rule(on: bool, ab: Option<&str>) -> ViewNolock {
+    match (on, ab.map(str::trim)) {
+        (false, _) => ViewNolock::Off,
+        (true, Some("view_nolock")) => ViewNolock::Halves,
+        (true, _) => ViewNolock::On,
+    }
 }
 
 /// Tests turn the switch on and off for the process.
@@ -1650,7 +1686,8 @@ enum Ended {
     Finished,
     /// A command buffer failed while it waited: the queue may not move.
     Failed,
-    /// After an earlier failure, nothing finished for `give_up`.
+    /// After an earlier failure, `serial` was not finished `give_up` after
+    /// the wait began.
     GaveUp,
 }
 
@@ -1658,7 +1695,8 @@ enum Ended {
 /// buffer at some time before (`errors`, a count for the whole run) is polled
 /// every millisecond: after a failure the event `wait` sleeps on may not come,
 /// though the count of what is finished still moves. The wait is left only
-/// for a failure since it began, or after `give_up` of such polling. (It used
+/// for a failure since it began, or once `give_up` has passed since it began
+/// (whatever finished meanwhile, short of `serial`). (It used
 /// to be left after 200 ms once any command buffer of the run had failed:
 /// work the GPU was still to do in the memory unmapped. From the review of 17
 /// December.)
@@ -1932,6 +1970,15 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_views_enter_without_the_lock_in_half_the_frames_only_when_asked() {
+        assert_eq!(view_nolock_rule(false, None), ViewNolock::Off);
+        assert_eq!(view_nolock_rule(false, Some("view_nolock")), ViewNolock::Off);
+        assert_eq!(view_nolock_rule(true, None), ViewNolock::On);
+        assert_eq!(view_nolock_rule(true, Some("delay")), ViewNolock::On);
+        assert_eq!(view_nolock_rule(true, Some(" view_nolock ")), ViewNolock::Halves);
+    }
 
     fn a_wrap(at: usize, len: usize, gpu: u64) -> Wrap {
         Wrap {

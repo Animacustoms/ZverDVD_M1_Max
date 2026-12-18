@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -658,6 +658,9 @@ static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
+static void pad_present(void);
+static void present_half(void);
+static void pad_present_apart(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
@@ -2668,10 +2671,21 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     atomic_fetch_add(&present_no, 1);
     @autoreleasepool {
-        if (!layer) return 0;
+        if (!layer) {
+            // (A test's present, and only a test's: the title's window has its layer before the first one. It
+            // counts for the mesh pull windows and the halves as one shown does, so a present a line there is of
+            // both kinds.)
+            atomic_fetch_add(&pull_presents, 1);
+            pthread_mutex_lock(&submit_lock);
+            pad_present();
+            present_half();
+            pthread_mutex_unlock(&submit_lock);
+            return 0;
+        }
         u64 start = now_ns();
         if (a->refit) fit_layer();
         if (fg_on() && a->texture && make_present_pipeline() && blend_pipeline) {
+            pad_present_apart();
             fg_submit(a);
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
@@ -2707,12 +2721,8 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
-        if (ab_by_frames()) {
-            static u64 presents;
-            const int b = atomic_load(&ab_b);
-            atomic_fetch_add(&cp_presents[b], 1);
-            if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
-        } else if (atomic_load(&cp_last)) atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
+        pad_present();
+        present_half();
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
@@ -3619,9 +3629,46 @@ static int split_pipe(u64 handle)
     return found;
 }
 static void nb_drop(u64 handle);
+// VICTORY_METAL_SKIP_DISPATCH=<hashes> (none by default; C1 of series 3): the compute pipelines of the title's programs
+// it names (victory-gpu tells each when it is made: `make_pipeline`, kind 0x600), whose dispatches, direct and from a
+// buffer, are not encoded, nor the clamp of their groups: the ray chain's, whose light we make ourselves. The barriers
+// around them stay. With VICTORY_METAL_AB=skip, in every other AB_FRAMES presents.
+#define SKIP_MAX 1024
+static u64 skip_handles[SKIP_MAX];
+static _Atomic int skip_n;
+static _Atomic u64 skip_done; // dispatches left out, since the mesh pull line before
+static os_unfair_lock skip_lock = OS_UNFAIR_LOCK_INIT;
+static void skip_add(u64 handle)
+{
+    os_unfair_lock_lock(&skip_lock);
+    const int n = atomic_load(&skip_n);
+    if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
+    os_unfair_lock_unlock(&skip_lock);
+    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
+    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+}
+static int skip_has(u64 handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&skip_lock);
+    const int n = atomic_load(&skip_n);
+    for (int i = 0; i < n && !found; i++) found = skip_handles[i] == handle;
+    os_unfair_lock_unlock(&skip_lock);
+    return found;
+}
+static void skip_drop(u64 handle)
+{
+    if (!atomic_load(&skip_n)) return;
+    os_unfair_lock_lock(&skip_lock);
+    int n = atomic_load(&skip_n);
+    for (int i = 0; i < n; i++) if (skip_handles[i] == handle) { skip_handles[i] = skip_handles[--n]; break; }
+    atomic_store(&skip_n, n);
+    os_unfair_lock_unlock(&skip_lock);
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
+    skip_drop(handle);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -3753,6 +3800,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600) { // its dispatches are left out (VICTORY_METAL_SKIP_DISPATCH)
+        skip_add(a->handle);
         a->ok = 1;
         return 0;
     }
@@ -4251,6 +4303,34 @@ static int merge_passes_level(void)
     }
     return level;
 }
+// The light line, every 5 s while the light estimate runs (VICTORY_AMBIENT=estimate), from a completed handler: a
+// mark of the time of day for comparing runs, read from the estimate's own buffer as it stands (shared memory the
+// GPU writes; a value of a frame ago or a torn one is as good here). Three colours with their luma (0.2126, 0.7152,
+// 0.0722): the slow mean of the light visible surfaces send out (`cells[CELLS]`, with its age in seconds); the
+// sky dome's mean, 64 texels of it clamped to 8 (`cells[SKY_AT]`, written for this line; "none" until the title
+// has drawn the dome with the floor following it, VICTORY_AMBIENT_SKY); the least light made of it
+// (`cells[FLOOR_AT]`). Nothing of the title's is read and nothing changes what is drawn.
+static _Atomic u64 light_said_ns;
+static void light_say(void)
+{
+    if (!ambient_cells) return;
+    u64 now = now_ns(), last = atomic_load(&light_said_ns);
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&light_said_ns, &last, now)) return;
+    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2 };
+    float mean[4], sky[4], least[4];
+    const float *cells = ambient_cells.contents;
+    memcpy(mean, cells + 4 * CELLS, sizeof mean);
+    memcpy(least, cells + 4 * FLOOR_AT, sizeof least);
+    memcpy(sky, cells + 4 * SKY_AT, sizeof sky);
+    #define LUMA(c_) (0.2126 * (double)(c_)[0] + 0.7152 * (double)(c_)[1] + 0.0722 * (double)(c_)[2])
+    char dome[96];
+    if (sky[3] > 0) snprintf(dome, sizeof dome, "%.4f %.4f %.4f (luma %.4f)", sky[0], sky[1], sky[2], LUMA(sky));
+    else snprintf(dome, sizeof dome, "none");
+    fprintf(stderr, "victory_metal: light (5 s): the scene's slow mean %.4f %.4f %.4f (luma %.4f, %.1f s old); the sky dome's mean %s; "
+            "the least light %.4f %.4f %.4f (luma %.4f)\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
+            least[2], LUMA(least));
+    #undef LUMA
+}
 static int bpx_same_targets(const u64 *o, const u64 *p, int *clear);
 // Whether the pass after the K_END_PASS that ends before word `at` continues the open one (`cur`: its K_PASS
 // operands; `vp_set`, `sc_set`: whether the open encoder has a viewport, a scissor set).
@@ -4666,7 +4746,7 @@ static int ambient_keep_cell(void)
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u, SKY_AT = 2u * 2304u + 2u;\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -4758,6 +4838,8 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
+    // (For the light line alone, `light_say`: nothing reads it here.)
+    "        cells[SKY_AT] = float4(dome, 1.0f);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
     "        least_light = hue * (s.sky_gain * pow(max(m, 0.0f), s.sky_power) + s.sky_least);\n"
@@ -4984,7 +5066,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 3) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -5400,6 +5482,10 @@ static int n00_count(void)
     }
     return on;
 }
+// VICTORY_METAL_MESH_PULL_SORT=1 (off by default): a pass's mesh pull kernels run by compute pipeline, not in the draws'
+// order (`pull_next` in `submit`). With VICTORY_METAL_AB=sort (C6 of series 3), in every other AB_FRAMES presents; the
+// "ab frames" line then has the compute pipelines the kernels set, by half.
+static _Atomic u64 pull_psets_ab[2];
 static int pull_sort(void)
 {
     static int on = -1;
@@ -5407,7 +5493,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, sort, skip, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5419,7 +5505,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -5592,6 +5678,13 @@ static _Atomic u64 extra_sent; // since the mesh pull line before
 // zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
 // present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them. The
 // picture does not change.
+//
+// Never more than 2 N a present (`pad_left`), and the rate is taken only from a window of the world, one with
+// PAD_WORLD kernels a present or more (`pad_rate_of`). On 17 December the first window was the menu's, 3 kernels
+// in 1156 presents: the rate came to 385333 empty kernels a kernel, the first frame of the world encoded them
+// until the driver had no room for the command buffer, and the process ended without a word (354 bytes and
+// 0.3 us an empty dispatch out of the game, miron_tools/bench/pad.m). The mesh pull line counts the empty
+// kernels the ceiling left out.
 static u64 pad_n(void)
 {
     static long long n = -1;
@@ -5599,25 +5692,72 @@ static u64 pad_n(void)
         const char *v = getenv("VICTORY_METAL_PAD");
         n = v ? atoll(v) : 0;
         if (n < 0) n = 0;
-        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present (the mesh pull line counts them)\n", n);
+        if (n > 1000000) n = 1000000;
+        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present, 2 x that at most "
+                       "(the mesh pull line counts them)\n", n);
     }
     return (u64)n;
 }
+enum { PAD_WORLD = 100 }; // kernels a present: the world's windows have 1700 and more (series 2 of 17 December)
 static _Atomic u64 pad_rate;             // empty kernels a kernel, 16.16 (0: none yet)
-static _Atomic u64 pad_kernels, pad_done; // in the window: pull kernels encoded, empty ones added
+static _Atomic u64 pad_kernels, pad_done, pad_cut; // in the window: pull kernels encoded, empty ones added, left out
+static _Atomic u64 pad_all[3];           // since the start: kernels, empty ones added, left out (`pad_count`)
 static u64 pad_acc;                      // under the submit lock, as the encoding
+static u64 pad_left;                     // under the submit lock: empty kernels this present may still have
+static int pad_left_set;
 static id<MTLBuffer> pad_zero;           // 16 zero bytes: the indirect groups of an empty kernel
+// The rate for the next window from this one's: `n` a present over its kernels a present, or `old` where the
+// window is not the world's (few kernels a present, or none).
+static u64 pad_rate_of(u64 n, u64 presents, u64 kernels, u64 old)
+{
+    if (!presents || kernels / presents < PAD_WORLD) return old;
+    return (n * presents << 16) / kernels; // at most n / PAD_WORLD a kernel
+}
+// A present (under the submit lock): the ceiling starts again.
+static void pad_present(void)
+{
+    if (!pad_n()) return;
+    pad_left = 2 * pad_n();
+    pad_left_set = 1;
+}
+// The same from a present that does not take the submit lock itself (one with no window, one of frame
+// generation's).
+static void pad_present_apart(void)
+{
+    if (!pad_n()) return;
+    pthread_mutex_lock(&submit_lock);
+    pad_present();
+    pthread_mutex_unlock(&submit_lock);
+}
 // Whether the kernel just encoded gets empty ones after it, and how many.
 static u64 pad_after(void)
 {
     const u64 n = pad_n();
     if (!n || !ab_for("pad")) return 0;
+    if (!pad_left_set) { pad_left = 2 * n; pad_left_set = 1; }
     u64 rate = atomic_load(&pad_rate);
-    if (!rate) rate = (n << 16) / 3000; // before the first window: about 3000 kernels a present
+    if (!rate) rate = (n << 16) / 3000; // before the first window of the world: about 3000 kernels a present
     pad_acc += rate;
-    const u64 k = pad_acc >> 16;
+    u64 k = pad_acc >> 16;
     pad_acc &= 0xffff;
+    if (k > pad_left) {
+        atomic_fetch_add(&pad_cut, k - pad_left);
+        atomic_fetch_add(&pad_all[2], k - pad_left);
+        k = pad_left;
+    }
+    pad_left -= k;
     return k;
+}
+// For the tests: the counts since the start.
+struct pad_count_args { u64 kernels, added, cut, rate; };
+static NTSTATUS pad_count(void *p)
+{
+    struct pad_count_args *a = p;
+    a->kernels = atomic_load(&pad_all[0]);
+    a->added = atomic_load(&pad_all[1]);
+    a->cut = atomic_load(&pad_all[2]);
+    a->rate = atomic_load(&pad_rate);
+    return 0;
 }
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
@@ -6360,6 +6500,48 @@ static void nb_say(int half)
     os_unfair_lock_unlock(&gt_lock);
     if (due) fputs(line, stderr);
 }
+// The frames' times by half, from one present to the next (the "ab frames" and "ab clearpass" lines), and since
+// the mesh pull line before (its own, for the switches whose halves are its windows): their sum, the frames of
+// over 100 ms and the longest. A frame is of the half its present ends (`half`: 0 A, 1 B, -1 none); under the
+// submit lock.
+enum { CPF_NS, CPF_SLOW, CPF_WORST, CPF_N };
+static _Atomic u64 cp_frames[3][CPF_N]; // A, B, the mesh pull window
+static void cp_frame(int half)
+{
+    static u64 last;
+    const u64 now = now_ns(), took = last ? now - last : 0;
+    last = now;
+    if (!took) return;
+    for (int k = 0; k < 2; k++) {
+        const int h = k ? 2 : half;
+        if (h < 0) continue;
+        atomic_fetch_add(&cp_frames[h][CPF_NS], took);
+        if (took > 100000000ull) atomic_fetch_add(&cp_frames[h][CPF_SLOW], 1);
+        if (took > atomic_load(&cp_frames[h][CPF_WORST])) atomic_store(&cp_frames[h][CPF_WORST], took);
+    }
+}
+// A present (under the submit lock): the frame it ends counted for its half, and the half turned where the halves
+// are blocks of presents (`ab_by_frames`).
+static void present_half(void)
+{
+    if (ab_by_frames()) {
+        static u64 presents;
+        const int b = atomic_load(&ab_b);
+        atomic_fetch_add(&cp_presents[b], 1);
+        cp_frame(b);
+        if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
+    } else if (atomic_load(&cp_last)) {
+        atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
+        cp_frame(atomic_load(&cp_last) - 1);
+    } else cp_frame(-1);
+}
+// The text of them for `h`, which starts again.
+static int cp_frame_text(char *line, size_t size, int h)
+{
+    const u64 ns = atomic_exchange(&cp_frames[h][CPF_NS], 0), slow = atomic_exchange(&cp_frames[h][CPF_SLOW], 0);
+    const u64 worst = atomic_exchange(&cp_frames[h][CPF_WORST], 0);
+    return snprintf(line, size, " frame time %.1f ms, frames over 100 ms %llu, the longest %.1f ms,", (double)ns * 1e-6, slow, (double)worst * 1e-6);
+}
 // Counts command buffer's half `half` (1 A, 2 B, 3 both, 0 no pass), under gt_lock; the line when it is due.
 static int cp_note(int half, char *line, size_t size)
 {
@@ -6372,11 +6554,16 @@ static int cp_note(int half, char *line, size_t size)
     int n = ab_clearpass() ? snprintf(line, size, "victory_metal: ab %s (5 s):", ab_name()) : snprintf(line, size, "victory_metal: ab frames %s (5 s):", ab_name());
     for (int h = 0; h < 2; h++) {
         const struct cp_half *c = &cp[h];
-        n += snprintf(line + n, size - (size_t)n, " %c frames %llu, command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
-                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), c->cbs, c->gpu, c->compute,
+        char frames[120];
+        cp_frame_text(frames, sizeof frames, h);
+        n += snprintf(line + n, size - (size_t)n, " %c frames %llu,%s command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
+                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), frames, c->cbs, c->gpu, c->compute,
                       c->vertex, c->fragment, c->gaps, c->gaps_pull, c->gaps_blit, c->gaps_pass, (double)atomic_exchange(&cp_idle_ns[h], 0) * 1e-6,
                       (double)atomic_exchange(&cp_hole_ns[h], 0) * 1e-6, c->passes, c->empty, c->empty_ms, c->empty_timed);
     }
+    if (pull_sort())
+        n += snprintf(line + n, size - (size_t)n, " compute pipelines set by mesh pull kernels: A %llu, B %llu;", atomic_exchange(&pull_psets_ab[0], 0),
+                      atomic_exchange(&pull_psets_ab[1], 0));
     snprintf(line + n, size - (size_t)n, " command buffers of both halves %llu, with no pass %llu\n", cp_mixed, cp_none);
     memset(cp, 0, sizeof cp);
     cp_mixed = cp_none = 0;
@@ -6903,14 +7090,23 @@ static void pull_say(void)
                       "(%.1f a present), their x %u (%.1f a present)", d[PH_N00], presents ? (double)d[PH_N00] / (double)presents : 0.0,
                       d[PH_N00_X], presents ? (double)d[PH_N00_X] / (double)presents : 0.0);
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (atomic_load(&skip_n))
+        n += snprintf(line + n, sizeof line - n, "; dispatches left out (VICTORY_METAL_SKIP_DISPATCH) %llu", atomic_exchange(&skip_done, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pad_n()) {
         // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
         // this window's half, then the other.
         const u64 kernels = atomic_exchange(&pad_kernels, 0), pads = atomic_exchange(&pad_done, 0);
-        if (kernels && presents) atomic_store(&pad_rate, (pad_n() * presents << 16) / kernels);
+        const u64 cut = atomic_exchange(&pad_cut, 0), was = atomic_load(&pad_rate);
+        const u64 rate = pad_rate_of(pad_n(), presents, kernels, was);
+        atomic_store(&pad_rate, rate);
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PAD %llu: empty kernels added %llu (%.0f a present) to %llu "
-                      "(%.0f a present)", pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
-                      presents ? (double)kernels / (double)presents : 0.0);
+                      "(%.0f a present), left out by the ceiling of %llu a present %llu; the next window's rate %.3f a kernel%s",
+                      pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
+                      presents ? (double)kernels / (double)presents : 0.0, 2 * pad_n(), cut,
+                      (double)(rate ? rate : (pad_n() << 16) / 3000) / 65536.0,
+                      !presents || kernels / presents >= PAD_WORLD ? "" : rate ? " (kept: this window is not the world's)"
+                                                                               : " (the first: this window is not the world's)");
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
@@ -6949,6 +7145,10 @@ static void pull_say(void)
         // VICTORY_METAL_AB: this window's half, then the other.
         const int b = atomic_load(&ab_b);
         n += snprintf(line + n, sizeof line - n, "; window gpu %.1f ms", (double)atomic_exchange(&ab_gpu_ns, 0) * 1e-6);
+        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+        char frames[120];
+        cp_frame_text(frames, sizeof frames, 2);
+        n += snprintf(line + n, sizeof line - n, ";%s of the window", frames);
         if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_AB %s: ab %s", ab_name(), b ? "B" : "A");
         atomic_store(&ab_b, !b);
@@ -7004,6 +7204,9 @@ static NTSTATUS submit(void *p)
         // `ab_now`: this command buffer's half; AB_ON(name): whether switch `name` works in it (`ab_for`).
         const int ab_now = atomic_load(&ab_b) != 0;
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
+        // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
+        const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
+        #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
         const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
@@ -7401,6 +7604,10 @@ static NTSTATUS submit(void *p)
                 if (!records) break;
                 if (o[0] >= 4 || (o[0] == 0 && o[9] == 1)) atomic_fetch_add(&rect_n[o[0] == 0], 1);
                 u64 off = ~0ull;
+                // (Before any encoder is asked for. The clamp of indirect dispatches' groups is as it was, code and
+                // order: a dispatch left out is only not among the jobs the two scans below gather for it, so that no
+                // clamp is made for records nothing will fetch.)
+                if (o[0] == 2 && SKIPPED(o[8])) { atomic_fetch_add(&skip_done, 1); break; }
                 if (o[0] == 2) {
                     COMPUTE
                     // VICTORY_METAL_INDIRECT_NO_CLAMP=1: straight from the title's records.
@@ -7416,7 +7623,7 @@ static NTSTATUS submit(void *p)
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1)) n_jobs++;
+                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1) && !SKIPPED(w[si + 9])) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
                                 break;
@@ -7433,7 +7640,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1] && !indirect_direct(co)) {
+                                    if (!clamped_at[sk] && co[4] && co[1] && !indirect_direct(co) && !SKIPPED(co[8])) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
@@ -7641,6 +7848,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
+                if (SKIPPED(o[0])) { atomic_fetch_add(&skip_done, 1); break; }
                 atomic_fetch_add(&disp_n, 1);
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
@@ -8419,6 +8627,8 @@ static NTSTATUS submit(void *p)
                     // VICTORY_METAL_PAD: the buffer of zeros, once.
                     const int pad_on = pad_n() != 0;
                     if (pad_on && !pad_zero) pad_zero = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                    // (A draw's heap of 0, `pa[2]` or `pa[3]`: the list had none set, so its program reads none, and
+                    // the buffer the kernel before left there stays: whichever kernel that is, in either order.)
                     #define PULL_KERNEL(q_) do { \
                         const struct pull_draw *pd = &pull_draws[(q_)]; \
                         if (pd->run == PULL_IN_RUN) break; /* its run's kernel writes its vertices */ \
@@ -8444,7 +8654,7 @@ static NTSTATUS submit(void *p)
                     // prep's, by the draw's place among the jobs: the order of the dispatches changes neither.
                     // Past PG_MAX pipelines in a pass the draws run in their own order.
                     enum { PG_MAX = 256, PG_HASH = 1024 };
-                    int grouped = pull_next != NULL, pg_n = 0;
+                    int grouped = pull_next != NULL && AB_ON("sort"), pg_n = 0;
                     u64 pg_pipe[PG_MAX];
                     uint32_t pg_head[PG_MAX], pg_tail[PG_MAX];
                     if (grouped) {
@@ -8475,10 +8685,13 @@ static NTSTATUS submit(void *p)
                     }
                     #undef PULL_KERNEL
                     atomic_fetch_add(&pull_psets, psets);
+                    atomic_fetch_add(&pull_psets_ab[ab_now], psets);
                     atomic_fetch_add(&pull_merge_n[PM_KERNELS], kernels);
                     if (pad_on) {
                         atomic_fetch_add(&pad_kernels, kernels);
                         atomic_fetch_add(&pad_done, pads);
+                        atomic_fetch_add(&pad_all[0], kernels);
+                        atomic_fetch_add(&pad_all[1], pads);
                     }
                     if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
@@ -9272,6 +9485,7 @@ static NTSTATUS submit(void *p)
             if (mq_on) pa_say();
             if (pull_ring_buf) pull_say();
             mp_say();
+            light_say();
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
@@ -9280,7 +9494,7 @@ static NTSTATUS submit(void *p)
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (ab_clearpass() || ab_by_frames()) {
-                char text[1400];
+                char text[1700];
                 os_unfair_lock_lock(&gt_lock);
                 const int due = cp_note(cp_of, text, sizeof text);
                 os_unfair_lock_unlock(&gt_lock);
@@ -9880,6 +10094,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_name,
     mach_poll,
     thread_cpu,
+    pad_count,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

@@ -1055,6 +1055,34 @@ pub(crate) fn barrier_after(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac: `VICTORY_METAL_SKIP_DISPATCH=<hash,...>` (unset: none; C1 of series
+/// 3): the compute programs, by the title's hashes, whose dispatches the
+/// bridge does not run (nor the clamp of their groups): the ray chain's, which
+/// makes what we replace with our own estimate (`VICTORY_AMBIENT=estimate`)
+/// or leave out (`VICTORY_ALPHA_LIGHT=0`). What they wrote stays as it last
+/// was; a program that reads it reads that. With `VICTORY_METAL_AB=skip` in
+/// every other 64 presents. On for a whole run (no halves) they never write
+/// at all, and their readers see the textures as they began: before it goes
+/// to the base that is to be run so and looked at (the review of 17
+/// December). Not `VICTORY_SKIP_PIPELINES`, which makes no
+/// pipeline at all and cannot turn by halves. An unreadable list is none.
+pub(crate) fn skip_dispatch(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_SKIP_DISPATCH").unwrap_or_default())
+            .inspect(|list| {
+                if !list.is_empty() {
+                    tracing::info!(programs = list.len(), "VICTORY_METAL_SKIP_DISPATCH: the dispatches of these programs are left out");
+                }
+            })
+            .unwrap_or_else(|bad| {
+                tracing::warn!(bad, "VICTORY_METAL_SKIP_DISPATCH: not a list of 16-digit hashes: none");
+                Vec::new()
+            })
+    });
+    list.iter().any(|h| h == hash)
+}
+
 /// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
 /// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
 /// title's is built without the converter's bounds checks, but those

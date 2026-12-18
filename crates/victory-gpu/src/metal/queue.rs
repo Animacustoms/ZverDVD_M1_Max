@@ -356,6 +356,10 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
+    crate::ab_frames::presented();
+    // mac: where the samplers with a second LOD bias are (log only).
+    crate::descriptor::metal::second_bias::presented();
     let Some(m) = super::metal() else {
         return;
     };

@@ -78,6 +78,14 @@ pub fn thread_cpu_ns() -> Option<u64> {
     metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
 }
 
+/// The calling thread's priority as macOS has it, base and current (Wine's
+/// server makes the base one of the Windows priority; the current one is
+/// what the scheduler runs it at); `None` without the Metal bridge.
+pub fn thread_mac_priority() -> Option<[u32; 2]> {
+    let [_, base, current] = metal()?.bridge.thread_cpu();
+    (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
+}
+
 pub(crate) fn metal() -> Option<&'static Metal> {
     static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
@@ -271,6 +279,12 @@ impl Metal {
     /// And a program that has none, and why, for the bridge's line.
     pub(crate) fn no_second_pipeline(&self, why: crate::mac_switches::SecondMade) {
         let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0, 0]);
+    }
+
+    /// `VICTORY_METAL_SKIP_DISPATCH`: the bridge leaves out every dispatch of
+    /// `pipeline` from now on (in the halves `VICTORY_METAL_AB=skip` gives it).
+    pub(crate) fn skip_dispatches(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
     }
 
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`

@@ -123,6 +123,8 @@ pub mod mips;
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
 mod debug_delay;
+// mac: the frames' times by half for the runtime's own `VICTORY_METAL_AB` names; a line.
+mod ab_frames;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
 mod mirror_cover;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).
@@ -326,6 +328,13 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 #[cfg(windows)]
 pub fn metal_thread_cpu_ns() -> Option<u64> {
     if metal::on() { metal::thread_cpu_ns() } else { None }
+}
+
+/// mac: the calling thread's priority as macOS has it, base and current
+/// (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
+    if metal::on() { metal::thread_mac_priority() } else { None }
 }
 
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).

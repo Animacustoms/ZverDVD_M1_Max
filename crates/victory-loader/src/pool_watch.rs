@@ -169,6 +169,55 @@ impl Batch {
     }
 }
 
+/// What the title's choice of the limit looks at besides the speed (its
+/// function at 0xca33e0, read on 17 December): the pointer at this place,
+/// with the number at +0x6e8 that 0xf2d860 says yes for while it is under
+/// 40.0; two flag bytes and two words, any of which not 0 leaves the limit
+/// off; the governor's mode ([`GOVERNOR_MODE`]: its low byte, of which bit
+/// 0x2 keeps the choice from being made at all in a step). Read only: which
+/// of them holds the limit on while the car stands is what the line is for.
+/// (Not seen here: a check of an object inside 0xf2d860 and the title's
+/// function at 0x4f862f0.)
+const BATCH_ANSWER: u32 = 0x0a94_d9f0;
+const BATCH_ANSWER_NUMBER: usize = 0x6e8;
+const BATCH_FLAGS: [u32; 2] = [0x076d_4a88, 0x076d_4c38];
+const BATCH_WORDS: [u32; 2] = [0x0a21_0d60, 0x0a21_0d70];
+
+/// Those as read; `None` where the memory was not there.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct BatchWhy {
+    /// The pointer, and the eight bytes at its +0x6e8.
+    answer: Option<usize>,
+    number: Option<u64>,
+    flags: [Option<u8>; 2],
+    words: [Option<u64>; 2],
+    mode: Option<u32>,
+}
+
+impl BatchWhy {
+    /// The number is said as the float its low dword is and as the bytes
+    /// read, for whoever finds it is something else.
+    fn text(&self) -> String {
+        fn hex<T: std::fmt::LowerHex>(v: Option<T>) -> String {
+            v.map_or("unknown".to_owned(), |v| format!("{v:#x}"))
+        }
+        let number = match (self.answer, self.number) {
+            (Some(0), _) => "no pointer".to_owned(),
+            (_, Some(n)) => format!("{:.3} (bytes {n:#018x})", f32::from_bits(n as u32)),
+            _ => "unknown".to_owned(),
+        };
+        format!(
+            "; what else the choice looks at: the number under 40 for a yes {number} at {}+0x6e8, flag bytes {} {}, words {} {}, mode byte {}",
+            hex(self.answer),
+            hex(self.flags[0]),
+            hex(self.flags[1]),
+            hex(self.words[0]),
+            hex(self.words[1]),
+            hex(self.mode.map(|m| m as u8))
+        )
+    }
+}
+
 /// What the switch's value asks for.
 pub fn watch_wanted(value: Option<&str>) -> bool {
     value == Some("1")
@@ -551,6 +600,17 @@ impl Reader {
         Some(Batch { speed, from, limits: [at(BATCH_LIMITS[0])?, at(BATCH_LIMITS[1])?, at(BATCH_LIMITS[2])?] })
     }
 
+    fn batch_why(&mut self, base: usize) -> BatchWhy {
+        let answer = self.pointer(base + BATCH_ANSWER as usize);
+        BatchWhy {
+            answer,
+            number: answer.filter(|&a| a != 0).and_then(|a| self.bytes::<8>(a + BATCH_ANSWER_NUMBER)).map(u64::from_le_bytes),
+            flags: BATCH_FLAGS.map(|rva| self.bytes::<1>(base + rva as usize).map(|b| b[0])),
+            words: BATCH_WORDS.map(|rva| self.bytes::<8>(base + rva as usize).map(u64::from_le_bytes)),
+            mode: self.dword(base + GOVERNOR_MODE as usize),
+        }
+    }
+
     /// The entries in use of the pool whose pointer is at `at`: each one's
     /// address goes to `each`. `None` if the pool is not there.
     fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize)) -> Option<()> {
@@ -742,7 +802,8 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
                 };
                 if turned || second.is_multiple_of(5) {
                     let turned = if turned { " (turned)" } else { "" };
-                    tracing::info!("{}{turned}", now.map_or("texture batch limit: unknown".to_owned(), |b| b.text()));
+                    let why = reader.batch_why(base).text();
+                    tracing::info!("{}{turned}{why}", now.map_or("texture batch limit: unknown".to_owned(), |b| b.text()));
                 }
                 batch = now;
                 if !second.is_multiple_of(5) {
@@ -802,6 +863,29 @@ mod tests {
         assert!(on.turned(&off));
         assert_eq!(on.text(), "texture batch limit on: 128 512 1024; speed 30.00, on from 28.00");
         assert_eq!(off.text(), "texture batch limit off: 1048576 1048576 1048576; speed 30.00, on from 28.00");
+    }
+
+    #[test]
+    fn what_else_the_choice_of_the_limit_looks_at_is_said_as_read() {
+        let why = BatchWhy {
+            answer: Some(0x1_d3fa_0000),
+            number: Some(0x0000_0001_425c_cccd),
+            flags: [Some(0), Some(1)],
+            words: [Some(0), Some(0x1_4a21_0d70)],
+            mode: Some(0x0102),
+        };
+        assert_eq!(
+            why.text(),
+            "; what else the choice looks at: the number under 40 for a yes 55.200 (bytes 0x00000001425ccccd) at 0x1d3fa0000+0x6e8, \
+             flag bytes 0x0 0x1, words 0x0 0x14a210d70, mode byte 0x2"
+        );
+        let none = BatchWhy { answer: Some(0), ..BatchWhy::default() };
+        assert_eq!(
+            none.text(),
+            "; what else the choice looks at: the number under 40 for a yes no pointer at 0x0+0x6e8, flag bytes unknown unknown, \
+             words unknown unknown, mode byte unknown"
+        );
+        assert!(BatchWhy::default().text().contains("for a yes unknown at unknown+0x6e8"));
     }
 
     #[test]

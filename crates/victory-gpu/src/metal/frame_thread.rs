@@ -312,6 +312,40 @@ mod tests {
         });
     }
 
+    /// A thread's priority as macOS has it follows the Windows priority it
+    /// sets for itself, as Wine's server turns one into the other (`31 +
+    /// (p - 1) * 63 / 14 - 31` with `p` 8 plus the thread's own, by its
+    /// source): normal 31, below normal 27. What it makes of the -15 the title
+    /// gives six of its threads is printed.
+    #[cfg(windows)]
+    #[test]
+    fn a_threads_priority_on_macos_follows_the_one_it_sets() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_threads_priority_on_macos_follows_the_one_it_sets: no Metal bridge");
+            return;
+        }
+        // On a thread of its own: the priority is left as it was set.
+        let read = std::thread::spawn(|| {
+            [0, -1, -2, -15, 1, 2, 15].map(|windows| {
+                // SAFETY: the calling thread's own priority.
+                let set = unsafe { SetThreadPriority(GetCurrentThread(), windows) };
+                assert_ne!(set, 0, "priority {windows} was not set");
+                // (The scheduler's own word on it may come a moment later.)
+                std::thread::sleep(Duration::from_millis(20));
+                (windows, super::super::thread_mac_priority().expect("the bridge's answer"))
+            })
+        })
+        .join()
+        .expect("the thread");
+        for (windows, [base, current]) in read {
+            println!("Windows priority {windows}: macOS base {base}, current {current}");
+        }
+        let base = |windows: i32| read.iter().find(|r| r.0 == windows).expect("read").1[0];
+        assert_eq!((base(0), base(-1)), (31, 27), "normal and below normal as the server's formula has them");
+        assert!(base(-15) < base(-2) && base(-2) < base(-1) && base(1) > base(0) && base(15) > base(2), "in order");
+    }
+
     /// A thread's window closes at its first call after the lines, with what
     /// it did since the last.
     #[cfg(windows)]
