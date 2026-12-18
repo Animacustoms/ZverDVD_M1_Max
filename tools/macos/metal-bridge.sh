@@ -3652,6 +3652,10 @@ enum { BR_BUCKETS = 6, BR_OF_MAX = 16 };
 static const char *const br_bucket_name[BR_BUCKETS] = {"1", "2", "3-4", "5-8", "9-16", "17+"};
 static os_unfair_lock br_lock = OS_UNFAIR_LOCK_INIT;
 static u64 br_runs[BR_BUCKETS], br_run_dispatches[BR_BUCKETS], br_bars[3], br_said_ns;
+// Compute encoders opened, and those opened right after another compute encoder of the command buffer: nothing
+// lies between the two but the wait for the fence the first updates, which makes them take turns as a barrier
+// does (conc.m: two kernels an encoder each 1.00 ms without a fence, 2.04 with).
+static u64 br_encoders, br_after_compute;
 static _Atomic u64 br_presents;
 static struct { u64 handle, title, encoders, direct, indirect, game, clamp, longest_sum, longest_most; } br_of[BR_OF_MAX];
 static int br_of_n;
@@ -3673,6 +3677,13 @@ static void br_close_run(void)
     os_unfair_lock_unlock(&br_lock);
     if (br_run > br_enc.longest) br_enc.longest = br_run;
     br_run = 0;
+}
+static void br_begin_encoder(int after_compute)
+{
+    if (!barrier_runs()) return;
+    os_unfair_lock_lock(&br_lock);
+    br_encoders++; br_after_compute += after_compute != 0;
+    os_unfair_lock_unlock(&br_lock);
 }
 // A dispatch of the title's with pipeline `pipe`, from a buffer or not.
 static void br_dispatch(u64 pipe, int indirect)
@@ -3732,9 +3743,11 @@ static void br_say(void)
     for (int b = 0; b < BR_BUCKETS; b++)
         n += snprintf(line + n, sizeof line - (size_t)n, " %s %.1f/%.1f%s", br_bucket_name[b], (double)br_runs[b] * per,
                       (double)br_run_dispatches[b] * per, b + 1 < BR_BUCKETS ? "," : ";");
-    snprintf(line + n, sizeof line - (size_t)n, " barriers a present: the title's %.1f, the group clamp's %.1f, other ones of ours %.1f\n",
-             (double)br_bars[0] * per, (double)br_bars[1] * per, (double)br_bars[2] * per);
+    snprintf(line + n, sizeof line - (size_t)n, " barriers a present: the title's %.1f, the group clamp's %.1f, other ones of ours %.1f; "
+             "compute encoders a present %.1f, %.1f of them opened right after another compute encoder (its fence between)\n",
+             (double)br_bars[0] * per, (double)br_bars[1] * per, (double)br_bars[2] * per, (double)br_encoders * per, (double)br_after_compute * per);
     memset(br_runs, 0, sizeof br_runs); memset(br_run_dispatches, 0, sizeof br_run_dispatches); memset(br_bars, 0, sizeof br_bars);
+    br_encoders = br_after_compute = 0;
     for (int i = 0; i < br_of_n; i++) {
         typeof(br_of[0]) *o = &br_of[i];
         if (!o->encoders) continue;
@@ -7478,6 +7491,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
+            br_begin_encoder(last_enc == 1); \
             if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
             else [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
