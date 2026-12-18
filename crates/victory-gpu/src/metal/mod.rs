@@ -107,6 +107,11 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 
 fn make() -> Result<Metal, String> {
+    // mac: the recording threads' switch is read and said here, at the
+    // start, so that no count's first look at it reads the environment and
+    // writes the log wherever that count happens to be made.
+    #[cfg(windows)]
+    let _ = crate::mac_switches::recording_cheap();
     let bridge = Bridge::load()?;
     let mut init = InitArgs {
         abi: bridge::ABI,

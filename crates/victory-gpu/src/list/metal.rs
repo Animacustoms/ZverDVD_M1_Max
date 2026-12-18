@@ -1825,7 +1825,11 @@ impl Recording {
     /// writes (mac: from their view records where `crate::put_off` put the
     /// slots off to the heap sync).
     fn mirror_slots(&mut self, twin: &crate::descriptor::metal::MetalHeap, slots: &mut [(u32, u64)]) {
-        match twin.sync_indices(slots) {
+        // mac: the recording thread's time in its slots, sampled (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+        let timed = crate::metal::frame_thread::slots_timer();
+        let made = twin.sync_indices(slots);
+        crate::metal::frame_thread::slots_timed(timed);
+        match made {
             None => {
                 for &(idx, _) in slots.iter() {
                     if let Some(dt) = twin.depth_at(idx) {
@@ -2667,7 +2671,10 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     if let Some(reset_at) = reset_at {
         // SAFETY: a plain query.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        crate::slow_frame::recorded(thread, reset_at.elapsed());
+        let took = reset_at.elapsed();
+        crate::slow_frame::recorded(thread, took);
+        // And for the thread's own line (`VICTORY_METAL_FRAME_THREAD=1`, which is what reads the clock at Reset).
+        crate::metal::frame_thread::add(crate::metal::frame_thread::Part::Recording, took);
     }
     // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`);
     // with `VICTORY_PUT_OFF_CLOSE_LEAVES=1` they are left to the heap sync.
@@ -2675,7 +2682,11 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         if crate::put_off::close_leaves() {
             crate::put_off::left_at_close(crate::put_off::Left::Switch);
         } else {
+            let making = crate::metal::frame_thread::on().then(std::time::Instant::now);
             crate::descriptor::sync_put_off_at_close();
+            if let Some(making) = making {
+                crate::metal::frame_thread::add(crate::metal::frame_thread::Part::CloseSlots, making.elapsed());
+            }
         }
     }
     crate::object::S_OK

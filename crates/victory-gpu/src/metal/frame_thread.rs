@@ -17,6 +17,17 @@
 //! the window. One more line has the threads that closed lists: their
 //! processor time and how many each closed.
 //!
+//! Of a thread that closes lists the lines also say (series 5,
+//! report_eva_cpu2.md "the instrument"): its processor time in the frames of
+//! half A and of half B apart (read at the thread's first Close after the
+//! halves turn, so a line's 5 s do not mix the two); its lists' time by the
+//! clock from Reset to Close, which less the processor time is what the
+//! thread waited inside its recording, for a lock or a core; its time making
+//! the slots of the draws' tables while recording (every 16th batch of the
+//! thread is timed and counted sixteen times: reading the clock costs what a
+//! slot's making does) and making slots put off at Close; and the draws and
+//! dispatches it recorded.
+//!
 //! Reading it: the processor time is what the thread computed; in the rest of
 //! the frame it waited, or got no core (8.5 of 10 were busy), which the line
 //! cannot tell apart. Waits through events (`SetEventOnCompletion`) and fences
@@ -49,8 +60,23 @@ pub(crate) enum Part {
     Upload = 2,
     Present = 3,
     PresentQueue = 4,
+    /// A list from its Reset to its Close, by the clock.
+    Recording = 5,
+    /// The slots of a draw's tables made while recording (sampled).
+    Slots = 6,
+    /// The slots put off made at a list's Close.
+    CloseSlots = 7,
 }
-const PARTS: usize = 5;
+const PARTS: usize = 8;
+
+/// A batch of slots in this many is timed, on each thread ([`slots_timer`]).
+const SLOTS_TIMED_EVERY: u32 = 16;
+
+/// The halves of `VICTORY_METAL_AB` (`crate::list::metal::half_b`, which is
+/// the Windows build's alone): every other 64 frames.
+fn half_b(frame: u64) -> bool {
+    frame / 64 % 2 == 1
+}
 
 /// What a thread did how many times since the last line.
 #[derive(Clone, Copy)]
@@ -70,6 +96,17 @@ struct Open {
     waits: u64,
     ns: [u64; PARTS],
     calls: [u64; 3],
+    /// Draws and dispatches recorded.
+    commands: u64,
+    /// The batches of slots met ([`slots_timer`]).
+    batches: u32,
+    /// The half the thread was last seen in, with its processor time and
+    /// the frame then, and the processor time (100 ns units) and frames
+    /// counted to each half since the window opened.
+    half: bool,
+    half_processor: u64,
+    half_frame: u64,
+    by_half: [(u64, u64); 2],
 }
 
 /// Counts the times the lines were said: a thread whose window is of an
@@ -111,20 +148,57 @@ fn thread_id() -> u32 {
 
 impl Open {
     fn new() -> Open {
+        Open::at(crate::frame::current(), processor_time())
+    }
+
+    /// A window opened in frame `frame` with the thread's processor time `processor`.
+    fn at(frame: u64, processor: u64) -> Open {
         Open {
             epoch: EPOCH.load(Relaxed),
             since: Instant::now(),
-            frame: crate::frame::current(),
-            processor: processor_time(),
+            frame,
+            processor,
             waits: waits(thread_id()),
             ns: [0; PARTS],
             calls: [0; 3],
+            commands: 0,
+            batches: 0,
+            half: half_b(frame),
+            half_processor: processor,
+            half_frame: frame,
+            by_half: [(0, 0); 2],
+        }
+    }
+
+    /// The thread's processor time is `processor` in frame `frame`: what it
+    /// spent since the last such mark goes to the half it was seen in then.
+    fn mark_half(&mut self, frame: u64, processor: u64) {
+        let half = &mut self.by_half[usize::from(self.half)];
+        half.0 += processor.saturating_sub(self.half_processor);
+        half.1 += frame.saturating_sub(self.half_frame);
+        (self.half, self.half_processor, self.half_frame) = (half_b(frame), processor, frame);
+    }
+
+    /// At a Close: if the halves turned since the thread was last seen, its
+    /// processor time is read (one call of the bridge a thread every 64
+    /// frames) and counted to the half that passed.
+    fn half_turned(&mut self) {
+        let frame = crate::frame::current();
+        if half_b(frame) != self.half {
+            self.mark_half(frame, processor_time());
         }
     }
 
     /// This window up to `next`, which begins now.
     fn closed(&self, next: &Open) -> Window {
+        // The time since the last turn of the halves belongs to the half the window ends in.
+        let mut by_half = self.by_half;
+        let last = &mut by_half[usize::from(self.half)];
+        last.0 += next.processor.saturating_sub(self.half_processor);
+        last.1 += next.frame.saturating_sub(self.half_frame);
         Window {
+            commands: self.commands,
+            by_half: by_half.map(|(processor, frames)| (processor as f64 / 1e4, frames)),
             id: thread_id(),
             ms: next.since.duration_since(self.since).as_secs_f64() * 1e3,
             frames: next.frame.saturating_sub(self.frame).max(1),
@@ -187,7 +261,43 @@ impl Drop for Inside {
 /// The calling thread closed a list.
 pub(crate) fn closed() {
     if on() {
-        mine(true, |w| w.calls[Call::Close as usize] += 1);
+        mine(true, |w| {
+            w.calls[Call::Close as usize] += 1;
+            w.half_turned();
+        });
+    }
+}
+
+/// The calling thread recorded a draw or a dispatch.
+#[inline]
+pub(crate) fn command() {
+    if on() {
+        mine(false, |w| w.commands += 1);
+    }
+}
+
+/// Before the calling thread makes a batch of slots while recording: the
+/// clock's reading for every [`SLOTS_TIMED_EVERY`]th batch of the thread,
+/// for [`slots_timed`]; none otherwise, and none without the switch.
+#[inline]
+pub(crate) fn slots_timer() -> Option<Instant> {
+    if !on() {
+        return None;
+    }
+    let mut timed = false;
+    mine(false, |w| {
+        w.batches = w.batches.wrapping_add(1);
+        timed = w.batches.is_multiple_of(SLOTS_TIMED_EVERY);
+    });
+    timed.then(Instant::now)
+}
+
+/// The batch timed from `started` is made: it stands for
+/// [`SLOTS_TIMED_EVERY`] batches.
+pub(crate) fn slots_timed(started: Option<Instant>) {
+    if let Some(started) = started {
+        let ns = started.elapsed().as_nanos() as u64 * u64::from(SLOTS_TIMED_EVERY);
+        mine(false, |w| w.ns[Part::Slots as usize] += ns);
     }
 }
 
@@ -200,6 +310,27 @@ struct Window {
     parts: [f64; PARTS],
     calls: [u64; 3],
     waits: f64,
+    commands: u64,
+    /// The processor time (ms) and the frames of half A and of half B.
+    by_half: [(f64, u64); 2],
+}
+
+impl Window {
+    /// What a thread that closes lists spent recording, per frame: its
+    /// processor time by half, its lists by the clock, its slots, its commands.
+    fn recording(&self) -> String {
+        let per = |ms: f64| ms / self.frames as f64;
+        let half = |(ms, frames): (f64, u64)| if frames == 0 { "-".to_string() } else { format!("{:.2}", ms / frames as f64) };
+        format!(
+            "(A {}, B {}), recording {:.2} ms by the clock, slots while recording ~{:.2} ms, at Close {:.2} ms, {:.0} commands",
+            half(self.by_half[0]),
+            half(self.by_half[1]),
+            per(self.parts[Part::Recording as usize]),
+            per(self.parts[Part::Slots as usize]),
+            per(self.parts[Part::CloseSlots as usize]),
+            per(self.commands as f64),
+        )
+    }
 }
 
 /// The lines every 5 s, from the presenting thread: the windows closed since
@@ -234,11 +365,13 @@ fn lines(mut windows: Vec<Window>) -> Vec<String> {
                 _ => "presents",
             };
             let closes = if w.calls[2] > 0 { format!(" and closes {:.1} lists", per(w.calls[2] as f64)) } else { String::new() };
-            let [execute, sync, upload, present, queue] = w.parts;
+            // Its recording, where it closes lists: after the line as it was.
+            let recording = if w.calls[2] > 0 { format!("; its lists: processor by half {}", w.recording()) } else { String::new() };
+            let [execute, sync, upload, present, queue, ..] = w.parts;
             format!(
                 "frame thread {} {role}{closes} ({:.1} s, {} frames of {:.1} ms; per frame): processor {:.2} ms; \
                  in execute {:.2} ms ({:.1} times: heap_sync {:.2}, upload_viewed {:.2}, the rest {:.2}); \
-                 in present {:.2} ms (behind the one before {:.2}); GPU waits {:.2} ms; the title's own and other waits {:.2} ms",
+                 in present {:.2} ms (behind the one before {:.2}); GPU waits {:.2} ms; the title's own and other waits {:.2} ms{recording}",
                 w.id,
                 w.ms / 1e3,
                 w.frames,
@@ -261,7 +394,7 @@ fn lines(mut windows: Vec<Window>) -> Vec<String> {
         .filter(|w| w.calls[0] + w.calls[1] == 0)
         .map(|w| {
             let per = |ms: f64| a_frame(w, ms);
-            format!("{} processor {:.2} ms, {:.1} lists, GPU waits {:.2} ms", w.id, per(w.processor), per(w.calls[2] as f64), per(w.waits))
+            format!("{} processor {:.2} ms {}, {:.1} lists, GPU waits {:.2} ms", w.id, per(w.processor), w.recording(), per(w.calls[2] as f64), per(w.waits))
         })
         .collect();
     if !closers.is_empty() {
@@ -372,20 +505,75 @@ mod tests {
         .unwrap();
     }
 
+    /// A thread's processor time goes to the half it was spent in: marked
+    /// when the halves turn, and the rest when the window closes.
+    #[test]
+    fn processor_time_is_counted_to_the_half_it_was_spent_in() {
+        // Opened in frame 100 (half B: frames 64 to 127) at 1.0000 s of processor time, in 100 ns units.
+        let mut w = Open::at(100, 10_000_000);
+        assert!(w.half);
+        // Seen again in frame 130, of half A, at 1.0300 s: 30 ms and 30 frames of half B.
+        w.mark_half(130, 10_300_000);
+        assert_eq!((w.half, w.by_half), (false, [(0, 0), (300_000, 30)]));
+        // And in frame 200, of half B again, at 1.0900 s: 60 ms and 70 frames of half A.
+        w.mark_half(200, 10_900_000);
+        assert_eq!(w.by_half, [(600_000, 70), (300_000, 30)]);
+        // The window closes in frame 210 at 1.1000 s: 10 ms and 10 frames more of half B.
+        let closed = w.closed(&Open::at(210, 11_000_000));
+        assert_eq!(closed.by_half, [(60.0, 70), (40.0, 40)]);
+        assert_eq!((closed.frames, closed.processor), (110, 100.0));
+    }
+
+    /// Every 16th batch of slots of a thread is timed, and counts for sixteen.
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_of_slots_in_sixteen_is_timed_for_sixteen() {
+        if !on() {
+            println!("SKIPPED a_batch_of_slots_in_sixteen_is_timed_for_sixteen: VICTORY_METAL_FRAME_THREAD=1 is not set");
+            return;
+        }
+        std::thread::spawn(|| {
+            let timed: Vec<bool> = (0..32).map(|_| slots_timer().is_some()).collect();
+            assert_eq!(timed.iter().filter(|&&t| t).count(), 2);
+            assert!(timed[15] && timed[31]);
+            slots_timed(Some(Instant::now() - Duration::from_micros(50)));
+            slots_timed(None);
+            let mut ns = 0;
+            mine(false, |w| ns = w.ns[Part::Slots as usize]);
+            assert!((800_000..2_000_000).contains(&ns), "{ns}");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn each_thread_has_its_line_by_what_it_does() {
-        let w = |id, processor: f64, calls, parts| Window { id, ms: 5000.0, frames: 100, processor, parts, calls, waits: 500.0 };
+        // Of the 100 frames 60 were of half A; thread 3 was not seen in half B.
+        let w = |id, processor: f64, calls, parts, commands, b: (f64, u64)| Window {
+            id,
+            ms: 5000.0,
+            frames: 100,
+            processor,
+            parts,
+            calls,
+            waits: 500.0,
+            commands,
+            by_half: [(processor - b.0, 100 - b.1), b],
+        };
         let out = lines(vec![
-            w(3, 900.0, [0, 0, 400], [0.0; PARTS]),
-            w(1, 2500.0, [300, 100, 100], [800.0, 300.0, 100.0, 200.0, 50.0]),
-            w(4, 1200.0, [0, 0, 200], [0.0; PARTS]),
+            w(3, 900.0, [0, 0, 400], [0.0; PARTS], 0, (0.0, 0)),
+            w(1, 2500.0, [300, 100, 100], [800.0, 300.0, 100.0, 200.0, 50.0, 1200.0, 150.0, 20.0], 30_000, (900.0, 40)),
+            w(4, 1200.0, [0, 0, 200], [0.0, 0.0, 0.0, 0.0, 0.0, 3100.0, 390.0, 70.0], 183_000, (400.0, 40)),
         ]);
         assert_eq!(out, [
             "frame thread 1 submits and presents and closes 1.0 lists (5.0 s, 100 frames of 50.0 ms; per frame): processor 25.00 ms; \
              in execute 8.00 ms (3.0 times: heap_sync 3.00, upload_viewed 1.00, the rest 4.00); in present 2.00 ms (behind the one before 0.50); \
-             GPU waits 5.00 ms; the title's own and other waits 35.00 ms",
-            "frame threads closing lists alone (per frame): 4 processor 12.00 ms, 2.0 lists, GPU waits 5.00 ms | \
-             3 processor 9.00 ms, 4.0 lists, GPU waits 5.00 ms",
+             GPU waits 5.00 ms; the title's own and other waits 35.00 ms; its lists: processor by half (A 26.67, B 22.50), \
+             recording 12.00 ms by the clock, slots while recording ~1.50 ms, at Close 0.20 ms, 300 commands",
+            "frame threads closing lists alone (per frame): 4 processor 12.00 ms (A 13.33, B 10.00), recording 31.00 ms by the clock, \
+             slots while recording ~3.90 ms, at Close 0.70 ms, 1830 commands, 2.0 lists, GPU waits 5.00 ms | \
+             3 processor 9.00 ms (A 9.00, B -), recording 0.00 ms by the clock, slots while recording ~0.00 ms, at Close 0.00 ms, \
+             0 commands, 4.0 lists, GPU waits 5.00 ms",
         ]);
     }
 }

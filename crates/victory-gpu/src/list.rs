@@ -2016,6 +2016,8 @@ fn count_draw() {
         c.add(cell::DRAWS, 1);
         c.add(cell::TITLE_DRAWS, 1);
     });
+    // mac: the recording thread's commands (`VICTORY_METAL_FRAME_THREAD=1`, log only; one load without it).
+    crate::metal::frame_thread::command();
     if mine.is_some() {
         return;
     }
@@ -2134,6 +2136,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
+    crate::metal::frame_thread::command();
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(windows))]
