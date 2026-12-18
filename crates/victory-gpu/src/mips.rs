@@ -1033,6 +1033,16 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    // mac (`VICTORY_MIPS_TEXTURE_EARLY=1`): the texture the upload goes into
+    // is made here, on this storage worker and before the handles' lock.
+    #[cfg(windows)]
+    if let Some(Op::Upload { into, .. }) = &d.upload
+        && texture_early()
+        && !into.asked()
+    {
+        let _ = into.texture();
+        MADE_EARLY.fetch_add(1, Relaxed);
+    }
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -2009,6 +2019,11 @@ pub(crate) fn line(frames: u64) {
     if untold != 0 {
         tracing::info!("mip handles, {frames} frames: reads into a buffer that did not tell the guards of their write {untold}");
     }
+    // mac (`VICTORY_MIPS_TEXTURE_EARLY=1`): only where there were any.
+    let early = MADE_EARLY.swap(0, Relaxed);
+    if early != 0 {
+        tracing::info!("mip handles, {frames} frames: textures made by the storage worker that detiled their read {early}");
+    }
     tracing::info!(
         "kept mip textures, {frames} frames: changes answered from a shown texture {}, from a kept one {}, not found {}; \
          reads not made {} ({:.1} MiB); textures kept {}, dropped for the ceiling {} ({:.1} MiB), kept ones replaced {}, \
@@ -2117,6 +2132,34 @@ pub fn buffer_unwatched() -> bool {
     });
     on && (!halves || crate::frame::half_b(crate::frame::current()))
 }
+
+/// mac: `VICTORY_MIPS_TEXTURE_EARLY=1` (off by default; series 5,
+/// report_eva_delivery.md D4), with `VICTORY_MIPS_ON_CARD`: the Metal
+/// texture a read's upload goes into is made by the storage worker that
+/// detiled the read ([`landed`]), outside the handles' lock, where it was
+/// made by the drain on the submitting thread
+/// (`crate::metal::mipcard::record`), which now finds it made. The same
+/// texture, made once (`Hosted::texture`), some milliseconds sooner; for a
+/// handle released before the drain it is made for nothing. With
+/// `VICTORY_METAL_AB=tex_early` in every other 64 frames.
+#[cfg(windows)]
+fn texture_early() -> bool {
+    static SET: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, halves) = *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_MIPS_TEXTURE_EARLY").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "tex_early");
+        if on {
+            tracing::info!(halves = asked, "VICTORY_MIPS_TEXTURE_EARLY=1: a mip handle's texture is made by the storage worker that detiled its read");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=tex_early does nothing: its switch (VICTORY_MIPS_TEXTURE_EARLY=1) is off");
+        }
+        (on, on && asked)
+    });
+    on && (!halves || crate::frame::half_b(crate::frame::current()))
+}
+
+/// Textures made by a storage worker ([`texture_early`]), since the line.
+static MADE_EARLY: AtomicU64 = AtomicU64::new(0);
 
 /// Reads into a buffer that did not tell the guards ([`buffer_unwatched`]), since the line.
 static UNTOLD: AtomicU64 = AtomicU64::new(0);
