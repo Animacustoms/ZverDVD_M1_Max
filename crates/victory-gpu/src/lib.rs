@@ -338,6 +338,13 @@ pub fn metal_thread_cpu_ns() -> Option<u64> {
     if metal::on() { metal::thread_cpu_ns() } else { None }
 }
 
+/// mac: whether the frame now is of half B of `VICTORY_METAL_AB` (every
+/// other 64 frames): for a switch with halves outside this crate
+/// (`victory_hle`'s `VICTORY_THREAD_PRIORITY=idle`).
+pub fn ab_half_b() -> bool {
+    frame::half_b(frame::current())
+}
+
 /// mac: the calling thread's priority as macOS has it, base and current
 /// (`None` without the Metal bridge).
 #[cfg(windows)]
