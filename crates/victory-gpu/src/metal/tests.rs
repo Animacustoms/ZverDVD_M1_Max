@@ -2230,3 +2230,97 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     // SAFETY: ours, no longer used.
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
 }
+
+/// `VICTORY_METAL_PASS_HOIST`'s group (`ph_group`, not yet used by the
+/// encoding), over streams made up for it: a group takes the passes after
+/// its first that continue the one before (the same targets, no clear),
+/// prep of ours (indirect draws) allowed, up to the last with prep; a pass
+/// that does not continue, a barrier of the title's with `barriers` 1, the
+/// ring's limit and a pass of rectangle expansions end it. Needs the bridge
+/// alone (no GPU work).
+#[test]
+fn a_pass_hoist_group_takes_the_passes_its_rules_allow() {
+    use crate::metal::bridge::PhTest;
+    use stream::{Attachment, Indirect};
+    let name = "a_pass_hoist_group_takes_the_passes_its_rules_allow";
+    let Some(m) = bridge(name) else { return };
+    // A pass on target `texture` (`clear`: it clears it), with `draw`'s commands in it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Direct,
+        Indirect,
+        Rects,
+    }
+    let pass = |s: &mut Stream, texture: Handle, clear: bool, what: In| {
+        let target = Attachment { texture, load: u8::from(clear), ..Default::default() };
+        s.pass(&[(target, [0.0; 4])], None, None, (64, 64), 1, 1);
+        match what {
+            In::Direct => s.draw(3, 0, 3, 1, 0),
+            In::Indirect => s.indirect(Indirect::Draw { primitive: 3 }, (0x2000, 0), 16, 1, None, 1),
+            In::Rects => s.expand_rects_indirect(0, 0x2000, 0, 16, 3, 1, None, &[]),
+        }
+        s.end_pass();
+    };
+    // The words of the stream, the K_PASS words in order, and the group from the first.
+    let group = |s: &mut Stream, first_prep: bool, barriers: u64, pass_max: u64| -> (Vec<u64>, PhTest) {
+        let words = s.sealed().to_vec();
+        let mut passes = Vec::new();
+        let mut at = 0;
+        while at < words.len() {
+            let (kind, len) = (words[at] & 0xffff, (words[at] >> 16) & 0xffff);
+            if kind == 5 {
+                passes.push(at as u64);
+            }
+            at += len.max(1) as usize;
+        }
+        let a = PhTest { pass: passes[0], level: 1, first_prep: u64::from(first_prep), barriers, pass_max, ring: 1000, ..Default::default() };
+        (passes, m.ph_test(&words, a))
+    };
+    const T: Handle = 0x1000;
+    const U: Handle = 0x1100;
+    let (stream, not_continued, barrier, limit, rects) = (0, 1, 2, 3, 4);
+    let made = |passes: &[(Handle, bool, In)], barrier_before: Option<usize>| {
+        let mut s = Stream::default();
+        for (i, &(texture, clear, what)) in passes.iter().enumerate() {
+            if barrier_before == Some(i) {
+                s.barrier();
+            }
+            pass(&mut s, texture, clear, what);
+        }
+        s
+    };
+    // One pass alone: no group.
+    let (_, g) = group(&mut made(&[(T, true, In::Indirect)], None), true, 1, 100);
+    assert_eq!((g.end, g.passes, g.hoisted, g.why), (0, 0, 0, stream), "one pass");
+    // Three passes with prep, then one on another target: the two after the first.
+    let three = [(T, true, In::Indirect), (T, false, In::Indirect), (T, false, In::Indirect), (U, false, In::Direct)];
+    let (p, g) = group(&mut made(&three, None), true, 1, 50);
+    assert_eq!((g.end, g.passes, g.hoisted, g.why), (p[2], 2, 2, not_continued), "a group of three");
+    // A pass without prep in between is taken, and one after the last with prep is not of the group.
+    let between = [(T, true, In::Indirect), (T, false, In::Direct), (T, false, In::Indirect), (T, false, In::Direct)];
+    let (p, g) = group(&mut made(&between, None), true, 1, 100);
+    assert_eq!((g.end, g.passes, g.hoisted, g.why), (p[2], 2, 1, stream), "a pass without prep between");
+    // A pass that clears its target does not continue.
+    let clears = [(T, true, In::Indirect), (T, true, In::Indirect)];
+    let (_, g) = group(&mut made(&clears, None), true, 1, 100);
+    assert_eq!((g.end, g.why), (0, not_continued), "a clear");
+    // The title's barrier before the second pass: the group ends there with `barriers` 1, goes on with 2.
+    let two = [(T, true, In::Indirect), (T, false, In::Indirect)];
+    let (p, g1) = group(&mut made(&two, Some(1)), true, 1, 100);
+    let (_, g2) = group(&mut made(&two, Some(1)), true, 2, 100);
+    assert_eq!((g1.end, g1.why, g2.end, g2.why), (0, barrier, p[1], stream), "a barrier between");
+    // The ring's limit, a quarter of 1000: passes with prep (the first's own too) times the largest pass; nothing
+    // while the largest pass is not known.
+    let (p, g) = group(&mut made(&three, None), true, 1, 100);
+    assert_eq!((g.end, g.hoisted, g.why), (p[1], 1, limit), "three of 100 with the first's own are 300: over 250");
+    let (p, g) = group(&mut made(&three, None), false, 1, 120);
+    assert_eq!((g.end, g.hoisted, g.why), (p[2], 2, not_continued), "two of 120 after a first without prep: 240");
+    let (p, g) = group(&mut made(&three, None), true, 1, 120);
+    assert_eq!((g.end, g.hoisted, g.why), (p[1], 1, limit), "with the first's own: 360 over 250 at the third");
+    let (_, g) = group(&mut made(&three, None), true, 1, 0);
+    assert_eq!((g.end, g.why), (0, limit), "the largest pass not known yet");
+    // A pass of rectangle expansions ends it.
+    let with_rects = [(T, true, In::Indirect), (T, false, In::Indirect), (T, false, In::Rects)];
+    let (p, g) = group(&mut made(&with_rects, None), true, 1, 100);
+    assert_eq!((g.end, g.hoisted, g.why), (p[1], 1, rects), "rectangle expansions");
+}

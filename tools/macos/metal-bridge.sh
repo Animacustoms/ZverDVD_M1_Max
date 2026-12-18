@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4869,6 +4869,99 @@ static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_
         i += l;
     }
     return 1;
+}
+// VICTORY_METAL_PASS_HOIST (series 3's C3; spec_series3_timur.md, the rules agreed on 17 December): written
+// 18 December as `ph_group` and its test entry alone, which the encoding does not call yet (it is to be put into
+// K_PASS step by step, each step built and tested). A pass that continues the open one but for the work of ours it
+// needs before it (indirect draws' clamps, pulled mesh draws' prep and kernels) ends the encoder today; done for a
+// group of such passes at its first pass, the passes would stay in one encoder.
+// What ended a group (`ph_found.why`): the stream (no K_END_PASS and K_PASS after it), a pass that does not continue
+// the one before, the title's barrier before a pass (with `barriers` 1), the ring's limit, a pass of rectangle
+// expansions (K_EXPAND_RECTS_INDIRECT; G1's vertex programs need none, so such a pass is rare and is let be).
+enum { PH_STREAM, PH_NOT_CONTINUED, PH_BARRIER, PH_LIMIT, PH_RECTS, PH_WHYS };
+// A group: the K_PASS word of its last pass with prep (0: none, no group), the passes it takes after the first, of
+// them those with prep, and what ended it.
+struct ph_found { u64 end; int passes, hoisted, why; };
+// Whether pass `o` (K_PASS operands, its commands from word `at`) may continue the pass before it (`cur`; `vp_set`,
+// `sc_set`: whether the encoder will have a viewport, a scissor set): as `mp_continues`, but prep of ours allowed
+// (`*prep`: it has some), counting nothing, and a pass of rectangle expansions never (`*why` PH_RECTS).
+static int ph_continues(const u64 *w, u64 words, u64 at, const u64 *o, const u64 *cur, int vp_set, int sc_set, int level, int *prep, int *why)
+{
+    int clear = 0;
+    *prep = 0;
+    if (!bpx_same_targets(o, cur, &clear) || clear) return 0;
+    for (int q = 0; q < 10; q++) {
+        const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
+        if (o[i] && ((o[i + 2] >> 8) & 0xff) % 2 != ((cur[i + 2] >> 8) & 0xff) % 2) return 0;
+    }
+    if (level < 2 && o[40] && (o[42] & K_PASS_DEPTH_READ_ONLY) && !(cur[42] & K_PASS_DEPTH_READ_ONLY)) return 0;
+    int vp = 0, sc = 0, drawn = 0;
+    for (u64 i = at; i < words;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || i + l > words || k == K_END_PASS || k == K_PASS) break;
+        if (k == K_EXPAND_RECTS_INDIRECT) { *why = PH_RECTS; return 0; }
+        if (k == K_INDIRECT || k == K_PARGS) *prep = 1;
+        if (k == K_VIEWPORTS) vp = 1;
+        else if (k == K_SCISSORS) sc = 1;
+        else if (!drawn && (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY || k == K_INDIRECT)) {
+            drawn = 1;
+            if ((vp_set && !vp) || (sc_set && !sc)) return 0;
+        }
+        i += l;
+    }
+    return 1;
+}
+// The group the pass whose K_PASS operands are `first` and whose commands begin at word `at` would begin: the passes
+// after it that continue the one before each (prep of ours allowed), up to the last of them with prep; a pass after
+// that without prep continues as today (`mp_continues`). `first_prep`: whether the first pass has prep of its own.
+// The group's prep takes one place in the ring, so it is closed before a pass with prep that would make the passes
+// with prep times the largest pass of the drive (`pass_max` bytes of the ring; 0, not known yet: no group) more than a
+// quarter of the ring (`ring` bytes). `barriers`: 1, a pass with a barrier of the title's before it ends the group;
+// 2, the group goes on through it (with VICTORY_METAL_RR_FRAG_WAIT=3 a prep encoder does not wait for the pass
+// before it either).
+static struct ph_found ph_group(const u64 *w, u64 words, u64 at, const u64 *first, int level, int first_prep, int barriers,
+                                u64 pass_max, u64 ring)
+{
+    struct ph_found f = {0, 0, 0, PH_STREAM};
+    const u64 *cur = first;
+    int vp = 0, sc = 0, preps = first_prep != 0, passes = 0;
+    for (;;) {
+        // To the open pass's end, with what it sets.
+        while (at < words) {
+            const u64 k = w[at] & 0xffff, l = (w[at] >> 16) & 0xffff;
+            if (!l || at + l > words || k == K_END_PASS || k == K_PASS) break;
+            if (k == K_VIEWPORTS) vp = 1;
+            else if (k == K_SCISSORS) sc = 1;
+            at += l;
+        }
+        if (at >= words || (w[at] & 0xffff) != K_END_PASS || !((w[at] >> 16) & 0xffff)) { f.why = PH_STREAM; break; }
+        u64 nx = at + ((w[at] >> 16) & 0xffff);
+        int barrier = 0;
+        while (nx < words && (w[nx] & 0xffff) == K_BARRIER && ((w[nx] >> 16) & 0xffff)) { barrier = 1; nx += (w[nx] >> 16) & 0xffff; }
+        if (nx >= words || (w[nx] & 0xffff) != K_PASS || ((w[nx] >> 16) & 0xffff) != 53 || nx + 53 > words) { f.why = PH_STREAM; break; }
+        if (barrier && barriers < 2) { f.why = PH_BARRIER; break; }
+        const u64 *o = w + nx + 1;
+        int prep = 0, why = PH_NOT_CONTINUED;
+        if (!ph_continues(w, words, nx + 53, o, cur, vp, sc, level, &prep, &why)) { f.why = why; break; }
+        if (prep && (!pass_max || !ring || (u64)(preps + 1) * pass_max > ring / 4)) { f.why = PH_LIMIT; break; }
+        passes++;
+        if (prep) { preps++; f.end = nx; f.hoisted++; f.passes = passes; }
+        cur = o;
+        at = nx + 53;
+    }
+    return f;
+}
+// For the tests (`ph_test`): `ph_group` of stream `words` (`len` of them) from the K_PASS at word `pass`.
+struct ph_test_args { u64 words, len, pass, level, first_prep, barriers, pass_max, ring, end, passes, hoisted, why; };
+static NTSTATUS ph_test(void *p)
+{
+    struct ph_test_args *a = p;
+    const u64 *w = (const u64 *)(uintptr_t)a->words;
+    if (a->pass + 53 > a->len || (w[a->pass] & 0xffff) != K_PASS || ((w[a->pass] >> 16) & 0xffff) != 53) { a->why = ~0ull; return 0; }
+    const struct ph_found f = ph_group(w, a->len, a->pass + 53, w + a->pass + 1, (int)a->level, (int)a->first_prep, (int)a->barriers,
+                                       a->pass_max, a->ring);
+    a->end = f.end; a->passes = (u64)f.passes; a->hoisted = (u64)f.hoisted; a->why = (u64)f.why;
+    return 0;
 }
 // The counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
 static int mp_text(char *line, size_t size, const char *lead)
@@ -10778,6 +10871,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     thread_cpu,
     pad_count,
     bf_count,
+    ph_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

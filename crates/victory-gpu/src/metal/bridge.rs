@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,32 @@ pub(crate) enum Call {
     PadCount = 23,
     #[cfg(test)]
     BarrierFreeCount = 24,
+    #[cfg(test)]
+    PhTest = 25,
+}
+
+/// `ph_test`: the bridge's `ph_group` (`VICTORY_METAL_PASS_HOIST`, not yet
+/// used by the encoding) of a stream, from the pass at word `pass`: the
+/// group's last pass with prep (`end`, its word; 0 none), the passes after
+/// the first it takes and those of them with prep, and what ended it
+/// (`why`: 0 the stream, 1 a pass that does not continue, 2 a barrier, 3 the
+/// ring's limit, 4 rectangle expansions; all ones: no pass at `pass`).
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhTest {
+    pub(crate) words: u64,
+    pub(crate) len: u64,
+    pub(crate) pass: u64,
+    pub(crate) level: u64,
+    pub(crate) first_prep: u64,
+    pub(crate) barriers: u64,
+    pub(crate) pass_max: u64,
+    pub(crate) ring: u64,
+    pub(crate) end: u64,
+    pub(crate) passes: u64,
+    pub(crate) hoisted: u64,
+    pub(crate) why: u64,
 }
 
 /// `bf_count`: `VICTORY_METAL_BARRIER_FREE`'s counts since the start: the
@@ -570,6 +596,17 @@ impl Bridge {
         // SAFETY: the entry's struct, three words it writes.
         unsafe { self.call(Call::ThreadCpu, &mut words) };
         words
+    }
+
+    /// [`PhTest`]: `ph_group` of `words` as `a` asks (its `words` and `len`
+    /// are filled here).
+    #[cfg(test)]
+    pub(crate) fn ph_test(&self, words: &[u64], mut a: PhTest) -> PhTest {
+        a.words = words.as_ptr() as u64;
+        a.len = words.len() as u64;
+        // SAFETY: the entry's struct; `words` outlives the call, which only reads them.
+        unsafe { self.call(Call::PhTest, &mut a) };
+        a
     }
 
     /// [`BarrierFreeCount`] as it stands.
