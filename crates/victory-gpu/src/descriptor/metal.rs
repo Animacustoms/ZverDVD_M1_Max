@@ -4523,6 +4523,115 @@ mod tests {
         }
     }
 
+    /// `VICTORY_METAL_NOBOUNDS_ALL`: writes to textures are not guarded as
+    /// those to buffers are. A program built without the converter's bounds
+    /// checks, run over more threads than its textures have texels, writes
+    /// through views of a second level: past the level's edge, and past the
+    /// whole texture's. What is asked of Metal: the level is written as far as
+    /// it goes, the level above it and a texture beside it stay as they were,
+    /// and no command buffer fails. (Not promised by a document: this says
+    /// what the GPU here does. Review of 17 December.)
+    #[test]
+    fn texture_writes_past_a_level_without_bounds_checks_change_nothing_else() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "texture_writes_past_a_level_without_bounds_checks_change_nothing_else";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        if flags.is_some_and(|f| f & 1 == 0) {
+            println!("SKIPPED {name}: the converter's mask leaves every bounds check out");
+            return;
+        }
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let program = victory_shader::emit::test_programs::reads_its_own_texture(false);
+        let container = with_root_signature(&program, &layout.serialize()).expect("root signature");
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        // 64 x 64 and 32 x 32, of RGBA32F: the program's three through their second levels, and one beside them.
+        const N: usize = 64;
+        let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(8 << 20).expect("buffer"));
+        let textures = [(); 4].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written_mips(N as u64, N as u32, 2, 2)).expect("a texture"));
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures[..3].iter().enumerate() {
+            let view = t.view((t.format, kind, 1, 1, 0, 1, 0)).expect("a view of the second level");
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        // What every level holds before: 7 and its place in the buffer.
+        // SAFETY: the GPU is idle when they are looked at; 64 x 64 texels of 16 bytes, and five such images.
+        let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 8 * N * N * 4)) };
+        for (i, v) in given.iter_mut().enumerate() {
+            *v = 7.0 + (i % 4096) as f32;
+        }
+        let image = |level: u32| (16 * (N as u64 >> level), 16 * ((N * N) as u64 >> (2 * level)), [N as u32 >> level, N as u32 >> level, 1]);
+        for (checked, pipeline) in [(true, m.compute_pipeline(&container)), (false, m.compute_pipeline_unchecked(&container))] {
+            let pipeline = pipeline.expect("pipeline");
+            let mut s = crate::metal::Stream::default();
+            for t in &textures {
+                for level in 0..2 {
+                    let (row, bytes, size) = image(level);
+                    s.upload(from.handle, 0, row, bytes, t.handle, level, 0, [0; 3], size);
+                }
+            }
+            s.barrier();
+            // 80 x 80 threads over levels of 32 x 32, in textures of 64 x 64.
+            s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &[0; 16], [10, 10, 1]);
+            s.barrier();
+            for (i, t) in textures.iter().enumerate() {
+                for level in 0..2 {
+                    let (row, bytes, size) = image(level);
+                    s.download(t.handle, level, 0, [0; 3], size, out.handle, (2 * i as u64 + u64::from(level)) * image(0).1, row, bytes);
+                }
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+            let errors = m.errors();
+            let texel = |texture: usize, level: usize, x: usize, y: usize| -> [f32; 4] {
+                let at = (2 * texture + level) * N * N * 4 + (y * (N >> level) + x) * 4;
+                [got[at], got[at + 1], got[at + 2], got[at + 3]]
+            };
+            let before = |level: usize, x: usize, y: usize| -> [f32; 4] { std::array::from_fn(|c| given[(y * (N >> level) + x) * 4 + c]) };
+            // The levels above the written ones, and the texture beside them.
+            let mut changed = 0;
+            for texture in 0..4 {
+                for level in 0..2 {
+                    if texture < 3 && level == 1 {
+                        continue;
+                    }
+                    for y in 0..N >> level {
+                        for x in 0..N >> level {
+                            changed += usize::from(texel(texture, level, x, y) != before(level, x, y));
+                        }
+                    }
+                }
+            }
+            // The written levels, all of them.
+            let mut wrong = 0;
+            for y in 0..N / 2 {
+                for x in 0..N / 2 {
+                    let place = [x as f32, y as f32, x as f32, y as f32];
+                    let old = before(1, x, y);
+                    let new: [f32; 4] = std::array::from_fn(|c| 0.5 * old[c] + place[c]);
+                    let sum: [f32; 4] = std::array::from_fn(|c| old[c] + new[c]);
+                    wrong += usize::from([texel(0, 1, x, y), texel(1, 1, x, y), texel(2, 1, x, y)] != [place, new, sum]);
+                }
+            }
+            println!("{name}: bounds checks {checked}: {changed} texels changed outside the levels written, {wrong} wrong inside them, GPU errors {errors}");
+            assert_eq!((changed, wrong, errors), (0, 0, 0), "bounds checks {checked}");
+            m.release(pipeline.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
     /// A view the program reads in a branch alone, which no run takes: its
     /// slot is as the title left it, here a texture's, with a least level
     /// above 0, which as a buffer's words are some bytes at address 0. The

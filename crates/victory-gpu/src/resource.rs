@@ -3378,6 +3378,12 @@ pub(crate) fn test_texture_written(width: u64, height: u32, format: u32) -> This
     test_texture_flags(width, height, format, 1, 4)
 }
 
+/// Tests: a texture shaders write, of `mips` levels.
+#[cfg(test)]
+pub(crate) fn test_texture_written_mips(width: u64, height: u32, format: u32, mips: u16) -> This {
+    test_texture_shaped(width, height, format, 1, 4, 1, mips)
+}
+
 /// A depth target (D32_FLOAT).
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_depth(width: u64, height: u32) -> This {
