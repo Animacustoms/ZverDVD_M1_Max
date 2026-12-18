@@ -72,7 +72,9 @@ pub(crate) const RECORDED_SHIFT: u32 = 44;
 /// The last three cells are the tests' own: a sum, one taken thread by
 /// thread, and the largest value with it.
 const CELLS: usize = cell::STREAMING + crate::metal::streaming::COUNTERS + 3;
+#[cfg(test)]
 const TEST_SUM: usize = CELLS - 3;
+#[cfg(test)]
 const TEST_BY_THREAD: usize = CELLS - 2;
 const TEST_MAX: usize = CELLS - 1;
 
