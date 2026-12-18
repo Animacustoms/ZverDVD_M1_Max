@@ -940,6 +940,19 @@ fn a_16_bit_value_is_widened_by_the_vertex_program_to_the_bits_the_compute_form_
         // The channels: the tint's low half; f32(group 0) and f32(thread 0) and 0.25, whose low halves are 0.
         assert_eq!(l[4..], [v, 0], "draw {i}: the packed attribute (the compute form's widening of it {:#x})", p[4]);
     }
+    // 2b. The same draws' picture through the bridge's ring: the plain form's, then the lean one's, bit for bit.
+    let read_all = test_programs::pixel_reading(0b1111);
+    let (plain_render, lean_render) = (render_of(m, &plain.vertex, &read_all), render_of(m, &lean.vertex, &read_all));
+    b.run_form_with(of_value, 8, 1, &plain, 32, plain_render, true);
+    let plain_picture = b.texels();
+    b.run_form_with(of_value, 8, 1, &lean, 24, lean_render, true);
+    let lean_picture = b.texels();
+    let lit = plain_picture.iter().filter(|t| t.iter().any(|&c| c != 0)).count();
+    assert!(lit > 0, "the plain form draws something");
+    if let Some(k) = (0..plain_picture.len()).find(|&k| plain_picture[k] != lean_picture[k]) {
+        panic!("texel {k} is {:x?} with the packed form, {:x?} with the plain one", lean_picture[k], plain_picture[k]);
+    }
+    println!("{name}: the picture of 8 draws through the bridge's ring: {lit} texels lit, the same bits");
     // 3. The vertex program's widening: every value in our ring, four a pixel, a triangle a pixel.
     let render = render_of(m, &lean.vertex, &test_programs::pixel_reading_flat(0b1111));
     let pixels = (SIDE * SIDE) as usize;
@@ -1001,7 +1014,7 @@ fn a_16_bit_value_is_widened_by_the_vertex_program_to_the_bits_the_compute_form_
     );
     let shown: Vec<String> = differ.iter().take(8).map(|&v| format!("{v:#06x}: {:#x} by the compute form, {:#x} by the vertex program", by_compute[v], by_vertex[v])).collect();
     assert!(differ.is_empty(), "{} values widened otherwise: {}", differ.len(), shown.join("; "));
-    for h in [unread, lean_unread, render, ring.handle] {
+    for h in [unread, lean_unread, plain_render, lean_render, render, ring.handle] {
         m.release(h);
     }
 }
