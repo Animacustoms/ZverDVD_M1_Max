@@ -1207,6 +1207,12 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
     let mut alone = [0u64; 4];
     let mut forms: HashSet<String> = HashSet::new();
     let mut total = 0u64;
+    // `half` (`VICTORY_METAL_PULL_LEAN=f16`, MM2; Eva's review of 18
+    // December, test 4): the lean forms that have a 16-bit float to pack
+    // (`emit::pull_packs`), made with it: packed, a vertex's bytes with
+    // `reads` alone and packed, not translated with it.
+    let mut halves: HashMap<(String, PullKeep), Option<u32>> = HashMap::new();
+    let mut f16 = [0u64; 4];
     for line in pairs.lines().map(str::trim).filter(|l| !l.is_empty()) {
         total += 1;
         let (mesh, pixel) = match line.split_once(',') {
@@ -1271,6 +1277,23 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
                     Some(_) => *refused.entry("its vertex is no shorter").or_default() += 1,
                     None => *refused.entry("it is not translated").or_default() += 1,
                 }
+                let lean_bytes = leans.get(&(mesh.to_owned(), keep)).copied().flatten().filter(|&b| b < stride);
+                let console = std::fs::read(dir.join(format!("{mesh}.mesh.cdxil"))).unwrap_or_default();
+                if let Some(lean_bytes) = lean_bytes.filter(|_| crate::emit::pull_packs(&console, &keep)) {
+                    let half = PullKeep { half: true, ..keep };
+                    let made = halves.entry((mesh.to_owned(), keep)).or_insert_with(|| {
+                        let dxil = translated(mesh, "mesh", Options { pull_keep: Some(half), ..options })?;
+                        Some(pull_parts(&dxil)?.0)
+                    });
+                    match *made {
+                        Some(bytes) => {
+                            f16[0] += 1;
+                            f16[1] += u64::from(lean_bytes);
+                            f16[2] += u64::from(bytes);
+                        }
+                        None => f16[3] += 1,
+                    }
+                }
             }
         }
     }
@@ -1307,5 +1330,15 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
         "pull_lean_pairs: plain forms {}, lean forms {} (different sets of channels of a program)",
         forms.len(),
         leans.values().filter(|l| l.is_some()).count()
+    );
+    println!(
+        "pull_lean_pairs: f16: pairs whose lean form keeps a 16-bit float {}: packed {} (a vertex {:.1} bytes, {:.1} with reads alone), \
+         not translated with it {} (they keep the reads form); different packed forms {}",
+        f16[0] + f16[3],
+        f16[0],
+        per(f16[2], f16[0]),
+        per(f16[1], f16[0]),
+        f16[3],
+        halves.values().filter(|h| h.is_some()).count()
     );
 }

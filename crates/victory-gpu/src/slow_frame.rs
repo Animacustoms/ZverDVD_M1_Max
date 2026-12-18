@@ -66,6 +66,9 @@ struct Parts {
     upload: Span,
     present: Duration,
     recorded: Vec<Recorded>,
+    /// The mip handles' drain (`metal::mipcard`): operations recorded,
+    /// bytes uploaded, textures Metal was asked for there.
+    drain: [u64; 3],
 }
 
 /// The counters that only grow, as they stood when the frame began: the
@@ -108,6 +111,18 @@ impl Parts {
         }
     }
 
+    /// `lists` lists of `thread` at once, with their time.
+    fn recorded_many(&mut self, thread: u32, lists: u32, time: Span) {
+        match self.recorded.iter_mut().find(|r| r.thread == thread) {
+            Some(r) => {
+                r.lists += lists;
+                r.time.sum += time.sum;
+                r.time.longest = r.time.longest.max(time.longest);
+            }
+            None => self.recorded.push(Recorded { thread, lists, time }),
+        }
+    }
+
     /// The frame ended at `now`: its line's text. `since`: the growing
     /// counters over the frame; `guard_longest`: the longest wait for the
     /// guard lock in it; `recording_timed`: whether lists' times were read.
@@ -126,10 +141,14 @@ impl Parts {
                 self.recorded.iter().map(|r| format!("{} {} lists {} ({})", r.thread, r.lists, short(r.time.sum), longest(r.time.longest))).collect();
             format!("recording by the clock: {}", threads.join(" | "))
         };
+        // The mip handles' drain, where the frame had one.
+        let [ops, bytes, made] = self.drain;
+        let drain =
+            if ops == 0 { String::new() } else { format!("; mip drain {ops} operations, {:.1} MiB uploaded, {made} textures made", bytes as f64 / (1 << 20) as f64) };
         format!(
             "slow frame {frame} parts: {:.1} ms; executes {} (first at {:.1} ms, last at {:.1} ms, the longest gap {:.1} ms after execute {}); \
              in execute {}; heap sync {}; upload_viewed {}; waits ms: {}; present {:.1} ms; {recording}; guard lock waits {:.1} ms, the longest {:.1} ms, \
-             write faults {}",
+             write faults {}{drain}",
             ms(lasted),
             self.executes,
             ms(self.first),
@@ -195,9 +214,32 @@ pub(crate) fn presented(took: Duration) {
     with(|p| p.present += took);
 }
 
+/// The mip handles' drain recorded `ops` operations: `bytes` uploaded,
+/// `made` textures Metal was asked for (report_eva_delivery.md, instrument 5).
+pub(crate) fn drained(ops: u64, bytes: u64, made: u64) {
+    if ops != 0 {
+        with(|p| {
+            for (sum, n) in p.drain.iter_mut().zip([ops, bytes, made]) {
+                *sum += n;
+            }
+        });
+    }
+}
+
 /// A list recorded from its Reset was closed by `thread` after `took`.
+/// mac (`VICTORY_RECORDING_CHEAP=counts`): kept in the thread's own cells
+/// (`crate::thread_counts`) and taken when the frame changes, where without
+/// it every Close of the six recording threads takes this file's one lock.
 pub(crate) fn recorded(thread: u32, took: Duration) {
-    with(|p| p.recorded(thread, took));
+    use crate::thread_counts::{self, RECORDED_SHIFT, cell};
+    let ns = (took.as_nanos() as u64).min((1 << RECORDED_SHIFT) - 1);
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::RECORDED, 1 << RECORDED_SHIFT | ns);
+        c.max(cell::RECORDED_WORST_NS, ns);
+    });
+    if mine.is_none() {
+        with(|p| p.recorded(thread, took));
+    }
 }
 
 /// A frame that ended, for its line if it was slow.
@@ -220,7 +262,15 @@ pub(crate) fn changed() -> Ended {
     let now = Instant::now();
     let (marks, guard_longest, recording_timed) = counters();
     let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-    let parts = frame.0.replace(Parts { began: Some(now), ..Parts::default() }).unwrap_or_default();
+    let mut parts = frame.0.replace(Parts { began: Some(now), ..Parts::default() }).unwrap_or_default();
+    // The lists the threads kept in their own cells (`recorded`).
+    {
+        use crate::thread_counts::{self, RECORDED_SHIFT, cell};
+        for (thread, n, longest) in thread_counts::take_by_thread(cell::RECORDED, cell::RECORDED_WORST_NS) {
+            let (lists, ns) = ((n >> RECORDED_SHIFT) as u32, n & ((1 << RECORDED_SHIFT) - 1));
+            parts.recorded_many(thread, lists, Span { sum: Duration::from_nanos(ns), longest: Duration::from_nanos(longest) });
+        }
+    }
     let before = std::mem::replace(&mut frame.1, marks);
     let since = Marks {
         waits: std::array::from_fn(|k| marks.waits[k].saturating_sub(before.waits[k])),
@@ -250,6 +300,34 @@ fn counters() -> (Marks, Duration, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame with a mip drain says it after the line as it was.
+    #[test]
+    fn a_frame_with_a_mip_drain_says_what_it_drained() {
+        let now = Instant::now();
+        let mut p = Parts { began: Some(now), drain: [12, 5 << 20, 3], ..Parts::default() };
+        let line = p.text(5, Duration::from_millis(120), now + Duration::from_millis(120), Marks::default(), Duration::ZERO, false);
+        assert!(line.ends_with("write faults 0; mip drain 12 operations, 5.0 MiB uploaded, 3 textures made"), "{line}");
+        assert!(Parts::default().text(5, Duration::from_millis(120), now, Marks::default(), Duration::ZERO, false).ends_with("write faults 0"));
+    }
+
+    /// Lists a thread kept in its own cells join those counted one by one.
+    #[test]
+    fn a_threads_lists_taken_at_once_join_those_counted_one_by_one() {
+        let took = Duration::from_millis;
+        let mut p = Parts::default();
+        p.recorded(468, took(6));
+        p.recorded(468, took(16));
+        p.recorded_many(468, 3, Span { sum: took(30), longest: took(12) });
+        p.recorded_many(588, 2, Span { sum: took(71), longest: took(40) });
+        assert_eq!(
+            p.recorded,
+            vec![
+                Recorded { thread: 468, lists: 5, time: Span { sum: took(52), longest: took(16) } },
+                Recorded { thread: 588, lists: 2, time: Span { sum: took(71), longest: took(40) } },
+            ]
+        );
+    }
 
     #[test]
     fn a_slow_frames_line_has_its_parts() {

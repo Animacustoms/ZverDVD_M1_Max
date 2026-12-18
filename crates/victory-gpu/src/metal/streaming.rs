@@ -325,17 +325,39 @@ pub(crate) enum C {
     DetachDropped,
 }
 
-const COUNTERS: usize = C::DetachDropped as usize + 1;
+pub(crate) const COUNTERS: usize = C::DetachDropped as usize + 1;
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
-    N[c as usize].fetch_add(n, Ordering::Relaxed);
+    if !crate::thread_counts::add(crate::thread_counts::cell::STREAMING + c as usize, n) {
+        N[c as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Adds a thread's `counts` ([`tick`]) to the counters: to its own cells
+/// with `VICTORY_RECORDING_CHEAP=counts` (`crate::thread_counts`; [`take`]
+/// adds them), else to the shared ones. A recording thread does this at the
+/// end of every batch of slots it makes ([`flush`]).
+fn spill(counts: [u32; LOCALS]) {
+    let mine = crate::thread_counts::mine(|cells| {
+        for (c, n) in counts.into_iter().enumerate() {
+            if n != 0 {
+                cells.add(crate::thread_counts::cell::STREAMING + c, u64::from(n));
+            }
+        }
+    });
+    if mine.is_some() {
+        return;
+    }
+    for (shared, n) in N.iter().zip(counts) {
+        shared.fetch_add(u64::from(n), Ordering::Relaxed);
+    }
 }
 
 /// Tests: what `c` holds now (other tests and a frame line may add to it or take it meanwhile).
 #[cfg(test)]
 pub(crate) fn counted(c: C) -> u64 {
-    N[c as usize].load(Ordering::Relaxed)
+    N[c as usize].load(Ordering::Relaxed) + crate::thread_counts::sum(crate::thread_counts::cell::STREAMING + c as usize)
 }
 
 /// The counters of what happens per slot (wrap lookups, texture views,
@@ -359,9 +381,7 @@ pub(crate) fn tick(c: C) {
         counts[c as usize] += 1;
         held += 1;
         if held >= FLUSH_AT {
-            for (shared, n) in N.iter().zip(counts) {
-                shared.fetch_add(u64::from(n), Ordering::Relaxed);
-            }
+            spill(counts);
             (counts, held) = ([0; LOCALS], 0);
         }
         l.set((counts, held));
@@ -374,9 +394,7 @@ pub(crate) fn flush() {
     LOCAL.with(|l| {
         let (counts, held) = l.get();
         if held != 0 {
-            for (shared, n) in N.iter().zip(counts) {
-                shared.fetch_add(u64::from(n), Ordering::Relaxed);
-            }
+            spill(counts);
             l.set(([0; LOCALS], 0));
         }
     });
@@ -384,7 +402,8 @@ pub(crate) fn flush() {
 
 /// The counters since the last call.
 fn take() -> [u64; COUNTERS] {
-    let mut taken: [u64; COUNTERS] = std::array::from_fn(|i| N[i].swap(0, Ordering::Relaxed));
+    let own: [u64; COUNTERS] = crate::thread_counts::take_run(crate::thread_counts::cell::STREAMING);
+    let mut taken: [u64; COUNTERS] = std::array::from_fn(|i| N[i].swap(0, Ordering::Relaxed) + own[i]);
     taken[C::Macro as usize] += victory_formats::texture::take_macrotile_count();
     taken
 }
@@ -558,15 +577,15 @@ mod tests {
     #[test]
     fn what_a_thread_counts_reaches_the_shared_counters_when_flushed() {
         // Other tests' lookups may be counted meanwhile: at least these.
-        let before = N[C::WrapTree as usize].load(Ordering::Relaxed);
+        let before = counted(C::WrapTree);
         for _ in 0..3 {
             tick(C::WrapTree);
         }
         flush();
-        assert!(N[C::WrapTree as usize].load(Ordering::Relaxed) >= before + 3);
+        assert!(counted(C::WrapTree) >= before + 3);
         for _ in 0..FLUSH_AT {
             tick(C::WrapTree);
         }
-        assert!(N[C::WrapTree as usize].load(Ordering::Relaxed) >= before + 3 + u64::from(FLUSH_AT), "flushed by itself");
+        assert!(counted(C::WrapTree) >= before + 3 + u64::from(FLUSH_AT), "flushed by itself");
     }
 }

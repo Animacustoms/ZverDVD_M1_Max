@@ -1018,7 +1018,7 @@ mod tests {
     fn a_barriers_class_changes_nothing_but_its_own_bits() {
         let record = |classes: Option<[u8; 3]>| {
             let mut s = Stream::default();
-            let mut barrier = |s: &mut Stream, k: usize, hints: u64| {
+            let barrier = |s: &mut Stream, k: usize, hints: u64| {
                 if let Some(classes) = classes {
                     s.barrier_class(classes[k]);
                 }

@@ -1154,6 +1154,17 @@ fn take_hold(request: &Request) -> Option<victory_gpu::mips::Destination> {
     into
 }
 
+/// Whether `request` holds a mip handle's transient buffer as its
+/// destination (it took the hold at its enqueue, [`hold`], and has it until
+/// it ends): it writes memory of our own, not the title's.
+fn holds_buffer(request: &Request) -> bool {
+    if HELD.load(Ordering::Acquire) == 0 || !address_destination(request) {
+        return false;
+    }
+    let key = (request.destination as usize, request.destination_size);
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(&key))
+}
+
 /// Whether `request`'s address destination is a mip handle itself.
 fn names_handle(request: &Request) -> bool {
     address_destination(request) && victory_gpu::mips::is_handle(request.destination as u64)
@@ -1652,7 +1663,14 @@ fn into_destination_with(
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
-        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        // mac (`VICTORY_MIPS_BUFFER_NOWATCH=1`): not for a read into a mip
+        // handle's transient buffer, which is our own memory with no guard
+        // on it: the guards' lock is not taken for it.
+        let untold = victory_gpu::mips::buffer_unwatched() && holds_buffer(request);
+        if untold {
+            victory_gpu::mips::read_untold();
+        }
+        let _writing = (!untold).then(|| victory_gpu::kernel_will_write(request.destination as usize, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };

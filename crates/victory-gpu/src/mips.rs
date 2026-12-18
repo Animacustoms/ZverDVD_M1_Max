@@ -404,7 +404,8 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    // mac: counted with `VICTORY_METAL_DELIVERY_LOG=1` (`crate::lock_count`).
+    let mut g = crate::lock_count::lock(crate::lock_count::Lock::Handles, &MIPS);
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -655,6 +656,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // mac (`VICTORY_MIPS_OUTSIDE_LOCK=1`): the buffer's memory is asked for
+    // and zeroed here, before the handles' lock: a read may be of megabytes,
+    // and the lock is one the recording threads take.
+    let ahead = outside_lock().then(|| Memory::zeroed(len as usize));
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -706,7 +711,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = ahead.unwrap_or_else(|| Memory::zeroed(len as usize));
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -913,7 +918,16 @@ pub fn landed(into: Destination, ok: bool) {
         Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
-    type Image = Option<(Option<victory_formats::texture::Layout>, u32)>;
+    // A shifted description's layout and first level. mac
+    // (`VICTORY_MIPS_OUTSIDE_LOCK=1`): under the handles' lock only its key
+    // is taken, and the layout is worked out when the lock is let go.
+    enum Shifted {
+        Worked(Option<victory_formats::texture::Layout>),
+        Key([u32; 14]),
+    }
+    type Image = Option<(Shifted, u32)>;
+    let outside = outside_lock();
+    let shifted = |key: &[u32; 14], first: u32| if outside { Shifted::Key(*key) } else { Shifted::Worked(shifted_layout(key, first)) };
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -963,7 +977,7 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = (check.shifted && check.first > 0).then(|| (shifted(&check.key, check.first), check.first));
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -972,7 +986,7 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+            let image = (r.range.shifted && c.first > 0).then(|| (shifted(&r.key, c.first), c.first));
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
@@ -982,7 +996,11 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
-    let shifted_image = |image: Image| match image {
+    let worked = |shifted: Shifted, first: u32| match shifted {
+        Shifted::Worked(layout) => layout,
+        Shifted::Key(key) => shifted_layout(&key, first),
+    };
+    let shifted_image = |image: Image| match image.map(|(shifted, first)| (worked(shifted, first), first)) {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
             premise(PLACE, || {
@@ -1033,6 +1051,16 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    // mac (`VICTORY_MIPS_TEXTURE_EARLY=1`): the texture the upload goes into
+    // is made here, on this storage worker and before the handles' lock.
+    #[cfg(windows)]
+    if let Some(Op::Upload { into, .. }) = &d.upload
+        && texture_early()
+        && !into.asked()
+    {
+        let _ = into.texture();
+        MADE_EARLY.fetch_add(1, Relaxed);
+    }
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -2004,6 +2032,30 @@ pub(crate) fn line(frames: u64) {
         c[OBJECTS_ASKED],
         outstanding as f64 / (1 << 20) as f64,
     );
+    // mac: the handles' two locks (`VICTORY_METAL_DELIVERY_LOG=1`, `crate::lock_count`).
+    if let Some(locks) = crate::lock_count::line(frames) {
+        tracing::info!("{locks}");
+    }
+    // mac (`VICTORY_MIPS_BUFFER_NOWATCH=1`): only where there were any.
+    let untold = UNTOLD.swap(0, Relaxed);
+    if untold != 0 {
+        tracing::info!("mip handles, {frames} frames: reads into a buffer that did not tell the guards of their write {untold}");
+    }
+    // mac (`VICTORY_MIPS_TEXTURE_EARLY=1`): only where there were any.
+    let early = MADE_EARLY.swap(0, Relaxed);
+    if early != 0 {
+        tracing::info!("mip handles, {frames} frames: textures made by the storage worker that detiled their read {early}");
+    }
+    // mac: asks for a handle's texture that waited for another thread's
+    // making of it (the drain behind a storage worker, with that switch).
+    let [met, ns, longest] = mipcard::take_met_making();
+    if met != 0 {
+        tracing::info!(
+            "mip handles, {frames} frames: a texture found being made by another thread {met} times, waited {:.2} ms in all, the longest {:.2} ms",
+            ns as f64 / 1e6,
+            longest as f64 / 1e6
+        );
+    }
     tracing::info!(
         "kept mip textures, {frames} frames: changes answered from a shown texture {}, from a kept one {}, not found {}; \
          reads not made {} ({:.1} MiB); textures kept {}, dropped for the ceiling {} ({:.1} MiB), kept ones replaced {}, \
@@ -2087,6 +2139,89 @@ pub fn left_out() -> u32 {
 pub fn not_applied() -> (u32, u32) {
     NOT_APPLIED.store(true, Relaxed);
     (left_out_asked(), left_out())
+}
+
+/// mac: `VICTORY_MIPS_BUFFER_NOWATCH=1` (off by default; series 5,
+/// report_eva_delivery.md D2), with `VICTORY_MIPS_ON_CARD`: a storage read
+/// into a mip handle's transient buffer does not tell the guards of its
+/// write (`victory_hle` dstorage `into_destination`, `kernel_will_write`).
+/// The buffer is memory of our own heap ([`Memory::zeroed`]): no title
+/// resource lies there and no tracker watches it, so telling the guards
+/// changed nothing, and took their lock twice a read: the lock the title's
+/// write faults wait for. Reads into title memory tell them as before. With
+/// `VICTORY_METAL_AB=buf_nowatch` in every other 64 frames.
+pub fn buffer_unwatched() -> bool {
+    static SET: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, halves) = *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_MIPS_BUFFER_NOWATCH").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "buf_nowatch");
+        if on {
+            tracing::info!(halves = asked, "VICTORY_MIPS_BUFFER_NOWATCH=1: reads into a mip handle's buffer do not tell the guards of their write");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=buf_nowatch does nothing: its switch (VICTORY_MIPS_BUFFER_NOWATCH=1) is off");
+        }
+        (on, on && asked)
+    });
+    on && (!halves || crate::frame::half_b(crate::frame::current()))
+}
+
+/// mac: `VICTORY_MIPS_TEXTURE_EARLY=1` (off by default; series 5,
+/// report_eva_delivery.md D4), with `VICTORY_MIPS_ON_CARD`: the Metal
+/// texture a read's upload goes into is made by the storage worker that
+/// detiled the read ([`landed`]), outside the handles' lock, where it was
+/// made by the drain on the submitting thread
+/// (`crate::metal::mipcard::record`), which now finds it made. The same
+/// texture, made once (`Hosted::texture`), some milliseconds sooner; for a
+/// handle released before the drain it is made for nothing. With
+/// `VICTORY_METAL_AB=tex_early` in every other 64 frames.
+#[cfg(windows)]
+fn texture_early() -> bool {
+    static SET: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, halves) = *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_MIPS_TEXTURE_EARLY").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "tex_early");
+        if on {
+            tracing::info!(halves = asked, "VICTORY_MIPS_TEXTURE_EARLY=1: a mip handle's texture is made by the storage worker that detiled its read");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=tex_early does nothing: its switch (VICTORY_MIPS_TEXTURE_EARLY=1) is off");
+        }
+        (on, on && asked)
+    });
+    on && (!halves || crate::frame::half_b(crate::frame::current()))
+}
+
+/// mac: `VICTORY_MIPS_OUTSIDE_LOCK=1` (off by default; series 5,
+/// report_eva_delivery.md D7), with `VICTORY_MIPS_ON_CARD`: two things done
+/// under the handles' lock are done outside it. A read's buffer is asked
+/// for and zeroed before the lock is taken ([`read_into`]; megabytes at
+/// times), and the layout of a shifted description is worked out after the
+/// lock is let go ([`landed`]). The same memory and the same layout; the
+/// lock is one the recording threads take for every view of a handle. With
+/// `VICTORY_METAL_AB=mips_outside` in every other 64 frames.
+fn outside_lock() -> bool {
+    static SET: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, halves) = *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_MIPS_OUTSIDE_LOCK").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "mips_outside");
+        if on {
+            tracing::info!(halves = asked, "VICTORY_MIPS_OUTSIDE_LOCK=1: a read's buffer is allocated and a shifted layout worked out outside the mip handles' lock");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=mips_outside does nothing: its switch (VICTORY_MIPS_OUTSIDE_LOCK=1) is off");
+        }
+        (on, on && asked)
+    });
+    on && (!halves || crate::frame::half_b(crate::frame::current()))
+}
+
+/// Textures made by a storage worker ([`texture_early`]), since the line.
+static MADE_EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// Reads into a buffer that did not tell the guards ([`buffer_unwatched`]), since the line.
+static UNTOLD: AtomicU64 = AtomicU64::new(0);
+
+/// A read into a buffer did not tell the guards of its write.
+pub fn read_untold() {
+    UNTOLD.fetch_add(1, Relaxed);
 }
 
 /// Whether the switch is on (`VICTORY_MIPS_ON_CARD`, not 0; read once). The

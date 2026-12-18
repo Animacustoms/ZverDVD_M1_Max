@@ -1124,6 +1124,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
                 }
                 Err(e) => {
                     tracing::info!(mesh = %ms.hash, error = %e, "mesh pull: compute form not translated; no pull variant");
+                    PULL_REFUSED_WHY.with(|why| *why.borrow_mut() = e.to_string());
                     None
                 }
             }
@@ -1136,11 +1137,26 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
     result
 }
 
+thread_local! {
+    /// Why the last compute form this thread asked [`translate_pull`] for
+    /// was not translated (a form found in its table says none).
+    static PULL_REFUSED_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Why the last compute form this thread asked [`translate_pull`] for was
+/// not translated, if it said; taken.
+pub(crate) fn pull_refused_why() -> String {
+    PULL_REFUSED_WHY.with(|why| std::mem::take(&mut *why.borrow_mut()))
+}
+
 /// mac: `VICTORY_METAL_PULL_LEAN=<list>` (unset: none; series 4, the game
 /// side's MM1 to MM3): what a pull variant's compute form is spared. `reads`:
 /// it writes to the ring only the channels of a vertex the pair's pixel
 /// program reads (`victory_shader::emit::Options::pull_keep`); the vertex
-/// is shorter by the rest. `f16` and `once` are not made yet. With
+/// is shorter by the rest. `f16` (with `reads`; series 5, MM2,
+/// [`pull_lean_f16`]): in such a form an element the console holds as 16-bit
+/// floats is in the ring as its 16 bits, two channels a dword, and the
+/// vertex program widens them. `once` is not made yet. With
 /// `VICTORY_METAL_AB=lean` only in the lists recorded in every other 64
 /// frames ([`pull_lean_halves`]), and then a pipeline has both variants;
 /// without, the lean one alone where there is one. Not for a run's form:
@@ -1149,9 +1165,12 @@ pub(crate) fn pull_lean_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let list = std::env::var("VICTORY_METAL_PULL_LEAN").unwrap_or_default();
-        let (reads, other) = pull_lean_of(&list);
+        let (reads, f16, other) = pull_lean_of(&list);
         if !other.is_empty() {
-            tracing::warn!(?other, "VICTORY_METAL_PULL_LEAN: only reads is made so far; these do nothing");
+            tracing::warn!(?other, "VICTORY_METAL_PULL_LEAN: only reads and f16 are made so far; these do nothing");
+        }
+        if f16 && !reads {
+            tracing::warn!("VICTORY_METAL_PULL_LEAN=f16 does nothing without reads: it is the lean forms that hold 16-bit elements as they are");
         }
         let on = reads && mesh_pull();
         if on && pull_merge() {
@@ -1171,11 +1190,28 @@ pub(crate) fn pull_lean_reads() -> bool {
     })
 }
 
-/// The switch's list: whether it names `reads`, and the names it has
-/// besides.
-fn pull_lean_of(list: &str) -> (bool, Vec<&str>) {
+/// The switch's list: whether it names `reads`, whether `f16`, and the
+/// names it has besides.
+fn pull_lean_of(list: &str) -> (bool, bool, Vec<&str>) {
     let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
-    (names.contains(&"reads"), names.into_iter().filter(|&n| n != "reads").collect())
+    (names.contains(&"reads"), names.contains(&"f16"), names.into_iter().filter(|&n| n != "reads" && n != "f16").collect())
+}
+
+/// mac: `VICTORY_METAL_PULL_LEAN=reads,f16`: the lean forms hold the
+/// console's 16-bit elements as they are (`victory_shader::emit::PullKeep`'s
+/// `half`). Only with [`pull_lean_reads`]. A program whose exports write the
+/// two channels of a dword apart has its lean form without it
+/// (`pipeline::metal::lean_form`).
+pub(crate) fn pull_lean_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_PULL_LEAN").unwrap_or_default();
+        let on = pull_lean_of(&list).1 && pull_lean_reads();
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_LEAN=f16: a lean form holds 16-bit elements as their 16 bits, two channels a dword; the vertex program widens them");
+        }
+        on
+    })
 }
 
 /// Whether the halves of this run differ by [`pull_lean_reads`]

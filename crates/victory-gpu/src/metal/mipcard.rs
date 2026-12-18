@@ -120,6 +120,23 @@ pub(crate) struct Hosted {
     bytes: u64,
     #[cfg(windows)]
     texture: OnceLock<Option<Arc<MetalTexture>>>,
+    /// mac: a thread has begun to make it ([`Self::texture`]): one that
+    /// comes meanwhile waits for that thread, and its wait is counted.
+    #[cfg(windows)]
+    making: std::sync::atomic::AtomicBool,
+}
+
+/// mac: asks for a handle's texture that found another thread making it,
+/// the time they waited for it (ns) and the longest such wait, since the
+/// line (`crate::mips::line`). With `VICTORY_MIPS_TEXTURE_EARLY=1` the
+/// maker may be a storage worker and the one that waits the drain on the
+/// submitting thread, which is on the frame's path (Timur's review of 18
+/// December): this is where it shows.
+static MET_MAKING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// [`MET_MAKING`] since the last call: asks, ns waited, the longest wait.
+pub(crate) fn take_met_making() -> [u64; 3] {
+    [0, 1, 2].map(|i| MET_MAKING[i].swap(0, Relaxed))
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +175,8 @@ impl Hosted {
             bytes,
             #[cfg(windows)]
             texture: OnceLock::new(),
+            #[cfg(windows)]
+            making: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -174,6 +193,27 @@ impl Hosted {
     /// The Metal texture, made here if it is not yet; none: Metal made none.
     #[cfg(windows)]
     pub(crate) fn texture(&self) -> Option<&Arc<MetalTexture>> {
+        // Made already: the usual case, one load.
+        if let Some(made) = self.texture.get() {
+            return made.as_ref();
+        }
+        // mac: another thread has begun to make it: this one waits for it
+        // below, and the wait is counted (log only).
+        let waiting = self.making.swap(true, Relaxed).then(std::time::Instant::now);
+        let made = self.texture_made();
+        if let Some(waiting) = waiting {
+            let ns = waiting.elapsed().as_nanos() as u64;
+            MET_MAKING[0].fetch_add(1, Relaxed);
+            MET_MAKING[1].fetch_add(ns, Relaxed);
+            MET_MAKING[2].fetch_max(ns, Relaxed);
+        }
+        made
+    }
+
+    /// [`Self::texture`]: made here unless it is made, or being made (then
+    /// this waits for it).
+    #[cfg(windows)]
+    fn texture_made(&self) -> Option<&Arc<MetalTexture>> {
         self.texture
             .get_or_init(|| {
                 let made = super::texture::for_handle(&resource_desc(&self.key), self.first).map(Arc::new);
@@ -189,6 +229,12 @@ impl Hosted {
                 made
             })
             .as_ref()
+    }
+
+    /// Whether Metal was asked for it yet (it made one or none).
+    #[cfg(windows)]
+    pub(crate) fn asked(&self) -> bool {
+        self.texture.get().is_some()
     }
 
     /// Whether Metal was asked for it and made none.
@@ -242,7 +288,8 @@ fn with_by_ident<R>(f: impl FnOnce(&mut HashMap<u64, u64>) -> R) -> R {
 }
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
-    f(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+    // mac: counted with `VICTORY_METAL_DELIVERY_LOG=1` (`crate::lock_count`).
+    f(crate::lock_count::lock(crate::lock_count::Lock::Registry, &REGISTRY).get_or_insert_with(HashMap::new))
 }
 
 /// `handle` is handed out: known from here on, showing nothing, so that a
@@ -412,12 +459,20 @@ pub(crate) fn pending() -> bool {
 fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
+    // mac: for the slow frame's line (`crate::slow_frame`, log only): the
+    // operations, the bytes uploaded, the textures Metal was asked for here.
+    let (mut count, mut uploaded, mut made) = (0u64, 0u64, 0u64);
+    let asks = |hosted: &Hosted| u64::from(!hosted.asked());
     for op in ops {
+        count += 1;
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
+                made += asks(&into);
                 if let Some(t) = into.texture() {
                     let bytes = |p: &crate::mips::Piece| p.image * u64::from(p.size[2]);
-                    UPLOADED.fetch_add(pieces.iter().map(bytes).sum(), Relaxed);
+                    let sum: u64 = pieces.iter().map(bytes).sum();
+                    uploaded += sum;
+                    UPLOADED.fetch_add(sum, Relaxed);
                     for p in &pieces {
                         stream.upload(buffer, p.offset, p.row, p.image, t.handle, p.level - into.first, p.slice, [0; 3], p.size);
                     }
@@ -425,6 +480,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 staging.push(memory);
             }
             Op::Copy { from, into, pieces } => {
+                made += asks(&from) + asks(&into);
                 if let (Some(a), Some(b)) = (from.texture(), into.texture()) {
                     for (level, slice) in pieces {
                         let size = into.texels(level, into.depth >> level);
@@ -438,6 +494,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 }
                 // Made here if no read needed it (a change of kept levels
                 // alone), so that the slots find it.
+                made += asks(&hosted);
                 let _ = hosted.texture();
                 let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
                     // Released since: nothing shows it.
@@ -470,6 +527,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
     if remade > 0 {
         crate::mips::remade(remade);
     }
+    crate::slow_frame::drained(count, uploaded, made);
     staging
 }
 

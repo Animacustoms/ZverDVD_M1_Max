@@ -52,6 +52,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use crate::thread_counts::{self, cell};
+
 /// Whether `VICTORY_MIRROR_PUT_OFF=1` (read once; said once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -65,6 +67,51 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// Whether a list's Close leaves the slots put off to the heap sync, and in
+/// which frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseLeaves {
+    Off,
+    On,
+    /// On in every other 64 frames (`VICTORY_METAL_AB=close_slots`).
+    Halves,
+}
+
+fn close_leaves_set() -> CloseLeaves {
+    static SET: OnceLock<CloseLeaves> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "close_slots");
+        if !crate::switch::on("VICTORY_PUT_OFF_CLOSE_LEAVES") || !on() {
+            if asked {
+                tracing::warn!("VICTORY_METAL_AB=close_slots does nothing: its switches (VICTORY_PUT_OFF_CLOSE_LEAVES=1, VICTORY_MIRROR_PUT_OFF=1) are off");
+            }
+            return CloseLeaves::Off;
+        }
+        tracing::info!(halves = asked, "VICTORY_PUT_OFF_CLOSE_LEAVES=1: a list's Close makes none of the slots put off; the heap sync before the submission makes them");
+        if asked { CloseLeaves::Halves } else { CloseLeaves::On }
+    })
+}
+
+/// mac: `VICTORY_PUT_OFF_CLOSE_LEAVES=1` (off by default; series 5,
+/// report_eva_cpu2.md P1), with `VICTORY_MIRROR_PUT_OFF=1`: at a list's
+/// Close the recording thread makes none of the slots put off
+/// (`descriptor::sync_put_off_at_close`): they are left to the heap sync
+/// before the submission, which makes every slot Close left as it is
+/// (`MetalHeap::sync_put_off`), on the submitting thread. The recording
+/// threads made 13,799 slots a frame there in 5.49 ms, 2.2 ms the longest
+/// Close (the base of series 3); the submitting thread has that much to
+/// spare by the probe of series 2, as long as what it does under its hold
+/// of `BUILDING` does not hold the frame (the probe of series 4). The
+/// slots are the same and are made before anything reads them either way.
+/// With `VICTORY_METAL_AB=close_slots` in every other 64 frames.
+pub(crate) fn close_leaves() -> bool {
+    match close_leaves_set() {
+        CloseLeaves::Off => false,
+        CloseLeaves::On => true,
+        CloseLeaves::Halves => half_b(crate::frame::current()),
+    }
 }
 
 /// Whether the heap sync leaves out the slots put off that are made already,
@@ -125,7 +172,7 @@ fn frames_by_half(from: u64, to: u64) -> [u64; 2] {
 }
 
 /// Heap syncs before a submission by the half they fell in (A, B), and their
-/// time (`VICTORY_METAL_AB=skip_ready`).
+/// time (`VICTORY_METAL_AB=skip_ready` and `=close_slots`).
 static SYNCS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SYNC_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Slots put off the heap sync took, by half, and those made already.
@@ -201,18 +248,31 @@ pub(crate) enum Left {
     Building = 0,
     /// Another thread was making them.
     Making = 1,
+    /// `VICTORY_PUT_OFF_CLOSE_LEAVES=1`: the Close makes none (counted once
+    /// a Close with slots put off, not once a heap).
+    Switch = 2,
 }
 
 static CLOSE_SLOTS: AtomicU64 = AtomicU64::new(0);
 static CLOSE_NS: AtomicU64 = AtomicU64::new(0);
 static CLOSE_MADE: AtomicU64 = AtomicU64::new(0);
-static LEFT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static LEFT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A Close made `slots` slots put off, from `since`.
 pub(crate) fn made_at_close(slots: usize, since: Instant) {
+    let ns = since.elapsed().as_nanos() as u64;
+    // mac (`VICTORY_RECORDING_CHEAP=counts`, here and below): in the thread's own cells.
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::CLOSE_MADE, 1);
+        c.add(cell::CLOSE_SLOTS, slots as u64);
+        c.add(cell::CLOSE_NS, ns);
+    });
+    if mine.is_some() {
+        return;
+    }
     CLOSE_MADE.fetch_add(1, Relaxed);
     CLOSE_SLOTS.fetch_add(slots as u64, Relaxed);
-    CLOSE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    CLOSE_NS.fetch_add(ns, Relaxed);
 }
 
 /// A Close left a heap's slots put off to the heap sync, for `why`.
@@ -228,23 +288,44 @@ pub(crate) fn met_drain() {
 
 /// A recording thread tried `BUILDING` for a batch.
 pub(crate) fn tried() {
-    TRIES.fetch_add(1, Relaxed);
+    if !thread_counts::add(cell::PUT_OFF_TRIES, 1) {
+        TRIES.fetch_add(1, Relaxed);
+    }
 }
 
 /// A batch of `slots` slots was put off.
 pub(crate) fn put(slots: usize) {
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::PUT_OFF_BATCHES, 1);
+        c.add(cell::PUT_OFF_SLOTS, slots as u64);
+    });
+    if mine.is_some() {
+        return;
+    }
     PUT_OFF_BATCHES.fetch_add(1, Relaxed);
     PUT_OFF_SLOTS.fetch_add(slots as u64, Relaxed);
 }
 
 /// A batch was made the blocking way after all, for `why`.
 pub(crate) fn after(why: After) {
-    AFTER[why as usize].fetch_add(1, Relaxed);
+    debug_assert!((why as usize) < cell::AFTERS);
+    if !thread_counts::add(cell::PUT_OFF_AFTER + why as usize, 1) {
+        AFTER[why as usize].fetch_add(1, Relaxed);
+    }
 }
 
 /// The heap sync made `slots` slots put off, from `since`.
 pub(crate) fn made(slots: usize, since: Instant) {
     let ns = since.elapsed().as_nanos() as u64;
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::MADE_SLOTS, slots as u64);
+        c.add(cell::MADE_NS, ns);
+        c.max(cell::MADE_WORST_NS, ns);
+        c.max(cell::MADE_WORST_SLOTS, slots as u64);
+    });
+    if mine.is_some() {
+        return;
+    }
     MADE_SLOTS.fetch_add(slots as u64, Relaxed);
     MADE_NS.fetch_add(ns, Relaxed);
     MADE_WORST_NS.fetch_max(ns, Relaxed);
@@ -270,7 +351,16 @@ pub(crate) fn report() {
     let of = |all: &[AtomicU64; 2]| [all[0].swap(0, Relaxed), all[1].swap(0, Relaxed)];
     let (syncs, ns, taken, ready) = (of(&SYNCS), of(&SYNC_NS), of(&TAKEN), of(&READY));
     tracing::info!("{}; made already when the heap sync came {:.1} slots", line(frames, window()), (ready[0] + ready[1]) as f64 / frames as f64);
-    if skip_ready_set() == SkipReady::Halves {
+    // By half, with the switch the run's halves differ by (`skip_ready`, or
+    // `close_slots`: what P1 moves to this thread, the submitting one).
+    let named = if skip_ready_set() == SkipReady::Halves {
+        Some("skip_ready")
+    } else if close_leaves_set() == CloseLeaves::Halves {
+        Some("close_slots")
+    } else {
+        None
+    };
+    if let Some(name) = named {
         let half = |h: usize| {
             let per = |n: u64| n as f64 / halves[h].max(1) as f64;
             format!(
@@ -282,7 +372,7 @@ pub(crate) fn report() {
                 per(ready[h])
             )
         };
-        tracing::info!("ab skip_ready (5 s; per frame): A {}; B {}", half(0), half(1));
+        tracing::info!("ab {name} (5 s; per frame): A {}; B {}", half(0), half(1));
     }
 }
 
@@ -300,34 +390,40 @@ struct Window {
     close_made: u64,
     close_slots: u64,
     close_ns: u64,
-    left: [u64; 2],
+    left: [u64; 3],
 }
 
 fn window() -> Window {
     Window {
-        tries: TRIES.swap(0, Relaxed),
-        batches: PUT_OFF_BATCHES.swap(0, Relaxed),
-        slots: PUT_OFF_SLOTS.swap(0, Relaxed),
-        after: [AFTER[0].swap(0, Relaxed), AFTER[1].swap(0, Relaxed)],
-        made_slots: MADE_SLOTS.swap(0, Relaxed),
-        made_ns: MADE_NS.swap(0, Relaxed),
-        worst_ns: MADE_WORST_NS.swap(0, Relaxed),
-        worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed),
+        // With what the threads counted in their own cells (`VICTORY_RECORDING_CHEAP=counts`).
+        tries: TRIES.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_TRIES),
+        batches: PUT_OFF_BATCHES.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_BATCHES),
+        slots: PUT_OFF_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_SLOTS),
+        after: [
+            AFTER[0].swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_AFTER),
+            AFTER[1].swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_AFTER + 1),
+        ],
+        made_slots: MADE_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::MADE_SLOTS),
+        made_ns: MADE_NS.swap(0, Relaxed) + thread_counts::take(cell::MADE_NS),
+        worst_ns: MADE_WORST_NS.swap(0, Relaxed).max(thread_counts::take_max(cell::MADE_WORST_NS)),
+        worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed).max(thread_counts::take_max(cell::MADE_WORST_SLOTS)),
         overlaps: OVERLAPS.swap(0, Relaxed),
         met_drains: MET_DRAINS.swap(0, Relaxed),
-        close_made: CLOSE_MADE.swap(0, Relaxed),
-        close_slots: CLOSE_SLOTS.swap(0, Relaxed),
-        close_ns: CLOSE_NS.swap(0, Relaxed),
-        left: [LEFT[0].swap(0, Relaxed), LEFT[1].swap(0, Relaxed)],
+        close_made: CLOSE_MADE.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_MADE),
+        close_slots: CLOSE_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_SLOTS),
+        close_ns: CLOSE_NS.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_NS),
+        left: [LEFT[0].swap(0, Relaxed), LEFT[1].swap(0, Relaxed), LEFT[2].swap(0, Relaxed)],
     }
 }
 
 fn line(frames: u64, w: Window) -> String {
     let per = |n: u64| n as f64 / frames as f64;
+    // Named only where there was one, so the line without the switch is what it was.
+    let by_switch = if w.left[2] == 0 { String::new() } else { format!(", VICTORY_PUT_OFF_CLOSE_LEAVES {:.2} Closes", per(w.left[2])) };
     format!(
         "mirror put off (5 s, {frames} frames; per frame): tries {:.1}, put off {:.1} batches, {:.1} slots; made after all \
          {:.2} batches (a texture to make or promote {:.2}, a placed resource to make {:.2}); made at Close {:.1} slots in {:.3} ms \
-         ({:.2} times; left to the heap sync: BUILDING busy {:.2}, another thread making them {:.2}); made by the heap sync {:.1} slots in {:.3} ms \
+         ({:.2} times; left to the heap sync: BUILDING busy {:.2}, another thread making them {:.2}{by_switch}); made by the heap sync {:.1} slots in {:.3} ms \
          (the longest {:.3} ms, {} slots); in 5 s: submissions begun while another ran {}, heap syncs that waited for another's \
          making of slots put off {}",
         per(w.tries),
@@ -398,8 +494,14 @@ mod tests {
             close_made: 50,
             close_slots: 2500,
             close_ns: 20_000_000,
-            left: [10, 5],
+            left: [10, 5, 0],
         };
+        // With the switch (`VICTORY_PUT_OFF_CLOSE_LEAVES=1`) the Closes it left whole are named.
+        let by_switch = line(100, Window { close_made: 0, close_slots: 0, close_ns: 0, left: [0, 0, 150], ..w });
+        assert!(
+            by_switch.contains("made at Close 0.0 slots in 0.000 ms (0.00 times; left to the heap sync: BUILDING busy 0.00, another thread making them 0.00, VICTORY_PUT_OFF_CLOSE_LEAVES 1.50 Closes)"),
+            "{by_switch}"
+        );
         let l = line(100, w);
         assert!(l.starts_with("mirror put off (5 s, 100 frames; per frame): tries 2.0, put off 0.2 batches, 30.0 slots"), "{l}");
         assert!(l.contains("made after all 0.02 batches (a texture to make or promote 0.02, a placed resource to make 0.00)"), "{l}");

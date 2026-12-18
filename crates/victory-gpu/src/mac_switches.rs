@@ -1083,6 +1083,57 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac: `VICTORY_RECORDING_CHEAP=<list>` (unset: none; series 5, the plan of
+/// 18 December for the threads that record lists, report_eva_cpu2.md P2 to
+/// P4): writes to memory every recording thread shares, left out where
+/// nothing is lost by it. Six threads record at once, and a write to a word
+/// they all write moves its cache line from core to core.
+/// - `used`: a pipeline's "used" mark is written the first time alone, where
+///   every look for the pipeline (one to three a draw) swapped it;
+/// - `counts`: the counts a draw, a barrier call and a batch of slots add to
+///   are kept in cells of the thread's own, and whatever reads a count adds
+///   the threads' cells to the shared word (`crate::thread_counts`);
+/// - `shapes`: a view's shape is taken from the thread's own table of the
+///   shapes it met, without the shapes' lock.
+/// None changes what is recorded or drawn. With `VICTORY_METAL_AB=w_cheap`
+/// only in every other 64 frames.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct RecordingCheap {
+    pub(crate) used: bool,
+    pub(crate) counts: bool,
+    pub(crate) shapes: bool,
+}
+
+/// The switch's list as asked, and the names in it that are none of its.
+fn recording_cheap_of(list: &str) -> (RecordingCheap, Vec<&str>) {
+    let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    let has = |name: &str| names.contains(&name);
+    let cheap = RecordingCheap { used: has("used"), counts: has("counts"), shapes: has("shapes") };
+    (cheap, names.into_iter().filter(|n| !matches!(*n, "used" | "counts" | "shapes")).collect())
+}
+
+/// What of [`RecordingCheap`] holds for work done now: what the switch
+/// names, in the halves that have it.
+#[cfg(windows)]
+pub(crate) fn recording_cheap() -> RecordingCheap {
+    static SET: OnceLock<(RecordingCheap, bool)> = OnceLock::new();
+    let (cheap, halves) = *SET.get_or_init(|| {
+        let list = std::env::var("VICTORY_RECORDING_CHEAP").unwrap_or_default();
+        let (cheap, other) = recording_cheap_of(&list);
+        if !other.is_empty() {
+            tracing::warn!(?other, "VICTORY_RECORDING_CHEAP: not used, counts or shapes; these do nothing");
+        }
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "w_cheap");
+        if cheap != RecordingCheap::default() {
+            tracing::info!(?cheap, halves = asked, "VICTORY_RECORDING_CHEAP: the recording threads write less to what they share");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=w_cheap does nothing: its switch (VICTORY_RECORDING_CHEAP=used,counts,shapes) names nothing");
+        }
+        (cheap, asked && cheap != RecordingCheap::default())
+    });
+    if halves && !crate::list::metal::half_b(crate::frame::current()) { RecordingCheap::default() } else { cheap }
+}
+
 /// mac: `VICTORY_METAL_BARRIER_FREE=<group;group;...>` (unset: none; series 4,
 /// for the test of 18 December): each group is compute programs, by the
 /// title's hashes with commas between, that the list declares independent
@@ -2676,6 +2727,16 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    #[test]
+    fn the_recording_threads_switch_names_what_it_spares() {
+        use super::{RecordingCheap, recording_cheap_of};
+        let all = RecordingCheap { used: true, counts: true, shapes: true };
+        assert_eq!(recording_cheap_of(""), (RecordingCheap::default(), vec![]));
+        assert_eq!(recording_cheap_of(" used , shapes,counts"), (all, vec![]));
+        assert_eq!(recording_cheap_of("used"), (RecordingCheap { used: true, ..RecordingCheap::default() }, vec![]));
+        assert_eq!(recording_cheap_of("counts,1,all"), (RecordingCheap { counts: true, ..RecordingCheap::default() }, vec!["1", "all"]));
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {

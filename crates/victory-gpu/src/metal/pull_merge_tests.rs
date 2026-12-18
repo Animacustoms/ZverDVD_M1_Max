@@ -859,6 +859,166 @@ fn a_lean_form_writes_what_is_read_and_draws_the_same_picture() {
     }
 }
 
+/// f16 widened exactly to f32 (`None` for a NaN, whose payload the GPU may
+/// keep or quiet).
+fn widened_exactly(h: u32) -> Option<u32> {
+    let (sign, e, m) = ((h >> 15 & 1) << 31, h >> 10 & 31, h & 0x3FF);
+    Some(match (e, m) {
+        (0, 0) => sign,
+        // A denormal, m * 2^-24: exact in f32.
+        (0, m) => sign | (m as f32 * f32::from_bits(0x3380_0000)).to_bits(),
+        (31, 0) => sign | 0x7F80_0000,
+        (31, _) => return None,
+        (e, m) => sign | (e + 112) << 23 | m << 13,
+    })
+}
+
+/// `VICTORY_METAL_PULL_LEAN=f16` (MM2; Eva's review of 18 December, test 5):
+/// a 16-bit value the console exports is widened to f32 by the vertex
+/// program of a form with `half` to the bits the compute form gave it
+/// before, for each of the 65,536 values. The compute form's: the plain form
+/// of [`test_programs::mesh_of_halves`], a draw a value in the low half of
+/// its tint (0xAAAA in the high half, which is no part of it), the
+/// attribute's first channel read from the ring. The vertex program's: the
+/// lean form's with `half`, drawing from a ring of ours with every value in
+/// it, a triangle a pixel, read by a pixel program that takes the attribute
+/// flat into a float target. And the lean form's kernel writes each
+/// value's 16 bits where its vertex program reads them, its position the
+/// plain form's bits. Prints how many agree with an exact widening.
+#[test]
+fn a_16_bit_value_is_widened_by_the_vertex_program_to_the_bits_the_compute_form_gave() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let name = "a_16_bit_value_is_widened_by_the_vertex_program_to_the_bits_the_compute_form_gave";
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED {name}: no Metal bridge or converter");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    // Draw `i` of a batch from `BASE`: value BASE + i.
+    static BASE: AtomicU32 = AtomicU32::new(0);
+    fn of_value(i: usize) -> [f32; 4] {
+        let v = (BASE.load(Ordering::Relaxed) + i as u32) & 0xFFFF;
+        [0.25, -1.0, -1.0, f32::from_bits(0xAAAA_0000 | v)]
+    }
+    let (plain, plain_stride) = form_with(m, test_programs::mesh_of_halves, PLAIN_Z, Options { mesh_pull: true, ..Options::default() });
+    assert_eq!(plain_stride, 32, "the plain form widens: a position and four f32");
+    let mut keep = emit::PullKeep { count: 2, masks: [0; 32], half: true };
+    keep.masks[..2].copy_from_slice(&[0b1111, 0b1111]);
+    let (lean, lean_stride) = form_with(m, test_programs::mesh_of_halves, PLAIN_Z, Options { mesh_pull: true, pull_keep: Some(keep), ..Options::default() });
+    assert_eq!(lean_stride, 24, "the lean form packs: a position and two dwords of four halves");
+    let unread = render_of(m, &plain.vertex, &test_programs::pixel_reading(0));
+    let lean_unread = render_of(m, &lean.vertex, &test_programs::pixel_reading(0));
+    // 1. The compute form's widening, a value a draw, in batches of 4,096 draws.
+    const BATCH: usize = 4096;
+    let mut by_compute = vec![0u32; 1 << 16];
+    for batch in 0..16u32 {
+        BASE.store(batch * BATCH as u32, Ordering::Relaxed);
+        let from = b.run_form_with(of_value, BATCH, 1, &plain, 32, unread, false);
+        for i in 0..BATCH {
+            let start = from + i as u64 * need_with(1, 32);
+            let first_vertex = start.div_ceil(32);
+            // SAFETY: the GPU finished; the range is the buffer's.
+            by_compute[batch as usize * BATCH + i] = unsafe { *((b.ring.cpu + (first_vertex * 32 + 16) as usize) as *const u32) };
+        }
+    }
+    // 2. The lean form's kernel: a value's 16 bits where its vertex program reads them, the position the plain form's.
+    BASE.store(0x3C00, Ordering::Relaxed);
+    let plain_from = b.run_form_with(of_value, 8, 1, &plain, 32, unread, false);
+    let lean_from = b.run_form_with(of_value, 8, 1, &lean, 24, lean_unread, false);
+    for i in 0..8u64 {
+        let at = |from: u64, stride: u64| (from + i * need_with(1, stride)).div_ceil(stride) * stride;
+        // SAFETY: as above.
+        let (p, l) = unsafe {
+            (
+                std::slice::from_raw_parts((b.ring.cpu + at(plain_from, 32) as usize) as *const u32, 8).to_vec(),
+                std::slice::from_raw_parts((b.ring.cpu + at(lean_from, 24) as usize) as *const u32, 6).to_vec(),
+            )
+        };
+        let v = 0x3C00 + i as u32;
+        assert_eq!(p[..4], l[..4], "draw {i}: the position's bits");
+        // The channels: the tint's low half; f32(group 0) and f32(thread 0) and 0.25, whose low halves are 0.
+        assert_eq!(l[4..], [v, 0], "draw {i}: the packed attribute (the compute form's widening of it {:#x})", p[4]);
+    }
+    // 2b. The same draws' picture through the bridge's ring: the plain form's, then the lean one's, bit for bit.
+    let read_all = test_programs::pixel_reading(0b1111);
+    let (plain_render, lean_render) = (render_of(m, &plain.vertex, &read_all), render_of(m, &lean.vertex, &read_all));
+    b.run_form_with(of_value, 8, 1, &plain, 32, plain_render, true);
+    let plain_picture = b.texels();
+    b.run_form_with(of_value, 8, 1, &lean, 24, lean_render, true);
+    let lean_picture = b.texels();
+    let lit = plain_picture.iter().filter(|t| t.iter().any(|&c| c != 0)).count();
+    assert!(lit > 0, "the plain form draws something");
+    if let Some(k) = (0..plain_picture.len()).find(|&k| plain_picture[k] != lean_picture[k]) {
+        panic!("texel {k} is {:x?} with the packed form, {:x?} with the plain one", lean_picture[k], plain_picture[k]);
+    }
+    println!("{name}: the picture of 8 draws through the bridge's ring: {lit} texels lit, the same bits");
+    // 3. The vertex program's widening: every value in our ring, four a pixel, a triangle a pixel.
+    let render = render_of(m, &lean.vertex, &test_programs::pixel_reading_flat(0b1111));
+    let pixels = (SIDE * SIDE) as usize;
+    let ring = m.new_buffer(3 * pixels * 24).expect("a ring of ours");
+    let mut by_vertex = vec![0u32; 1 << 16];
+    for batch in 0..4u32 {
+        let value = |p: usize, c: u32| batch * 16384 + c * 4096 + p as u32;
+        // SAFETY: ours, the GPU idle.
+        let words = unsafe { std::slice::from_raw_parts_mut(ring.cpu as *mut u32, 3 * pixels * 6) };
+        for p in 0..pixels {
+            let (cx, cy) = ((p as u32 % SIDE) as f32 + 0.5, (p as u32 / SIDE) as f32 + 0.5);
+            for (k, (dx, dy)) in [(-0.3f32, -0.3f32), (0.6, -0.3), (-0.3, 0.6)].into_iter().enumerate() {
+                let half = SIDE as f32 / 2.0;
+                let x = (cx + dx) / half - 1.0;
+                let y = 1.0 - (cy + dy) / half;
+                let vertex = &mut words[(3 * p + k) * 6..][..6];
+                vertex[..4].copy_from_slice(&[x.to_bits(), y.to_bits(), PLAIN_Z.to_bits(), 1.0f32.to_bits()]);
+                vertex[4] = value(p, 0) | value(p, 1) << 16;
+                vertex[5] = value(p, 2) | value(p, 3) << 16;
+            }
+        }
+        let attachment = Attachment { texture: b.target.handle, load: 1, ..Default::default() };
+        let mut s = Stream::default();
+        s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+        s.render_pipeline(render, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, SIDE, SIDE]]);
+        s.args(super::stream::RenderStage::Vertex, (0, 0), &ring.gpu.to_le_bytes());
+        const TRIANGLES: u64 = 3;
+        s.draw(TRIANGLES, 0, 3 * pixels as u32, 1, 0);
+        s.end_pass();
+        s.download(b.target.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], b.texels.handle, 0, u64::from(SIDE) * 16, u64::from(SIDE * SIDE) * 16);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        for (p, texel) in b.texels().into_iter().enumerate() {
+            for (c, bits) in texel.into_iter().enumerate() {
+                by_vertex[value(p, c as u32) as usize] = bits;
+            }
+        }
+    }
+    // The two, value by value; and against an exact widening.
+    let differ: Vec<usize> = (0..1 << 16).filter(|&v| by_compute[v] != by_vertex[v]).collect();
+    let inexact = |of: &[u32]| (0..1u32 << 16).filter(|&v| widened_exactly(v).is_some_and(|w| w != of[v as usize])).count();
+    let nans = (0..1u32 << 16).filter(|&v| widened_exactly(v).is_none()).count();
+    println!(
+        "{name}: of 65536 values the two differ in {}; not the exact widening: by the compute form {}, by the vertex program {} \
+         (NaNs, not judged: {nans}); 0x0001 {:#x}/{:#x}, 0x7c01 {:#x}/{:#x}, 0x7e00 {:#x}/{:#x}",
+        differ.len(),
+        inexact(&by_compute),
+        inexact(&by_vertex),
+        by_compute[1],
+        by_vertex[1],
+        by_compute[0x7c01],
+        by_vertex[0x7c01],
+        by_compute[0x7e00],
+        by_vertex[0x7e00],
+    );
+    let shown: Vec<String> = differ.iter().take(8).map(|&v| format!("{v:#06x}: {:#x} by the compute form, {:#x} by the vertex program", by_compute[v], by_vertex[v])).collect();
+    assert!(differ.is_empty(), "{} values widened otherwise: {}", differ.len(), shown.join("; "));
+    for h in [unread, lean_unread, plain_render, lean_render, render, ring.handle] {
+        m.release(h);
+    }
+}
+
 /// The position is the same bits whichever channels a form leaves out
 /// (review of 18 December). One geometry is drawn by different compute
 /// forms now: a pass without a pixel program by the form that writes the

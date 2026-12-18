@@ -283,7 +283,15 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
-    if !p.used.swap(true, Ordering::Relaxed) {
+    // mac (`VICTORY_RECORDING_CHEAP=used`): the mark is read first, and
+    // written the first time alone: every recording thread looks its
+    // pipelines up for every draw, and a swap writes the shared word each
+    // time. The same mark either way.
+    #[cfg(windows)]
+    let marked = crate::mac_switches::recording_cheap().used && p.used.load(Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let marked = false;
+    if !marked && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);

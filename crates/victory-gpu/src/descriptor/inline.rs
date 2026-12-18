@@ -75,6 +75,67 @@ thread_local! {
     static LAST_SHAPE: std::cell::Cell<Option<(Shape, u32)>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// mac (`VICTORY_RECORDING_CHEAP=shapes`): the shapes this thread has
+    /// met, by number, and how many shapes it has seen the table hold. A
+    /// number is never given to another shape and the table only grows, so
+    /// neither goes stale.
+    static SEEN_SHAPES: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SEEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether shapes are looked up in the thread's own table first
+/// (`VICTORY_RECORDING_CHEAP=shapes`, in the halves that have it).
+#[cfg(windows)]
+fn cheap_shapes() -> bool {
+    crate::mac_switches::recording_cheap().shapes
+}
+
+#[cfg(not(windows))]
+fn cheap_shapes() -> bool {
+    false
+}
+
+/// Shape number `number`, if there is one. Each slot of a placed view a
+/// recording thread makes asks for its shape: with the switch, from the
+/// thread's own table, and under the shapes' lock only the first time the
+/// thread meets the shape; without, under the lock every time, which is a
+/// write to a word every recording thread writes.
+fn shape_at(number: usize) -> Option<Shape> {
+    let locked = || SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.get(number).copied();
+    if !cheap_shapes() {
+        return locked();
+    }
+    SEEN_SHAPES.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some(Some(shape)) = seen.get(number) {
+            return Some(*shape);
+        }
+        let shape = locked()?;
+        if seen.len() <= number {
+            seen.resize(number + 1, None);
+        }
+        seen[number] = Some(shape);
+        Some(shape)
+    })
+}
+
+/// Whether there is a shape number `number`: with the switch, without the
+/// lock where the thread has seen the table that long already.
+fn has_shape(number: usize) -> bool {
+    let locked = || SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len();
+    if !cheap_shapes() {
+        return number < locked();
+    }
+    SEEN_COUNT.with(|seen| {
+        if number < seen.get() {
+            return true;
+        }
+        seen.set(locked());
+        number < seen.get()
+    })
+}
+
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
     generation >> KIND_SHIFT
@@ -287,8 +348,7 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
             let address = if kind == MIP { crate::mips::from_record(address) } else { address };
-            let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+            let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -306,8 +366,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
     match kind(generation) {
         CONSTANT => true,
         PLACED | MIP => {
-            let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
-            shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+            has_shape((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)
         }
         _ => false,
     }

@@ -291,6 +291,14 @@ fn barriers_between_dispatches_of_one_group_are_not_sent() {
 /// "empty" and the second "writer to reader": the line by the title's groups
 /// is to say one of each a present, and the runs without the empty ones 2
 /// and 3-4 one each (2 and 4 dispatches).
+///
+/// The runs of one (series 5): the other pipeline's dispatch is the only run
+/// of one, between the title's two barriers: "barrier runs of one" is to say
+/// one a present of its hash (the watched one's: the same container), 1.0
+/// direct, before 1.0/0.0/0.0/0.0 and after 1.0/0.0/0.0/0.0, others 0.0; and
+/// "by their ends" one a present, the title's barriers on both sides 1.0,
+/// the clamp's and an edge 0.0, before "empty" 1.0 and after "writer to
+/// reader" 1.0.
 #[cfg(victory_dxc_metal)]
 #[test]
 #[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]
@@ -908,6 +916,143 @@ fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
+}
+
+#[cfg(victory_dxc_metal)]
+const BIAS_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bias-ps.dxil"));
+
+/// An instrument, for the eyes (series 5; the question of 18 December
+/// about `VICTORY_SAMPLER_SECOND_BIAS`): what the converter's compatibility
+/// flags do to a sample through a heap sampler. A sampler's LOD bias is not
+/// in its Metal object: it is the metadata of its heap entry
+/// (`descriptor::metal::sampler_entry`), which a converted program reads
+/// only if it was converted with the LOD bias flag (8). The runs' base
+/// (`VICTORY_METAL_MSC_FLAGS=0x487`) is without it.
+///
+/// bias-test.hlsl samples a texture whose level k holds k in red, at four
+/// texels a pixel (level 2 by its derivatives), the four ways a pixel
+/// program can, through one sampler entered in the heap with a bias of 0,
+/// of -1.585 (three times finer, the console's second bias) and of +1; the
+/// red that comes back is the level sampled. And a texture of NaN in red,
+/// for the sample-NaN-to-zero flag (32).
+///
+/// Run by hand under each mask, one process each (the mask is read once):
+/// 0x487 (the base), 0x48f (with 8), 0x4a7 (with 32), 0x587 (with 0x100),
+/// 0x5af (all three, the default below Apple 10). It prints what it reads
+/// and checks only that the plain sample of the plain entry is level 2.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "an instrument: run by hand under each VICTORY_METAL_MSC_FLAGS"]
+fn a_heap_samplers_lod_bias_by_the_converters_flags() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_heap_samplers_lod_bias_by_the_converters_flags";
+    let Some(m) = bridge(name) else { return };
+    // Eight dwords of user data for the pixel stage; the heaps directly indexed.
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 8 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(BIAS_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA16_FLOAT: u64 = 115;
+    const RGBA32_FLOAT: u64 = 125;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // 64x64 with seven levels, level k holding k in red (half floats: 0 to 6), 1 in alpha.
+    const HALF: [u16; 7] = [0, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600];
+    let chain = m
+        .texture(TextureArgs { kind: 2, format: RGBA16_FLOAT, width: 64, height: 64, levels: 7, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    for (level, &red) in HALF.iter().enumerate() {
+        let side = 64usize >> level;
+        let mut texels: Vec<u16> = (0..side * side).flat_map(|_| [red, 0, 0, 0x3c00]).collect();
+        m.texture_level(chain.handle, level as u32, (side as u32, side as u32), texels.as_mut_ptr().cast(), side * 8);
+    }
+    // 4x4 of NaN in red, 1 in green and alpha.
+    let nan = m
+        .texture(TextureArgs { kind: 2, format: RGBA16_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    let mut texels: Vec<u16> = (0..16).flat_map(|_| [0x7e00u16, 0x3c00, 0, 0x3c00]).collect();
+    m.texture_region(nan.handle, true, (4, 4), texels.as_mut_ptr().cast(), 32);
+    // Linear in every way, repeating; every level allowed.
+    let sampler = m
+        .sampler(SamplerArgs { min: 1, mag: 1, mip: 2, u: 2, v: 2, w: 2, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .expect("sampler");
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 16, height: 16, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    // The heaps: the two textures at 5 and 6; the sampler at 3, 4 and 5 with each bias as its metadata.
+    const BIASES: [f32; 3] = [0.0, -1.585, 1.0];
+    let (heap, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (wh, ws) = (m.wrap(heap.at, heap.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    // SAFETY: both heaps hold well over 8 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(5).write(Entry { gpu: 0, view: chain.resource_id, metadata: 0 });
+        views.add(6).write(Entry { gpu: 0, view: nan.resource_id, metadata: 0 });
+        for (i, bias) in BIASES.iter().enumerate() {
+            samplers.at.cast::<Entry>().add(3 + i).write(Entry { gpu: sampler.resource_id, view: 0, metadata: u64::from(bias.to_bits()) });
+        }
+    }
+    // The target's middle pixel after one draw: texture and sampler by heap index, the way, and the program's floats.
+    let shot = |texture: u32, sampler: u32, way: u32, floats: [f32; 3]| -> [f32; 4] {
+        let mut arguments = Vec::with_capacity(32);
+        for word in [texture, sampler, way, 0] {
+            arguments.extend_from_slice(&word.to_le_bytes());
+        }
+        for float in [floats[0], floats[1], floats[2], 0.0] {
+            arguments.extend_from_slice(&float.to_le_bytes());
+        }
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (16, 16), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 16.0, 16.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 16, 16]]);
+        s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &arguments);
+        const TRIANGLE: u64 = 3;
+        s.draw(TRIANGLE, 0, 3, 1, 0);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0f32; 16 * 16 * 4];
+        m.texture_region(target.handle, false, (16, 16), pixels.as_mut_ptr().cast(), 16 * 16);
+        let at = (8 * 16 + 8) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    };
+    // Four texels a pixel: level 2 by the derivatives. SampleLevel asks for level 2, SampleBias for a bias of 0.
+    const SCALE: f32 = 4.0 / 64.0;
+    println!("{name}: VICTORY_METAL_MSC_FLAGS={:?}, VICTORY_METAL_MSC_APPLE10_FLAGS={:?}", std::env::var("VICTORY_METAL_MSC_FLAGS").ok(), std::env::var("VICTORY_METAL_MSC_APPLE10_FLAGS").ok());
+    let mut plain = [0f32; 3];
+    for (way, what) in ["Sample", "SampleLevel(2)", "SampleBias(0)", "SampleGrad"].iter().enumerate() {
+        let levels: Vec<f32> = (0..BIASES.len()).map(|i| shot(5, 3 + i as u32, way as u32, [SCALE, 2.0, 0.0])[0]).collect();
+        println!("  {what:<15} the level sampled with the entry's bias 0: {:.3}; -1.585: {:.3}; +1: {:.3}", levels[0], levels[1], levels[2]);
+        if way == 0 {
+            plain.copy_from_slice(&levels);
+        }
+    }
+    let reaches = (plain[1] - plain[0]).abs() > 0.5 && (plain[2] - plain[0]).abs() > 0.5;
+    println!("  the heap entry's LOD bias {} a plain Sample", if reaches { "REACHES" } else { "does NOT reach" });
+    // The whole texel of a plain sample: red the level, alpha 1 where a texel was read.
+    println!("  a plain Sample with the entry's bias 0, the whole texel: {:?}", shot(5, 3, 0, [SCALE, 2.0, 0.0]));
+    let of_nan = shot(6, 3, 1, [SCALE, 0.0, 0.0]);
+    println!("  a texel of NaN in red, 1 in green, sampled: {of_nan:?}");
+    assert!((plain[0] - 2.0).abs() < 0.05, "the plain sample of the plain entry is level {}, not 2", plain[0]);
+    for h in [wh.handle, ws.handle, chain.handle, nan.handle, target.handle, sampler.handle, pipeline.handle] {
+        m.release(h);
+    }
 }
 
 #[cfg(victory_dxc_metal)]

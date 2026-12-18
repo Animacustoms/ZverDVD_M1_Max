@@ -845,6 +845,8 @@ extern "system" fn present(
     );
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac: the barriers line's time, with `VICTORY_RECORDING_CHEAP=counts` (else every barrier call looks).
+    crate::metal::barrier_stats::presented();
     // mac: `VICTORY_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: the title's visibility queries, a line every 5 s it used one (log only).

@@ -131,6 +131,10 @@ mod barrier_classes;
 mod mirror_cover;
 // mac: what a frame of 100 ms or more was made of; a line.
 mod slow_frame;
+/// mac: the mip handles' locks, counted (`VICTORY_METAL_DELIVERY_LOG=1`).
+mod lock_count;
+/// mac: counts a thread keeps in cells of its own (`VICTORY_RECORDING_CHEAP=counts`).
+mod thread_counts;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).
 mod put_off;
 // mac: how many of rayon's workers a heap sync shares its slots among.
@@ -332,6 +336,13 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
 #[cfg(windows)]
 pub fn metal_thread_cpu_ns() -> Option<u64> {
     if metal::on() { metal::thread_cpu_ns() } else { None }
+}
+
+/// mac: whether the frame now is of half B of `VICTORY_METAL_AB` (every
+/// other 64 frames): for a switch with halves outside this crate
+/// (`victory_hle`'s `VICTORY_THREAD_PRIORITY=idle`).
+pub fn ab_half_b() -> bool {
+    frame::half_b(frame::current())
 }
 
 /// mac: the calling thread's priority as macOS has it, base and current

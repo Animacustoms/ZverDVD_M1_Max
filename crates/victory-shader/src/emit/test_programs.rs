@@ -34,7 +34,20 @@ pub fn mesh_sharing_a_product(z: f32, options: Options) -> Result<HostShader, Sh
     mesh_of(z, true, options)
 }
 
+/// [`mesh`] whose attribute the console holds as 16-bit floats, one a dword
+/// (its stage data `fp16`, its signature's type 6): each channel is the low
+/// half of the dword exported for it, so the first is the low half of the
+/// tint's bits and the last of the size's (the high halves are no part of
+/// it). For `VICTORY_METAL_PULL_LEAN=f16` (`Options::pull_keep`'s `half`).
+pub fn mesh_of_halves(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, true, options)
+}
+
 fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, shared, false, options)
+}
+
+fn mesh_built(z: f32, shared: bool, halves: bool, options: Options) -> Result<HostShader, ShaderError> {
     // The vertex's y: `s10 + s8 * v3`, or `s10 + v14` with `v14 = s8 * t`.
     let y: &[u32] = if shared {
         &[
@@ -86,7 +99,7 @@ fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderE
         layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 }],
         used: vec![],
         io: StageIo::Ms(MeshIo {
-            outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: false, pack2: false }],
+            outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: halves, pack2: false }],
             clip_cntl: 0,
             threads: MESH_THREADS,
             max_vertices: MESH_THREADS,
@@ -96,7 +109,11 @@ fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderE
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let osg1 = container::signature(&[element("SV_Position", 3, 0, 0), element("TEXCOORD", 0, 0, 1)], false);
+    let mut osg1 = container::signature(&[element("SV_Position", 3, 0, 0), element("TEXCOORD", 0, 0, 1)], false);
+    if halves {
+        // The attribute's row (the second, by register) a 16-bit float, as the console writes it.
+        osg1[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&6u32.to_le_bytes());
+    }
     let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
     let c = Container::parse(&bytes)?;
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -519,8 +536,18 @@ pub fn pixel() -> Vec<u8> {
 /// [`mesh`]'s attribute (bit `c`: channel `c`), and 0 in the others, which
 /// it does not read.
 pub fn pixel_reading(read: u8) -> Vec<u8> {
+    pixel_reading_as(read, 2)
+}
+
+/// [`pixel_reading`] of the attribute not interpolated (the provoking
+/// vertex's), so that a texel holds a vertex's value bit for bit.
+pub fn pixel_reading_flat(read: u8) -> Vec<u8> {
+    pixel_reading_as(read, 1)
+}
+
+fn pixel_reading_as(read: u8, interp: u8) -> Vec<u8> {
     let mut s = Shader::new(true);
-    s.inputs.push(SigElement { usage: read & 0xF, ..element("TEXCOORD", 0, 2, 1) });
+    s.inputs.push(SigElement { usage: read & 0xF, ..element("TEXCOORD", 0, interp, 1) });
     s.outputs.push(element("SV_Target", 16, 0, 0));
     let b = s.entry;
     let mut values = Vec::new();

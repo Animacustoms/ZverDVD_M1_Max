@@ -11088,10 +11088,23 @@ impl<'a> Lower<'a> {
         // it exists, which the converter does not notice and the Apple GPU
         // compiler crashes on (found by Ahmet-Dedeler, Marvisak/VIctory#1128).
         // Compilers emit an element's stores together; hosts expect that.
+        // Mac (`PullKeep::half`): the elements whose 16-bit values go to the
+        // ring as they are, to be widened by the vertex program.
+        let packed: Vec<bool> = if pull {
+            let keep = self.x.mac.pull_keep.as_ref();
+            mesh::pull_places(&self.s.outputs, keep).0.iter().map(|p| p.is_some_and(|p| p.packed)).collect()
+        } else {
+            Vec::new()
+        };
         let mut ready = Vec::with_capacity(stores.len());
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
+            if let (Some(high), true) = (half, packed.get(id).copied().unwrap_or(false)) {
+                // Its 16 bits, in the low bits of the dword (`Lower::pull_packed`).
+                let c = self.cur;
+                let k = if high { self.s.m.i32(16) } else { self.s.m.i32(0xFFFF) };
+                x = self.s.m.bin(c, if high { Bin::LShr } else { Bin::And }, x, k);
+            } else if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
                 if high {
@@ -11123,7 +11136,7 @@ impl<'a> Lower<'a> {
         ready.sort_by_key(|&(id, col, ..)| (id, col));
         if pull {
             let stores: Vec<(usize, u8, V)> = ready.iter().map(|&(id, col, _, x)| (id, col, x)).collect();
-            self.pull_vertex(&stores);
+            self.pull_vertex(&stores)?;
             ready.clear();
         }
         for (id, col, suffix, x) in ready {

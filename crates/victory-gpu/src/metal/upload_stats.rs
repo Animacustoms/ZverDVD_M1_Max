@@ -142,7 +142,7 @@ pub(crate) enum C {
     PartWriteNs,
 }
 
-const COUNTERS: usize = C::PartWriteNs as usize + 1;
+pub(crate) const COUNTERS: usize = C::PartWriteNs as usize + 1;
 
 /// A timed making took `entry` to make its entry, `words` for its address
 /// words and stride, and `write` to write the slot.
@@ -165,8 +165,14 @@ pub(crate) fn add_unkept(why: u8) {
     }
 }
 
+/// Adds `n` to counter `at`: in the thread's own cells with
+/// `VICTORY_RECORDING_CHEAP=counts` (`crate::thread_counts`; [`take`] adds
+/// them), else in the shared one. The recording threads count here for
+/// every batch of slots they make.
 fn add_at(at: usize, n: u64) {
-    N[at].fetch_add(n, Ordering::Relaxed);
+    if !crate::thread_counts::add(crate::thread_counts::cell::UPLOAD + at, n) {
+        N[at].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -190,7 +196,7 @@ pub(crate) fn kind_timer() -> Option<std::time::Instant> {
 
 /// The slot timed from `started` was made a `kind`.
 pub(crate) fn kind_timed(started: std::time::Instant, kind: u8) {
-    N[C::KindNsEmpty as usize + usize::from(kind).min(kind::COUNT - 1)].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    add_at(C::KindNsEmpty as usize + usize::from(kind).min(kind::COUNT - 1), started.elapsed().as_nanos() as u64);
 }
 
 /// A making in this many is timed ([`kind_timer`]).
@@ -222,7 +228,7 @@ pub(crate) mod kind {
 pub(crate) fn add_kinds(tally: &[u64; kind::COUNT]) {
     for (k, &n) in tally.iter().enumerate() {
         if n != 0 {
-            N[C::KindEmpty as usize + k].fetch_add(n, Ordering::Relaxed);
+            add_at(C::KindEmpty as usize + k, n);
         }
     }
 }
@@ -352,7 +358,7 @@ pub(crate) fn seen_before(key: u64) -> bool {
 static N: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
-    N[c as usize].fetch_add(n, Ordering::Relaxed);
+    add_at(c as usize, n);
 }
 
 /// Adds the time since `since` to `c`.
@@ -395,7 +401,16 @@ fn lead_bucket(frames: Option<u64>) -> C {
 
 /// The counters since the last call.
 fn take() -> [u64; COUNTERS] {
-    std::array::from_fn(|i| N[i].swap(0, Ordering::Relaxed))
+    // With what the threads counted in their own cells (`add_at`; the
+    // longest times, kept by `longest`, are in the shared counters alone).
+    let own: [u64; COUNTERS] = crate::thread_counts::take_run(crate::thread_counts::cell::UPLOAD);
+    std::array::from_fn(|i| N[i].swap(0, Ordering::Relaxed) + own[i])
+}
+
+/// Tests: what `c` holds now, wherever it was counted.
+#[cfg(test)]
+fn held(c: C) -> u64 {
+    N[c as usize].load(Ordering::Relaxed) + crate::thread_counts::sum(crate::thread_counts::cell::UPLOAD + c as usize)
 }
 
 /// The two lines' texts for `frames` frames of `taken`.
@@ -612,12 +627,12 @@ mod tests {
             assert!((0..200).all(|_| kind_timer().is_none()));
             assert_eq!(MAKINGS.get(), 0);
             DETAIL_TEST.set(Some(true));
-            let before = N[C::KindNsBuffer as usize].load(Ordering::Relaxed);
+            let before = held(C::KindNsBuffer);
             let timed: Vec<bool> = (0..128).map(|_| kind_timer().is_some()).collect();
             assert_eq!(timed.iter().filter(|&&t| t).count(), 2);
             assert!(timed[63] && timed[127]);
             kind_timed(std::time::Instant::now() - std::time::Duration::from_micros(5), kind::BUFFER);
-            assert!(N[C::KindNsBuffer as usize].load(Ordering::Relaxed) >= before + 5_000);
+            assert!(held(C::KindNsBuffer) >= before + 5_000);
         })
         .join()
         .unwrap();
@@ -650,10 +665,10 @@ mod tests {
     #[test]
     fn a_memory_key_call_in_sixty_four_is_timed() {
         std::thread::spawn(|| {
-            let before = (N[C::MemoryKeyCalls as usize].load(Ordering::Relaxed), N[C::MemoryKeyTimed as usize].load(Ordering::Relaxed));
+            let before = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed));
             let sum: u32 = (0..200).map(|i| timed_memory_key(|| i)).sum();
             assert_eq!(sum, 199 * 200 / 2, "each call's own result");
-            let after = (N[C::MemoryKeyCalls as usize].load(Ordering::Relaxed), N[C::MemoryKeyTimed as usize].load(Ordering::Relaxed));
+            let after = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed));
             // (Other tests' threads may add theirs meanwhile.)
             assert!(after.0 >= before.0 + 192 && after.1 >= before.1 + 3, "{before:?} {after:?}");
         })
