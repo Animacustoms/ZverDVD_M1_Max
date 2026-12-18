@@ -405,3 +405,12 @@ mod tests {
         assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);
     }
 }
+
+/// mac: the halves of `VICTORY_METAL_AB`: a switch with halves is on in
+/// every other this many frames.
+pub(crate) const HALF_FRAMES: u64 = 64;
+
+/// mac: whether frame `frame` is of half B, the one with the switch.
+pub(crate) fn half_b(frame: u64) -> bool {
+    frame / HALF_FRAMES % 2 == 1
+}

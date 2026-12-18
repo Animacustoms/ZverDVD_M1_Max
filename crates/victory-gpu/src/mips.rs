@@ -2004,6 +2004,11 @@ pub(crate) fn line(frames: u64) {
         c[OBJECTS_ASKED],
         outstanding as f64 / (1 << 20) as f64,
     );
+    // mac (`VICTORY_MIPS_BUFFER_NOWATCH=1`): only where there were any.
+    let untold = UNTOLD.swap(0, Relaxed);
+    if untold != 0 {
+        tracing::info!("mip handles, {frames} frames: reads into a buffer that did not tell the guards of their write {untold}");
+    }
     tracing::info!(
         "kept mip textures, {frames} frames: changes answered from a shown texture {}, from a kept one {}, not found {}; \
          reads not made {} ({:.1} MiB); textures kept {}, dropped for the ceiling {} ({:.1} MiB), kept ones replaced {}, \
@@ -2087,6 +2092,38 @@ pub fn left_out() -> u32 {
 pub fn not_applied() -> (u32, u32) {
     NOT_APPLIED.store(true, Relaxed);
     (left_out_asked(), left_out())
+}
+
+/// mac: `VICTORY_MIPS_BUFFER_NOWATCH=1` (off by default; series 5,
+/// report_eva_delivery.md D2), with `VICTORY_MIPS_ON_CARD`: a storage read
+/// into a mip handle's transient buffer does not tell the guards of its
+/// write (`victory_hle` dstorage `into_destination`, `kernel_will_write`).
+/// The buffer is memory of our own heap ([`Memory::zeroed`]): no title
+/// resource lies there and no tracker watches it, so telling the guards
+/// changed nothing, and took their lock twice a read: the lock the title's
+/// write faults wait for. Reads into title memory tell them as before. With
+/// `VICTORY_METAL_AB=buf_nowatch` in every other 64 frames.
+pub fn buffer_unwatched() -> bool {
+    static SET: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, halves) = *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_MIPS_BUFFER_NOWATCH").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "buf_nowatch");
+        if on {
+            tracing::info!(halves = asked, "VICTORY_MIPS_BUFFER_NOWATCH=1: reads into a mip handle's buffer do not tell the guards of their write");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_AB=buf_nowatch does nothing: its switch (VICTORY_MIPS_BUFFER_NOWATCH=1) is off");
+        }
+        (on, on && asked)
+    });
+    on && (!halves || crate::frame::half_b(crate::frame::current()))
+}
+
+/// Reads into a buffer that did not tell the guards ([`buffer_unwatched`]), since the line.
+static UNTOLD: AtomicU64 = AtomicU64::new(0);
+
+/// A read into a buffer did not tell the guards of its write.
+pub fn read_untold() {
+    UNTOLD.fetch_add(1, Relaxed);
 }
 
 /// Whether the switch is on (`VICTORY_MIPS_ON_CARD`, not 0; read once). The

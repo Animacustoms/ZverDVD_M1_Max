@@ -460,11 +460,11 @@ enum PastPass {
 }
 
 /// Frames a half of a run with `VICTORY_METAL_AB=clearpass` lasts at a time.
-const HALF_FRAMES: u64 = 64;
+const HALF_FRAMES: u64 = crate::frame::HALF_FRAMES;
 
 /// Whether frame `frame` is of half B, the one with the switch.
 pub(crate) fn half_b(frame: u64) -> bool {
-    frame / HALF_FRAMES % 2 == 1
+    crate::frame::half_b(frame)
 }
 
 /// Whether the halves of this run differ by `VICTORY_METAL_RECT_VERTEX`

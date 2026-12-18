@@ -72,11 +72,7 @@ const PARTS: usize = 8;
 /// A batch of slots in this many is timed, on each thread ([`slots_timer`]).
 const SLOTS_TIMED_EVERY: u32 = 16;
 
-/// The halves of `VICTORY_METAL_AB` (`crate::list::metal::half_b`, which is
-/// the Windows build's alone): every other 64 frames.
-fn half_b(frame: u64) -> bool {
-    frame / 64 % 2 == 1
-}
+use crate::frame::half_b;
 
 /// What a thread did how many times since the last line.
 #[derive(Clone, Copy)]
