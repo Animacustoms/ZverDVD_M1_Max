@@ -1202,6 +1202,9 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
     // Bytes of a vertex: of the pairs with a lean form before and after,
     // and of every pair with a form before.
     let (mut before, mut after, mut all) = (0u64, 0u64, 0u64);
+    // Of the pairs without a pixel program: looked at, with a lean form,
+    // a vertex's bytes before and after.
+    let mut alone = [0u64; 4];
     let mut forms: HashSet<String> = HashSet::new();
     let mut total = 0u64;
     for line in pairs.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -1233,6 +1236,8 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
         };
         forms.insert(mesh.to_owned());
         all += u64::from(stride);
+        let without_pixel = pixel.is_none();
+        alone[0] += u64::from(without_pixel);
         let pixel = match pixel {
             Some(hash) => {
                 let made = pixels.entry(hash.to_owned()).or_insert_with(|| translated(hash, "pixel", metal_run_options(hash)));
@@ -1257,6 +1262,11 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
                         lean += 1;
                         before += u64::from(stride);
                         after += u64::from(bytes);
+                        if without_pixel {
+                            alone[1] += 1;
+                            alone[2] += u64::from(stride);
+                            alone[3] += u64::from(bytes);
+                        }
                     }
                     Some(_) => *refused.entry("its vertex is no shorter").or_default() += 1,
                     None => *refused.entry("it is not translated").or_default() += 1,
@@ -1281,6 +1291,17 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
         per(before, lean),
         if before == 0 { 0.0 } else { 100.0 * (before - after) as f64 / before as f64 },
         per(all, looked - no_form)
+    );
+    println!(
+        "pull_lean_pairs: of them pairs without a pixel program: {} looked at, a lean form {}, a vertex {:.1} bytes, {:.1} before; \
+         pairs with one: a lean form {}, a vertex {:.1} bytes, {:.1} before",
+        alone[0],
+        alone[1],
+        per(alone[3], alone[1]),
+        per(alone[2], alone[1]),
+        lean - alone[1],
+        per(after - alone[3], lean - alone[1]),
+        per(before - alone[2], lean - alone[1])
     );
     println!(
         "pull_lean_pairs: plain forms {}, lean forms {} (different sets of channels of a program)",

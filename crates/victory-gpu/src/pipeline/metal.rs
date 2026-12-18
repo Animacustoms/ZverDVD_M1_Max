@@ -1234,6 +1234,88 @@ mod tests {
         assert!(merged > 0);
     }
 
+    /// `VICTORY_METAL_PULL_LEAN=reads` on the pairs a run made pull variants
+    /// of (`VICTORY_TEST_PULL_PAIRS`: a file with a pair a line, the mesh
+    /// program's hash and, after a comma, the pixel program's, as a run's
+    /// "metal render pipeline ... kind=mesh pull" lines give them; the
+    /// programs in `VICTORY_TEST_MESH_DIR`, `<hash>.mesh.cdxil` and
+    /// `<hash>.pixel.cdxil`): each pair's lean form is found as a pipeline's
+    /// is ([`lean_form`]), and every different one builds on the GPU with
+    /// the plain form's layout and thread group. Says the counts.
+    #[test]
+    #[ignore = "minutes; needs VICTORY_TEST_MESH_DIR, VICTORY_TEST_PULL_PAIRS, VICTORY_METAL_MESH_PULL=1 and VICTORY_METAL_PULL_LEAN=reads"]
+    fn the_lean_forms_of_a_runs_pairs_build() {
+        let (Some(dir), Some(pairs)) = (std::env::var_os("VICTORY_TEST_MESH_DIR"), std::env::var_os("VICTORY_TEST_PULL_PAIRS")) else { return };
+        assert!(super::super::pull_lean_reads(), "the switches");
+        let m = crate::metal::metal().expect("the Metal bridge");
+        let dir = std::path::Path::new(&dir);
+        let pairs = std::fs::read_to_string(pairs).expect("the pairs");
+        let program = |hash: &str, stage: &'static str| {
+            std::fs::read(dir.join(format!("{hash}.{stage}.cdxil"))).ok().map(|bytes| Arc::new(Shader::new(stage, &bytes)))
+        };
+        use std::collections::HashMap;
+        let mut meshes: HashMap<String, Option<(Arc<Shader>, Arc<super::super::Pulled>, MetalPipeline)>> = HashMap::new();
+        let mut pixels: HashMap<String, Option<Arc<Shader>>> = HashMap::new();
+        // The lean forms built so far, by the compute program's translation.
+        let mut built: Vec<Arc<super::super::Pulled>> = Vec::new();
+        let (mut absent, mut no_form, mut plain_only, mut lean_pairs, mut failed) = (0, 0, 0, 0, Vec::new());
+        for line in pairs.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (mesh, pixel) = match line.split_once(',') {
+                Some((mesh, pixel)) => (mesh.trim(), Some(pixel.trim())),
+                None => (line, None),
+            };
+            let pixel = match pixel {
+                Some(hash) => match pixels.entry(hash.to_owned()).or_insert_with(|| program(hash, "pixel")) {
+                    Some(ps) => Some(ps.clone()),
+                    None => {
+                        absent += 1;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let made = meshes.entry(mesh.to_owned()).or_insert_with(|| {
+                let ms = program(mesh, "mesh")?;
+                let plain = super::super::translate_pull(&ms, false, None)?;
+                let compute = pull_compute("test", &plain, m).ok()?;
+                Some((ms, plain, compute))
+            });
+            let Some((ms, plain, compute)) = made else {
+                if dir.join(format!("{mesh}.mesh.cdxil")).exists() {
+                    no_form += 1;
+                } else {
+                    absent += 1;
+                }
+                continue;
+            };
+            let Some(lean) = lean_form(ms, plain, pixel.as_ref()) else {
+                plain_only += 1;
+                continue;
+            };
+            lean_pairs += 1;
+            if built.iter().any(|b| Arc::ptr_eq(b, &lean)) {
+                continue;
+            }
+            match pull_compute("test (lean)", &lean, m) {
+                Ok(p) if p.layout == compute.layout && p.threads == compute.threads => m.release(p.handle),
+                Ok(p) => {
+                    failed.push(format!("{line}: another layout or thread group ({:?}, the plain form's {:?})", p.threads, compute.threads));
+                    m.release(p.handle);
+                }
+                Err(e) => failed.push(format!("{line}: {e}")),
+            }
+            built.push(lean);
+        }
+        println!(
+            "pairs with a lean form {lean_pairs} ({} different forms built), with the plain one alone {plain_only}, a program not in the folder {absent}, \
+             no pull form {no_form}; {}",
+            built.len(),
+            lean_text()
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(lean_pairs > 0);
+    }
+
     #[test]
     fn fnv_is_the_bridges() {
         // The bridge's loop over these bytes gives these.
