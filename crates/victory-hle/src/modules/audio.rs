@@ -33,6 +33,8 @@ use crate::{HleModule, hle_export};
 pub mod capture;
 #[cfg(windows)]
 pub(crate) mod silent;
+#[cfg(windows)]
+pub(crate) mod steady;
 
 // The APU heap.
 
@@ -795,6 +797,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    super::priority::audio_worker();
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

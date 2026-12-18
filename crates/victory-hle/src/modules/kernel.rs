@@ -408,7 +408,7 @@ pub(crate) fn module() -> HleModule {
     ];
     // `VICTORY_THREAD_PRIORITY=title|both`: the title's thread priorities
     // pass through us; otherwise they go to the host as before.
-    if super::priority::mode().title {
+    if super::priority::mode().title || super::priority::mode().audio {
         use super::priority::{GetThreadPriority, SetThreadPriority};
         exports.extend([
             hle_export!(SetThreadPriority),
