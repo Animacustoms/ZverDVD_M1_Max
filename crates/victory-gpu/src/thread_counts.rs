@@ -154,14 +154,22 @@ fn switched() -> bool {
     false
 }
 
+/// Tests: whether the test has this thread count in its own cells.
+#[cfg(test)]
+fn forced_now() -> bool {
+    tests::FORCED.with(|f| f.get())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn forced_now() -> bool {
+    false
+}
+
 /// Whether this thread counts in its own cells now.
 #[inline]
 fn on() -> bool {
-    #[cfg(test)]
-    if tests::FORCED.with(|f| f.get()) {
-        return true;
-    }
-    switched()
+    forced_now() || switched()
 }
 
 /// `f` with this thread's cells, if it counts in them now; `None` (and `f`
