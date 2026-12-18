@@ -2671,7 +2671,8 @@ static NTSTATUS present(void *p)
     atomic_fetch_add(&present_no, 1);
     @autoreleasepool {
         if (!layer) {
-            // (A test's present: it counts for the mesh pull windows as one shown does.)
+            // (A test's present, and only a test's: the title's window has its layer before the first one. It
+            // counts for the mesh pull windows as one shown does, so a present a line there is of both kinds.)
             atomic_fetch_add(&pull_presents, 1);
             pad_present_apart();
             return 0;
