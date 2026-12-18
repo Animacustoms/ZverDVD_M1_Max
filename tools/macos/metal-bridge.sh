@@ -5555,7 +5555,7 @@ static _Atomic u64 tile16_passes; // in the mesh pull window
 static int ab_clearpass(void)
 {
     static int on = -1;
-    if (on < 0) on = ab_name() && (strcmp(ab_name(), "clearpass") == 0 || strcmp(ab_name(), "rects") == 0);
+    if (on < 0) on = ab_name() && (strcmp(ab_name(), "clearpass") == 0 || strcmp(ab_name(), "rects") == 0 || strcmp(ab_name(), "lean") == 0);
     return on;
 }
 static struct cp_half { double gpu, compute, vertex, fragment, gaps, gaps_pull, gaps_blit, gaps_pass, empty_ms; u64 cbs, passes, empty, empty_timed; } cp[2];

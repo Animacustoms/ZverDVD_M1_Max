@@ -511,6 +511,12 @@ pub(crate) struct PullPipeline {
     /// Where `compute`'s root arguments hold the draw's user data (bytes
     /// in, dwords): all that may differ between the draws of a run.
     pub(crate) user: (u64, u64),
+    /// `VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`: the lean
+    /// variant beside this plain one, for the lists of half B (its own
+    /// compute form, render pipeline and vertex; the same arguments). None
+    /// without the halves (the variant is then the lean one itself, where
+    /// there is one) and where the lean one is not made.
+    pub(crate) lean: Option<Box<PullPipeline>>,
 }
 
 impl Drop for PullPipeline {
@@ -524,6 +530,37 @@ impl Drop for PullPipeline {
 /// Pull variants made and refused (by the compute pipeline, the render
 /// pipeline).
 static PULL_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_METAL_PULL_LEAN`: pull variants with a lean form, those whose
+/// pixel program reads every channel (none needed), lean forms refused, the
+/// different lean forms translated, and of the variants with one the bytes
+/// of a vertex before and after, summed.
+static LEAN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const LEAN_MADE: usize = 0;
+const LEAN_WHOLE: usize = 1;
+const LEAN_REFUSED: usize = 2;
+const LEAN_FORMS: usize = 3;
+const LEAN_BYTES: usize = 4;
+
+/// A lean form was translated for the first time (`super::translate_pull`).
+pub(crate) fn lean_form_made() {
+    LEAN[LEAN_FORMS].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_METAL_PULL_LEAN`: the counts so far as the line says them.
+pub(crate) fn lean_text() -> String {
+    let n = LEAN.each_ref().map(|r| r.load(Ordering::Relaxed));
+    let per = |bytes: u64| if n[LEAN_MADE] == 0 { 0.0 } else { bytes as f64 / n[LEAN_MADE] as f64 };
+    format!(
+        "pull variants with a lean form {} ({} different forms; a vertex {:.1} bytes, {:.1} before), with every channel read {}, lean forms refused {}",
+        n[LEAN_MADE],
+        n[LEAN_FORMS],
+        per(n[LEAN_BYTES + 1]),
+        per(n[LEAN_BYTES]),
+        n[LEAN_WHOLE],
+        n[LEAN_REFUSED]
+    )
+}
 
 /// `VICTORY_METAL_MESH_PULL`: (made, compute pipeline refused, render
 /// pipeline refused) pull variants so far.
@@ -664,8 +701,21 @@ impl PullPipeline {
         } else {
             None
         };
-        let Some(pulled) = super::translate_pull(ms, false) else {
+        let Some(plain) = super::translate_pull(ms, false, None) else {
             return none(ms.translated().map_or(NONE_OTHER, |t| pull_reason(&t.host.dxil)));
+        };
+        // The title pipeline's pixel program as that pipeline has it; of a
+        // linked pair, the title's own instead, with the pipeline's root
+        // signature (the two bind alike: `unlinked_pixel`).
+        let pixel = if linked { own_pixel } else { base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps) };
+        // `VICTORY_METAL_PULL_LEAN`: the form that writes what that pixel
+        // program reads alone. Without the halves it is the variant; with
+        // them it is made beside the plain one, below.
+        let lean = lean_form(ms, &plain, pixel);
+        let halves = super::pull_lean_halves();
+        let pulled = match &lean {
+            Some(lean) if !halves => lean.clone(),
+            _ => plain.clone(),
         };
         let pull = pulled.compute.clone();
         let host = &pull.translated()?.host;
@@ -737,10 +787,6 @@ impl PullPipeline {
             static_samplers,
         };
         let merged = if super::pull_merge() { merged_pull(ms, &pulled, &compute, m) } else { None };
-        // The title pipeline's pixel program as that pipeline has it; of a
-        // linked pair, the title's own instead, with the pipeline's root
-        // signature (the two bind alike: `unlinked_pixel`).
-        let pixel = if linked { own_pixel } else { base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps) };
         let fragment = match pixel {
             Some(ps) => Some(
                 with_root_signature(&ps.translated()?.host.dxil, &base.layout.root.for_stage(Visibility::Pixel).serialize()).ok()?,
@@ -776,8 +822,79 @@ impl PullPipeline {
         };
         PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
         note_graphics(shaders, render, "mesh pull", false);
-        Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user })
+        let mut made = PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, lean: None };
+        // The lean variant beside the plain one, for the lists of half B.
+        if let Some(lean) = lean.filter(|_| halves) {
+            let beside = || -> Result<PullPipeline, String> {
+                let mut compute = pull_compute(&format!("{} (lean)", ms.hash), &lean, m)?;
+                if compute.layout != made.compute.layout || compute.threads != made.compute.threads {
+                    return Err(format!("another layout or thread group ({:?}, the plain form's {:?})", compute.threads, made.compute.threads));
+                }
+                compute.static_samplers = made.compute.static_samplers.clone();
+                let vertex = with_root_signature(&lean.vertex, &vertex_root.serialize()).map_err(|e| e.to_string())?;
+                let render = m.render_pipeline(Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]).map_err(|e| e.to_string())?.handle;
+                note_graphics(shaders, render, "mesh pull (lean)", false);
+                Ok(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(lean.stride), merged: None, user, lean: None })
+            };
+            match beside() {
+                Ok(lean) => made.lean = Some(Box::new(lean)),
+                Err(e) => {
+                    LEAN[LEAN_REFUSED].fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(mesh = %ms.hash, error = %e, "VICTORY_METAL_PULL_LEAN: the lean variant is not made; its draws run the plain one in both halves");
+                }
+            }
+        }
+        // (Counted where a variant has one in the end: as the variant
+        // itself, or beside it.)
+        if made.lean.is_some() || (!halves && pulled.stride != plain.stride) {
+            LEAN[LEAN_MADE].fetch_add(1, Ordering::Relaxed);
+            LEAN[LEAN_BYTES].fetch_add(u64::from(plain.stride), Ordering::Relaxed);
+            LEAN[LEAN_BYTES + 1].fetch_add(made.lean.as_ref().map_or(made.stride, |l| l.stride), Ordering::Relaxed);
+        }
+        Some(made)
     }
+}
+
+/// `VICTORY_METAL_PULL_LEAN=reads`: the form of mesh program `ms` that writes
+/// only what `pixel` reads of its vertex (none: a pipeline without a pixel
+/// program), whose plain form is `plain`; `None` with the switch off, where
+/// every channel is read (the plain form is the one), and where the lean
+/// form is not translated or does not bind as the plain one (it takes the
+/// same root arguments, as a run's form does).
+fn lean_form(ms: &Shader, plain: &Arc<super::Pulled>, pixel: Option<&Arc<Shader>>) -> Option<Arc<super::Pulled>> {
+    if !super::pull_lean_reads() {
+        return None;
+    }
+    let refused = |why: &str| {
+        LEAN[LEAN_REFUSED].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(mesh = %ms.hash, why, "VICTORY_METAL_PULL_LEAN: no lean form; the plain one runs");
+        None
+    };
+    let reads = match pixel {
+        Some(ps) => match ps.translated() {
+            Some(t) => Some(t.host.dxil.clone()),
+            None => return refused("the pixel program is not translated"),
+        },
+        None => None,
+    };
+    let Some(keep) = victory_shader::emit::pull_keep(&plain.vertex, reads.as_deref()) else {
+        LEAN[LEAN_WHOLE].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some(lean) = super::translate_pull(ms, false, Some(keep)) else {
+        return refused("it is not translated");
+    };
+    let alike = match (lean.compute.translated(), plain.compute.translated()) {
+        (Some(a), Some(b)) => binds_alike(&a.host, &b.host),
+        _ => false,
+    };
+    if !alike {
+        return refused("it does not bind as the plain form");
+    }
+    if lean.stride >= plain.stride {
+        return refused("its vertex is no shorter");
+    }
+    Some(lean)
 }
 
 /// `VICTORY_METAL_PULL_MERGE`: (merged compute forms made, refused).
@@ -821,7 +938,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
 /// same, with the same layout, thread group and vertex in the ring.
 fn merged_pull(ms: &Shader, pulled: &super::Pulled, plain: &MetalPipeline, m: &crate::metal::Metal) -> Option<MetalPipeline> {
     let made = || -> Result<MetalPipeline, String> {
-        let run = super::translate_pull(ms, true).ok_or("not translated")?;
+        let run = super::translate_pull(ms, true, None).ok_or("not translated")?;
         let alike = match (run.compute.translated(), pulled.compute.translated()) {
             (Some(a), Some(b)) => binds_alike(&a.host, &b.host) && run.stride == pulled.stride,
             _ => false,
@@ -1089,7 +1206,7 @@ mod tests {
         for path in &files {
             let bytes = std::fs::read(path).expect("a program");
             let ms = Shader::new("mesh", &bytes);
-            let Some(pulled) = super::super::translate_pull(&ms, false) else {
+            let Some(pulled) = super::super::translate_pull(&ms, false, None) else {
                 no_form += 1;
                 continue;
             };

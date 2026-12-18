@@ -407,6 +407,10 @@ pub(crate) struct Recording {
     /// and whether the draw being bound is.
     rect_vertex: Option<bool>,
     rect_draw: bool,
+    /// mac (`VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`): whether
+    /// this list's pulled draws take their pipelines' lean variants
+    /// ([`Recording::lean_pulls`]).
+    lean_pulls: Option<bool>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -967,8 +971,16 @@ impl Recording {
             .get_or_insert_with(|| crate::mac_switches::rect_vertex() && (!rect_halves() || half_b(crate::frame::current())))
     }
 
-    /// With `VICTORY_METAL_AB=clearpass` or `=rects`, has the passes recorded
-    /// from here on say their half.
+    /// `VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`: whether this
+    /// list's pulled draws take the lean variants. Decided once a list, by
+    /// the frame now, as [`Recording::rects_by_vertices`]: a draw's compute
+    /// form, vertex and render pipeline are of one variant either way.
+    fn lean_pulls(&mut self) -> bool {
+        *self.lean_pulls.get_or_insert_with(|| half_b(crate::frame::current()))
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass`, `=rects` or `=lean`, has the passes
+    /// recorded from here on say their half.
     #[inline]
     fn mark_half(&mut self) {
         if clear_past_pass() == PastPass::Halves {
@@ -976,6 +988,9 @@ impl Recording {
             self.current.stream.set_half_b(b);
         } else if rect_halves() {
             let b = self.rects_by_vertices();
+            self.current.stream.set_half_b(b);
+        } else if crate::pipeline::pull_lean_halves() {
+            let b = self.lean_pulls();
             self.current.stream.set_half_b(b);
         }
     }
@@ -2136,7 +2151,12 @@ impl Recording {
                 return None;
             }
         }
-        Some(pull)
+        // `VICTORY_METAL_AB=lean`: the lean variant beside it, in the lists
+        // of half B. (Without the halves the variant is the lean one itself.)
+        match pull.lean.as_deref() {
+            Some(lean) if self.lean_pulls() => Some(lean),
+            _ => Some(pull),
+        }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,

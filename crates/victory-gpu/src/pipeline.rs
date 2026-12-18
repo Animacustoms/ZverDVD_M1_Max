@@ -1080,12 +1080,14 @@ pub(crate) struct Pulled {
 /// `VICTORY_METAL_MESH_PULL`: mesh shader `ms` translated as a compute
 /// program with its vertex program; `None` where its outputs have no such
 /// form yet, its container is gone or that fails. `merged`: the form for a
-/// run of draws ([`pull_merge`]).
+/// run of draws ([`pull_merge`]). `keep`: the lean form that writes these
+/// channels of a vertex alone ([`pull_lean_reads`]; none: every channel);
+/// two pixel programs that read the same runs of channels share one.
 #[cfg(windows)]
-pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
-    type Forms = HashMap<([u8; 32], bool), Option<Arc<Pulled>>>;
+pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_shader::emit::PullKeep>) -> Option<Arc<Pulled>> {
+    type Forms = HashMap<([u8; 32], bool, Option<victory_shader::emit::PullKeep>), Option<Arc<Pulled>>>;
     static PULL: Mutex<Option<Forms>> = Mutex::new(None);
-    let key = (ms.full_hash, merged);
+    let key = (ms.full_hash, merged, keep);
     if let Some(hit) = PULL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
         return hit.clone();
     }
@@ -1103,6 +1105,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
+        options.pull_keep = keep;
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None
@@ -1126,8 +1129,53 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
             }
         }
     };
-    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result.clone());
+    let first = PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result.clone()).is_none();
+    if first && keep.is_some() && result.is_some() {
+        metal::lean_form_made();
+    }
     result
+}
+
+/// mac: `VICTORY_METAL_PULL_LEAN=<list>` (unset: none; series 4, the game
+/// side's MM1 to MM3): what a pull variant's compute form is spared. `reads`:
+/// it writes to the ring only the channels of a vertex the pair's pixel
+/// program reads (`victory_shader::emit::Options::pull_keep`); the vertex
+/// is shorter by the rest. `f16` and `once` are not made yet. With
+/// `VICTORY_METAL_AB=lean` only in the lists recorded in every other 64
+/// frames ([`pull_lean_halves`]), and then a pipeline has both variants;
+/// without, the lean one alone where there is one. Not for a run's form:
+/// with it the draws of `VICTORY_METAL_PULL_MERGE` run one by one.
+pub(crate) fn pull_lean_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_PULL_LEAN").unwrap_or_default();
+        let (reads, other) = pull_lean_of(&list);
+        if !other.is_empty() {
+            tracing::warn!(?other, "VICTORY_METAL_PULL_LEAN: only reads is made so far; these do nothing");
+        }
+        let on = reads && mesh_pull();
+        if on {
+            tracing::info!(
+                halves = pull_lean_halves(),
+                "VICTORY_METAL_PULL_LEAN=reads: a pulled mesh program writes only the channels of a vertex its pixel program reads"
+            );
+        }
+        on
+    })
+}
+
+/// The switch's list: whether it names `reads`, and the names it has
+/// besides.
+fn pull_lean_of(list: &str) -> (bool, Vec<&str>) {
+    let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    (names.contains(&"reads"), names.into_iter().filter(|&n| n != "reads").collect())
+}
+
+/// Whether the halves of this run differ by [`pull_lean_reads`]
+/// (`VICTORY_METAL_AB=lean`).
+pub(crate) fn pull_lean_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "lean"))
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

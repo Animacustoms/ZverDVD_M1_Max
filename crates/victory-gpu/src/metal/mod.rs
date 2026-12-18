@@ -703,6 +703,9 @@ impl Metal {
                     other,
                     "metal mesh pull variants (VICTORY_METAL_MESH_PULL); then pipelines without one, by reason"
                 );
+                if crate::pipeline::pull_lean_reads() {
+                    tracing::info!("VICTORY_METAL_PULL_LEAN=reads: {}", crate::pipeline::metal::lean_text());
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.worst_ns, p.under5, p.under8) = (0, 0, 0);
