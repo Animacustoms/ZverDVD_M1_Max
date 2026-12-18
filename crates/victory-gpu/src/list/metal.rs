@@ -771,6 +771,23 @@ impl Recording {
         Some(p)
     }
 
+    /// Log only (`crate::barrier_classes`): a call with groups is about to
+    /// be recorded as a barrier for everything; what it meets is counted,
+    /// and its class noted for the barrier's word.
+    fn barrier_groups_seen(&mut self, call: &crate::barrier_classes::Call) {
+        let pass_open = self.pass.is_some();
+        let own_target = pass_open
+            && call.named.iter().any(|&res| {
+                let handle = crate::metal::texture::texture(res).map(|t| t.handle);
+                let is = |r: This| r == res || (handle.is_some() && crate::metal::texture::texture(r).map(|t| t.handle) == handle);
+                self.colors.iter().flatten().any(|c| is(c.resource)) || self.depth.is_some_and(|d| is(d.resource))
+            });
+        let clears = self.pending_clears.len() as u64;
+        let unnamed = self.pending_clears.iter().filter(|c| !call.named.contains(&c.resource)).count() as u64;
+        crate::barrier_classes::note(call, pass_open, own_target, clears, unnamed);
+        self.current.stream.barrier_class(call.class);
+    }
+
     /// A barrier the title records: `global` (for no resource, or one that
     /// must be: aliasing, a depth twin sync), `need` (else for the resources
     /// `touched`), `syncs` (depth twins to bring up to date after it).
@@ -3220,7 +3237,13 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
-    with_state(this, |r| r.barrier_recorded(global_barrier, need_barrier, &touched, syncs));
+    with_state(this, |r| {
+        // (Log only: a call without groups has no class of them.)
+        if !groups {
+            r.current.stream.no_barrier_class();
+        }
+        r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
+    });
     0
 }
 
@@ -3228,7 +3251,18 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 /// (`VICTORY_METAL_ENHANCED_BARRIERS=1|2`, which read the groups, is gone:
 /// +2.75 ms and a GPU fault, closed by the owner 10 December; back from
 /// fbb7e8c7.)
-extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
+///
+/// Log only, with `VICTORY_METAL_BARRIER_RUNS=1` (`crate::barrier_classes`):
+/// the groups are read for what their accesses say, which is counted and
+/// goes with the barrier as its class. What is recorded is the same one
+/// barrier.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if crate::barrier_classes::on() && count != 0 && !groups.is_null() {
+        let twin = |res: This| crate::metal::texture::texture(res).is_some_and(|t| format::has_depth(t.format) && t.depth_twin().is_some());
+        // SAFETY: the title passes `count` groups.
+        let call = unsafe { crate::barrier_classes::read(count, groups, twin) };
+        with_state(this, |r| r.barrier_groups_seen(&call));
+    }
     barrier_for(this, 0, std::ptr::null(), true);
 }
 

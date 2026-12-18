@@ -3652,16 +3652,24 @@ enum { BR_BUCKETS = 6, BR_OF_MAX = 16 };
 static const char *const br_bucket_name[BR_BUCKETS] = {"1", "2", "3-4", "5-8", "9-16", "17+"};
 static os_unfair_lock br_lock = OS_UNFAIR_LOCK_INIT;
 static u64 br_runs[BR_BUCKETS], br_run_dispatches[BR_BUCKETS], br_bars[3], br_said_ns;
+// The title's barriers sent, by the class of the call they are of (victory-gpu `barrier_classes`, in the barrier's
+// word, bits 40 to 42: 0 of no call with groups, 1 empty, 2 reader to writer, 3 writer to reader, 4 both unordered,
+// 5 general), and the runs as they would be were the empty ones not sent: all the title's groups allow to be
+// dropped without knowing the programs (spec_concurrent_timur.md, 7). Counted only: every barrier is sent as before.
+enum { BR_CLASSES = 6 };
+static const char *const br_class_name[BR_CLASSES] = {"of no groups", "empty", "reader to writer", "writer to reader", "both unordered", "general"};
+static u64 br_by_class[BR_CLASSES], br_runs2[BR_BUCKETS], br_run_dispatches2[BR_BUCKETS];
+static int br_game_class; // of the title's barrier being encoded (under the submit lock)
 // Compute encoders opened, and those opened right after another compute encoder of the command buffer: nothing
 // lies between the two but the wait for the fence the first updates, which makes them take turns as a barrier
 // does (conc.m: two kernels an encoder each 1.00 ms without a fence, 2.04 with).
 static u64 br_encoders, br_after_compute;
 static _Atomic u64 br_presents;
-static struct { u64 handle, title, encoders, direct, indirect, game, clamp, longest_sum, longest_most; } br_of[BR_OF_MAX];
+static struct { u64 handle, title, encoders, direct, indirect, game, clamp, longest_sum, longest_most, by_class[BR_CLASSES], longest2_sum, longest2_most; } br_of[BR_OF_MAX];
 static int br_of_n;
 // The open compute encoder (under the submit lock): the dispatches since its last barrier, and its own counts.
-static u64 br_run;
-static struct { int seen, of; u64 direct, indirect, game, clamp, longest; } br_enc;
+static u64 br_run, br_run2;
+static struct { int seen, of; u64 direct, indirect, game, clamp, longest, by_class[BR_CLASSES], longest2; } br_enc;
 static void br_watch(u64 handle, u64 title)
 {
     os_unfair_lock_lock(&br_lock);
@@ -3677,6 +3685,17 @@ static void br_close_run(void)
     os_unfair_lock_unlock(&br_lock);
     if (br_run > br_enc.longest) br_enc.longest = br_run;
     br_run = 0;
+}
+// The same for the runs without the empty barriers.
+static void br_close_run2(void)
+{
+    if (!br_run2) return;
+    const int b = br_run2 <= 1 ? 0 : br_run2 == 2 ? 1 : br_run2 <= 4 ? 2 : br_run2 <= 8 ? 3 : br_run2 <= 16 ? 4 : 5;
+    os_unfair_lock_lock(&br_lock);
+    br_runs2[b]++; br_run_dispatches2[b] += br_run2;
+    os_unfair_lock_unlock(&br_lock);
+    if (br_run2 > br_enc.longest2) br_enc.longest2 = br_run2;
+    br_run2 = 0;
 }
 static void br_begin_encoder(int after_compute)
 {
@@ -3696,7 +3715,7 @@ static void br_dispatch(u64 pipe, int indirect)
         for (int i = 0; i < br_of_n; i++) if (br_of[i].handle == pipe) br_enc.of = i;
         os_unfair_lock_unlock(&br_lock);
     }
-    br_run++;
+    br_run++; br_run2++;
     if (indirect) br_enc.indirect++; else br_enc.direct++;
 }
 // A barrier sent in the compute encoder: `who` 0 the title's, 1 the group clamp's, 2 another of ours.
@@ -3704,21 +3723,28 @@ static void br_barrier(int who)
 {
     if (!barrier_runs()) return;
     br_close_run();
+    const int class = who == 0 && br_game_class < BR_CLASSES ? br_game_class : 0;
+    if (!(who == 0 && class == 1)) br_close_run2();
     os_unfair_lock_lock(&br_lock);
     br_bars[who]++;
+    if (who == 0) br_by_class[class]++;
     os_unfair_lock_unlock(&br_lock);
-    if (who == 0) br_enc.game++; else if (who == 1) br_enc.clamp++;
+    if (who == 0) { br_enc.game++; br_enc.by_class[class]++; } else if (who == 1) br_enc.clamp++;
 }
 static void br_end_encoder(void)
 {
     if (!barrier_runs()) return;
     br_close_run();
+    br_close_run2();
     if (br_enc.seen && br_enc.of >= 0) {
         os_unfair_lock_lock(&br_lock);
         typeof(br_of[0]) *o = &br_of[br_enc.of];
         o->encoders++; o->direct += br_enc.direct; o->indirect += br_enc.indirect; o->game += br_enc.game; o->clamp += br_enc.clamp;
         o->longest_sum += br_enc.longest;
         if (br_enc.longest > o->longest_most) o->longest_most = br_enc.longest;
+        for (int c = 0; c < BR_CLASSES; c++) o->by_class[c] += br_enc.by_class[c];
+        o->longest2_sum += br_enc.longest2;
+        if (br_enc.longest2 > o->longest2_most) o->longest2_most = br_enc.longest2;
         os_unfair_lock_unlock(&br_lock);
     }
     memset(&br_enc, 0, sizeof br_enc);
@@ -3730,7 +3756,7 @@ static void br_say(void)
 {
     if (!barrier_runs()) return;
     const u64 now = now_ns();
-    char line[1200], of[BR_OF_MAX][400];
+    char line[1200], classes[900], of[BR_OF_MAX][700];
     int n_of = 0;
     os_unfair_lock_lock(&br_lock);
     if (!br_said_ns) br_said_ns = now;
@@ -3746,7 +3772,17 @@ static void br_say(void)
     snprintf(line + n, sizeof line - (size_t)n, " barriers a present: the title's %.1f, the group clamp's %.1f, other ones of ours %.1f; "
              "compute encoders a present %.1f, %.1f of them opened right after another compute encoder (its fence between)\n",
              (double)br_bars[0] * per, (double)br_bars[1] * per, (double)br_bars[2] * per, (double)br_encoders * per, (double)br_after_compute * per);
+    // The second line: the title's barriers by the class of their call, and the runs without the empty ones.
+    int m = snprintf(classes, sizeof classes, "victory_metal: barrier runs by the title's groups (5 s): its barriers sent in compute encoders a present:");
+    for (int c = 1; c <= BR_CLASSES; c++)
+        m += snprintf(classes + m, sizeof classes - (size_t)m, " %s %.1f%s", br_class_name[c % BR_CLASSES], (double)br_by_class[c % BR_CLASSES] * per,
+                      c < BR_CLASSES ? "," : ";");
+    m += snprintf(classes + m, sizeof classes - (size_t)m, " the runs were the empty ones not sent (runs/dispatches a present):");
+    for (int b = 0; b < BR_BUCKETS; b++)
+        m += snprintf(classes + m, sizeof classes - (size_t)m, " %s %.1f/%.1f%s", br_bucket_name[b], (double)br_runs2[b] * per,
+                      (double)br_run_dispatches2[b] * per, b + 1 < BR_BUCKETS ? "," : "\n");
     memset(br_runs, 0, sizeof br_runs); memset(br_run_dispatches, 0, sizeof br_run_dispatches); memset(br_bars, 0, sizeof br_bars);
+    memset(br_by_class, 0, sizeof br_by_class); memset(br_runs2, 0, sizeof br_runs2); memset(br_run_dispatches2, 0, sizeof br_run_dispatches2);
     br_encoders = br_after_compute = 0;
     for (int i = 0; i < br_of_n; i++) {
         typeof(br_of[0]) *o = &br_of[i];
@@ -3754,12 +3790,19 @@ static void br_say(void)
         const double e = 1.0 / (double)o->encoders;
         snprintf(of[n_of++], sizeof of[0], "victory_metal: barrier runs of %016llx (5 s): %llu encoders that begin with it (%.1f a present); an encoder: "
                  "dispatches %.1f direct and %.1f from a buffer, the title's barriers %.1f, the group clamp's %.1f, the longest run without a "
-                 "barrier %.1f (the most %llu)\n", o->title, o->encoders, (double)o->encoders * per, (double)o->direct * e, (double)o->indirect * e,
-                 (double)o->game * e, (double)o->clamp * e, (double)o->longest_sum * e, o->longest_most);
-        o->encoders = o->direct = o->indirect = o->game = o->clamp = o->longest_sum = o->longest_most = 0;
+                 "barrier %.1f (the most %llu); the title's by its groups: empty %.1f, reader to writer %.1f, writer to reader %.1f, both "
+                 "unordered %.1f, general %.1f, of no groups %.1f; the longest run were the empty ones not sent %.1f (the most %llu)\n",
+                 o->title, o->encoders, (double)o->encoders * per, (double)o->direct * e, (double)o->indirect * e,
+                 (double)o->game * e, (double)o->clamp * e, (double)o->longest_sum * e, o->longest_most, (double)o->by_class[1] * e,
+                 (double)o->by_class[2] * e, (double)o->by_class[3] * e, (double)o->by_class[4] * e, (double)o->by_class[5] * e,
+                 (double)o->by_class[0] * e, (double)o->longest2_sum * e, o->longest2_most);
+        const u64 handle = o->handle, title = o->title;
+        memset(o, 0, sizeof *o);
+        o->handle = handle; o->title = title;
     }
     os_unfair_lock_unlock(&br_lock);
     fputs(line, stderr);
+    fputs(classes, stderr);
     for (int i = 0; i < n_of; i++) fputs(of[i], stderr);
 }
 // VICTORY_METAL_SKIP_DISPATCH=<hashes> (none by default; C1 of series 3): the compute pipelines of the title's programs
@@ -8283,6 +8326,7 @@ static NTSTATUS submit(void *p)
                 // one for resources clears neither).
                 if (len > 9) { ok = 0; break; }
                 const int b_scope = (header & K_BARRIER_TEXTURES) ? 2 : (header & K_BARRIER_BUFFERS) ? 1 : 3;
+                br_game_class = (int)((header >> 40) & 7); // (VICTORY_METAL_BARRIER_RUNS: counted, nothing else)
                 u64 b_res = len - 1;
                 __unsafe_unretained id<MTLResource> bres[8];
                 for (u64 q = 0; q < b_res; q++) {

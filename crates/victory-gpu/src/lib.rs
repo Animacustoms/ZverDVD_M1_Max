@@ -125,6 +125,8 @@ mod fast_keys;
 mod debug_delay;
 // mac: the frames' times by half for the runtime's own `VICTORY_METAL_AB` names; a line.
 mod ab_frames;
+// mac: what the title's enhanced barrier calls say, counted (`VICTORY_METAL_BARRIER_RUNS=1`); log only.
+mod barrier_classes;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
 mod mirror_cover;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).

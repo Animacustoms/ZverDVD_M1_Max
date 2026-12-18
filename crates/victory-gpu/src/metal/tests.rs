@@ -287,7 +287,10 @@ fn barriers_between_dispatches_of_one_group_are_not_sent() {
 /// watched program two encoders a present (the group clamp ends the first,
 /// or with `VICTORY_METAL_CLAMP_NO_SPLIT=1` one, with a barrier of the
 /// clamp's), an encoder with 2 direct and 1 from a buffer, the longest run
-/// 2.5 and the most 3.
+/// 2.5 and the most 3. The first barrier is of a call whose groups say
+/// "empty" and the second "writer to reader": the line by the title's groups
+/// is to say one of each a present, and the runs without the empty ones 2
+/// and 3-4 one each (2 and 4 dispatches).
 #[cfg(victory_dxc_metal)]
 #[test]
 #[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]
@@ -322,8 +325,11 @@ fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
         for _ in 0..3 {
             s.dispatch(watched.handle, watched.threads, (0, 0), &arguments, [1, 1, 1]);
         }
+        // (As a call of the title's whose groups say "empty", then one that says "writer to reader".)
+        s.barrier_class(crate::barrier_classes::EMPTY);
         s.barrier();
         s.dispatch(other.handle, other.threads, (0, 0), &arguments, [1, 1, 1]);
+        s.barrier_class(crate::barrier_classes::WRITER_READER);
         s.barrier();
         for record in 0..2u64 {
             let what = stream::Indirect::Dispatch { pipeline: watched.handle, threads: watched.threads, heaps: (0, 0), arguments: &arguments };
