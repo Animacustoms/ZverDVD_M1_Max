@@ -1037,6 +1037,8 @@ fn a_heap_samplers_lod_bias_by_the_converters_flags() {
     }
     let reaches = (plain[1] - plain[0]).abs() > 0.5 && (plain[2] - plain[0]).abs() > 0.5;
     println!("  the heap entry's LOD bias {} a plain Sample", if reaches { "REACHES" } else { "does NOT reach" });
+    // The whole texel of a plain sample: red the level, alpha 1 where a texel was read.
+    println!("  a plain Sample with the entry's bias 0, the whole texel: {:?}", shot(5, 3, 0, [SCALE, 2.0, 0.0]));
     let of_nan = shot(6, 3, 1, [SCALE, 0.0, 0.0]);
     println!("  a texel of NaN in red, 1 in green, sampled: {of_nan:?}");
     assert!((plain[0] - 2.0).abs() < 0.05, "the plain sample of the plain entry is level {}, not 2", plain[0]);
