@@ -2728,6 +2728,16 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn the_recording_threads_switch_names_what_it_spares() {
+        use super::{RecordingCheap, recording_cheap_of};
+        let all = RecordingCheap { used: true, counts: true, shapes: true };
+        assert_eq!(recording_cheap_of(""), (RecordingCheap::default(), vec![]));
+        assert_eq!(recording_cheap_of(" used , shapes,counts"), (all, vec![]));
+        assert_eq!(recording_cheap_of("used"), (RecordingCheap { used: true, ..RecordingCheap::default() }, vec![]));
+        assert_eq!(recording_cheap_of("counts,1,all"), (RecordingCheap { counts: true, ..RecordingCheap::default() }, vec!["1", "all"]));
+    }
+
+    #[test]
     fn alias_physical_counts_only_when_set() {
         assert!(AliasPhysical::Gpu.heaps() && AliasPhysical::Gpu.gpu());
         assert!(AliasPhysical::Gpu.canonical() && !AliasPhysical::Gpu.verify());
