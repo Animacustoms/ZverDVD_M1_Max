@@ -19,6 +19,11 @@
 //! `physical` lock held, which the paying of a write never takes (nothing of
 //! this crate can).
 //!
+//! Not closed, as before: a list recorded and not yet submitted is not in that
+//! list of what is pending (it is held for a wait of the title's, or its
+//! `ExecuteCommandLists` has not come). Its writes go by the address the title
+//! named, to whatever is mapped there when the GPU has run it.
+//!
 //! A thread that pays or submits does not wait: it would wait for itself (it
 //! lets go of lists' uploads, which unmaps them). Nor does anyone longer than
 //! [`MOST`], with a warning.

@@ -1650,7 +1650,8 @@ enum Ended {
     Finished,
     /// A command buffer failed while it waited: the queue may not move.
     Failed,
-    /// After an earlier failure, nothing finished for `give_up`.
+    /// After an earlier failure, `serial` was not finished `give_up` after
+    /// the wait began.
     GaveUp,
 }
 
@@ -1658,7 +1659,8 @@ enum Ended {
 /// buffer at some time before (`errors`, a count for the whole run) is polled
 /// every millisecond: after a failure the event `wait` sleeps on may not come,
 /// though the count of what is finished still moves. The wait is left only
-/// for a failure since it began, or after `give_up` of such polling. (It used
+/// for a failure since it began, or once `give_up` has passed since it began
+/// (whatever finished meanwhile, short of `serial`). (It used
 /// to be left after 200 ms once any command buffer of the run had failed:
 /// work the GPU was still to do in the memory unmapped. From the review of 17
 /// December.)
