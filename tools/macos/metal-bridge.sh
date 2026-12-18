@@ -659,6 +659,7 @@ static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
 static void pad_present(void);
+static void present_half(void);
 static void pad_present_apart(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
@@ -2672,9 +2673,13 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) {
             // (A test's present, and only a test's: the title's window has its layer before the first one. It
-            // counts for the mesh pull windows as one shown does, so a present a line there is of both kinds.)
+            // counts for the mesh pull windows and the halves as one shown does, so a present a line there is of
+            // both kinds.)
             atomic_fetch_add(&pull_presents, 1);
-            pad_present_apart();
+            pthread_mutex_lock(&submit_lock);
+            pad_present();
+            present_half();
+            pthread_mutex_unlock(&submit_lock);
             return 0;
         }
         u64 start = now_ns();
@@ -2717,12 +2722,7 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
         pad_present();
-        if (ab_by_frames()) {
-            static u64 presents;
-            const int b = atomic_load(&ab_b);
-            atomic_fetch_add(&cp_presents[b], 1);
-            if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
-        } else if (atomic_load(&cp_last)) atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
+        present_half();
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
@@ -6470,6 +6470,48 @@ static void nb_say(int half)
     os_unfair_lock_unlock(&gt_lock);
     if (due) fputs(line, stderr);
 }
+// The frames' times by half, from one present to the next (the "ab frames" and "ab clearpass" lines), and since
+// the mesh pull line before (its own, for the switches whose halves are its windows): their sum, the frames of
+// over 100 ms and the longest. A frame is of the half its present ends (`half`: 0 A, 1 B, -1 none); under the
+// submit lock.
+enum { CPF_NS, CPF_SLOW, CPF_WORST, CPF_N };
+static _Atomic u64 cp_frames[3][CPF_N]; // A, B, the mesh pull window
+static void cp_frame(int half)
+{
+    static u64 last;
+    const u64 now = now_ns(), took = last ? now - last : 0;
+    last = now;
+    if (!took) return;
+    for (int k = 0; k < 2; k++) {
+        const int h = k ? 2 : half;
+        if (h < 0) continue;
+        atomic_fetch_add(&cp_frames[h][CPF_NS], took);
+        if (took > 100000000ull) atomic_fetch_add(&cp_frames[h][CPF_SLOW], 1);
+        if (took > atomic_load(&cp_frames[h][CPF_WORST])) atomic_store(&cp_frames[h][CPF_WORST], took);
+    }
+}
+// A present (under the submit lock): the frame it ends counted for its half, and the half turned where the halves
+// are blocks of presents (`ab_by_frames`).
+static void present_half(void)
+{
+    if (ab_by_frames()) {
+        static u64 presents;
+        const int b = atomic_load(&ab_b);
+        atomic_fetch_add(&cp_presents[b], 1);
+        cp_frame(b);
+        if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
+    } else if (atomic_load(&cp_last)) {
+        atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
+        cp_frame(atomic_load(&cp_last) - 1);
+    } else cp_frame(-1);
+}
+// The text of them for `h`, which starts again.
+static int cp_frame_text(char *line, size_t size, int h)
+{
+    const u64 ns = atomic_exchange(&cp_frames[h][CPF_NS], 0), slow = atomic_exchange(&cp_frames[h][CPF_SLOW], 0);
+    const u64 worst = atomic_exchange(&cp_frames[h][CPF_WORST], 0);
+    return snprintf(line, size, " frame time %.1f ms, frames over 100 ms %llu, the longest %.1f ms,", (double)ns * 1e-6, slow, (double)worst * 1e-6);
+}
 // Counts command buffer's half `half` (1 A, 2 B, 3 both, 0 no pass), under gt_lock; the line when it is due.
 static int cp_note(int half, char *line, size_t size)
 {
@@ -6482,8 +6524,10 @@ static int cp_note(int half, char *line, size_t size)
     int n = ab_clearpass() ? snprintf(line, size, "victory_metal: ab %s (5 s):", ab_name()) : snprintf(line, size, "victory_metal: ab frames %s (5 s):", ab_name());
     for (int h = 0; h < 2; h++) {
         const struct cp_half *c = &cp[h];
-        n += snprintf(line + n, size - (size_t)n, " %c frames %llu, command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
-                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), c->cbs, c->gpu, c->compute,
+        char frames[120];
+        cp_frame_text(frames, sizeof frames, h);
+        n += snprintf(line + n, size - (size_t)n, " %c frames %llu,%s command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
+                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), frames, c->cbs, c->gpu, c->compute,
                       c->vertex, c->fragment, c->gaps, c->gaps_pull, c->gaps_blit, c->gaps_pass, (double)atomic_exchange(&cp_idle_ns[h], 0) * 1e-6,
                       (double)atomic_exchange(&cp_hole_ns[h], 0) * 1e-6, c->passes, c->empty, c->empty_ms, c->empty_timed);
     }
@@ -7071,6 +7115,10 @@ static void pull_say(void)
         // VICTORY_METAL_AB: this window's half, then the other.
         const int b = atomic_load(&ab_b);
         n += snprintf(line + n, sizeof line - n, "; window gpu %.1f ms", (double)atomic_exchange(&ab_gpu_ns, 0) * 1e-6);
+        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+        char frames[120];
+        cp_frame_text(frames, sizeof frames, 2);
+        n += snprintf(line + n, sizeof line - n, ";%s of the window", frames);
         if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_AB %s: ab %s", ab_name(), b ? "B" : "A");
         atomic_store(&ab_b, !b);
@@ -8549,6 +8597,8 @@ static NTSTATUS submit(void *p)
                     // VICTORY_METAL_PAD: the buffer of zeros, once.
                     const int pad_on = pad_n() != 0;
                     if (pad_on && !pad_zero) pad_zero = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                    // (A draw's heap of 0, `pa[2]` or `pa[3]`: the list had none set, so its program reads none, and
+                    // the buffer the kernel before left there stays: whichever kernel that is, in either order.)
                     #define PULL_KERNEL(q_) do { \
                         const struct pull_draw *pd = &pull_draws[(q_)]; \
                         if (pd->run == PULL_IN_RUN) break; /* its run's kernel writes its vertices */ \
@@ -9413,7 +9463,7 @@ static NTSTATUS submit(void *p)
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (ab_clearpass() || ab_by_frames()) {
-                char text[1400];
+                char text[1700];
                 os_unfair_lock_lock(&gt_lock);
                 const int due = cp_note(cp_of, text, sizeof text);
                 os_unfair_lock_unlock(&gt_lock);

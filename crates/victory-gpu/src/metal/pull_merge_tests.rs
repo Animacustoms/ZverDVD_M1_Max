@@ -601,6 +601,40 @@ fn empty_kernels_keep_to_their_ceiling_after_a_window_of_the_menu() {
     assert!((890..=920).contains(&added) && cut == 0, "{added} empty kernels to 100, {cut} left out");
 }
 
+/// The bridge's "ab frames" line for a switch whose halves are blocks of 64
+/// presents: each half's frame time, frames of over 100 ms and the longest.
+/// Nothing is checked here (the line goes to the bridge's stderr): the first
+/// line after 5 s is to say, for 192 presents with a pulled draw each, A
+/// frames 128 with 1 over 100 ms, the longest about 150 ms, and B frames 64
+/// with 2 over 100 ms, the longest about 250 ms.
+#[test]
+#[ignore = "6 seconds, read by eye; needs VICTORY_METAL_AB=sort (or another of the bridge's by frames); alone, with --nocapture"]
+fn the_ab_frames_line_has_each_halfs_slow_frames() {
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let start = std::time::Instant::now();
+    for i in 0..192 {
+        // Presents 0..64 and 128..192 are of half A, 64..128 of half B.
+        let slow = match i {
+            10 => 150,
+            70 => 250,
+            90 => 120,
+            _ => 0,
+        };
+        std::thread::sleep(Duration::from_millis(slow));
+        // (No window here: the bridge counts the frame and turns the half.)
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        b.run(&[d(1)], 0, false);
+    }
+    println!("192 presents in {:.1} s", start.elapsed().as_secs_f64());
+    // The command buffer whose completed handler says the line.
+    std::thread::sleep(Duration::from_millis(5200).saturating_sub(start.elapsed()));
+    b.run(&[d(1)], 0, false);
+    std::thread::sleep(Duration::from_millis(200));
+}
+
 /// A pulled draw a step, for other tests that need the bridge's mesh pull
 /// windows to go on (`pull_say`).
 pub(crate) struct Pulled(Bench);
