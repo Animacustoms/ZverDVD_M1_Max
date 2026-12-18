@@ -28,7 +28,9 @@
 //!   under Wine the time of another thread reads as 0 and one's own as the
 //!   whole process's, so that of one that orders none is not known). (It sets
 //!   some to -15, next to nothing on macOS: whether those order its reads is
-//!   the question.)
+//!   the question.) With the time each says its priority as macOS has it,
+//!   the base one and the one it runs at ("mac 27/27"): what Wine's server
+//!   made of the Windows one is then read, not taken from the formula above.
 //!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
@@ -109,13 +111,22 @@ pub(crate) fn ordered(submit: bool) {
 }
 
 /// The 5 s line's words on a thread: its number, the priority it was given
-/// and has now, the percent of one processor it got if it is known, its
-/// orders and submits.
+/// and has now, its priority as macOS has it (base/current) if it said it,
+/// the percent of one processor it got if it is known, its orders and
+/// submits.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn words(thread: u32, asked: Option<i32>, now: i32, percent: Option<f64>, [orders, submits]: [u64; 2]) -> String {
+fn words(
+    thread: u32,
+    asked: Option<i32>,
+    now: i32,
+    mac: Option<[u32; 2]>,
+    percent: Option<f64>,
+    [orders, submits]: [u64; 2],
+) -> String {
     let asked = asked.map_or("-".to_owned(), |a| a.to_string());
+    let mac = mac.map_or(String::new(), |[base, current]| format!(", mac {base}/{current}"));
     let percent = percent.map_or("time not known".to_owned(), |p| format!("{p:.1}%"));
-    format!("{thread} (asked {asked}, has {now}) {percent} orders {orders} submits {submits}")
+    format!("{thread} (asked {asked}, has {now}{mac}) {percent} orders {orders} submits {submits}")
 }
 
 /// `SetThreadPriority` for the title; bound only under `title` and `log`.
@@ -212,6 +223,8 @@ mod host {
         ordered: [u64; 2],
         was: Option<(Instant, u64)>,
         is: Option<(Instant, u64)>,
+        /// Its priority as macOS has it, base and current, as it last read it.
+        mac: Option<[u32; 2]>,
     }
 
     /// The calling thread's processor time (100 ns), if it can be known.
@@ -250,6 +263,7 @@ mod host {
             {
                 t.is = Some((Instant::now(), time));
                 t.was = t.was.or(t.is);
+                t.mac = victory_gpu::metal_thread_mac_priority();
             }
         });
     }
@@ -280,7 +294,7 @@ mod host {
             t.was = t.is;
             let ordered = std::mem::take(&mut t.ordered);
             if now < 0 || t.asked.is_some_and(|a| a < 0) || ordered != [0; 2] {
-                said.push((id, super::words(id, t.asked, now, percent, ordered)));
+                said.push((id, super::words(id, t.asked, now, t.mac, percent, ordered)));
             }
             true
         });
@@ -343,8 +357,12 @@ mod tests {
         for p in [-15, BELOW_NORMAL, 0, 15] {
             assert_eq!(given(log, p), p);
         }
-        assert_eq!(words(40, Some(-15), -15, Some(0.25), [3, 1]), "40 (asked -15, has -15) 0.2% orders 3 submits 1");
-        assert_eq!(words(7, None, 0, None, [0, 0]), "7 (asked -, has 0) time not known orders 0 submits 0");
+        assert_eq!(words(40, Some(-15), -15, None, Some(0.25), [3, 1]), "40 (asked -15, has -15) 0.2% orders 3 submits 1");
+        assert_eq!(words(7, None, 0, None, None, [0, 0]), "7 (asked -, has 0) time not known orders 0 submits 0");
+        assert_eq!(
+            words(564, Some(-15), -15, Some([0, 4]), Some(2.25), [9, 0]),
+            "564 (asked -15, has -15, mac 0/4) 2.2% orders 9 submits 0"
+        );
     }
 
     /// Under `ds` the title's threads keep what it asks for: the workers

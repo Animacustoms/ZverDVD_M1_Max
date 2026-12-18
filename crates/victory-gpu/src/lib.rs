@@ -330,6 +330,13 @@ pub fn metal_thread_cpu_ns() -> Option<u64> {
     if metal::on() { metal::thread_cpu_ns() } else { None }
 }
 
+/// mac: the calling thread's priority as macOS has it, base and current
+/// (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
+    if metal::on() { metal::thread_mac_priority() } else { None }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {

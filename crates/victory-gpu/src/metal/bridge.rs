@@ -544,10 +544,16 @@ impl Bridge {
     /// counts it. (Under Wine `GetThreadTimes` gives the whole process's for
     /// the calling thread, and 0 for another.)
     pub(crate) fn thread_cpu_ns(&self) -> u64 {
-        let mut ns = 0u64;
-        // SAFETY: the entry's struct, one word it writes.
-        unsafe { self.call(Call::ThreadCpu, &mut ns) };
-        ns
+        self.thread_cpu()[0]
+    }
+
+    /// That, and the calling thread's priority as macOS has it: the base one
+    /// and the one it is scheduled at now, each plus 1 (0: not known).
+    pub(crate) fn thread_cpu(&self) -> [u64; 3] {
+        let mut words = [0u64; 3];
+        // SAFETY: the entry's struct, three words it writes.
+        unsafe { self.call(Call::ThreadCpu, &mut words) };
+        words
     }
 
     /// [`PadCount`] as it stands.
