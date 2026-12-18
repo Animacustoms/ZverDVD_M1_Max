@@ -184,6 +184,12 @@ fn closing(now: u64) -> bool {
     closed != 0 && now + 1 - closed.min(now + 1) <= 1
 }
 
+/// Whether this thread is one that closes command lists now (known only
+/// with the switch on: [`closed_list`]).
+pub(crate) fn closing_now() -> bool {
+    on() && closing(crate::frame::current())
+}
+
 /// The row of [`FAULT_BY`] for this thread in frame `now`.
 fn fault_row(now: u64) -> usize {
     match ROLE.with(Cell::get) {

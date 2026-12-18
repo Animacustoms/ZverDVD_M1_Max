@@ -248,7 +248,8 @@ fn with_by_ident<R>(f: impl FnOnce(&mut HashMap<u64, u64>) -> R) -> R {
 }
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
-    f(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+    // mac: counted with `VICTORY_METAL_DELIVERY_LOG=1` (`crate::lock_count`).
+    f(crate::lock_count::lock(crate::lock_count::Lock::Registry, &REGISTRY).get_or_insert_with(HashMap::new))
 }
 
 /// `handle` is handed out: known from here on, showing nothing, so that a
@@ -418,12 +419,20 @@ pub(crate) fn pending() -> bool {
 fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
+    // mac: for the slow frame's line (`crate::slow_frame`, log only): the
+    // operations, the bytes uploaded, the textures Metal was asked for here.
+    let (mut count, mut uploaded, mut made) = (0u64, 0u64, 0u64);
+    let asks = |hosted: &Hosted| u64::from(!hosted.asked());
     for op in ops {
+        count += 1;
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
+                made += asks(&into);
                 if let Some(t) = into.texture() {
                     let bytes = |p: &crate::mips::Piece| p.image * u64::from(p.size[2]);
-                    UPLOADED.fetch_add(pieces.iter().map(bytes).sum(), Relaxed);
+                    let sum: u64 = pieces.iter().map(bytes).sum();
+                    uploaded += sum;
+                    UPLOADED.fetch_add(sum, Relaxed);
                     for p in &pieces {
                         stream.upload(buffer, p.offset, p.row, p.image, t.handle, p.level - into.first, p.slice, [0; 3], p.size);
                     }
@@ -431,6 +440,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 staging.push(memory);
             }
             Op::Copy { from, into, pieces } => {
+                made += asks(&from) + asks(&into);
                 if let (Some(a), Some(b)) = (from.texture(), into.texture()) {
                     for (level, slice) in pieces {
                         let size = into.texels(level, into.depth >> level);
@@ -444,6 +454,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 }
                 // Made here if no read needed it (a change of kept levels
                 // alone), so that the slots find it.
+                made += asks(&hosted);
                 let _ = hosted.texture();
                 let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
                     // Released since: nothing shows it.
@@ -476,6 +487,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
     if remade > 0 {
         crate::mips::remade(remade);
     }
+    crate::slow_frame::drained(count, uploaded, made);
     staging
 }
 

@@ -66,6 +66,9 @@ struct Parts {
     upload: Span,
     present: Duration,
     recorded: Vec<Recorded>,
+    /// The mip handles' drain (`metal::mipcard`): operations recorded,
+    /// bytes uploaded, textures Metal was asked for there.
+    drain: [u64; 3],
 }
 
 /// The counters that only grow, as they stood when the frame began: the
@@ -138,10 +141,14 @@ impl Parts {
                 self.recorded.iter().map(|r| format!("{} {} lists {} ({})", r.thread, r.lists, short(r.time.sum), longest(r.time.longest))).collect();
             format!("recording by the clock: {}", threads.join(" | "))
         };
+        // The mip handles' drain, where the frame had one.
+        let [ops, bytes, made] = self.drain;
+        let drain =
+            if ops == 0 { String::new() } else { format!("; mip drain {ops} operations, {:.1} MiB uploaded, {made} textures made", bytes as f64 / (1 << 20) as f64) };
         format!(
             "slow frame {frame} parts: {:.1} ms; executes {} (first at {:.1} ms, last at {:.1} ms, the longest gap {:.1} ms after execute {}); \
              in execute {}; heap sync {}; upload_viewed {}; waits ms: {}; present {:.1} ms; {recording}; guard lock waits {:.1} ms, the longest {:.1} ms, \
-             write faults {}",
+             write faults {}{drain}",
             ms(lasted),
             self.executes,
             ms(self.first),
@@ -205,6 +212,18 @@ pub(crate) fn uploaded(took: Duration) {
 
 pub(crate) fn presented(took: Duration) {
     with(|p| p.present += took);
+}
+
+/// The mip handles' drain recorded `ops` operations: `bytes` uploaded,
+/// `made` textures Metal was asked for (report_eva_delivery.md, instrument 5).
+pub(crate) fn drained(ops: u64, bytes: u64, made: u64) {
+    if ops != 0 {
+        with(|p| {
+            for (sum, n) in p.drain.iter_mut().zip([ops, bytes, made]) {
+                *sum += n;
+            }
+        });
+    }
 }
 
 /// A list recorded from its Reset was closed by `thread` after `took`.
@@ -281,6 +300,16 @@ fn counters() -> (Marks, Duration, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame with a mip drain says it after the line as it was.
+    #[test]
+    fn a_frame_with_a_mip_drain_says_what_it_drained() {
+        let now = Instant::now();
+        let mut p = Parts { began: Some(now), drain: [12, 5 << 20, 3], ..Parts::default() };
+        let line = p.text(5, Duration::from_millis(120), now + Duration::from_millis(120), Marks::default(), Duration::ZERO, false);
+        assert!(line.ends_with("write faults 0; mip drain 12 operations, 5.0 MiB uploaded, 3 textures made"), "{line}");
+        assert!(Parts::default().text(5, Duration::from_millis(120), now, Marks::default(), Duration::ZERO, false).ends_with("write faults 0"));
+    }
 
     /// Lists a thread kept in its own cells join those counted one by one.
     #[test]

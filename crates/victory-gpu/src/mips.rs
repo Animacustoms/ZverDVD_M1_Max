@@ -404,7 +404,8 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    // mac: counted with `VICTORY_METAL_DELIVERY_LOG=1` (`crate::lock_count`).
+    let mut g = crate::lock_count::lock(crate::lock_count::Lock::Handles, &MIPS);
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -2019,6 +2020,10 @@ pub(crate) fn line(frames: u64) {
         c[OBJECTS_ASKED],
         outstanding as f64 / (1 << 20) as f64,
     );
+    // mac: the handles' two locks (`VICTORY_METAL_DELIVERY_LOG=1`, `crate::lock_count`).
+    if let Some(locks) = crate::lock_count::line(frames) {
+        tracing::info!("{locks}");
+    }
     // mac (`VICTORY_MIPS_BUFFER_NOWATCH=1`): only where there were any.
     let untold = UNTOLD.swap(0, Relaxed);
     if untold != 0 {

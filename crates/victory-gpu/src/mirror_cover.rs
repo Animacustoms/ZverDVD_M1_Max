@@ -339,6 +339,24 @@ impl Drop for SharedHold {
     }
 }
 
+/// The exclusive takes of the window by threads that close command lists
+/// (`crate::delivery_log::closing_now`; report_eva_delivery.md, instrument
+/// 2): takes, ns waited, the longest wait (ns).
+static W_X_CLOSERS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The window's line of [`W_X_CLOSERS`], where there were any.
+fn closers_line(frames: u64, [takes, ns, longest]: [u64; 3]) -> Option<String> {
+    let f = frames.max(1) as f64;
+    (takes != 0).then(|| {
+        format!(
+            "building holds (5 s, {frames} frames; per frame): exclusive takes by threads that close lists {:.1}, waited {:.2} ms, the longest wait {:.2} ms",
+            takes as f64 / f,
+            ns as f64 / 1e6 / f,
+            longest as f64 / 1e6
+        )
+    })
+}
+
 /// An exclusive hold of `BUILDING`, timed until dropped.
 pub(crate) struct Writing<'a> {
     why: usize,
@@ -360,6 +378,12 @@ pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
     F_X_TAKES[why].fetch_add(1, Relaxed);
     F_X_WAIT_NS[why].fetch_add(ns, Relaxed);
     W_X_WAIT_LONGEST[why].fetch_max(ns, Relaxed);
+    // mac: those of the threads that close command lists, apart (`VICTORY_METAL_DELIVERY_LOG=1`, log only).
+    if crate::delivery_log::closing_now() {
+        W_X_CLOSERS[0].fetch_add(1, Relaxed);
+        W_X_CLOSERS[1].fetch_add(ns, Relaxed);
+        W_X_CLOSERS[2].fetch_max(ns, Relaxed);
+    }
     Writing { why, held, _guard: guard }
 }
 
@@ -581,6 +605,9 @@ fn say_exclusive() {
     SLOW_SAID.store(0, Relaxed);
     let unsaid = SLOW_UNSAID.swap(0, Relaxed);
     tracing::info!("{}", window_line(&excl, frames, longest, unsaid, W_ENTERED_SHARED.swap(0, Relaxed), W_LET_GO.swap(0, Relaxed)));
+    if let Some(closers) = closers_line(frames, [0, 1, 2].map(|i| W_X_CLOSERS[i].swap(0, Relaxed))) {
+        tracing::info!("{closers}");
+    }
 }
 
 /// Per frame: (found, put-off slots, put-off batches, waits by kind in ns).

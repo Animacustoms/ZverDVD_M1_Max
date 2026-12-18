@@ -131,6 +131,8 @@ mod barrier_classes;
 mod mirror_cover;
 // mac: what a frame of 100 ms or more was made of; a line.
 mod slow_frame;
+/// mac: the mip handles' locks, counted (`VICTORY_METAL_DELIVERY_LOG=1`).
+mod lock_count;
 /// mac: counts a thread keeps in cells of its own (`VICTORY_RECORDING_CHEAP=counts`).
 mod thread_counts;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).
