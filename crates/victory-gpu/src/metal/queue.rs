@@ -697,6 +697,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // index them run (as the D3D12 path syncs before each submission).
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
+    // mac: a probe of the frame's path, counted with the heap sync (`VICTORY_DEBUG_DELAY_US=heap_sync:<us>`; one load without it).
+    crate::debug_delay::heap_sync();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     crate::put_off::synced(synced.elapsed());
     super::frame_thread::add(super::frame_thread::Part::HeapSync, synced.elapsed());

@@ -157,7 +157,7 @@ fn building_short() -> bool {
 
 /// Slots a heap sync makes under one hold of `BUILDING` with the switch
 /// (to the end of the stripe it is in).
-const SHORT_CHUNK: usize = 256;
+pub(crate) const SHORT_CHUNK: usize = 256;
 
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]

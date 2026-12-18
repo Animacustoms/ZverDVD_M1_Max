@@ -20,6 +20,15 @@
 //!   series 2). Should another thread have closed that first list, the main
 //!   one becomes, at each line, the thread that closed the most lists since
 //!   the line before; the line says its number;
+//! - `heap_sync`: in `metal::queue::execute` right after the heap sync, and
+//!   counted as its time: the spin goes in pieces of 170 us (the last
+//!   shorter), each with `BUILDING` held shared as a piece of the heap
+//!   sync's batch holds it (`MetalHeap::sync_changed`; counted among the
+//!   "building holds") and let go between pieces. It stands for work moved
+//!   into the heap sync: whether the frame waits for what runs under that
+//!   hold (the probe of 18 December; `execute:800`, without the lock, gave
+//!   the frame 0.08 ms a ms). The heap sync has 103 long holds a frame of
+//!   0.17 ms each, hence the piece. No slot is touched and no stripe taken;
 //! - `fault`: our handler of writes to guarded blocks (`watch`), once the
 //!   exception is known to be a write, before any lock is taken.
 //!
@@ -43,6 +52,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum Place {
     Execute,
     Close,
+    HeapSync,
     Fault,
 }
 
@@ -81,6 +91,7 @@ impl Place {
         match self {
             Place::Execute => "execute",
             Place::Close => "close",
+            Place::HeapSync => "heap_sync",
             Place::Fault => "fault",
         }
     }
@@ -95,6 +106,7 @@ fn parse(value: Option<&str>) -> Option<(Place, Who, u64)> {
         "close" => (Place::Close, Who::All),
         "close_main" => (Place::Close, Who::Main),
         "close_rest" => (Place::Close, Who::Rest),
+        "heap_sync" => (Place::HeapSync, Who::All),
         "fault" => (Place::Fault, Who::All),
         _ => return None,
     };
@@ -118,7 +130,7 @@ pub(crate) fn setting() -> Option<Setting> {
                 "VICTORY_DEBUG_DELAY_US: every call at this place spins this long (a probe of the frame's path; with VICTORY_METAL_AB=delay only in every other 64 frames)"
             ),
             (None, Some(value)) => {
-                tracing::warn!(value, "VICTORY_DEBUG_DELAY_US: not <execute|close|close_main|close_rest|fault>:<1-1000000>; the probe is off")
+                tracing::warn!(value, "VICTORY_DEBUG_DELAY_US: not <execute|close|close_main|close_rest|heap_sync|fault>:<1-1000000>; the probe is off")
             }
             (None, None) if halves => tracing::warn!("VICTORY_METAL_AB=delay does nothing: VICTORY_DEBUG_DELAY_US is not set"),
             (None, None) => {}
@@ -221,14 +233,65 @@ pub(crate) fn here(place: Place) {
     if on.halves && !half_b(crate::frame::current()) {
         return;
     }
+    let spun = spin(on.us);
+    let by = usize::from(!main);
+    CALLS[by].fetch_add(1, Ordering::Relaxed);
+    SPUN_NS[by].fetch_add(spun.as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// The pieces `us` microseconds are spun in at `heap_sync`: [`PIECE_US`]
+/// each, the last what is left.
+fn pieces(us: u64) -> impl Iterator<Item = u64> {
+    (0..us.div_ceil(PIECE_US)).map(move |k| PIECE_US.min(us - k * PIECE_US))
+}
+
+/// A long hold of `BUILDING` by the heap sync, in microseconds (0.17 ms:
+/// 17.8 ms in 103 holds a frame, the runs of 17 December).
+const PIECE_US: u64 = 170;
+
+/// Spins for `us` microseconds; the time it took.
+fn spin(us: u64) -> Duration {
     let start = Instant::now();
-    let wait = Duration::from_micros(on.us);
+    let wait = Duration::from_micros(us);
     while start.elapsed() < wait {
         std::hint::spin_loop();
     }
-    let by = usize::from(!main);
-    CALLS[by].fetch_add(1, Ordering::Relaxed);
-    SPUN_NS[by].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    start.elapsed()
+}
+
+/// A piece of the `heap_sync` place: `BUILDING` taken shared as a piece of
+/// a heap sync's batch takes it, the hold counted as one of the heap
+/// sync's, `us` spun (after `held`, which a test looks around in), and both
+/// let go.
+#[cfg(windows)]
+fn held_piece(us: u64, held: impl FnOnce()) -> Duration {
+    let _building = crate::mirror_cover::read(&crate::metal::memory::BUILDING, crate::descriptor::metal::SHORT_CHUNK);
+    let _hold = crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::HeapSync);
+    held();
+    spin(us)
+}
+
+/// The place `heap_sync`: spins if the probe names it, in this half, in
+/// pieces under `BUILDING` held shared, on the calling (submitting) thread.
+/// Counted with the calls of the rest: no thread is the main recording one
+/// here.
+pub(crate) fn heap_sync() {
+    let Some(on) = setting() else { return };
+    if on.place != Place::HeapSync || (on.halves && !half_b(crate::frame::current())) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut spun = Duration::ZERO;
+        for (k, us) in pieces(on.us).enumerate() {
+            if k > 0 {
+                crate::mirror_cover::let_go();
+            }
+            spun += held_piece(us, || ());
+        }
+        CALLS[1].fetch_add(1, Ordering::Relaxed);
+        SPUN_NS[1].fetch_add(spun.as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// What [`report`] keeps between its calls.
@@ -329,6 +392,36 @@ mod tests {
         assert_eq!(parse(Some("execute:10000")), Some((Place::Execute, Who::All, 10_000)));
         assert_eq!(parse(Some(" close : 250 ")), Some((Place::Close, Who::All, 250)));
         assert_eq!(parse(Some("fault:1")), Some((Place::Fault, Who::All, 1)));
+        assert_eq!(parse(Some("heap_sync:800")), Some((Place::HeapSync, Who::All, 800)));
+        assert_eq!(Place::HeapSync.name(), "heap_sync");
+    }
+
+    #[test]
+    fn the_heap_sync_place_spins_in_pieces_of_a_long_hold() {
+        assert_eq!(pieces(800).collect::<Vec<_>>(), [170, 170, 170, 170, 120]);
+        assert_eq!(pieces(170).collect::<Vec<_>>(), [170]);
+        assert_eq!(pieces(171).collect::<Vec<_>>(), [170, 1]);
+        assert_eq!(pieces(1).collect::<Vec<_>>(), [1]);
+        let spun: Duration = pieces(800).map(spin).sum();
+        assert!(spun >= Duration::from_micros(800), "{spun:?}");
+    }
+
+    /// While a piece spins `BUILDING` is held shared (nobody takes it
+    /// alone), and between pieces it is free. (Other tests take `BUILDING`
+    /// too: free is looked for until it is found.)
+    #[cfg(windows)]
+    #[test]
+    fn a_piece_of_the_heap_sync_place_holds_building_shared() {
+        use crate::metal::memory::BUILDING;
+        let mut seen = false;
+        let took = held_piece(170, || seen = BUILDING.try_write().is_err());
+        assert!(seen, "taken alone while a piece held it");
+        assert!(took >= Duration::from_micros(170));
+        let start = Instant::now();
+        while BUILDING.try_write().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never free after the piece");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -381,6 +474,8 @@ mod tests {
             Some("close:1000001"),
             Some("close_main"),
             Some("close_all:430"),
+            Some("heap_sync"),
+            Some("heapsync:800"),
         ] {
             assert_eq!(parse(value), None, "{value:?}");
         }
