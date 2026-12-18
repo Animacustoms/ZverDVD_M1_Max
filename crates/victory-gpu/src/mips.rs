@@ -655,6 +655,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // mac: the buffer's memory is asked for and zeroed here, before the
+    // handles' lock (series 5, report_eva_delivery.md D7): a read may be of
+    // megabytes, and the lock is one the recording threads take.
+    let memory = Memory::zeroed(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -706,7 +710,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -913,7 +916,9 @@ pub fn landed(into: Destination, ok: bool) {
         Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
-    type Image = Option<(Option<victory_formats::texture::Layout>, u32)>;
+    // mac: a shifted description's key and first level; its layout is
+    // worked out after the handles' lock is let go (D7).
+    type Image = Option<([u32; 14], u32)>;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -963,7 +968,7 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = (check.shifted && check.first > 0).then_some((check.key, check.first));
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -972,7 +977,7 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+            let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
@@ -982,7 +987,7 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
-    let shifted_image = |image: Image| match image {
+    let shifted_image = |image: Image| match image.map(|(key, first)| (shifted_layout(&key, first), first)) {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
             premise(PLACE, || {
