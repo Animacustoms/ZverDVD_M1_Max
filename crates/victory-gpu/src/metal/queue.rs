@@ -360,6 +360,8 @@ pub(crate) fn present(
     crate::ab_frames::presented();
     // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
     crate::barrier_classes::presented();
+    // mac (`VICTORY_METAL_AB=bias2`): the sampler slots of the second bias follow the half.
+    crate::descriptor::sampler_bias_turned();
     // mac: where the samplers with a second LOD bias are (log only).
     crate::descriptor::metal::second_bias::presented();
     let Some(m) = super::metal() else {

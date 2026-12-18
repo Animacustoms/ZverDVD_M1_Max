@@ -511,6 +511,42 @@ pub(crate) fn sync_put_off_at_close() {
     }
 }
 
+/// mac (`VICTORY_SAMPLER_SECOND_BIAS=1` with `VICTORY_METAL_AB=bias2`): a
+/// frame was presented; where the half has turned, the sampler slots that
+/// hold a sampler with a second bias are made again for the new half
+/// ([`metal::MetalHeap::remake_biased_samplers`]). Slots written from here
+/// on are made for it anyway. Never waits for the heaps' list (tried again
+/// at the next present).
+#[cfg(windows)]
+pub(crate) fn sampler_bias_turned() {
+    if !crate::sampler::second_bias_halves() {
+        return;
+    }
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // 0 half A, 1 half B, 2 not known.
+    static HALF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let half = u8::from(crate::list::metal::half_b(crate::frame::current()));
+    if HALF.swap(half, Ordering::Relaxed) == half {
+        return;
+    }
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        HALF.store(2, Ordering::Relaxed);
+        return;
+    };
+    let mut made = 0;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (SAMPLERS, Some(twin), Some(step)) = (heap.desc.kind, heap.metal_made(), increment(heap.desc.kind)) {
+            made += twin.remake_biased_samplers(start, u64::from(step));
+        }
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(half = if half == 1 { "B" } else { "A" }, made, "VICTORY_METAL_AB=bias2: the sampler slots with a second bias made again for the half");
+    }
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
@@ -1446,6 +1482,12 @@ fn record(handle: u64, view: View) {
         return;
     }
     record_as(handle, view, crate::mac_switches::view_inline());
+}
+
+/// Tests record a view at a slot as the title's calls do.
+#[cfg(test)]
+pub(crate) fn record_for_test(handle: u64, view: View) {
+    record(handle, view);
 }
 
 /// [`record`] under `inline`: with `VICTORY_VIEW_INLINE`, a constant buffer
