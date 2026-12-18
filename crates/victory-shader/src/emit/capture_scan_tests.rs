@@ -1089,3 +1089,71 @@ fn minmax_scan() {
         }
     }
 }
+
+/// Mac (`Options::mesh_pull`): every mesh program in `PULL_HASH_DIR`
+/// (`*.mesh.cdxil`, the first 16 characters of a file's name its hash)
+/// translated as a run on Metal translates it, as its compute form, as that
+/// with clip distances and as a run's form, and one number for the lot: two
+/// builds whose numbers are the same make the same forms, byte for byte.
+/// Ignored by default and does nothing without `PULL_HASH_DIR`.
+/// Usage: PULL_HASH_DIR=<folder>
+///   cargo test -p victory-shader --lib pull_forms_hash -- --ignored --nocapture
+#[test]
+#[ignore]
+fn pull_forms_hash() {
+    let Ok(dir) = std::env::var("PULL_HASH_DIR") else {
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".mesh.cdxil"))
+        .collect();
+    files.sort();
+    std::thread::scope(|sc| {
+        std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(sc, || pull_forms_hash_files(&files)).unwrap();
+    });
+}
+
+fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
+    use std::hash::Hasher;
+    let mut all = std::collections::hash_map::DefaultHasher::new();
+    // By form: translated, refused, bytes.
+    let mut counts = [[0u64; 3]; 4];
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let Some(hash) = name.get(..16) else { continue };
+        let bytes = std::fs::read(path).unwrap();
+        let run = metal_run_options(hash);
+        let pull = crate::emit::Options { mesh_pull: true, ..run };
+        let forms = [
+            run,
+            pull,
+            crate::emit::Options { mesh_pull_clip: true, ..pull },
+            crate::emit::Options { mesh_pull_merged: true, ..pull },
+        ];
+        for (k, options) in forms.into_iter().enumerate() {
+            all.write(hash.as_bytes());
+            all.write_usize(k);
+            match catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, options))) {
+                Ok(Ok(s)) => {
+                    counts[k][0] += 1;
+                    counts[k][2] += s.dxil.len() as u64;
+                    all.write(&s.dxil);
+                }
+                Ok(Err(e)) => {
+                    counts[k][1] += 1;
+                    all.write(e.to_string().as_bytes());
+                }
+                Err(_) => {
+                    counts[k][1] += 1;
+                    all.write(b"panicked");
+                }
+            }
+        }
+    }
+    for (name, [made, refused, bytes]) in ["mesh", "pull", "pull with clip", "pull for a run"].into_iter().zip(counts) {
+        println!("pull_forms_hash: {name}: translated {made}, refused {refused}, {bytes} bytes");
+    }
+    println!("pull_forms_hash: {} programs, the lot {:016x}", files.len(), all.finish());
+}
