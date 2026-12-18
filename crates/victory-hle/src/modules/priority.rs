@@ -339,7 +339,7 @@ mod host {
             let turned = mode.idle && asked == IDLE && idle_halves();
             if given != asked || turned {
                 // SAFETY: a thread's number, of a thread that lives (the title holds a handle to it); null if refused.
-                let handle = if turned { unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) } as usize } else { 0 };
+                let handle = if turned { (unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) }) as usize } else { 0 };
                 if turned && handle == 0 {
                     tracing::warn!(thread = id, "VICTORY_METAL_AB=idle: no handle to an idle thread; it stays as set now");
                 }
