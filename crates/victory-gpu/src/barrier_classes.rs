@@ -162,7 +162,7 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
             continue;
         }
         let n = g.count as usize;
-        let mut record = |call: &mut Call, class: u8, syncs: (u32, u32)| {
+        let record = |call: &mut Call, class: u8, syncs: (u32, u32)| {
             call.class = call.class.max(class);
             call.render_sync |= (READER_WRITER..=BOTH_UNORDERED).contains(&class) && (render_only(syncs.0) || render_only(syncs.1));
         };

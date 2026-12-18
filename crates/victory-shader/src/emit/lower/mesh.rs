@@ -1428,7 +1428,9 @@ mod tests {
 /// Mac (`Mac::mesh_pull`): where each output element of a vertex is in the
 /// scratch ring (bytes from the vertex's start; none for an element without
 /// a register), and the bytes of a vertex: the elements one after another,
-/// four bytes a component.
+/// four bytes a component. (The layout of every channel, as the tests say
+/// it; the translation asks [`pull_places`].)
+#[cfg(test)]
 pub(crate) fn pull_layout(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
     let (places, bytes) = pull_places(outputs, None);
     (places.into_iter().map(|p| p.map(|p| p.at)).collect(), bytes)
@@ -1528,7 +1530,9 @@ pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement], clip: b
 /// vertex plus the element's place ([`pull_layout`]). The indices the
 /// compute form writes count from the ring's start, so the draw's base
 /// vertex is 0 (Metal Shader Converter's `SV_VertexID` leaves a base vertex
-/// out).
+/// out). (With every channel, for the tests; the translation asks
+/// [`pull_vertex_with`].)
+#[cfg(test)]
 pub(crate) fn pull_vertex(outputs: &[SigElement]) -> Vec<u8> {
     pull_vertex_with(outputs, None)
 }
