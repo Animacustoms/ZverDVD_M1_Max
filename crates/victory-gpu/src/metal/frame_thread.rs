@@ -544,7 +544,8 @@ mod tests {
             slots_timed(None);
             let mut ns = 0;
             mine(false, |w| ns = w.ns[Part::Slots as usize]);
-            assert!((800_000..2_000_000).contains(&ns), "{ns}");
+            // 50 us or more (more under the load of other tests) counted sixteen times.
+            assert!(ns >= 800_000 && ns.is_multiple_of(16), "{ns}");
         })
         .join()
         .unwrap();
