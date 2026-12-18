@@ -13,46 +13,54 @@
 //! moment is what it would have been in the shared word; without the switch
 //! (and in the halves of `VICTORY_METAL_AB=w_cheap` that do not have it) the
 //! shared words are written as they always were, and the cells stay empty.
-//! A thread that ends leaves its cells to [`REST`] when the next one comes.
+//!
+//! The cells are a pool made with the program ([`POOL`]): a thread's first
+//! count takes the next of them with one atomic step, with no lock and no
+//! memory asked for, so a count may be made anywhere the shared word's could
+//! (Timur's review of 18 December: a fault handler must not allocate). A
+//! thread keeps its cells for good, and what an ended thread left in them is
+//! read like any other; a thread that comes when all are taken counts in the
+//! shared words.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// The cells, by what is counted in them.
+/// The cells, by what is counted in them. Each run begins where the one
+/// before it ends, so a run that grows cannot come to lie over the next.
 pub(crate) mod cell {
     /// `list::count_draw`: the draws since the frame line took them, and
     /// the draws since the start (never taken).
     pub(crate) const DRAWS: usize = 0;
-    pub(crate) const TITLE_DRAWS: usize = 1;
+    pub(crate) const TITLE_DRAWS: usize = DRAWS + 1;
     /// `put_off`: a batch's try, the batches and slots put off, the batches
-    /// made the blocking way after all (two reasons).
-    pub(crate) const PUT_OFF_TRIES: usize = 2;
-    pub(crate) const PUT_OFF_BATCHES: usize = 3;
-    pub(crate) const PUT_OFF_SLOTS: usize = 4;
-    pub(crate) const PUT_OFF_AFTER: usize = 5;
+    /// made the blocking way after all (two reasons: [`AFTERS`]).
+    pub(crate) const PUT_OFF_TRIES: usize = TITLE_DRAWS + 1;
+    pub(crate) const PUT_OFF_BATCHES: usize = PUT_OFF_TRIES + 1;
+    pub(crate) const PUT_OFF_SLOTS: usize = PUT_OFF_BATCHES + 1;
+    pub(crate) const PUT_OFF_AFTER: usize = PUT_OFF_SLOTS + 1;
+    pub(crate) const AFTERS: usize = 2;
     /// `put_off::made`: slots and time, and the longest making (kept by
     /// `max`) with its slots.
-    pub(crate) const MADE_SLOTS: usize = 7;
-    pub(crate) const MADE_NS: usize = 8;
-    pub(crate) const MADE_WORST_NS: usize = 9;
-    pub(crate) const MADE_WORST_SLOTS: usize = 10;
+    pub(crate) const MADE_SLOTS: usize = PUT_OFF_AFTER + AFTERS;
+    pub(crate) const MADE_NS: usize = MADE_SLOTS + 1;
+    pub(crate) const MADE_WORST_NS: usize = MADE_NS + 1;
+    pub(crate) const MADE_WORST_SLOTS: usize = MADE_WORST_NS + 1;
     /// `put_off::made_at_close`.
-    pub(crate) const CLOSE_MADE: usize = 11;
-    pub(crate) const CLOSE_SLOTS: usize = 12;
-    pub(crate) const CLOSE_NS: usize = 13;
+    pub(crate) const CLOSE_MADE: usize = MADE_WORST_SLOTS + 1;
+    pub(crate) const CLOSE_SLOTS: usize = CLOSE_MADE + 1;
+    pub(crate) const CLOSE_NS: usize = CLOSE_SLOTS + 1;
     /// `metal::barrier_stats::call`: the calls by what they recorded
-    /// (three), the reasons (six), and the thread's calls since its start
-    /// (never taken: every 64th looks whether the line is due).
-    pub(crate) const BARRIER_CALLS: usize = 14;
-    pub(crate) const BARRIER_REASONS: usize = 17;
-    pub(crate) const BARRIER_TICKS: usize = 23;
+    /// ([`BARRIER_KINDS`]), then the reasons (its `WHYS`).
+    pub(crate) const BARRIER_CALLS: usize = CLOSE_NS + 1;
+    pub(crate) const BARRIER_KINDS: usize = 3;
+    pub(crate) const BARRIER_REASONS: usize = BARRIER_CALLS + BARRIER_KINDS;
     /// `slow_frame::recorded`: the thread's lists of the frame (the count
-    /// above [`RECORDED_SHIFT`], their time in ns below, in one word so the
+    /// above `RECORDED_SHIFT`, their time in ns below, in one word so the
     /// two are taken together) and the longest (kept by `max`).
-    pub(crate) const RECORDED: usize = 24;
-    pub(crate) const RECORDED_WORST_NS: usize = 25;
+    pub(crate) const RECORDED: usize = BARRIER_REASONS + crate::metal::barrier_stats::WHYS;
+    pub(crate) const RECORDED_WORST_NS: usize = RECORDED + 1;
     /// `metal::upload_stats`' counters, in its order.
-    pub(crate) const UPLOAD: usize = 26;
+    pub(crate) const UPLOAD: usize = RECORDED_WORST_NS + 1;
     /// `metal::streaming`'s counters, in its order.
     pub(crate) const STREAMING: usize = UPLOAD + crate::metal::upload_stats::COUNTERS;
 }
@@ -73,20 +81,39 @@ const fn keeps_max(i: usize) -> bool {
     matches!(i, cell::MADE_WORST_NS | cell::MADE_WORST_SLOTS | cell::RECORDED_WORST_NS | TEST_MAX)
 }
 
+/// Whether the `len` cells from `from` are all sums (what [`take_run`] takes).
+const fn sums(from: usize, len: usize) -> bool {
+    let mut i = from;
+    while i < from + len {
+        if keeps_max(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The runs taken with `take_run` hold no cell that keeps a maximum.
+const _: () = assert!(sums(cell::BARRIER_CALLS, cell::BARRIER_KINDS));
+const _: () = assert!(sums(cell::BARRIER_REASONS, crate::metal::barrier_stats::WHYS));
+const _: () = assert!(sums(cell::UPLOAD, crate::metal::upload_stats::COUNTERS));
+const _: () = assert!(sums(cell::STREAMING, crate::metal::streaming::COUNTERS));
+
 /// A thread's cells. Written by the thread alone (atomically, as a reader
 /// takes them from another thread), and apart from other threads' cells in
 /// memory, so the writes stay in the thread's own cache.
 #[repr(align(128))]
 pub(crate) struct Cells {
-    thread: u32,
+    /// The id of the thread that took them.
+    thread: AtomicU32,
     n: [AtomicU64; CELLS],
 }
 
 impl Cells {
-    /// Adds `n` to cell `i`; the cell after it.
+    /// Adds `n` to cell `i`.
     #[inline]
-    pub(crate) fn add(&self, i: usize, n: u64) -> u64 {
-        self.n[i].fetch_add(n, Relaxed) + n
+    pub(crate) fn add(&self, i: usize, n: u64) {
+        self.n[i].fetch_add(n, Relaxed);
     }
 
     /// Keeps `v` in cell `i` if it is the largest (a cell of [`keeps_max`]).
@@ -95,16 +122,30 @@ impl Cells {
         debug_assert!(keeps_max(i));
         self.n[i].fetch_max(v, Relaxed);
     }
+
+    /// Cell `i`, emptied. Looked at first: an empty cell is not written, so
+    /// a reader leaves the cache lines of threads that count nothing alone.
+    fn take(&self, i: usize) -> u64 {
+        if self.n[i].load(Relaxed) == 0 { 0 } else { self.n[i].swap(0, Relaxed) }
+    }
 }
 
-/// Every living thread's cells (and those of threads that ended since the
-/// last one came).
-static ALL: Mutex<Vec<Arc<Cells>>> = Mutex::new(Vec::new());
-/// What threads that ended left in their cells.
-static REST: [AtomicU64; CELLS] = [const { AtomicU64::new(0) }; CELLS];
+/// The threads that can have cells of their own.
+const THREADS: usize = 256;
+/// Every thread's cells: zeroes until taken, in the order they are taken.
+static POOL: [Cells; THREADS] = [const { Cells { thread: AtomicU32::new(0), n: [const { AtomicU64::new(0) }; CELLS] } }; THREADS];
+/// How many of [`POOL`] are taken (never given back).
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread that has not asked for its cells yet.
+const UNASKED: usize = usize::MAX;
+/// A thread that asked when none were left.
+const NONE_LEFT: usize = usize::MAX - 1;
 
 thread_local! {
-    static MINE: Arc<Cells> = register();
+    /// Which of [`POOL`] is this thread's. A plain word, with nothing to
+    /// run when the thread ends.
+    static MINE: Cell<usize> = const { Cell::new(UNASKED) };
 }
 
 #[cfg(windows)]
@@ -118,39 +159,33 @@ fn thread_id() -> u32 {
     0
 }
 
-/// This thread's cells, new and listed. The cells of threads that ended
-/// (nothing but the list holds them) go to [`REST`] here, so the list is as
-/// long as the threads that live.
-fn register() -> Arc<Cells> {
-    let mine = Arc::new(Cells { thread: thread_id(), n: [const { AtomicU64::new(0) }; CELLS] });
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|cells| {
-        if Arc::strong_count(cells) > 1 {
-            return true;
+/// The next of [`POOL`] for this thread, or [`NONE_LEFT`]. No lock and no
+/// allocation.
+fn claim() -> usize {
+    match TAKEN.fetch_update(Relaxed, Relaxed, |taken| (taken < THREADS).then_some(taken + 1)) {
+        Ok(at) => {
+            POOL[at].thread.store(thread_id(), Relaxed);
+            at
         }
-        for (i, n) in cells.n.iter().enumerate() {
-            let left = n.swap(0, Relaxed);
-            if keeps_max(i) {
-                REST[i].fetch_max(left, Relaxed);
-            } else {
-                REST[i].fetch_add(left, Relaxed);
-            }
-        }
-        false
-    });
-    all.push(mine.clone());
-    mine
+        Err(_) => NONE_LEFT,
+    }
 }
 
-/// Whether the switch has this thread count in its own cells now.
+/// The cells taken so far.
+fn taken() -> &'static [Cells] {
+    &POOL[..TAKEN.load(Relaxed).min(THREADS)]
+}
+
+/// Whether the switch has threads count in their own cells now (in this
+/// half, with `VICTORY_METAL_AB=w_cheap`).
 #[cfg(windows)]
 #[inline]
-fn switched() -> bool {
+pub(crate) fn switched() -> bool {
     crate::mac_switches::recording_cheap().counts
 }
 
 #[cfg(not(windows))]
-fn switched() -> bool {
+pub(crate) fn switched() -> bool {
     false
 }
 
@@ -166,79 +201,73 @@ fn forced_now() -> bool {
     false
 }
 
-/// Whether this thread counts in its own cells now.
-#[inline]
-fn on() -> bool {
-    forced_now() || switched()
-}
-
 /// `f` with this thread's cells, if it counts in them now; `None` (and `f`
 /// not called) if the count belongs in the shared word: the switch is off,
-/// or the thread is ending.
+/// or every thread's cells were taken before this thread came.
 #[inline]
 pub(crate) fn mine<R>(f: impl FnOnce(&Cells) -> R) -> Option<R> {
-    if !on() {
+    if !forced_now() && !switched() {
         return None;
     }
-    MINE.try_with(|cells| f(&**cells)).ok()
+    let at = MINE.with(|mine| {
+        if mine.get() == UNASKED {
+            mine.set(claim());
+        }
+        mine.get()
+    });
+    POOL.get(at).map(f)
 }
 
 /// Adds `n` to this thread's cell `i`; `false` if the count belongs in the
 /// shared word ([`mine`]).
 #[inline]
 pub(crate) fn add(i: usize, n: u64) -> bool {
-    mine(|cells| {
-        cells.add(i, n);
-    })
-    .is_some()
-}
-
-fn all() -> std::sync::MutexGuard<'static, Vec<Arc<Cells>>> {
-    ALL.lock().unwrap_or_else(|e| e.into_inner())
+    mine(|cells| cells.add(i, n)).is_some()
 }
 
 /// What the threads counted in cell `i` since it was last taken: for the
 /// reader to add to what it takes from the shared word.
 pub(crate) fn take(i: usize) -> u64 {
     debug_assert!(!keeps_max(i));
-    let all = all();
-    all.iter().map(|cells| cells.n[i].swap(0, Relaxed)).sum::<u64>() + REST[i].swap(0, Relaxed)
+    taken().iter().map(|cells| cells.take(i)).sum()
 }
 
-/// [`take`] for the `K` cells from `from` on, with the list locked once.
+/// [`take`] for the `K` cells from `from` on (sums all: see the checks above).
 pub(crate) fn take_run<const K: usize>(from: usize) -> [u64; K] {
-    let all = all();
-    std::array::from_fn(|k| {
-        let i = from + k;
-        if keeps_max(i) {
-            return 0;
-        }
-        all.iter().map(|cells| cells.n[i].swap(0, Relaxed)).sum::<u64>() + REST[i].swap(0, Relaxed)
-    })
+    debug_assert!(sums(from, K));
+    let taken = taken();
+    std::array::from_fn(|k| taken.iter().map(|cells| cells.take(from + k)).sum())
 }
 
 /// The largest value the threads kept in cell `i` since it was last taken.
 pub(crate) fn take_max(i: usize) -> u64 {
     debug_assert!(keeps_max(i));
-    let all = all();
-    all.iter().map(|cells| cells.n[i].swap(0, Relaxed)).max().unwrap_or(0).max(REST[i].swap(0, Relaxed))
+    taken().iter().map(|cells| cells.take(i)).max().unwrap_or(0)
 }
 
 /// What the threads counted in cell `i` in all, for a cell never taken.
 pub(crate) fn sum(i: usize) -> u64 {
-    let all = all();
-    all.iter().map(|cells| cells.n[i].load(Relaxed)).sum::<u64>() + REST[i].load(Relaxed)
+    taken().iter().map(|cells| cells.n[i].load(Relaxed)).sum()
 }
 
 /// Cell `i` and its `max` cell `worst`, taken thread by thread: the
 /// threads that hold anything there, by their id, with what each holds.
-/// (What a thread that ended left is not among them.)
+/// The two cells are written one after the other, so a take between the two
+/// writes gets a value without its longest, which then comes with the next
+/// take (it may be more than that take's sum): rare, and for a log's line.
+///
+/// Called once a frame, off any fault handler: also says, once, that the
+/// threads' cells have run out.
 pub(crate) fn take_by_thread(i: usize, worst: usize) -> Vec<(u32, u64, u64)> {
-    let all = all();
-    all.iter()
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if TAKEN.load(Relaxed) >= THREADS && !TOLD.swap(true, Relaxed) {
+        tracing::warn!(threads = THREADS, "VICTORY_RECORDING_CHEAP=counts: every thread's cells are taken; a thread that comes now counts in the shared words (the counts stay right)");
+    }
+    taken()
+        .iter()
         .filter_map(|cells| {
-            let (n, longest) = (cells.n[i].swap(0, Relaxed), cells.n[worst].swap(0, Relaxed));
-            (n != 0 || longest != 0).then_some((cells.thread, n, longest))
+            let (n, longest) = (cells.take(i), cells.take(worst));
+            (n != 0 || longest != 0).then(|| (cells.thread.load(Relaxed), n, longest))
         })
         .collect()
 }
@@ -249,7 +278,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// Tests: this thread counts in its own cells whatever the switch says.
-        pub(crate) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static FORCED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// `f` with this thread counting in its own cells.
@@ -258,6 +287,12 @@ pub(crate) mod tests {
         let r = f();
         FORCED.set(was);
         r
+    }
+
+    /// Whether this thread got cells (a run of every test with the switch
+    /// on may take them all before this test's threads come).
+    fn has_cells() -> bool {
+        forced(|| mine(|_| ()).is_some())
     }
 
     /// A count goes to the thread's cell with the switch and to the shared
@@ -278,29 +313,35 @@ pub(crate) mod tests {
             assert_eq!(SHARED.load(Relaxed), 3, "without the switch the shared word is written");
         }
         assert_eq!(read(), 3);
+        let own = has_cells();
         forced(|| {
             count(4);
             count(5);
         });
-        assert_eq!(SHARED.load(Relaxed), 0, "with it the thread's own cell");
-        assert_eq!(sum(I), 9);
+        if own {
+            assert_eq!(SHARED.load(Relaxed), 0, "with it the thread's own cell");
+            assert_eq!(sum(I), 9);
+        }
         count(1);
         assert_eq!(read(), 10, "the two are added");
         assert_eq!(read(), 0, "and taken");
-        // Other threads, some ended by the time it is read; one more thread
-        // comes after them, and the cells of the ended go to the rest.
+        // Other threads, ended by the time it is read; with or without cells
+        // of their own, what they counted is all there.
         let threads: Vec<_> = (0..4u64).map(|t| std::thread::spawn(move || forced(|| (0..1000).for_each(|_| count(t + 1))))).collect();
         for t in threads {
             t.join().unwrap();
         }
-        std::thread::spawn(|| forced(|| count(7))).join().unwrap();
+        std::thread::spawn(move || forced(|| count(7))).join().unwrap();
         assert_eq!(read(), 1000 * (1 + 2 + 3 + 4) + 7);
     }
 
     /// The cells that keep the largest value, and the thread by thread take.
     #[test]
     fn the_largest_and_the_threads_own_values_are_taken() {
-        let (thread, n) = std::thread::spawn(|| {
+        let taken = std::thread::spawn(|| {
+            if !has_cells() {
+                return None;
+            }
             forced(|| {
                 mine(|c| {
                     c.add(TEST_BY_THREAD, 1 << RECORDED_SHIFT | 700);
@@ -308,16 +349,26 @@ pub(crate) mod tests {
                     c.max(TEST_MAX, 700);
                     c.max(TEST_MAX, 300);
                 })
-                .expect("the thread counts in its cells");
-                // Taken while the thread lives; no other thread holds anything in these cells.
-                let taken = take_by_thread(TEST_BY_THREAD, TEST_MAX);
-                assert_eq!(taken.len(), 1);
-                (thread_id(), taken.first().copied())
-            })
+            });
+            // No other thread holds anything in these cells.
+            Some((thread_id(), take_by_thread(TEST_BY_THREAD, TEST_MAX)))
         })
         .join()
         .unwrap();
-        assert_eq!(n, Some((thread, 2 << RECORDED_SHIFT | 1000, 700)));
-        assert!(take_by_thread(TEST_BY_THREAD, TEST_MAX).is_empty(), "taken, and nothing of a thread that ended");
+        let Some((thread, taken)) = taken else {
+            println!("SKIPPED the_largest_and_the_threads_own_values_are_taken: every thread's cells were taken before");
+            return;
+        };
+        assert_eq!(taken, vec![(thread, 2 << RECORDED_SHIFT | 1000, 700)]);
+        assert!(take_by_thread(TEST_BY_THREAD, TEST_MAX).is_empty(), "taken");
+    }
+
+    /// The runs of cells follow one another and stay inside a thread's cells.
+    #[test]
+    fn the_runs_of_cells_do_not_overlap() {
+        assert_eq!(cell::MADE_SLOTS, cell::PUT_OFF_AFTER + cell::AFTERS);
+        assert_eq!(cell::RECORDED, cell::BARRIER_REASONS + crate::metal::barrier_stats::WHYS);
+        assert_eq!(TEST_SUM, cell::STREAMING + crate::metal::streaming::COUNTERS);
+        assert!(keeps_max(TEST_MAX) && !keeps_max(TEST_SUM) && !keeps_max(TEST_BY_THREAD));
     }
 }

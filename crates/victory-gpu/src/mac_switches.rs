@@ -1090,8 +1090,9 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
 /// they all write moves its cache line from core to core.
 /// - `used`: a pipeline's "used" mark is written the first time alone, where
 ///   every look for the pipeline (one to three a draw) swapped it;
-/// - `counts`: the counts a draw, a barrier and a batch of slots add to are
-///   kept by the thread and added to the shared ones at its lists' Close;
+/// - `counts`: the counts a draw, a barrier call and a batch of slots add to
+///   are kept in cells of the thread's own, and whatever reads a count adds
+///   the threads' cells to the shared word (`crate::thread_counts`);
 /// - `shapes`: a view's shape is taken from the thread's own table of the
 ///   shapes it met, without the shapes' lock.
 /// None changes what is recorded or drawn. With `VICTORY_METAL_AB=w_cheap`

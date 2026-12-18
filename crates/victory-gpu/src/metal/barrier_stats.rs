@@ -70,7 +70,7 @@ pub(crate) mod why {
     /// A depth texture going to or from unordered access: its twin is synced.
     pub(crate) const DEPTH_TWIN: u32 = 1 << 5;
 }
-const WHYS: usize = 6;
+pub(crate) const WHYS: usize = 6;
 const WHY_NAMES: [&str; WHYS] = [
     "count 0",
     "barrier groups unread",
@@ -106,9 +106,9 @@ pub(crate) fn call(recorded: bool, global: bool, reasons: u32) {
     }
     let kind = if !recorded { 0 } else if global { 2 } else { 1 };
     // mac (`VICTORY_RECORDING_CHEAP=counts`): in the recording thread's own
-    // cells (`crate::thread_counts`; the line adds them), and whether the
-    // line is due is looked at on the thread's every 64th call, not at each:
-    // the look tries a lock every recording thread tries.
+    // cells (`crate::thread_counts`; the line adds them). Whether the line
+    // is due is then looked at once a frame ([`presented`]), not here: the
+    // look tries a lock every recording thread tries.
     use crate::thread_counts::cell;
     let mine = crate::thread_counts::mine(|c| {
         c.add(cell::BARRIER_CALLS + kind, 1);
@@ -117,12 +117,8 @@ pub(crate) fn call(recorded: bool, global: bool, reasons: u32) {
                 c.add(cell::BARRIER_REASONS + i, 1);
             }
         }
-        c.add(cell::BARRIER_TICKS, 1)
     });
-    if let Some(calls) = mine {
-        if calls.is_multiple_of(64) {
-            maybe_log();
-        }
+    if mine.is_some() {
         return;
     }
     CALLS[kind].fetch_add(1, Ordering::Relaxed);
@@ -134,6 +130,15 @@ pub(crate) fn call(recorded: bool, global: bool, reasons: u32) {
         }
     }
     maybe_log();
+}
+
+/// A frame was presented. With `VICTORY_RECORDING_CHEAP=counts` the line's
+/// time is looked at here, where without it every barrier call looks
+/// ([`call`]): the window stays 5 s to a frame, in a menu's few calls too.
+pub(crate) fn presented() {
+    if on() && crate::thread_counts::switched() {
+        maybe_log();
+    }
 }
 
 /// `n` barriers asked for by another command.
@@ -467,7 +472,7 @@ fn maybe_log() {
     let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed);
     // With what the threads counted in their own cells (`call`).
     use crate::thread_counts::{self, cell};
-    let own: [u64; 3] = thread_counts::take_run(cell::BARRIER_CALLS);
+    let own: [u64; cell::BARRIER_KINDS] = thread_counts::take_run(cell::BARRIER_CALLS);
     let own_reasons: [u64; WHYS] = thread_counts::take_run(cell::BARRIER_REASONS);
     let [none, resource, global] = [0, 1, 2].map(|k| take(&CALLS[k]) + own[k]);
     let mut reasons = String::new();

@@ -2671,8 +2671,12 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     }
     // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`);
     // with `VICTORY_PUT_OFF_CLOSE_LEAVES=1` they are left to the heap sync.
-    if put_off && !crate::put_off::close_leaves() {
-        crate::descriptor::sync_put_off_at_close();
+    if put_off {
+        if crate::put_off::close_leaves() {
+            crate::put_off::left_at_close(crate::put_off::Left::Switch);
+        } else {
+            crate::descriptor::sync_put_off_at_close();
+        }
     }
     crate::object::S_OK
 }
