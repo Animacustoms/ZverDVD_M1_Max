@@ -350,6 +350,10 @@ impl MetalPipeline {
                 if crate::mac_switches::skip_dispatch(&cs.hash) {
                     m.skip_dispatches(p.handle);
                 }
+                // mac (`VICTORY_METAL_BARRIER_FREE`): of a group of programs independent of one another.
+                if let Some(group) = crate::mac_switches::barrier_free_group(&cs.hash) {
+                    m.barrier_free(p.handle, group);
+                }
                 // mac (`VICTORY_METAL_BARRIER_RUNS_OF`): its encoders' barriers are counted apart (log only).
                 if crate::mac_switches::barrier_runs_of(&cs.hash) {
                     m.watch_barrier_runs(p.handle, u64::from_str_radix(&cs.hash, 16).unwrap_or(0));

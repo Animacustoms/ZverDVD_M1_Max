@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 26
+#define ABI 27
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3798,10 +3798,84 @@ static void skip_drop(u64 handle)
     atomic_store(&skip_n, n);
     os_unfair_lock_unlock(&skip_lock);
 }
+// VICTORY_METAL_BARRIER_FREE=<groups> (none by default; spec_concurrent_timur.md 2; the owner lifted the ban on the
+// group clamp and the barriers for this test on 18 December): the compute pipelines of programs the list declares
+// independent of one another, a group at a time (victory-gpu tells each when it is made: `make_pipeline`, kind 0x800,
+// `threads_x` the group's number from 1). Out of the game any barrier makes two kernels that could run at once take
+// turns (miron_tools/bench/conc.m: 1.00 ms without one, 2.00 with), and the title sends one after nearly every
+// dispatch.
+// - A barrier of the title's between two dispatches of one group, with nothing but barriers between them, is not
+//   sent (`bf_free`). The barrier before the first dispatch of such a run and the one after its last are sent as
+//   before: the run sees all that was before it, and what follows sees all of the run.
+// - The clamp of indirect dispatches' groups gathers its jobs through such a barrier, where it stopped at any: the
+//   run's indirect dispatches are all clamped by one dispatch of the clamp before the first of them, with its one
+//   barrier after it. The clamp itself, its jobs and what each record comes to are as they were.
+// What must be true of a group is the list's word, which the bridge does not check: no dispatch of it writes what
+// another reads or writes, nor another's indirect arguments. For the last, VICTORY_METAL_BARRIER_FREE_CHECK=1 (tests
+// and a first run): after such a run the clamp runs again on the same arguments, with a budget of its own, and the
+// records that differ from the first are counted ("arguments changed"; any at all is a stop).
+// With VICTORY_METAL_AB=barrier_free, in every other AB_FRAMES presents. The mesh pull line says the counts.
+#define BF_MAX 1024
+static struct { u64 handle; int group; } bf_list[BF_MAX];
+static _Atomic int bf_n;
+static os_unfair_lock bf_lock = OS_UNFAIR_LOCK_INIT;
+// Since the mesh pull line before: the title's barriers not sent, the clamp's batches that went through one, the
+// longest run of dispatches between two barriers sent with one not sent among them, records clamped again and those
+// that differed.
+static _Atomic u64 bf_skipped, bf_joined, bf_longest, bf_checked, bf_changed;
+// And since the start, for the tests (`bf_count`): barriers not sent, batches gathered through one, records clamped
+// again, records that differed.
+static _Atomic u64 bf_all[4];
+struct bf_count_args { u64 skipped, joined, checked, changed; };
+static NTSTATUS bf_count(void *p)
+{
+    struct bf_count_args *a = p;
+    a->skipped = atomic_load(&bf_all[0]); a->joined = atomic_load(&bf_all[1]);
+    a->checked = atomic_load(&bf_all[2]); a->changed = atomic_load(&bf_all[3]);
+    return 0;
+}
+static void bf_add(u64 handle, int group)
+{
+    os_unfair_lock_lock(&bf_lock);
+    const int n = atomic_load(&bf_n);
+    if (n < BF_MAX && group > 0) { bf_list[n].handle = handle; bf_list[n].group = group; atomic_store(&bf_n, n + 1); }
+    os_unfair_lock_unlock(&bf_lock);
+}
+// The group of the program whose pipeline is `handle`; 0: of none.
+static int bf_group(u64 handle)
+{
+    int group = 0;
+    os_unfair_lock_lock(&bf_lock);
+    const int n = atomic_load(&bf_n);
+    for (int i = 0; i < n && !group; i++) if (bf_list[i].handle == handle) group = bf_list[i].group;
+    os_unfair_lock_unlock(&bf_lock);
+    return group;
+}
+static void bf_drop(u64 handle)
+{
+    if (!atomic_load(&bf_n)) return;
+    os_unfair_lock_lock(&bf_lock);
+    int n = atomic_load(&bf_n);
+    for (int i = 0; i < n; i++) if (bf_list[i].handle == handle) { bf_list[i] = bf_list[--n]; break; }
+    atomic_store(&bf_n, n);
+    os_unfair_lock_unlock(&bf_lock);
+}
+static int bf_check(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_BARRIER_FREE_CHECK");
+        on = e && strcmp(e, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_BARRIER_FREE_CHECK=1: after a run of a group's dispatches the clamp of their "
+                        "groups runs again and what differs is counted (the mesh pull line)\n");
+    }
+    return on;
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
     skip_drop(handle);
+    bf_drop(handle);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -3933,6 +4007,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x800) { // of a group of programs independent of one another (VICTORY_METAL_BARRIER_FREE; `threads_x` the group)
+        bf_add(a->handle, (int)a->threads_x);
         a->ok = 1;
         return 0;
     }
@@ -4468,6 +4547,25 @@ static void light_say(void)
             "the least light %.4f %.4f %.4f (luma %.4f)\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
             least[2], LUMA(least));
     #undef LUMA
+}
+// VICTORY_METAL_BARRIER_FREE: the group of the title's dispatch at word `i` of the stream (a K_DISPATCH, or a K_INDIRECT
+// of dispatches); 0 for any other command and for a program of no group.
+static int bf_group_at(const u64 *w, u64 words, u64 i)
+{
+    if (i >= words) return 0;
+    const u64 l = (w[i] >> 16) & 0xffff, k = w[i] & 0xffff;
+    if (!l || i + l > words) return 0;
+    if (k == K_DISPATCH && l == 12) return bf_group(w[i + 1]);
+    if (k == K_INDIRECT && l == 17 && w[i + 1] == 2) return bf_group(w[i + 9]);
+    return 0;
+}
+// Whether a barrier of the title's that stands after a dispatch of group `g`, with word `i` the command after it,
+// is not to be sent: only barriers lie between it and a dispatch of the same group.
+static int bf_free(const u64 *w, u64 words, u64 i, int g)
+{
+    if (!g) return 0;
+    while (i < words && (w[i] & 0xffff) == K_BARRIER && ((w[i] >> 16) & 0xffff)) i += (w[i] >> 16) & 0xffff;
+    return bf_group_at(w, words, i) == g;
 }
 static int bpx_same_targets(const u64 *o, const u64 *p, int *clear);
 // Whether the pass after the K_END_PASS that ends before word `at` continues the open one (`cur`: its K_PASS
@@ -5557,7 +5655,14 @@ struct clamp_job {
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
+static void dispatch_clamp_batch_with(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs, u64 budget_off);
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
+{
+    dispatch_clamp_batch_with(compute, scratch, jobs_off, n_jobs, 0);
+}
+// (`budget_off`: where in the scratch the budget's word is: 0, the command buffer's, for every clamp that counts;
+// VICTORY_METAL_BARRIER_FREE_CHECK's second look has one of its own, so that it spends none of the buffer's.)
+static void dispatch_clamp_batch_with(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs, u64 budget_off)
 {
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
     if (!p || !scratch || !n_jobs) return;
@@ -5566,7 +5671,7 @@ static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuf
     if (error_detail()) [compute insertDebugSignpost:[NSString stringWithFormat:@"indirect clamp of ours, %llu jobs", (unsigned long long)n_jobs]];
     [compute setComputePipelineState:p];
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
-    [compute setBuffer:scratch offset:0 atIndex:1];
+    [compute setBuffer:scratch offset:budget_off atIndex:1];
     [compute setBuffer:scratch offset:0 atIndex:2];
     [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
@@ -5643,7 +5748,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -7229,7 +7334,7 @@ static void pull_say(void)
     os_unfair_lock_unlock(&pull_lock);
     u64 presents = atomic_exchange(&pull_presents, 0);
     double mib = (double)d[PH_UNITS] * 64.0 / 1048576.0;
-    char line[2400];
+    char line[2800];
     int n = snprintf(line, sizeof line, "victory_metal: mesh pull (5 s, %llu presents): pull draws %u, groups %u, overflows %u (draws left out: "
                      "their pass past the room of the %llu MiB scratch ring), draws with no group %u (and %llu direct ones left out when encoding); "
                      "scratch taken %.0f MiB (%.1f MiB a present), max MiB a pass %.1f, ring wraps %u; encoded: draw commands %llu in "
@@ -7251,6 +7356,17 @@ static void pull_say(void)
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (atomic_load(&skip_n))
         n += snprintf(line + n, sizeof line - n, "; dispatches left out (VICTORY_METAL_SKIP_DISPATCH) %llu", atomic_exchange(&skip_done, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (atomic_load(&bf_n)) {
+        const u64 not_sent = atomic_exchange(&bf_skipped, 0);
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_BARRIER_FREE: the title's barriers not sent %llu (%.1f a present), clamp batches "
+                      "gathered through one %llu, the longest run of dispatches with one not sent %llu", not_sent,
+                      presents ? (double)not_sent / (double)presents : 0.0, atomic_exchange(&bf_joined, 0), atomic_exchange(&bf_longest, 0));
+        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+        if (bf_check())
+            n += snprintf(line + n, sizeof line - n, ", records clamped again %llu, arguments changed %llu", atomic_exchange(&bf_checked, 0),
+                          atomic_exchange(&bf_changed, 0));
+    }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pad_n()) {
         // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
@@ -7365,6 +7481,8 @@ static NTSTATUS submit(void *p)
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
         // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
         const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
+        // VICTORY_METAL_BARRIER_FREE: whether this command buffer leaves its groups' barriers out.
+        const int bf_now = atomic_load(&bf_n) && AB_ON("barrier_free");
         #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
         const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
@@ -7471,7 +7589,7 @@ static NTSTATUS submit(void *p)
 #define END_COMPUTE if (compute) { last_enc = 1; if (gt_cur && gt_cur->kind == 0 && gt_cur->chain) gt_cur->root = sw_root; \
             if (prep_gonly) { [compute updateFence:gfence]; after_gonly = 1; } \
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
-            prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); br_end_encoder(); }
+            prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); br_end_encoder(); BF_SENT(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -7513,6 +7631,7 @@ static NTSTATUS submit(void *p)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
+        const int bf_on_check = atomic_load(&bf_n) && bf_check();
         u64 indirect = 0, dmesh = 0, pargs = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         for (u64 i = 0; i < a->words;) {
@@ -7526,6 +7645,8 @@ static NTSTATUS submit(void *p)
                 indirect++;
                 u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
                 scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                // (VICTORY_METAL_BARRIER_FREE_CHECK: a dispatch's records and job once more, and a budget.)
+                if (w[i + 1] == 2 && bf_on_check) scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job) + 16;
                 // A merged run's share per draw: its first group and arguments address, and the run's header,
                 // grid end, merged arguments and job (a run has two draws or more).
                 if (w[i + 1] == 3) scratch_bytes += 96;
@@ -7594,6 +7715,20 @@ static NTSTATUS submit(void *p)
             render_dirty = 1; atomic_fetch_add(&pull_cmds, 1); \
             if (gt_cur && gt_cur->kind == 1) gt_cur->pull++; \
         } while (0)
+        // VICTORY_METAL_BARRIER_FREE: the group of the dispatch just encoded where nothing but barriers came since
+        // (0: none, or the switch is off in this half); the dispatches since the last barrier sent, and whether one
+        // was left out among them; with _CHECK, the second look owed after indirect dispatch `bfc_last` (jobs at
+        // `bfc_jobs`, `bfc_n` of them, the budget's word at `bfc_budget`) and the records to compare, (first, second,
+        // records) each.
+        int bf_prev = 0, bf_run_free = 0;
+        u64 bf_run = 0, bfc_last = ~0ull, bfc_jobs = 0, bfc_n = 0, bfc_budget = 0;
+        u64 *bfc_pairs = NULL;
+        int bfc_pairs_n = 0, bfc_pairs_cap = 0;
+#define BF_SENT() do { if (bf_run_free && bf_run > atomic_load(&bf_longest)) atomic_store(&bf_longest, bf_run); bf_run = 0; bf_run_free = 0; } while (0)
+        // (Every barrier sent in a compute encoder from here on ends that run too.)
+#undef BR_BAR
+#define BR_BAR(who_, ...) do { __VA_ARGS__; br_barrier(who_); BF_SENT(); } while (0)
+        int bfc_pairs_ok = 0; // the pairs whose second look was encoded
         struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
         int gq_n = 0, gq_cap = 0;
         int32_t *merge_role = NULL; // per indirect: 0 not merged, r + 1 the head of merged run r, -1 a merged draw after it
@@ -7684,6 +7819,7 @@ static NTSTATUS submit(void *p)
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
+            if (kind != K_BARRIER && kind != K_DISPATCH && kind != K_INDIRECT) bf_prev = 0;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) { if (adj && kind == K_BARRIER) atomic_fetch_add(&bp_bar, 1); adj = 0; }
@@ -7767,9 +7903,11 @@ static NTSTATUS submit(void *p)
                 // (Before any encoder is asked for. The clamp of indirect dispatches' groups is as it was, code and
                 // order: a dispatch left out is only not among the jobs the two scans below gather for it, so that no
                 // clamp is made for records nothing will fetch.)
+                if (o[0] != 2 || SKIPPED(o[8])) bf_prev = 0;
                 if (o[0] == 2 && SKIPPED(o[8])) { atomic_fetch_add(&skip_done, 1); break; }
                 if (o[0] == 2) {
                     COMPUTE
+                    bf_prev = bf_now ? bf_group(o[8]) : 0;
                     // VICTORY_METAL_INDIRECT_NO_CLAMP=1: straight from the title's records.
                     const int direct = indirect_direct(o);
                     if (direct) {
@@ -7778,14 +7916,22 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
                         // Batch all consecutive kind-2 K_INDIRECTs up to the next barrier/non-compute command.
-                        u64 n_jobs = 0;
-                        for (u64 si = at, sk = k; si < a->words;) {
+                        // (VICTORY_METAL_BARRIER_FREE: through a barrier that is not sent, `bf_free`; `sg` the group of
+                        // the dispatch before it, `joined` whether any was passed, `last_k` the last job's dispatch.)
+                        u64 n_jobs = 0, last_k = k;
+                        int joined = 0;
+                        for (u64 si = at, sk = k, sg = 0; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1) && !SKIPPED(w[si + 9])) n_jobs++;
+                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1) && !SKIPPED(w[si + 9])) { n_jobs++; last_k = sk; }
+                                sg = bf_now && !SKIPPED(w[si + 9]) ? (u64)bf_group(w[si + 9]) : 0;
                                 sk++;
-                            } else if (skind != K_DISPATCH) {
+                            } else if (skind == K_DISPATCH) {
+                                sg = bf_now && sl == 12 && !SKIPPED(w[si + 1]) ? (u64)bf_group(w[si + 1]) : 0;
+                            } else if (skind == K_BARRIER && sg && bf_free(w, a->words, si + sl, (int)sg)) {
+                                joined = 1;
+                            } else {
                                 break;
                             }
                             si += sl;
@@ -7795,7 +7941,7 @@ static NTSTATUS submit(void *p)
                             scratch_used += n_jobs * sizeof(struct clamp_job);
                             struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
                             u64 ji = 0;
-                            for (u64 si = at, sk = k; si < a->words && ji < n_jobs;) {
+                            for (u64 si = at, sk = k, sg = 0; si < a->words && ji < n_jobs;) {
                                 u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
@@ -7819,11 +7965,40 @@ static NTSTATUS submit(void *p)
                                         };
                                         clamped_at[sk] = out_off;
                                     }
+                                    sg = bf_now && !SKIPPED(co[8]) ? (u64)bf_group(co[8]) : 0;
                                     sk++;
-                                } else if (skind != K_DISPATCH) {
+                                } else if (skind == K_DISPATCH) {
+                                    sg = bf_now && sl == 12 && !SKIPPED(w[si + 1]) ? (u64)bf_group(w[si + 1]) : 0;
+                                } else if (!(skind == K_BARRIER && sg && bf_free(w, a->words, si + sl, (int)sg))) {
                                     break;
                                 }
                                 si += sl;
+                            }
+                            if (joined) { atomic_fetch_add(&bf_joined, 1); atomic_fetch_add(&bf_all[1], 1); }
+                            // VICTORY_METAL_BARRIER_FREE_CHECK: the same jobs once more, to other places, for a second
+                            // look after the last of these dispatches (below).
+                            if (joined && bf_check() && !bfc_n && scratch_used + ji * sizeof(struct clamp_job) + 16 <= scratch.length) {
+                                bfc_budget = scratch_used; scratch_used += 16;
+                                memset((uint8_t *)scratch.contents + bfc_budget, 0, 16);
+                                bfc_jobs = scratch_used; scratch_used += ji * sizeof(struct clamp_job);
+                                struct clamp_job *again = (struct clamp_job *)((uint8_t *)scratch.contents + bfc_jobs);
+                                for (u64 q = 0; q < ji; q++) {
+                                    const u64 bytes = ((u64)jobs[q].records * 20 + 15) & ~15ull;
+                                    if (scratch_used + bytes > scratch.length) break;
+                                    again[q] = jobs[q];
+                                    again[q].out_off = (uint32_t)scratch_used;
+                                    scratch_used += bytes;
+                                    if (bfc_pairs_n == bfc_pairs_cap) {
+                                        const int cap = bfc_pairs_cap ? 2 * bfc_pairs_cap : 64;
+                                        u64 *more = realloc(bfc_pairs, (size_t)cap * 3 * sizeof *more);
+                                        if (!more) break;
+                                        bfc_pairs = more; bfc_pairs_cap = cap;
+                                    }
+                                    bfc_pairs[3 * bfc_pairs_n] = jobs[q].out_off; bfc_pairs[3 * bfc_pairs_n + 1] = again[q].out_off;
+                                    bfc_pairs[3 * bfc_pairs_n + 2] = jobs[q].records;
+                                    bfc_pairs_n++; bfc_n++;
+                                }
+                                bfc_last = last_k;
                             }
                             if (compute_dirty) {
                                 BR_BAR(1, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
@@ -7913,6 +8088,7 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&ic_n[IC_DIRECT], 1);
                         atomic_fetch_add(&ic_n[IC_DIRECT_RECORDS], records);
                         for (u64 r = 0; r < records; r++) br_dispatch(o[8], 1);
+                        bf_run += records;
                     } else {
                         for (u64 r = 0; r < records; r++)
                             [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
@@ -7920,8 +8096,21 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&ic_n[IC_CLAMPED], 1);
                         atomic_fetch_add(&ic_n[IC_CLAMPED_RECORDS], records);
                         for (u64 r = 0; r < records; r++) br_dispatch(o[8], 1);
+                        bf_run += records;
                     }
                     compute_dirty = 3;
+                    // VICTORY_METAL_BARRIER_FREE_CHECK: the last indirect dispatch of a batch gathered through a
+                    // barrier not sent: behind a barrier, the clamp once more on the same arguments (compared when
+                    // the buffer is done). The barrier ends the group's run here: with the check on the dispatches
+                    // after it are not beside those before.
+                    if (bfc_n && k == bfc_last) {
+                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        dispatch_clamp_batch_with(compute, scratch, bfc_jobs, bfc_n, bfc_budget);
+                        RESET_COMPUTE_CACHE();
+                        bfc_pairs_ok = bfc_pairs_n;
+                        bfc_n = 0; bfc_last = ~0ull;
+                        bf_prev = 0;
+                    }
                     if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                     break;
                 }
@@ -8010,7 +8199,8 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
-                if (SKIPPED(o[0])) { atomic_fetch_add(&skip_done, 1); break; }
+                if (SKIPPED(o[0])) { bf_prev = 0; atomic_fetch_add(&skip_done, 1); break; }
+                bf_prev = bf_now ? bf_group(o[0]) : 0;
                 atomic_fetch_add(&disp_n, 1);
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
@@ -8076,6 +8266,7 @@ static NTSTATUS submit(void *p)
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 br_dispatch(o[0], 0);
+                bf_run++;
                 compute_dirty = 3;
                 if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
                 break;
@@ -8098,6 +8289,14 @@ static NTSTATUS submit(void *p)
                     bres[q] = obj;
                 }
                 bar_since_render = 1;
+                // VICTORY_METAL_BARRIER_FREE: between two dispatches of one group it is not sent; what is written
+                // and not yet behind a barrier (`compute_dirty`) stays so for the next one that is.
+                if (bf_prev && compute && !render && bf_free(w, a->words, at + len, bf_prev)) {
+                    atomic_fetch_add(&bf_skipped, 1);
+                    atomic_fetch_add(&bf_all[0], 1);
+                    bf_run_free = 1;
+                    break;
+                }
                 if (compute && compute_dirty) {
                     u64 fr_at = at + len;
                     while (fr_at < a->words && (w[fr_at] & 0xffff) == K_BARRIER && ((w[fr_at] >> 16) & 0xffff))
@@ -9570,6 +9769,7 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            free(bfc_pairs);
             free(gq);
             free(mq);
             pull_seq = pull_seq_0;
@@ -9621,6 +9821,21 @@ static NTSTATUS submit(void *p)
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
+            // VICTORY_METAL_BARRIER_FREE_CHECK: each record of the clamp's second look against its first.
+            if (bfc_pairs) {
+                if (done.status == MTLCommandBufferStatusCompleted && scratch) {
+                    const uint8_t *sc = scratch.contents;
+                    u64 checked = 0, changed = 0;
+                    for (int q = 0; q < bfc_pairs_ok; q++)
+                        for (u64 r = 0; r < bfc_pairs[3 * q + 2]; r++, checked++)
+                            changed += memcmp(sc + bfc_pairs[3 * q] + 20 * r, sc + bfc_pairs[3 * q + 1] + 20 * r, 20) != 0;
+                    atomic_fetch_add(&bf_checked, checked);
+                    atomic_fetch_add(&bf_changed, changed);
+                    atomic_fetch_add(&bf_all[2], checked);
+                    atomic_fetch_add(&bf_all[3], changed);
+                }
+                free(bfc_pairs);
+            }
             if (gt_copy && gq && done.status == MTLCommandBufferStatusCompleted) {
                 // Each record's thread groups (x, y, z first in its 20 bytes), to its encoder's.
                 const uint8_t *g = gq_buf.contents;
@@ -10260,6 +10475,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_poll,
     thread_cpu,
     pad_count,
+    bf_count,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
