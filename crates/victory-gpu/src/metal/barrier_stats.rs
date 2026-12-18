@@ -104,7 +104,28 @@ pub(crate) fn call(recorded: bool, global: bool, reasons: u32) {
     if !on() {
         return;
     }
-    CALLS[if !recorded { 0 } else if global { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    let kind = if !recorded { 0 } else if global { 2 } else { 1 };
+    // mac (`VICTORY_RECORDING_CHEAP=counts`): in the recording thread's own
+    // cells (`crate::thread_counts`; the line adds them), and whether the
+    // line is due is looked at on the thread's every 64th call, not at each:
+    // the look tries a lock every recording thread tries.
+    use crate::thread_counts::cell;
+    let mine = crate::thread_counts::mine(|c| {
+        c.add(cell::BARRIER_CALLS + kind, 1);
+        if recorded && global {
+            for i in (0..WHYS).filter(|i| reasons & (1 << i) != 0) {
+                c.add(cell::BARRIER_REASONS + i, 1);
+            }
+        }
+        c.add(cell::BARRIER_TICKS, 1)
+    });
+    if let Some(calls) = mine {
+        if calls.is_multiple_of(64) {
+            maybe_log();
+        }
+        return;
+    }
+    CALLS[kind].fetch_add(1, Ordering::Relaxed);
     if recorded && global {
         for (i, n) in REASONS.iter().enumerate() {
             if reasons & (1 << i) != 0 {
@@ -444,10 +465,14 @@ fn maybe_log() {
         Some(_) => *last = Some(now),
     }
     let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed);
-    let [none, resource, global] = CALLS.each_ref().map(take);
+    // With what the threads counted in their own cells (`call`).
+    use crate::thread_counts::{self, cell};
+    let own: [u64; 3] = thread_counts::take_run(cell::BARRIER_CALLS);
+    let own_reasons: [u64; WHYS] = thread_counts::take_run(cell::BARRIER_REASONS);
+    let [none, resource, global] = [0, 1, 2].map(|k| take(&CALLS[k]) + own[k]);
     let mut reasons = String::new();
-    for (name, n) in WHY_NAMES.iter().zip(&REASONS) {
-        reasons.push_str(&format!(" {name} {};", take(n)));
+    for ((name, n), own) in WHY_NAMES.iter().zip(&REASONS).zip(own_reasons) {
+        reasons.push_str(&format!(" {name} {};", take(n) + own));
     }
     let mut others = String::new();
     for (name, n) in OTHER_NAMES.iter().zip(&OTHERS) {

@@ -52,6 +52,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use crate::thread_counts::{self, cell};
+
 /// Whether `VICTORY_MIRROR_PUT_OFF=1` (read once; said once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -255,9 +257,19 @@ static LEFT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A Close made `slots` slots put off, from `since`.
 pub(crate) fn made_at_close(slots: usize, since: Instant) {
+    let ns = since.elapsed().as_nanos() as u64;
+    // mac (`VICTORY_RECORDING_CHEAP=counts`, here and below): in the thread's own cells.
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::CLOSE_MADE, 1);
+        c.add(cell::CLOSE_SLOTS, slots as u64);
+        c.add(cell::CLOSE_NS, ns);
+    });
+    if mine.is_some() {
+        return;
+    }
     CLOSE_MADE.fetch_add(1, Relaxed);
     CLOSE_SLOTS.fetch_add(slots as u64, Relaxed);
-    CLOSE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    CLOSE_NS.fetch_add(ns, Relaxed);
 }
 
 /// A Close left a heap's slots put off to the heap sync, for `why`.
@@ -273,23 +285,43 @@ pub(crate) fn met_drain() {
 
 /// A recording thread tried `BUILDING` for a batch.
 pub(crate) fn tried() {
-    TRIES.fetch_add(1, Relaxed);
+    if !thread_counts::add(cell::PUT_OFF_TRIES, 1) {
+        TRIES.fetch_add(1, Relaxed);
+    }
 }
 
 /// A batch of `slots` slots was put off.
 pub(crate) fn put(slots: usize) {
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::PUT_OFF_BATCHES, 1);
+        c.add(cell::PUT_OFF_SLOTS, slots as u64);
+    });
+    if mine.is_some() {
+        return;
+    }
     PUT_OFF_BATCHES.fetch_add(1, Relaxed);
     PUT_OFF_SLOTS.fetch_add(slots as u64, Relaxed);
 }
 
 /// A batch was made the blocking way after all, for `why`.
 pub(crate) fn after(why: After) {
-    AFTER[why as usize].fetch_add(1, Relaxed);
+    if !thread_counts::add(cell::PUT_OFF_AFTER + why as usize, 1) {
+        AFTER[why as usize].fetch_add(1, Relaxed);
+    }
 }
 
 /// The heap sync made `slots` slots put off, from `since`.
 pub(crate) fn made(slots: usize, since: Instant) {
     let ns = since.elapsed().as_nanos() as u64;
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::MADE_SLOTS, slots as u64);
+        c.add(cell::MADE_NS, ns);
+        c.max(cell::MADE_WORST_NS, ns);
+        c.max(cell::MADE_WORST_SLOTS, slots as u64);
+    });
+    if mine.is_some() {
+        return;
+    }
     MADE_SLOTS.fetch_add(slots as u64, Relaxed);
     MADE_NS.fetch_add(ns, Relaxed);
     MADE_WORST_NS.fetch_max(ns, Relaxed);
@@ -350,19 +382,23 @@ struct Window {
 
 fn window() -> Window {
     Window {
-        tries: TRIES.swap(0, Relaxed),
-        batches: PUT_OFF_BATCHES.swap(0, Relaxed),
-        slots: PUT_OFF_SLOTS.swap(0, Relaxed),
-        after: [AFTER[0].swap(0, Relaxed), AFTER[1].swap(0, Relaxed)],
-        made_slots: MADE_SLOTS.swap(0, Relaxed),
-        made_ns: MADE_NS.swap(0, Relaxed),
-        worst_ns: MADE_WORST_NS.swap(0, Relaxed),
-        worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed),
+        // With what the threads counted in their own cells (`VICTORY_RECORDING_CHEAP=counts`).
+        tries: TRIES.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_TRIES),
+        batches: PUT_OFF_BATCHES.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_BATCHES),
+        slots: PUT_OFF_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_SLOTS),
+        after: [
+            AFTER[0].swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_AFTER),
+            AFTER[1].swap(0, Relaxed) + thread_counts::take(cell::PUT_OFF_AFTER + 1),
+        ],
+        made_slots: MADE_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::MADE_SLOTS),
+        made_ns: MADE_NS.swap(0, Relaxed) + thread_counts::take(cell::MADE_NS),
+        worst_ns: MADE_WORST_NS.swap(0, Relaxed).max(thread_counts::take_max(cell::MADE_WORST_NS)),
+        worst_slots: MADE_WORST_SLOTS.swap(0, Relaxed).max(thread_counts::take_max(cell::MADE_WORST_SLOTS)),
         overlaps: OVERLAPS.swap(0, Relaxed),
         met_drains: MET_DRAINS.swap(0, Relaxed),
-        close_made: CLOSE_MADE.swap(0, Relaxed),
-        close_slots: CLOSE_SLOTS.swap(0, Relaxed),
-        close_ns: CLOSE_NS.swap(0, Relaxed),
+        close_made: CLOSE_MADE.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_MADE),
+        close_slots: CLOSE_SLOTS.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_SLOTS),
+        close_ns: CLOSE_NS.swap(0, Relaxed) + thread_counts::take(cell::CLOSE_NS),
         left: [LEFT[0].swap(0, Relaxed), LEFT[1].swap(0, Relaxed)],
     }
 }

@@ -86,10 +86,13 @@ thread_local! {
 
 /// Whether shapes are looked up in the thread's own table first
 /// (`VICTORY_RECORDING_CHEAP=shapes`, in the halves that have it).
+#[cfg(windows)]
 fn cheap_shapes() -> bool {
-    #[cfg(windows)]
-    return crate::mac_switches::recording_cheap().shapes;
-    #[cfg(not(windows))]
+    crate::mac_switches::recording_cheap().shapes
+}
+
+#[cfg(not(windows))]
+fn cheap_shapes() -> bool {
     false
 }
 

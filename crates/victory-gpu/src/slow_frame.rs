@@ -108,6 +108,18 @@ impl Parts {
         }
     }
 
+    /// `lists` lists of `thread` at once, with their time.
+    fn recorded_many(&mut self, thread: u32, lists: u32, time: Span) {
+        match self.recorded.iter_mut().find(|r| r.thread == thread) {
+            Some(r) => {
+                r.lists += lists;
+                r.time.sum += time.sum;
+                r.time.longest = r.time.longest.max(time.longest);
+            }
+            None => self.recorded.push(Recorded { thread, lists, time }),
+        }
+    }
+
     /// The frame ended at `now`: its line's text. `since`: the growing
     /// counters over the frame; `guard_longest`: the longest wait for the
     /// guard lock in it; `recording_timed`: whether lists' times were read.
@@ -196,8 +208,19 @@ pub(crate) fn presented(took: Duration) {
 }
 
 /// A list recorded from its Reset was closed by `thread` after `took`.
+/// mac (`VICTORY_RECORDING_CHEAP=counts`): kept in the thread's own cells
+/// (`crate::thread_counts`) and taken when the frame changes, where without
+/// it every Close of the six recording threads takes this file's one lock.
 pub(crate) fn recorded(thread: u32, took: Duration) {
-    with(|p| p.recorded(thread, took));
+    use crate::thread_counts::{self, RECORDED_SHIFT, cell};
+    let ns = (took.as_nanos() as u64).min((1 << RECORDED_SHIFT) - 1);
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::RECORDED, 1 << RECORDED_SHIFT | ns);
+        c.max(cell::RECORDED_WORST_NS, ns);
+    });
+    if mine.is_none() {
+        with(|p| p.recorded(thread, took));
+    }
 }
 
 /// A frame that ended, for its line if it was slow.
@@ -220,7 +243,15 @@ pub(crate) fn changed() -> Ended {
     let now = Instant::now();
     let (marks, guard_longest, recording_timed) = counters();
     let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-    let parts = frame.0.replace(Parts { began: Some(now), ..Parts::default() }).unwrap_or_default();
+    let mut parts = frame.0.replace(Parts { began: Some(now), ..Parts::default() }).unwrap_or_default();
+    // The lists the threads kept in their own cells (`recorded`).
+    {
+        use crate::thread_counts::{self, RECORDED_SHIFT, cell};
+        for (thread, n, longest) in thread_counts::take_by_thread(cell::RECORDED, cell::RECORDED_WORST_NS) {
+            let (lists, ns) = ((n >> RECORDED_SHIFT) as u32, n & ((1 << RECORDED_SHIFT) - 1));
+            parts.recorded_many(thread, lists, Span { sum: Duration::from_nanos(ns), longest: Duration::from_nanos(longest) });
+        }
+    }
     let before = std::mem::replace(&mut frame.1, marks);
     let since = Marks {
         waits: std::array::from_fn(|k| marks.waits[k].saturating_sub(before.waits[k])),
@@ -250,6 +281,24 @@ fn counters() -> (Marks, Duration, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lists a thread kept in its own cells join those counted one by one.
+    #[test]
+    fn a_threads_lists_taken_at_once_join_those_counted_one_by_one() {
+        let took = Duration::from_millis;
+        let mut p = Parts::default();
+        p.recorded(468, took(6));
+        p.recorded(468, took(16));
+        p.recorded_many(468, 3, Span { sum: took(30), longest: took(12) });
+        p.recorded_many(588, 2, Span { sum: took(71), longest: took(40) });
+        assert_eq!(
+            p.recorded,
+            vec![
+                Recorded { thread: 468, lists: 5, time: Span { sum: took(52), longest: took(16) } },
+                Recorded { thread: 588, lists: 2, time: Span { sum: took(71), longest: took(40) } },
+            ]
+        );
+    }
 
     #[test]
     fn a_slow_frames_line_has_its_parts() {

@@ -2010,6 +2010,15 @@ mod state {
 }
 
 fn count_draw() {
+    // mac (`VICTORY_RECORDING_CHEAP=counts`): in the recording thread's own cells.
+    use crate::thread_counts::{self, cell};
+    let mine = thread_counts::mine(|c| {
+        c.add(cell::DRAWS, 1);
+        c.add(cell::TITLE_DRAWS, 1);
+    });
+    if mine.is_some() {
+        return;
+    }
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TITLE_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2139,14 +2148,14 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    (DRAWS.swap(0, Relaxed) + crate::thread_counts::take(crate::thread_counts::cell::DRAWS), DISPATCHES.swap(0, Relaxed))
 }
 
 /// Cumulative draws recorded by the title (used under `VICTORY_GPU=metal`
 /// where D3D12's `draw::drawn()` stays 0).
 #[cfg(windows)]
 pub(crate) fn title_draws() -> u64 {
-    TITLE_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
+    TITLE_DRAWS.load(std::sync::atomic::Ordering::Relaxed) + crate::thread_counts::sum(crate::thread_counts::cell::TITLE_DRAWS)
 }
 
 
