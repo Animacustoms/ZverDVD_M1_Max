@@ -26,27 +26,31 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `n` queries of D3D12 type `kind` took `step`.
 pub(crate) fn note(kind: u32, step: Step, n: u64) {
+    add(&COUNTS, kind, step, n);
+}
+
+fn add(counts: &[AtomicU64; 3], kind: u32, step: Step, n: u64) {
     // Occlusion and binary occlusion; timestamps and statistics are not asked about.
     if kind <= 1 && n != 0 {
-        COUNTS[step as usize].fetch_add(n, Relaxed);
+        counts[step as usize].fetch_add(n, Relaxed);
     }
 }
 
 /// The window's counts if it is over at `now` (5 s from `since`, which then
 /// moves on), and there were any.
-fn window(since: &mut Option<Instant>, now: Instant) -> Option<[u64; 3]> {
+fn window(counts: &[AtomicU64; 3], since: &mut Option<Instant>, now: Instant) -> Option<[u64; 3]> {
     if now.duration_since(*since.get_or_insert(now)) < Duration::from_secs(5) {
         return None;
     }
     *since = Some(now);
-    let counts = [0, 1, 2].map(|step| COUNTS[step].swap(0, Relaxed));
+    let counts = [0, 1, 2].map(|step| counts[step].swap(0, Relaxed));
     (counts != [0; 3]).then_some(counts)
 }
 
 /// A frame was presented: the line, every 5 s in which the title used a query.
 pub(crate) fn presented() {
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-    let over = window(&mut SINCE.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
+    let over = window(&COUNTS, &mut SINCE.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
     if let Some([begun, ended, resolved]) = over {
         tracing::info!(begun, ended, resolved, "visibility queries (all answered visible), 5 s");
     }
@@ -56,22 +60,24 @@ pub(crate) fn presented() {
 mod tests {
     use super::*;
 
-    /// (The counts are the process's: no other test notes a query of these kinds.)
+    /// (Counts of its own: the process's are added to by the tests that
+    /// resolve queries.)
     #[test]
     fn a_window_gives_its_counts_once_it_is_over() {
+        let counts = [const { AtomicU64::new(0) }; 3];
         let start = Instant::now();
         let mut since = None;
-        note(0, Step::Begun, 1);
-        note(1, Step::Ended, 1);
-        note(2, Step::Resolved, 9);
-        note(0, Step::Resolved, 0);
-        assert_eq!(window(&mut since, start), None);
-        assert_eq!(window(&mut since, start + Duration::from_secs(4)), None);
-        note(0, Step::Resolved, 7);
-        assert_eq!(window(&mut since, start + Duration::from_secs(5)), Some([1, 1, 7]));
-        assert_eq!(window(&mut since, start + Duration::from_secs(11)), None, "none used: no line");
-        note(1, Step::Begun, 3);
-        assert_eq!(window(&mut since, start + Duration::from_secs(12)), None, "the next is 5 s from the last");
-        assert_eq!(window(&mut since, start + Duration::from_secs(16)), Some([3, 0, 0]));
+        add(&counts, 0, Step::Begun, 1);
+        add(&counts, 1, Step::Ended, 1);
+        add(&counts, 2, Step::Resolved, 9);
+        add(&counts, 0, Step::Resolved, 0);
+        assert_eq!(window(&counts, &mut since, start), None);
+        assert_eq!(window(&counts, &mut since, start + Duration::from_secs(4)), None);
+        add(&counts, 0, Step::Resolved, 7);
+        assert_eq!(window(&counts, &mut since, start + Duration::from_secs(5)), Some([1, 1, 7]));
+        assert_eq!(window(&counts, &mut since, start + Duration::from_secs(11)), None, "none used: no line");
+        add(&counts, 1, Step::Begun, 3);
+        assert_eq!(window(&counts, &mut since, start + Duration::from_secs(12)), None, "the next is 5 s from the last");
+        assert_eq!(window(&counts, &mut since, start + Duration::from_secs(16)), Some([3, 0, 0]));
     }
 }
