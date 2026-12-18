@@ -35,14 +35,18 @@ struct Form {
 /// The options of the runtime's Metal translation that bear on a compute
 /// form: no view marks; `merged` for the form for a run.
 fn form(m: &Metal, z: f32, merged: bool) -> Form {
-    let (form, stride) = form_with(m, z, Options { mesh_pull: true, mesh_pull_merged: merged, ..Options::default() });
+    let (form, stride) = form_with(m, test_programs::mesh, z, Options { mesh_pull: true, mesh_pull_merged: merged, ..Options::default() });
     assert_eq!(stride, STRIDE);
     form
 }
 
-/// [`form`] as `options` say, with the bytes of its vertex in the ring.
-fn form_with(m: &Metal, z: f32, options: Options) -> (Form, u64) {
-    let host: HostShader = test_programs::mesh(z, options).expect("translated");
+/// A mesh program as [`form`]'s.
+type MeshProgram = fn(f32, Options) -> Result<HostShader, victory_shader::ShaderError>;
+
+/// [`form`] of `program` as `options` say, with the bytes of its vertex in
+/// the ring.
+fn form_with(m: &Metal, program: MeshProgram, z: f32, options: Options) -> (Form, u64) {
+    let host: HostShader = program(z, options).expect("translated");
     let (stride, vertex, dxil) = emit::pull_parts(&host.dxil).expect("a compute form");
     let layout = layout(&[(&host, Visibility::All)], true, true);
     let container = with_root_signature(&dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
@@ -249,6 +253,21 @@ impl Bench {
     /// draws of compute form `f`, whose vertex is `stride` bytes, drawn by
     /// `render`. The first byte taken.
     fn run_form(&mut self, draws: usize, groups: u32, f: &Form, stride: u64, render: Handle, own_ring: bool) -> u64 {
+        self.run_form_with(user, draws, groups, f, stride, render, own_ring)
+    }
+
+    /// [`Bench::run_form`] with draw `i`'s user data `user(i)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_form_with(
+        &mut self,
+        user: fn(usize) -> [f32; 4],
+        draws: usize,
+        groups: u32,
+        f: &Form,
+        stride: u64,
+        render: Handle,
+        own_ring: bool,
+    ) -> u64 {
         let args = self.args.cpu as *mut [u32; 4];
         let attachment = Attachment { texture: self.target.handle, load: 1, ..Default::default() };
         let mut s = Stream::default();
@@ -756,7 +775,7 @@ fn a_lean_form_writes_what_is_read_and_draws_the_same_picture() {
     for (name, read, (first, cols)) in cases {
         let pixel = read.map(test_programs::pixel_reading);
         let keep = emit::pull_keep(&plain_vertex, pixel.as_deref()).unwrap_or_else(|| panic!("{name}: less than every channel"));
-        let (lean, stride) = form_with(m, PLAIN_Z, Options { mesh_pull: true, pull_keep: Some(keep), ..Options::default() });
+        let (lean, stride) = form_with(m, test_programs::mesh, PLAIN_Z, Options { mesh_pull: true, pull_keep: Some(keep), ..Options::default() });
         assert_eq!(stride, 16 + 4 * cols as u64, "{name}: the position and the channels kept");
         let plain = &b.plain[0];
         assert_eq!(
@@ -834,6 +853,94 @@ fn a_lean_form_writes_what_is_read_and_draws_the_same_picture() {
         m.release(plain_render);
         m.release(lean_render);
     }
+}
+
+/// The position is the same bits whichever channels a form leaves out
+/// (review of 18 December). One geometry is drawn by different compute
+/// forms now: a pass without a pixel program by the form that writes the
+/// position alone, the main pass by the plain form or by another lean one,
+/// and a depth test for equality between them needs the same bits. In
+/// [`test_programs::mesh_sharing_a_product`] the position's `y + size * t`
+/// and an attribute channel take one product: a form that leaves that
+/// channel out has the product for the add alone, which is where a compiler
+/// that fuses a multiply and its add would. With user data whose products
+/// are not exact, every form's position in the ring is the plain form's,
+/// bit for bit, and is the one with each operation rounded.
+#[test]
+fn the_position_is_the_same_bits_whichever_channels_a_form_leaves_out() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED the_position_is_the_same_bits_whichever_channels_a_form_leaves_out: no Metal bridge or converter");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let program: MeshProgram = test_programs::mesh_sharing_a_product;
+    // (size, x, y, tint): sizes and places no product or sum of which is exact.
+    fn inexact(i: usize) -> [f32; 4] {
+        [0.1 + i as f32 * 0.013, 0.3 - i as f32 * 0.07, 1.0 / 3.0 + i as f32 * 0.11, 0.7]
+    }
+    const GROUPS: u32 = 2;
+    const DRAWS: usize = 8;
+    let slots = u64::from(GROUPS) * THREADS;
+    // The positions' bits of each draw's vertices, from a ring of ours.
+    let mut positions = |name: &str, options: Options| -> (u64, Vec<[u32; 4]>) {
+        let (form, stride) = form_with(m, program, PLAIN_Z, options);
+        let render = render_of(m, &form.vertex, &test_programs::pixel_reading(0));
+        let from = b.run_form_with(inexact, DRAWS, GROUPS, &form, stride, render, false);
+        let (mut start, mut out) = (from, Vec::new());
+        for _ in 0..DRAWS {
+            let vertices_at = start.div_ceil(stride) * stride;
+            for slot in 0..slots {
+                // SAFETY: the GPU finished; the vertex is in the buffer.
+                out.push(unsafe { ((b.ring.cpu as u64 + vertices_at + slot * stride) as *const [u32; 4]).read_unaligned() });
+            }
+            start += need_with(u64::from(GROUPS), stride);
+        }
+        m.release(render);
+        println!("{name}: a vertex of {stride} bytes");
+        (stride, out)
+    };
+    let pull = Options { mesh_pull: true, ..Options::default() };
+    let (plain_stride, plain) = positions("every channel", pull);
+    assert_eq!(plain_stride, STRIDE);
+    // What each operation rounded gives, and that fusing would show here.
+    let (mut fused_differs, mut k) = (0, 0);
+    for i in 0..DRAWS {
+        let [size, x, y, _] = inexact(i);
+        for _ in 0..GROUPS {
+            for t in 0..THREADS as u32 {
+                let rounded = [x + size * (t & 1) as f32, y + size * t as f32, PLAIN_Z, 1.0].map(f32::to_bits);
+                assert_eq!(plain[k], rounded, "draw {i} thread {t}: the plain form rounds each operation");
+                fused_differs += u32::from(size.mul_add(t as f32, y).to_bits() != rounded[1]);
+                k += 1;
+            }
+        }
+    }
+    assert!(fused_differs > 50, "a fused multiply and add would differ in {fused_differs} of {k} vertices: too few to show");
+    println!("a fused multiply and add would differ in {fused_differs} of {k} vertices");
+    let vertex = form_with(m, program, PLAIN_Z, pull).0.vertex;
+    // The whole attribute left out; the product's channel left out, another
+    // kept; the product's channel kept, another left out.
+    let mut total = STRIDE * 2;
+    for (name, pixel, bytes) in [
+        ("no pixel program", None, 16),
+        ("no channel read", Some(0u8), 16),
+        ("the first channel", Some(0b0001), 20),
+        ("the product's channel and the next", Some(0b0110), 24),
+        ("the last channel", Some(0b1000), 20),
+    ] {
+        let pixel = pixel.map(test_programs::pixel_reading);
+        let keep = emit::pull_keep(&vertex, pixel.as_deref()).unwrap_or_else(|| panic!("{name}: less than every channel"));
+        let (stride, lean) = positions(name, Options { pull_keep: Some(keep), ..pull });
+        assert_eq!(stride, bytes, "{name}");
+        total += stride;
+        if let Some(k) = (0..plain.len()).find(|&k| plain[k] != lean[k]) {
+            panic!("{name}: the position of vertex {k} is {:x?}, the plain form's {:x?}", lean[k], plain[k]);
+        }
+    }
+    // The ring's next place is a whole number of the other tests' vertices
+    // again: 8 draws of each form, and the forms' vertices are 128 bytes in all.
+    assert_eq!(total * DRAWS as u64 % STRIDE, 0);
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
