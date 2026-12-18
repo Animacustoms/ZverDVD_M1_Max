@@ -172,9 +172,12 @@ impl Batch {
 /// What the title's choice of the limit looks at besides the speed (its
 /// function at 0xca33e0, read on 17 December): the pointer at this place,
 /// with the number at +0x6e8 that 0xf2d860 says yes for while it is under
-/// 40.0; two flag bytes and two words whose being empty leave the limit off;
-/// the governor's mode word ([`GOVERNOR_MODE`]). Read only: which of them
-/// holds the limit on while the car stands is what the line is for.
+/// 40.0; two flag bytes and two words, any of which not 0 leaves the limit
+/// off; the governor's mode ([`GOVERNOR_MODE`]: its low byte, of which bit
+/// 0x2 keeps the choice from being made at all in a step). Read only: which
+/// of them holds the limit on while the car stands is what the line is for.
+/// (Not seen here: a check of an object inside 0xf2d860 and the title's
+/// function at 0x4f862f0.)
 const BATCH_ANSWER: u32 = 0x0a94_d9f0;
 const BATCH_ANSWER_NUMBER: usize = 0x6e8;
 const BATCH_FLAGS: [u32; 2] = [0x076d_4a88, 0x076d_4c38];
@@ -204,13 +207,13 @@ impl BatchWhy {
             _ => "unknown".to_owned(),
         };
         format!(
-            "; what else the choice looks at: the number under 40 for a yes {number} at {}+0x6e8, flag bytes {} {}, words {} {}, mode {}",
+            "; what else the choice looks at: the number under 40 for a yes {number} at {}+0x6e8, flag bytes {} {}, words {} {}, mode byte {}",
             hex(self.answer),
             hex(self.flags[0]),
             hex(self.flags[1]),
             hex(self.words[0]),
             hex(self.words[1]),
-            hex(self.mode)
+            hex(self.mode.map(|m| m as u8))
         )
     }
 }
@@ -869,18 +872,18 @@ mod tests {
             number: Some(0x0000_0001_425c_cccd),
             flags: [Some(0), Some(1)],
             words: [Some(0), Some(0x1_4a21_0d70)],
-            mode: Some(0),
+            mode: Some(0x0102),
         };
         assert_eq!(
             why.text(),
             "; what else the choice looks at: the number under 40 for a yes 55.200 (bytes 0x00000001425ccccd) at 0x1d3fa0000+0x6e8, \
-             flag bytes 0x0 0x1, words 0x0 0x14a210d70, mode 0x0"
+             flag bytes 0x0 0x1, words 0x0 0x14a210d70, mode byte 0x2"
         );
         let none = BatchWhy { answer: Some(0), ..BatchWhy::default() };
         assert_eq!(
             none.text(),
             "; what else the choice looks at: the number under 40 for a yes no pointer at 0x0+0x6e8, flag bytes unknown unknown, \
-             words unknown unknown, mode unknown"
+             words unknown unknown, mode byte unknown"
         );
         assert!(BatchWhy::default().text().contains("for a yes unknown at unknown+0x6e8"));
     }
