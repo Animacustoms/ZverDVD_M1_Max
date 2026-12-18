@@ -7456,7 +7456,9 @@ static NTSTATUS submit(void *p)
                 if (!records) break;
                 if (o[0] >= 4 || (o[0] == 0 && o[9] == 1)) atomic_fetch_add(&rect_n[o[0] == 0], 1);
                 u64 off = ~0ull;
-                // (Before any encoder is asked for, and with no clamp of its groups: the scans below pass it over.)
+                // (Before any encoder is asked for. The clamp of indirect dispatches' groups is as it was, code and
+                // order: a dispatch left out is only not among the jobs the two scans below gather for it, so that no
+                // clamp is made for records nothing will fetch.)
                 if (o[0] == 2 && SKIPPED(o[8])) { atomic_fetch_add(&skip_done, 1); break; }
                 if (o[0] == 2) {
                     COMPUTE
