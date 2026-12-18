@@ -113,6 +113,48 @@ pub fn reciprocals(chain: usize, options: Options) -> Result<HostShader, ShaderE
     read_make_and_store(&words, options)
 }
 
+/// What [`medians`] stores of the dword read, `x`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medians {
+    /// The medians of `x`, 0 and 65504, in three orders, and in the other three.
+    Between,
+    BetweenTurned,
+    /// Those of `x`, the thread's number and 40, in three orders.
+    Unknown,
+    /// 1 over the greater of +0 and `x`, 1 over the lesser, and `x`.
+    Zeros,
+}
+
+/// [`read_and_store`] of the dword read and three values of `which`; the
+/// medians are read by a sum with 0 alone.
+pub fn medians(which: Medians, options: Options) -> Result<HostShader, ShaderError> {
+    const X: u32 = 0x102; // v2
+    const N: u32 = 0x107; // v7
+    const LITERAL: u32 = 255;
+    let median = |to: u32, [a, b, c]: [u32; 3], literal: f32| {
+        // v_med3_f32 v<to>, a, b, c; v_add_f32 v<to>, 0, v<to>.
+        [0xD557_0000 | to, a | b << 9 | c << 18, literal.to_bits(), 0x0600_0080 | to << 17 | to << 9]
+    };
+    let three = |orders: [[u32; 3]; 3], literal| -> Vec<u32> { (3..).zip(orders).flat_map(|(to, order)| median(to, order, literal)).collect() };
+    let words = match which {
+        Medians::Between => three([[X, 128, LITERAL], [128, X, LITERAL], [128, LITERAL, X]], 65504.0),
+        Medians::BetweenTurned => three([[LITERAL, 128, X], [LITERAL, X, 128], [X, LITERAL, 128]], 65504.0),
+        Medians::Unknown => {
+            let mut words = vec![0x7E0E_0D00]; // v_cvt_f32_u32 v7, v0
+            words.extend(three([[X, N, LITERAL], [LITERAL, N, X], [N, X, LITERAL]], 40.0));
+            words
+        }
+        Medians::Zeros => vec![
+            0x2006_0480, // v_max_f32 v3, 0, v2
+            0x7E06_5503, // v_rcp_f32 v3, v3
+            0x1E08_0480, // v_min_f32 v4, 0, v2
+            0x7E08_5504, // v_rcp_f32 v4, v4
+            0x7E0A_0302, // v_mov_b32 v5, v2
+        ],
+    };
+    read_make_and_store(&words, options)
+}
+
 /// [`read_and_store`] of what a loop makes of constants of the raw view:
 /// five times over 24 of its dwords read by `s_buffer_load_dword` (the first
 /// 15 in turn) are folded into a float that begins as the thread's number; so
@@ -188,9 +230,50 @@ fn loop_constants_and(more: &[u32], options: Options) -> Result<HostShader, Shad
     read_make_and_store(&words, options)
 }
 
+/// What [`narrow_writes`] writes of the dword read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Narrow {
+    /// Adds it to the dword there, and stores what was there as dword `t`.
+    Add,
+    /// Its lowest byte, or its low half.
+    Byte,
+    Half,
+}
+
+/// [`read_and_store`] through a raw first view, into which thread `t` writes
+/// at byte `to + 4 t`, as `which` says.
+pub fn narrow_writes(which: Narrow, options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
+        0x340E_0082u32, // v_lshlrev_b32 v7, 2, v0
+        0x4A0C_0E03,    // v_add_nc_u32 v6, s3, v7
+    ];
+    words.extend(match which {
+        Narrow::Add => &[
+            0xE0C8_5000u32,
+            0x8002_0206, // buffer_atomic_add v2, v6, s[8:11], 0 offen glc
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_1000,
+            0x8002_0207, // buffer_store_dword v2, v7, s[8:11], 0 offen
+        ][..],
+        Narrow::Byte => &[0xE060_1000, 0x8002_0206], // buffer_store_byte v2, v6, s[8:11], 0 offen
+        Narrow::Half => &[0xE068_1000, 0x8002_0206], // buffer_store_short v2, v6, s[8:11], 0 offen
+    });
+    read_and(&words, options)
+}
+
 /// [`read_and_store`] with `make` between the two: v2 is the dword read, v2
 /// to v5 are stored.
 fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = make.to_vec();
+    words.extend([
+        0xE01C_2000u32,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+    ]);
+    read_and(&words, options)
+}
+
+/// What [`read_and_store`] reads, then `rest`.
+fn read_and(rest: &[u32], options: Options) -> Result<HostShader, ShaderError> {
     let mut words = vec![
         0xBE86_0300u32, // s_mov_b32 s6, s0
         0xBE87_0380,    // s_mov_b32 s7, 0
@@ -208,12 +291,8 @@ fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, Sha
         0x8004_0201, // buffer_load_dword v2, v1, s[16:19], 0 offen
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
     ];
-    words.extend(make);
-    words.extend([
-        0xE01C_2000,
-        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
-        0xBF81_0000, // s_endpgm
-    ]);
+    words.extend(rest);
+    words.push(0xBF81_0000); // s_endpgm
     let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
     let view = |slot: u8, kind| UsedResource {
         kind,

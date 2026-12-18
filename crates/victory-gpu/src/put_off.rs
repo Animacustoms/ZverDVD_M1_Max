@@ -36,6 +36,10 @@
 //! for it (`MetalHeap::sync_put_off`), so no submission goes ahead of slots
 //! its lists read.
 //!
+//! With `VICTORY_PUT_OFF_SKIP_READY=1` (off by default) the heap sync passes
+//! over the slots made meanwhile before it sorts them and takes a lock
+//! ([`skip_ready`]).
+//!
 //! A line every 5 s (`VICTORY_MIRROR_PUT_OFF=1`): batches and slots put off,
 //! made after all by reason, and the slots the heap sync made of them with
 //! its time, per frame; submissions begun while another ran, and heap syncs
@@ -61,6 +65,88 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// Whether the heap sync leaves out the slots put off that are made already,
+/// and in which frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipReady {
+    Off,
+    On,
+    /// On in every other 64 frames (`VICTORY_METAL_AB=skip_ready`).
+    Halves,
+}
+
+fn skip_ready_set() -> SkipReady {
+    static SET: OnceLock<SkipReady> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "skip_ready");
+        if !crate::switch::on("VICTORY_PUT_OFF_SKIP_READY") || !on() {
+            if asked {
+                tracing::warn!("VICTORY_METAL_AB=skip_ready does nothing: its switches (VICTORY_PUT_OFF_SKIP_READY=1, VICTORY_MIRROR_PUT_OFF=1) are off");
+            }
+            return SkipReady::Off;
+        }
+        tracing::info!(halves = asked, "VICTORY_PUT_OFF_SKIP_READY=1: the heap sync passes over slots put off that are made already, before any lock");
+        if crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK") {
+            tracing::warn!("VICTORY_PUT_OFF_SKIP_READY=1 together with VICTORY_MIRROR_VIEW_NOLOCK=1: not to be run together (a view may enter between this look and the locks)");
+        }
+        if asked { SkipReady::Halves } else { SkipReady::On }
+    })
+}
+
+/// mac: `VICTORY_PUT_OFF_SKIP_READY=1` (off by default; K5 of the 17 December
+/// bundle), with `VICTORY_MIRROR_PUT_OFF=1`: of the slots put off it takes,
+/// the heap sync leaves out those that hold the title's record as it is now
+/// (a later draw or a Close made them) before it sorts them and takes
+/// `BUILDING` and the slots' locks: the look `MetalHeap::sync_ranges` has
+/// always begun with. Taken with the making held (`draining`), from title
+/// memory as it is then; a slot whose uses were forgotten is never left out.
+/// **Not in one run with `VICTORY_MIRROR_VIEW_NOLOCK=1`** (its views enter
+/// without `BUILDING`: a window between this look and the locks).
+/// `VICTORY_METAL_AB=skip_ready`: in every other 64 presents, with a line.
+pub(crate) fn skip_ready() -> bool {
+    match skip_ready_set() {
+        SkipReady::Off => false,
+        SkipReady::On => true,
+        SkipReady::Halves => half_b(crate::frame::current()),
+    }
+}
+
+#[cfg(windows)]
+use crate::list::metal::{frames_by_half, half_b};
+#[cfg(not(windows))]
+fn half_b(_frame: u64) -> bool {
+    false
+}
+#[cfg(not(windows))]
+fn frames_by_half(from: u64, to: u64) -> [u64; 2] {
+    [to - from, 0]
+}
+
+/// Heap syncs before a submission by the half they fell in (A, B), and their
+/// time (`VICTORY_METAL_AB=skip_ready`).
+static SYNCS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SYNC_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Slots put off the heap sync took, by half, and those made already.
+static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static READY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The heap sync before a submission took `time`.
+pub(crate) fn synced(time: Duration) {
+    if on() {
+        let half = usize::from(half_b(crate::frame::current()));
+        SYNCS[half].fetch_add(1, Relaxed);
+        SYNC_NS[half].fetch_add(time.as_nanos() as u64, Relaxed);
+    }
+}
+
+/// The heap sync took `slots` slots put off, of which `ready` were made
+/// already and left out.
+pub(crate) fn taken(slots: usize, ready: usize) {
+    let half = usize::from(half_b(crate::frame::current()));
+    TAKEN[half].fetch_add(slots as u64, Relaxed);
+    READY[half].fetch_add(ready as u64, Relaxed);
 }
 
 /// Why a batch that could not take `BUILDING` was made the blocking way after all.
@@ -172,16 +258,32 @@ pub(crate) fn report() {
     }
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let frame = crate::frame::current();
-    let frames = {
+    let (frames, halves) = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let (since, from) = *last.get_or_insert((Instant::now(), frame));
         if since.elapsed() < Duration::from_secs(5) {
             return;
         }
         *last = Some((Instant::now(), frame));
-        frame.saturating_sub(from).max(1)
+        (frame.saturating_sub(from).max(1), frames_by_half(from, frame.max(from)))
     };
-    tracing::info!("{}", line(frames, window()));
+    let of = |all: &[AtomicU64; 2]| [all[0].swap(0, Relaxed), all[1].swap(0, Relaxed)];
+    let (syncs, ns, taken, ready) = (of(&SYNCS), of(&SYNC_NS), of(&TAKEN), of(&READY));
+    tracing::info!("{}; made already when the heap sync came {:.1} slots", line(frames, window()), (ready[0] + ready[1]) as f64 / frames as f64);
+    if skip_ready_set() == SkipReady::Halves {
+        let half = |h: usize| {
+            let per = |n: u64| n as f64 / halves[h].max(1) as f64;
+            format!(
+                "{} frames, heap_sync {:.3} ms ({:.1} times), slots put off taken {:.1}, made already {:.1}",
+                halves[h],
+                per(ns[h]) / 1e6,
+                per(syncs[h]),
+                per(taken[h]),
+                per(ready[h])
+            )
+        };
+        tracing::info!("ab skip_ready (5 s; per frame): A {}; B {}", half(0), half(1));
+    }
 }
 
 struct Window {

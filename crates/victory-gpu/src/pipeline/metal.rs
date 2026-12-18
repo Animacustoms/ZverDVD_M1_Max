@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
+use crate::mac_switches::Bounds;
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
 use crate::metal::stream::GeometrySizes;
@@ -64,6 +65,12 @@ pub(crate) struct MetalPipeline {
     /// draws of twice the vertices that are not indexed. The same arguments,
     /// to the vertex stage.
     pub(crate) rect_vertex: Option<Handle>,
+    /// mac: a barrier follows each of its dispatches
+    /// (`VICTORY_METAL_BARRIER_AFTER_PIPES`).
+    pub(crate) barrier_after: bool,
+    /// mac: its draws are repeated at parts of a pixel
+    /// (`VICTORY_METAL_LIGHT_TILES`, the light proxies').
+    pub(crate) light_tiles: bool,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -334,7 +341,8 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            let made = m.compute_pipeline(&c);
+            let bounds = compute.map_or(Bounds::Checked, |cs| crate::mac_switches::bounds_of(&cs.hash));
+            let made = if bounds == Bounds::Unchecked { m.compute_pipeline_unchecked(&c) } else { m.compute_pipeline(&c) };
             if let (Ok(p), Some(cs)) = (&made, compute) {
                 note_compute(&cs.hash, p.handle, &c, p.threads);
                 no_bounds(m, &cs.hash, p.handle, &c);
@@ -352,6 +360,8 @@ impl MetalPipeline {
                     stages,
                     geometry: None,
                     rect_vertex: None,
+                    barrier_after: compute.is_some_and(|cs| crate::mac_switches::barrier_after(&cs.hash)),
+                    light_tiles: false,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -460,6 +470,8 @@ impl MetalPipeline {
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             rect_vertex,
+            barrier_after: false,
+            light_tiles: find("pixel").is_some_and(|ps| crate::mac_switches::light_tiles(&ps.hash)),
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -714,6 +726,8 @@ impl PullPipeline {
             stages: vec![(pull, Visibility::All)],
             geometry: None,
             rect_vertex: None,
+            barrier_after: false,
+            light_tiles: false,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
@@ -789,6 +803,8 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         stages: vec![(pulled.compute.clone(), Visibility::All)],
         geometry: None,
         rect_vertex: None,
+        barrier_after: false,
+        light_tiles: false,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],
@@ -836,7 +852,7 @@ fn merged_pull(ms: &Shader, pulled: &super::Pulled, plain: &MetalPipeline, m: &c
 /// volumetric light's). Without the switch nothing.
 fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8]) {
     let listed = crate::mac_switches::nobounds_count();
-    if listed == 0 {
+    if listed == 0 && !crate::mac_switches::nobounds_all() {
         return;
     }
     match hash {
@@ -844,7 +860,7 @@ fn no_bounds(m: &crate::metal::Metal, hash: &str, plain: Handle, container: &[u8
         "4e65e4280be47b4b" => m.time_chain(plain, 1),
         _ => {}
     }
-    if crate::mac_switches::nobounds_hash(hash) {
+    if crate::mac_switches::bounds_of(hash) == Bounds::Both {
         match m.without_bounds(container, plain, listed, u64::from_str_radix(hash, 16).unwrap_or(0)) {
             Ok(()) => tracing::info!(hash, plain = format_args!("{plain:#x}"), "VICTORY_METAL_NOBOUNDS: also built without bounds checks"),
             Err(e) => tracing::warn!(hash, error = %e, "VICTORY_METAL_NOBOUNDS: not built without bounds checks; it runs with them"),
@@ -860,9 +876,11 @@ static SECOND_MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `plain`, its second pipeline, of its translation with the switch, if that
 /// is another program and takes the same arguments; and the programs whose
 /// encoders the "ab" line times, as [`no_bounds`] does. Else nothing.
+/// (`=bounds_all`: a program with no writes to guard is the same one, built
+/// again without bounds checks, unless the first half has it so already.)
 fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::ComputePipeline, layout: &Layout) {
     let Some(which) = crate::mac_switches::ab_second() else { return };
-    if crate::mac_switches::nobounds_count() == 0 {
+    if crate::mac_switches::nobounds_count() == 0 && !crate::mac_switches::nobounds_all() {
         match cs.hash.as_str() {
             "28153514665eb0ad" => m.time_chain(plain.handle, 0),
             "4e65e4280be47b4b" => m.time_chain(plain.handle, 1),
@@ -878,25 +896,32 @@ fn second_half(m: &crate::metal::Metal, cs: &Shader, plain: &crate::metal::Compu
     if !crate::mac_switches::second_asked(which, &cs.hash) {
         return none(SecondMade::NotAsked);
     }
-    let unchecked = crate::mac_switches::nobounds_hash(&cs.hash);
+    let unchecked = crate::mac_switches::bounds_of(&cs.hash) != Bounds::Checked;
     if unchecked && !which.with_nobounds() {
         tracing::info!(hash = %cs.hash, ?which, "VICTORY_METAL_AB: VICTORY_METAL_NOBOUNDS lists it; it runs alike in both halves");
         return none(SecondMade::NoBounds);
     }
+    let all = which == crate::mac_switches::Second::Bounds;
     let made = || -> Result<bool, String> {
-        let Some(host) = cs.translate_second(which)? else { return Ok(false) };
+        let second = cs.translate_second(which)?;
         let first = cs.translated().ok_or("no first translation")?;
-        if !binds_alike(&host, &first.host) {
-            return Err("it does not bind as the first".into());
-        }
+        let host = match &second {
+            Some(host) if !binds_alike(host, &first.host) => return Err("it does not bind as the first".into()),
+            Some(host) => host,
+            None if all && !unchecked => &first.host,
+            None => return Ok(false),
+        };
         let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).map_err(|e| e.to_string())?;
-        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0), unchecked).map(|()| true)
+        m.second_pipeline(&container, plain.handle, which, u64::from_str_radix(&cs.hash, 16).unwrap_or(0), unchecked || all).map(|()| true)
     };
     match made() {
         Ok(false) => none(SecondMade::Alike),
         Ok(true) => {
             SECOND_MADE[4].fetch_add(1, Ordering::Relaxed);
-            tracing::info!(hash = %cs.hash, ?which, plain = format_args!("{:#x}", plain.handle), "VICTORY_METAL_AB: also built the second way");
+            // (Thousands of them: the bridge's line counts those.)
+            if !all {
+                tracing::info!(hash = %cs.hash, ?which, plain = format_args!("{:#x}", plain.handle), "VICTORY_METAL_AB: also built the second way");
+            }
         }
         Err(e) => {
             tracing::warn!(hash = %cs.hash, ?which, error = %e, "VICTORY_METAL_AB: not built the second way; it runs alike in both halves");
@@ -1007,6 +1032,8 @@ mod tests {
         let (taken, left) = match which {
             Second::NoFence => ("8bbcbda6008eaa37", "922e1d0ee1e19a85"),
             Second::Slots => ("922e1d0ee1e19a85", "8bbcbda6008eaa37"),
+            // (With VICTORY_METAL_BOUNDS_KEEP=4e65e4280be47b4b.)
+            Second::Bounds => ("8bbcbda6008eaa37", "4e65e4280be47b4b"),
             other => panic!("{other:?}"),
         };
         assert!(nobounds_hash("922e1d0ee1e19a85"));

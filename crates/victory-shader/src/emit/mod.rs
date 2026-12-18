@@ -1115,6 +1115,11 @@ pub struct Options {
     /// and stores through root views and title memory. The shader cache
     /// keys on it.
     pub store_guard: bool,
+    /// Mac (`VICTORY_METAL_NOBOUNDS_ALL`), with `store_guard`: the atomics
+    /// and the byte and half stores to buffer views of the heap as well; one
+    /// past the end gives 0. (A root view and title memory have no length,
+    /// with the converter's checks either.) The shader cache keys on it.
+    pub store_guard_all: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1193,6 +1198,20 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// `VICTORY_GATHER_CLAMP=1` (mac): a gather at a level reads no texel
+    /// outside the level (its place is looked at first, and it gives 0, the
+    /// border): Metal leaves what such a read gives undefined, and the
+    /// title's occlusion culling at the screen's edge then changes from
+    /// frame to frame. From WinMac bf755d0 (GPL-3.0). The shader cache keys
+    /// on it.
+    pub gather_clamp: bool,
+    /// `VICTORY_MED3_NAN=1` (mac), with [`Options::fast_minmax`]: the host's
+    /// own median of a NaN is the least of the others, as the console's (a
+    /// title's `clamp(x, 0, 65504)` then makes 0 of a NaN, not the largest
+    /// number), and a result one of the sign-of-zero's readers takes
+    /// (`v_rcp`, `v_rsq`, `v_sqrt`, `v_log`) has the exact form. From
+    /// macbox-gdk #171 (1cbc567, GPL-3.0). The shader cache keys on it.
+    pub med3_nan: bool,
     /// `VICTORY_RCP_FAST=1` (mac): the title's reciprocals (`v_rcp_f32`,
     /// `v_rcp_iflag_f32`, approximate on the console's GPU to one unit in the
     /// last place) are divisions that may be by the host's own reciprocal
@@ -1848,6 +1867,7 @@ fn emit_form_with(
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
             store_guard: options.store_guard,
+            store_guard_all: options.store_guard && options.store_guard_all,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,
@@ -1857,6 +1877,8 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
+            gather_clamp: options.gather_clamp,
+            med3_nan: options.med3_nan,
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),

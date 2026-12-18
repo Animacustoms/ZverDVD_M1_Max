@@ -75,6 +75,7 @@ pub(crate) enum Kind {
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
+#[derive(Clone, Copy)]
 pub(crate) enum Indirect<'a> {
     Draw { primitive: u64 },
     Indexed { primitive: u64, wide: bool, index: (Handle, u64) },

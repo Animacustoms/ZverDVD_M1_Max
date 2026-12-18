@@ -215,6 +215,21 @@ impl Segment {
         }
     }
 
+    /// The title memory [`Segment::finish_downloads`] is to write, `(from,
+    /// to)` each.
+    pub(crate) fn copies_to(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.buffer_downloads.iter().filter(|d| d.len > 0).map(|d| (d.dst_va as usize, d.dst_va as usize + d.len))
+    }
+
+    /// A segment that only copies `bytes` to title address `to`.
+    #[cfg(test)]
+    pub(crate) fn copying(to: usize, bytes: &'static [u8]) -> Segment {
+        Segment {
+            buffer_downloads: vec![BufferDownload { dst_va: to as u64, src_ptr: bytes.as_ptr(), len: bytes.len(), handle: 0 }],
+            ..Segment::default()
+        }
+    }
+
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
@@ -441,7 +456,7 @@ enum PastPass {
 const HALF_FRAMES: u64 = 64;
 
 /// Whether frame `frame` is of half B, the one with the switch.
-fn half_b(frame: u64) -> bool {
+pub(crate) fn half_b(frame: u64) -> bool {
     frame / HALF_FRAMES % 2 == 1
 }
 
@@ -2598,6 +2613,8 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Close);
+    // mac: the threads that close lists (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    crate::metal::frame_thread::closed();
     let uploads = list_uploads(this);
     let mut put_off = false;
     with_state(this, |r| {
@@ -2832,6 +2849,22 @@ impl Recording {
             && self.rects_by_vertices()
     }
 
+    /// Records `draw`, just recorded for the pipeline bound, again at the
+    /// parts of a pixel `VICTORY_METAL_LIGHT_TILES` says, if the pipeline is one
+    /// of those; the viewports are then as before.
+    fn repeat_at_parts(&mut self, draw: impl Fn(&mut crate::metal::Stream)) {
+        if self.viewports.is_empty() || !crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| p.light_tiles) {
+            return;
+        }
+        let s = &mut self.current.stream;
+        for [dx, dy] in parts_of_a_pixel(crate::mac_switches::light_tile_steps()) {
+            let moved: Vec<[f32; 6]> = self.viewports.iter().map(|v| [v[0] + dx, v[1] + dy, v[2], v[3], v[4], v[5]]).collect();
+            s.viewports(&moved);
+            draw(s);
+        }
+        s.viewports(&self.viewports);
+    }
+
     /// DrawInstanced.
     fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
         if self.topology == RECTANGLE_LIST
@@ -2858,7 +2891,10 @@ impl Recording {
         } else if bound {
             match geometry {
                 Some(sizes) => self.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => self.current.stream.draw(kind, first, vertices, instances, first_instance),
+                None => {
+                    self.current.stream.draw(kind, first, vertices, instances, first_instance);
+                    self.repeat_at_parts(|s| s.draw(kind, first, vertices, instances, first_instance));
+                }
             }
         }
     }
@@ -2882,6 +2918,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
     super::count_draw();
     super::count_masked(this);
     with(this, |r| r.draw(vertices, instances, first, first_instance));
+}
+
+/// Where in a pixel the draws of `VICTORY_METAL_LIGHT_TILES` are repeated: the
+/// `n` x `n` places from edge to edge, without its middle, which the draw
+/// itself has.
+fn parts_of_a_pixel(n: u32) -> Vec<[f32; 2]> {
+    if n < 2 {
+        return Vec::new();
+    }
+    let step = |i: u32| i as f32 / (n - 1) as f32 - 0.5;
+    (0..n * n).map(|i| [step(i % n), step(i / n)]).filter(|at| *at != [0.0; 2]).collect()
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
@@ -2911,8 +2958,12 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    let draw = |s: &mut crate::metal::Stream| {
+                        s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                        s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    };
+                    draw(&mut r.current.stream);
+                    r.repeat_at_parts(draw);
                 }
             }
         }
@@ -2970,7 +3021,13 @@ fn held_back(pipeline: This) -> bool {
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
-    with(this, |r| {
+    with(this, |r| r.dispatch(asked, flags));
+}
+
+impl Recording {
+    /// A dispatch, its size in threads where `flags` has 0x20.
+    fn dispatch(&mut self, asked: [u32; 3], flags: u32) {
+        let r = self;
         if held_back(r.pipeline as This) {
             return;
         }
@@ -3038,11 +3095,14 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.init_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.barrier_after {
+            r.current.stream.barrier();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
         r.alpha_light(p);
-    });
+    }
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
@@ -3337,6 +3397,9 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.barrier_after {
+                self.current.stream.barrier();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
@@ -3480,6 +3543,15 @@ impl Recording {
             } else {
                 self.current.stream.fix_place(10, 11, va, len);
             }
+        }
+        if matches!(what, Indirect::Draw { .. } | Indirect::Indexed { .. }) {
+            self.repeat_at_parts(|s| {
+                s.indirect(what, at, stride, max, counted, widest);
+                fix_indirect(s);
+                if let Some((_, _, _, _, va, len)) = index {
+                    s.fix_place(10, 11, va, len);
+                }
+            });
         }
         true
     }
@@ -3976,6 +4048,34 @@ extern "system" fn clear_unordered_float(
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
+/// `ClearUnorderedAccessViewUint`'s values for a texture of Metal format
+/// `format` that holds no integers, as the floats whose writing leaves the
+/// bits D3D12 does: the low bits of each value are the channel's. A format
+/// that is not normalized takes the number itself. (From WinMac #234,
+/// ef69b38, GPL-3.0; the 10-10-10-2 one's alpha of two bits as in macbox-gdk
+/// #67.)
+fn uint_clear_words(format: u64, values: [u32; 4]) -> [u32; 4] {
+    use format::mtl::*;
+    let unorm = |v: u32, bits: u32| {
+        let most = (1u32 << bits) - 1;
+        (v & most) as f32 / most as f32
+    };
+    let snorm = |v: u32, bits: u32| {
+        let left = 32 - bits;
+        (((v << left) as i32 >> left) as f32 / ((1u32 << (bits - 1)) - 1) as f32).max(-1.0)
+    };
+    let [r, g, b, a] = values;
+    let floats = match format {
+        A8_UNORM | R8_UNORM | RG8_UNORM | RGBA8_UNORM | RGBA8_UNORM_SRGB | BGRA8_UNORM | BGRA8_UNORM_SRGB => values.map(|v| unorm(v, 8)),
+        R8_SNORM | RG8_SNORM | RGBA8_SNORM => values.map(|v| snorm(v, 8)),
+        R16_UNORM | RG16_UNORM | RGBA16_UNORM => values.map(|v| unorm(v, 16)),
+        R16_SNORM | RG16_SNORM | RGBA16_SNORM => values.map(|v| snorm(v, 16)),
+        RGB10A2_UNORM => [unorm(r, 10), unorm(g, 10), unorm(b, 10), unorm(a, 2)],
+        _ => values.map(|v| v as f32),
+    };
+    floats.map(f32::to_bits)
+}
+
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
@@ -4134,7 +4234,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(false) => 1,
             Some(true) => 2,
         };
-        let clear_vals = if !float && int_kind.is_none() {
+        let clear_vals = if !float && int_kind.is_none() && crate::mac_switches::unorm_clears() {
+            uint_clear_words(view_format, vals)
+        } else if !float && int_kind.is_none() {
             vals.map(|u| (u as f32).to_bits())
         } else {
             vals
@@ -4224,6 +4326,7 @@ extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: 
 }
 
 extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
+    crate::queries::note(kind, crate::queries::Step::Resolved, u64::from(count));
     let Some((at, len)) = crate::resource::buffer_bytes(buffer) else { return };
     // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
     // timestamps the clock, statistics zero.
@@ -4544,6 +4647,112 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// `VICTORY_METAL_LIGHT_TILES`: a pixel's corners and the middles of its
+    /// edges, not its middle.
+    #[test]
+    fn the_parts_of_a_pixel_go_round_its_middle() {
+        assert!(parts_of_a_pixel(1).is_empty() && parts_of_a_pixel(0).is_empty());
+        let three = parts_of_a_pixel(3);
+        assert_eq!(three.len(), 8);
+        for at in [[-0.5, -0.5], [0.5, 0.5], [0.0, 0.5], [-0.5, 0.0]] {
+            assert!(three.contains(&at), "{at:?}");
+        }
+        assert!(!three.contains(&[0.0, 0.0]));
+        assert!(parts_of_a_pixel(5).len() == 24 && parts_of_a_pixel(5).contains(&[-0.25, 0.25]));
+    }
+
+    /// `VICTORY_METAL_LIGHT_TILES`: each draw of such a pipeline, indexed or
+    /// not and from a buffer, is recorded again once for each other part of a
+    /// pixel, with the viewport there, and the viewport is then the title's;
+    /// one draw without the switch, and of another pipeline with it.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_DUMP_DIR, the title's programs; with and without VICTORY_METAL_LIGHT_TILES=3"]
+    fn the_light_proxies_draws_are_repeated_at_the_parts_of_a_pixel() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let vertex = std::fs::read(std::path::Path::new(&dir).join("30ee260ef303ac7b.vertex.cdxil")).expect("the program");
+        let steps = crate::mac_switches::light_tile_steps();
+        assert!(!crate::mac_switches::light_tiles("30ee260ef303ac7b"));
+        assert_eq!(crate::mac_switches::light_tiles("5ad3a82b1c3cc63a"), steps > 1);
+        let records = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(records).expect("a buffer");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let signature = crate::signature::test_signature(16, 0);
+        for proxies in [true, false] {
+            let pipeline = crate::pipeline::pipeline_for_test("vertex", &vertex, Some(3), |p| p.light_tiles = proxies && steps > 1);
+            let times = if proxies { (steps * steps) as usize } else { 1 };
+            let mut r = Recording { topology: 4, pipeline: pipeline as usize, ..Recording::default() };
+            r.depth = Some(RtvRecord::whole(crate::resource::test_texture_depth(64, 64)));
+            r.viewports = vec![[8.0, 4.0, 32.0, 16.0, 0.0, 1.0]];
+            assert!(r.pass());
+            r.draw(36, 5, 0, 9);
+            let draws = r.current.stream.operands(Kind::Draw);
+            assert_eq!(draws, vec![vec![3, 0, 36, 5, 9]; times]);
+            let own = r.current.stream.operands(Kind::Viewports);
+            let places = |words: &[u64]| -> (f32, f32) {
+                let all: Vec<f32> = words.iter().flat_map(|w| [f32::from_bits(*w as u32), f32::from_bits((*w >> 32) as u32)]).collect();
+                let x = all.windows(4).position(|w| w[2..] == [32.0, 16.0]).expect("the viewport");
+                (all[x], all[x + 1])
+            };
+            let seen: Vec<(f32, f32)> = own.iter().map(|w| places(w)).collect();
+            assert_eq!(seen.len(), if times > 1 { times + 1 } else { 1 }, "{seen:?}");
+            assert!(seen[0] == (8.0, 4.0) && *seen.last().unwrap() == (8.0, 4.0));
+            let mut parts = seen[..times].to_vec();
+            parts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            parts.dedup();
+            assert_eq!(parts.len(), times, "each part once");
+            assert!(parts.iter().all(|p| (p.0 - 8.0).abs() <= 0.5 && (p.1 - 4.0).abs() <= 0.5));
+            assert!(r.indirect(signature, 2, records, 0, std::ptr::null_mut(), 0));
+            assert_eq!(r.current.stream.operands(Kind::Indirect).len(), times, "from a buffer");
+            r.end_pass();
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// `VICTORY_METAL_BARRIER_AFTER_PIPES`: a dispatch of a program it names
+    /// is followed by one barrier, direct or from a buffer; of another by none.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_DUMP_DIR, the title's programs"]
+    fn a_named_programs_dispatches_have_a_barrier_after_them() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let hash = "d511f57ab09c0a90";
+        let named = std::env::var("VICTORY_METAL_BARRIER_AFTER_PIPES").is_ok_and(|v| v.contains(hash));
+        assert_eq!(crate::mac_switches::barrier_after(hash), named);
+        let program = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect("the program");
+        let records = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(records).expect("a buffer");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let signature = crate::signature::test_signature(12, 2);
+        for after in [true, false] {
+            let pipeline = crate::pipeline::pipeline_for_test("compute", &program, None, |p| p.barrier_after = after);
+            let mut r = Recording { pipeline: pipeline as usize, ..Recording::default() };
+            r.dispatch([1, 1, 1], 0);
+            let (dispatch, barrier) = (Kind::Dispatch as u64, Kind::Barrier as u64);
+            let ours = |r: &Recording| -> Vec<u64> { r.current.stream.kinds().into_iter().filter(|k| [dispatch, barrier, Kind::Indirect as u64].contains(k)).collect() };
+            assert_eq!(ours(&r), if after { vec![dispatch, barrier] } else { vec![dispatch] });
+            r.dispatch([1, 1, 1], 0);
+            assert!(r.indirect(signature, 1, records, 0, std::ptr::null_mut(), 0));
+            assert_eq!(ours(&r).iter().filter(|k| **k == barrier).count(), if after { 3 } else { 0 });
+            assert_eq!(*ours(&r).last().unwrap(), if after { barrier } else { Kind::Indirect as u64 });
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// Whole numbers cleared into a normalized texture: each channel's bits.
+    #[test]
+    fn whole_numbers_clear_a_normalized_texture_by_its_channels_bits() {
+        use crate::metal::format::mtl;
+        let of = |format, values| uint_clear_words(format, values).map(f32::from_bits);
+        assert_eq!(of(mtl::RGBA8_UNORM, [0, 1, 255, u32::MAX]), [0.0, 1.0 / 255.0, 1.0, 1.0]);
+        assert_eq!(of(mtl::RGBA8_SNORM, [0, 0x7F, 0x80, 0xFF]), [0.0, 1.0, -1.0, -1.0 / 127.0]);
+        assert_eq!(of(mtl::RGBA16_UNORM, [0, 1, 0x1_8000, 0xFFFF]), [0.0, 1.0 / 65535.0, 32768.0 / 65535.0, 1.0]);
+        assert_eq!(of(mtl::RGBA16_SNORM, [0, 0x7FFF, 0x8000, 0xFFFF]), [0.0, 1.0, -1.0, -1.0 / 32767.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 1023, 511, 3]), [0.0, 1.0, 511.0 / 1023.0, 1.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 0, 0, 1])[3], 1.0 / 3.0);
+        assert_eq!(of(mtl::R32_FLOAT, [0, 2, 5, 10]), [0.0, 2.0, 5.0, 10.0]);
     }
 
     /// `VICTORY_METAL_RECT_VERTEX`: a rectangle list is drawn by its second

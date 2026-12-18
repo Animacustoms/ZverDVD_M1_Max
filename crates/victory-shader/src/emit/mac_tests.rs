@@ -128,6 +128,7 @@ const EARLY: Mac = Mac {
     mesh_pull_clip: false,
     mesh_pull_merged: false,
     store_guard: false,
+    store_guard_all: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,
@@ -166,6 +167,8 @@ const EARLY: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    gather_clamp: false,
+    med3_nan: false,
     rcp_fast: false,
     site_slots: false,
 };
@@ -318,6 +321,7 @@ const WRITERS: Mac = Mac {
     mesh_pull_clip: false,
     mesh_pull_merged: false,
     store_guard: false,
+    store_guard_all: false,
     plain_legacy_mul: false,
     min_legacy_mul: false,
     plain_float: 0,
@@ -356,6 +360,8 @@ const WRITERS: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    gather_clamp: false,
+    med3_nan: false,
     rcp_fast: false,
     site_slots: false,
 };

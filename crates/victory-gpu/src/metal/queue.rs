@@ -15,12 +15,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
+use super::unpaid::Met;
 
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
@@ -77,16 +78,93 @@ impl Drop for Executing {
 struct PendingEntry {
     id: u64,
     writes: Vec<(u64, Written, usize)>,
+    /// Title memory its copies are to write (`Segment::copies_to`).
+    copies: Vec<(usize, usize)>,
     signals: Vec<(usize, u64)>,
+}
+
+impl PendingEntry {
+    fn writes_memory(&self) -> bool {
+        !self.writes.is_empty() || !self.copies.is_empty()
+    }
+
+    /// Its writes to `[lo, hi)`.
+    fn meets(&self, lo: usize, hi: usize) -> Met {
+        let meets = |from: usize, to: usize| from < hi && lo < to;
+        Met {
+            marks: self.writes.iter().filter(|&&(at, _, n)| meets(at as usize, at as usize + n)).count() as u64,
+            copies: self.copies.iter().filter(|&&(from, to)| meets(from, to)).count() as u64,
+        }
+    }
 }
 
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
+/// Entries of [`PENDING`] that are to write title memory; and told, with its
+/// lock, when one of them goes.
+static UNPAID: AtomicU64 = AtomicU64::new(0);
+static UNPAID_LESS: Condvar = Condvar::new();
 
 fn record_pending(writes: Vec<(u64, Written, usize)>, signals: Vec<(usize, u64)>) -> u64 {
+    record_pending_with(writes, Vec::new(), signals)
+}
+
+fn record_pending_with(writes: Vec<(u64, Written, usize)>, copies: Vec<(usize, usize)>, signals: Vec<(usize, u64)>) -> u64 {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // (With the lock held: a later one has a greater id.)
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(PendingEntry { id, writes, signals });
+    let entry = PendingEntry { id, writes, copies, signals };
+    UNPAID.fetch_add(u64::from(entry.writes_memory()), Ordering::Release);
+    p.push_back(entry);
     id
+}
+
+/// Our writes still to come to memory being unmapped ([`unpaid_to`]).
+#[must_use]
+pub(super) struct Unpaid {
+    lo: usize,
+    hi: usize,
+    /// The last entry there was: later ones are the memory's after it.
+    last: u64,
+}
+
+/// Whether anything of ours is still to write title memory.
+pub(super) fn any_unpaid() -> bool {
+    UNPAID.load(Ordering::Acquire) != 0
+}
+
+/// Those to `[lo, hi)`, which the title unmaps, if they are to be waited for
+/// (`super::unpaid`). Asked with `BUILDING` held alone, waited for without.
+pub(super) fn unpaid_to(lo: usize, hi: usize) -> Option<Unpaid> {
+    if !any_unpaid() {
+        super::unpaid::looked(Met::default());
+        return None;
+    }
+    let (met, last) = {
+        let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let met = p.iter().map(|e| e.meets(lo, hi)).fold(Met::default(), |a, b| Met { marks: a.marks + b.marks, copies: a.copies + b.copies });
+        (met, p.back().map_or(0, |e| e.id))
+    };
+    super::unpaid::looked(met).then_some(Unpaid { lo, hi, last })
+}
+
+impl Unpaid {
+    /// Returns once they are made, or after `super::unpaid::MOST`.
+    pub(super) fn wait(self) {
+        let started = Instant::now();
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let left = |p: &VecDeque<PendingEntry>| p.iter().any(|e| e.id <= self.last && e.meets(self.lo, self.hi) != Met::default());
+        let mut paid = true;
+        while left(&p) {
+            let Some(more) = super::unpaid::MOST.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) else {
+                paid = false;
+                break;
+            };
+            p = UNPAID_LESS.wait_timeout(p, more).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(p);
+        super::unpaid::waited(started, paid);
+    }
 }
 
 fn finish_pending(ids: &[u64]) {
@@ -94,7 +172,13 @@ fn finish_pending(ids: &[u64]) {
         return;
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let before = p.iter().filter(|e| e.writes_memory()).count();
     p.retain(|e| !ids.contains(&e.id));
+    let gone = before - p.iter().filter(|e| e.writes_memory()).count();
+    if gone > 0 {
+        UNPAID.fetch_sub(gone as u64, Ordering::Release);
+        UNPAID_LESS.notify_all();
+    }
 }
 
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
@@ -298,6 +382,7 @@ pub(crate) fn present(
         *pending += 1;
         drop(pending);
         super::waits::add(super::waits::Wait::PresentQueue, queued.elapsed());
+        super::frame_thread::add(super::frame_thread::Part::PresentQueue, queued.elapsed());
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
 }
@@ -352,6 +437,8 @@ pub(crate) fn flush_submits() {
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
+    // (What it lets go of may unmap: not to wait for itself.)
+    let _pays = super::unpaid::Pays::begin();
     settle(&PAYING, &COMPLETION, || m.completed(), pay)
 }
 
@@ -473,8 +560,9 @@ fn pump(s: &mut State) {
             }
             o.segments.push(segment);
         }
-        if !o.writes.is_empty() {
-            let pid = record_pending(o.writes.clone(), Vec::new());
+        let copies: Vec<(usize, usize)> = o.segments.iter().flat_map(|s| s.copies_to()).collect();
+        if !o.writes.is_empty() || !copies.is_empty() {
+            let pid = record_pending_with(o.writes.clone(), copies, Vec::new());
             o.pending_ids.push(pid);
         }
         if super::queue_stats::on() {
@@ -579,6 +667,8 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: one begun while another runs is counted (`VICTORY_MIRROR_PUT_OFF=1`).
     let _executing = crate::put_off::Executing::enter();
+    // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    let _inside = super::frame_thread::executing();
     let _began = Executing::now();
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
@@ -587,6 +677,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::mirror_cover::report();
     // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
     crate::put_off::report();
+    // mac: unmappings that met our writes to come (`VICTORY_PAID_BEFORE_UNMAP`).
+    super::unpaid::report();
     workers();
     // mac (`VICTORY_METAL_SEND_REPORT=1`, log only): whether the GPU has
     // nothing of ours to run while this submission is prepared.
@@ -600,10 +692,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
+    crate::put_off::synced(synced.elapsed());
+    super::frame_thread::add(super::frame_thread::Part::HeapSync, synced.elapsed());
     if let Some(r) = &mut report {
         r.synced();
     }
+    let viewed = std::time::Instant::now();
     upload_viewed();
+    super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
     if let Some(r) = &mut report {
         r.uploaded();
     }
@@ -827,6 +923,8 @@ fn workers() {
         }
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             raise_priority();
+            // (Never waits for what it is itself to do.)
+            let _pays = super::unpaid::Pays::begin();
             let Some(m) = super::metal() else { return };
             loop {
                 let job = {
@@ -1002,6 +1100,8 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("victory metal completion".into()).spawn(|| {
             raise_priority();
+            // (Never waits for what it is itself to do.)
+            let _pays = super::unpaid::Pays::begin();
             let Some(m) = super::metal() else { return };
             loop {
                 let next = {
@@ -1083,6 +1183,137 @@ mod tests {
 
         // Following non-empty segment without a barrier emits none.
         assert!(!step_barrier(any_commands, &mut pending, false, true));
+    }
+
+    /// `VICTORY_PAID_BEFORE_UNMAP`: an unmapping meets the marks and the copies
+    /// to come to its own memory alone, and none once they are paid. (From
+    /// macbox-gdk #268, cfec6bc, GPL-3.0.)
+    #[test]
+    fn an_unmapping_meets_our_writes_to_its_memory_alone() {
+        super::super::unpaid::TEST.set(Some(true));
+        // (Addresses no other test's writes have.)
+        const AT: usize = 0x7000_0000_0000;
+        let marks = record_pending(vec![((AT + 0x10004) as u64, Written::Value(0x200c), 4)], Vec::new());
+        let copies = record_pending_with(Vec::new(), vec![(AT + 0x30000, AT + 0x31000)], Vec::new());
+        let signal = record_pending(Vec::new(), vec![(1, 2)]);
+        let meets = |lo: usize, hi: usize| unpaid_to(AT + lo, AT + hi).is_some();
+        assert!(any_unpaid());
+        assert!(!meets(0x20000, 0x21000) && !meets(0x10008, 0x20000) && !meets(0x10000, 0x10004), "beside them");
+        assert!(meets(0x10000, 0x20000) && meets(0x10007, 0x10008) && meets(0x30fff, 0x40000));
+        finish_pending(&[marks]);
+        assert!(!meets(0x10000, 0x20000) && meets(0x30000, 0x30001));
+        // One that comes after the unmapping looked is the new memory's.
+        let unpaid = unpaid_to(AT + 0x30000, AT + 0x40000).expect("the copy");
+        let later = record_pending_with(Vec::new(), vec![(AT + 0x30000, AT + 0x31000)], Vec::new());
+        finish_pending(&[copies]);
+        let started = Instant::now();
+        unpaid.wait();
+        assert!(started.elapsed() < Duration::from_millis(500), "waited for a later one");
+        finish_pending(&[later, signal]);
+        assert!(!meets(0, 0x40000));
+        super::super::unpaid::TEST.set(None);
+    }
+
+    /// The same, by another thread's payment: an unmapping returns only after
+    /// it, however long it takes; a thread that pays does not wait for itself.
+    #[test]
+    fn an_unmapping_waits_for_another_threads_payment() {
+        super::super::unpaid::TEST.set(Some(true));
+        const AT: usize = 0x7000_1000_0000;
+        let id = record_pending(vec![(AT as u64, Written::Value(1), 8)], Vec::new());
+        {
+            let _pays = super::super::unpaid::Pays::begin();
+            assert!(unpaid_to(AT, AT + 4096).is_none(), "a thread that pays");
+        }
+        let unpaid = unpaid_to(AT, AT + 4096).expect("the mark");
+        let paid = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                paid.store(true, Ordering::Release);
+                finish_pending(&[id]);
+            });
+            unpaid.wait();
+            assert!(paid.load(Ordering::Acquire), "went on before the payment");
+        });
+        super::super::unpaid::TEST.set(None);
+    }
+
+    /// And through the queue, as the title does it: a page of a heap is
+    /// unmapped and another mapped at its address with a mark, or a copy, of
+    /// ours still to come. Waited for, it lands in the first page; with the
+    /// switch at 0 in the second, over the title's data. (From macbox-gdk
+    /// #268, cfec6bc, GPL-3.0.)
+    #[test]
+    fn a_remapping_does_not_send_our_write_to_the_next_page() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let name = "a_remapping_does_not_send_our_write_to_the_next_page";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const PAGE: usize = 64 << 10;
+        const DATA: u64 = 0x1234_5678_9abc_def0;
+        static COPY: [u8; 8] = [0x0c, 0x20, 0, 0, 0x0c, 0x20, 0, 0];
+        for (copied, waits) in [(false, true), (true, true), (false, false), (true, false)] {
+            let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).expect("a heap");
+            // SAFETY: a reservation of ours; both physical pages outlive the view.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            // SAFETY: committed, and inside the heap.
+            unsafe {
+                assert!(heap.alias_view(base, 0, PAGE));
+                ((heap.cpu_address() + PAGE) as *mut u64).write(DATA);
+            }
+            let (handle, offset, gpu) = heap.slice(0);
+            super::super::memory::wrap_slice(base, PAGE, handle, offset, gpu);
+            // The submit worker stands still, a list that only writes behind it.
+            let pause = Arc::new((Mutex::new(false), Condvar::new()));
+            let held = pause.0.lock().unwrap();
+            enqueue_submit(SubmitJob::Sync(pause.clone()));
+            let segment = if copied {
+                Segment::copying(base, &COPY)
+            } else {
+                let mut s = Segment::default();
+                s.after.push((base as u64, Written::Value(0x200c_0000_200c), 8));
+                s
+            };
+            {
+                let mut s = state();
+                s.held.push(base, Item::Segment(Arc::new(segment), Vec::new()));
+                pump(&mut s);
+            }
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let heap = &heap;
+                s.spawn(move || {
+                    super::super::unpaid::TEST.set(Some(waits));
+                    super::super::memory::unwrap_deferred(base, PAGE);
+                    // SAFETY: the view's other physical page.
+                    assert!(unsafe { heap.alias_view(base, PAGE, PAGE) });
+                    tell.send(()).unwrap();
+                });
+                // Time for a remapping that waits for nothing to be done first.
+                let early = told.recv_timeout(Duration::from_millis(300)).is_ok();
+                assert_eq!(early, !waits, "copied {copied}: whether it waited");
+                drop(held);
+            });
+            flush_submits();
+            // (Nothing left for the GPU: the completion thread's writes.)
+            let until = Instant::now() + Duration::from_secs(5);
+            while PENDING.lock().unwrap().iter().any(|e| e.meets(base, base + PAGE) != Met::default()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: both pages are live, and nothing writes them now.
+            let (first, second) = unsafe { ((heap.cpu_address() as *const u64).read(), (base as *const u64).read()) };
+            if waits {
+                assert_eq!((first, second), (0x200c_0000_200c, DATA), "copied {copied}: in the first page, the title's data as it was");
+            } else {
+                assert_eq!(second, 0x200c_0000_200c, "copied {copied}: without the wait it went to the next page");
+            }
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        }
     }
 
     #[test]

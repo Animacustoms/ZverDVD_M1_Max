@@ -21,7 +21,7 @@
 //! place read so far; a lock of its own at a status entry written and at
 //! the title's first look at it; one sort per 5 s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -105,6 +105,16 @@ const SLOW: Duration = Duration::from_millis(100);
 /// Places kept: past this many the repeats are no longer counted.
 const PLACES: usize = 1 << 20;
 
+/// Where the buckets of [`Stats::apart`] (MB) and [`Stats::later`] (seconds) end.
+const FAR: [u64; 3] = [128, 256, 512];
+const LONG: [u64; 3] = [30, 60, 120];
+/// How many files the third line names.
+const FILES_NAMED: usize = 4;
+
+fn bucket(ends: &[u64; 3], v: u64) -> usize {
+    ends.iter().take_while(|&&end| v >= end).count()
+}
+
 /// One 5-second window, kept in the scheduler's state.
 #[derive(Default)]
 pub(super) struct Stats {
@@ -132,7 +142,18 @@ pub(super) struct Stats {
     /// The places read so far in the run, and of the window's reads those of
     /// a place read before: how many, the bytes they wrote, and of those the
     /// bytes BCPack decoded; and the bytes it decoded in all.
-    places: HashSet<u64>,
+    /// With when each was read last, and the bytes BCPack had decoded in the
+    /// run by then.
+    places: HashMap<u64, (Instant, u64)>,
+    decoded_in_all: u64,
+    /// The window's BCPack bytes of places read before, by the bytes BCPack
+    /// decoded between the two reads ([`FAR`]) and by the time ([`LONG`]).
+    apart: [u64; 4],
+    later: [u64; 4],
+    /// By file (without its folders), of the window's reads of places read
+    /// before: how many, the bytes they wrote, and of those BCPack's. A name
+    /// is kept once met.
+    files: HashMap<String, [u64; 3]>,
     again: (usize, u64, u64),
     decoded: u64,
 }
@@ -168,7 +189,8 @@ impl Stats {
     }
 
     /// A read's worker is done; `run`: the worker's own time.
-    pub(super) fn finished(&mut self, seq: u64, run: Duration, done: Done) {
+    /// `file`: what it read ("memory" for a source there).
+    pub(super) fn finished(&mut self, seq: u64, run: Duration, done: Done, file: &str) {
         if let Some((at, class)) = self.open.remove(&seq) {
             let took = at.elapsed();
             self.latency[class].push(micros(took));
@@ -179,14 +201,48 @@ impl Stats {
         self.written_bytes += u64::from(done.written);
         let decoded = if done.bcpack != 0 { u64::from(done.written) } else { 0 };
         self.decoded += decoded;
-        if let Some(place) = done.place
-            && (self.places.len() < PLACES || self.places.contains(&place))
-            && !self.places.insert(place)
-        {
+        let before = self.decoded_in_all;
+        self.decoded_in_all += decoded;
+        let Some(place) = done.place else { return };
+        if self.places.len() >= PLACES && !self.places.contains_key(&place) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some((at, then)) = self.places.insert(place, (now, self.decoded_in_all)) {
             self.again.0 += 1;
             self.again.1 += u64::from(done.written);
             self.again.2 += decoded;
+            self.apart[bucket(&FAR, (before - then) / 1_000_000)] += decoded;
+            self.later[bucket(&LONG, now.saturating_duration_since(at).as_secs())] += decoded;
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            if !self.files.contains_key(file) {
+                self.files.insert(file.to_owned(), [0; 3]);
+            }
+            if let Some(f) = self.files.get_mut(file) {
+                f[0] += 1;
+                f[1] += u64::from(done.written);
+                f[2] += decoded;
+            }
         }
+    }
+
+    /// The third line, how soon textures are read again (for a cache of
+    /// unpacked ones), of the window so far (before [`Stats::line`]).
+    pub(super) fn again_line(&self) -> String {
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        let mut files: Vec<(&String, &[u64; 3])> = self.files.iter().filter(|(_, f)| f[0] > 0).collect();
+        files.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.0.cmp(b.0)));
+        let files: Vec<String> =
+            files.iter().take(FILES_NAMED).map(|(name, f)| format!("{name} {} reads {:.1} MB (BCPack {:.1})", f[0], mb(f[1]), mb(f[2]))).collect();
+        let [a, b, c, d] = self.apart.map(mb);
+        let [e, f, g, h] = self.later.map(mb);
+        format!(
+            "dstorage again: BCPack {:.1} MB, of places read before {:.1}: with less than 128 MB of BCPack between the two {a:.1}, 128-256 {b:.1}, \
+             256-512 {c:.1}, more {d:.1}; after less than 30 s {e:.1}, 30-60 {f:.1}, 60-120 {g:.1}, longer {h:.1}; files read again the most: {}",
+            mb(self.decoded),
+            mb(self.again.2),
+            if files.is_empty() { "none".to_owned() } else { files.join(", ") },
+        )
     }
 
     fn note_slow(&mut self, took: Duration, run: Duration, class: usize, done: Done) {
@@ -335,9 +391,13 @@ impl Stats {
         );
         let open = std::mem::take(&mut self.open);
         let places = std::mem::take(&mut self.places);
+        let mut files = std::mem::take(&mut self.files);
+        files.values_mut().for_each(|f| *f = [0; 3]);
         *self = Stats {
             open,
             places,
+            decoded_in_all: self.decoded_in_all,
+            files,
             ..Stats::default()
         };
         line
@@ -347,6 +407,34 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_read_again_is_told_by_how_soon_and_by_file() {
+        let mut s = Stats::default();
+        let read = |place, mb: u32, bcpack| Done { source: 1, written: mb * 1_000_000, bcpack, zlib: false, place: Some(place) };
+        let finish = |s: &mut Stats, done, file: &str| s.finished(0, Duration::ZERO, done, file);
+        // Place 1 is read three times: 100 MB of BCPack between the first two
+        // (zlib's do not count), 400 between the second and the third.
+        finish(&mut s, read(1, 4, 7), "D:\\stream\\a.rpf");
+        finish(&mut s, read(2, 100, 1), "stream/b.rpf");
+        finish(&mut s, read(3, 500, 0), "stream/b.rpf");
+        assert!(s.again_line().contains("BCPack 104.0 MB, of places read before 0.0:"), "a first read is none again: {}", s.again_line());
+        finish(&mut s, read(1, 4, 7), "D:\\stream\\a.rpf");
+        finish(&mut s, read(4, 400, 7), "stream/b.rpf");
+        finish(&mut s, read(1, 4, 7), "D:\\stream\\a.rpf");
+        finish(&mut s, read(3, 500, 0), "stream/b.rpf");
+        let line = s.again_line();
+        assert!(line.contains("BCPack 512.0 MB, of places read before 8.0: with less than 128 MB of BCPack between the two 4.0, 128-256 0.0, 256-512 4.0, more 0.0;"), "{line}");
+        assert!(line.contains("after less than 30 s 8.0, 30-60 0.0,"), "{line}");
+        assert!(line.ends_with("the most: b.rpf 1 reads 500.0 MB (BCPack 0.0), a.rpf 2 reads 8.0 MB (BCPack 8.0)"), "{line}");
+        // A new window counts anew, the places and what lay between kept.
+        let now = Now { waiting: 0, running: 0, held: 0, staged: 0, staging: 0, staging_waits: 0 };
+        let _ = s.line(Duration::from_secs(5), &now);
+        assert!(s.again_line().ends_with("read again the most: none"));
+        finish(&mut s, read(2, 100, 1), "stream/b.rpf");
+        assert!(s.again_line().contains("256-512 100.0, more 0.0"), "{}", s.again_line());
+        assert_eq!([0, 127, 128, 511, 512].map(|v| bucket(&FAR, v)), [0, 0, 1, 2, 3]);
+    }
 
     #[test]
     fn quantiles_are_nearest_rank() {
@@ -364,7 +452,7 @@ mod tests {
         s.submitted(1, 2, 3);
         s.submitted(2, 0, 5);
         s.submitted(3, 1, 1);
-        s.finished(1, Duration::from_millis(2), Done { source: 100, written: 400, ..Done::default() });
+        s.finished(1, Duration::from_millis(2), Done { source: 100, written: 400, ..Done::default() }, "file");
         s.dropped([2, 99].into_iter());
         s.failed();
         s.written([(3000, 100), (9000, 4096), (700_000, 2 << 20)].into_iter());
@@ -406,14 +494,14 @@ mod tests {
         assert!(line.contains("reads of 100 ms or more 5, the slowest: 400 ms (worker 5) BC7 zlib 300 to 4096 KiB normal, 250 ms "), "{line}");
         assert!(line.contains("120 ms (worker 5) plain 0 to 0 KiB normal; "), "the fourth and last: {line}");
         s.submitted(1, 1, 1);
-        s.finished(1, ms(1), bc7);
-        s.finished(2, ms(1), Done { place: Some(2), ..bc7 });
-        s.finished(3, ms(1), Done { place: None, ..bc7 });
+        s.finished(1, ms(1), bc7, "file");
+        s.finished(2, ms(1), Done { place: Some(2), ..bc7 }, "file");
+        s.finished(3, ms(1), Done { place: None, ..bc7 }, "file");
         let now = Now { waiting: 0, running: 0, held: 0, staged: 0, staging: 1 << 20, staging_waits: 0 };
         s.line(Duration::from_secs(5), &now);
         assert!(s.slowest.is_empty() && s.slow == 0 && s.places.len() == 2, "a new window, the places kept");
-        s.finished(4, ms(1), bc7);
-        s.finished(5, ms(1), Done { bcpack: 0, zlib: false, ..bc7 });
+        s.finished(4, ms(1), bc7, "file");
+        s.finished(5, ms(1), Done { bcpack: 0, zlib: false, ..bc7 }, "file");
         let line = s.batches_line();
         assert!(line.contains("read before in this run 2 reads 8.4 MB out, of them decoded by BCPack 4.2 of 4.2 MB; places read 2"), "{line}");
     }

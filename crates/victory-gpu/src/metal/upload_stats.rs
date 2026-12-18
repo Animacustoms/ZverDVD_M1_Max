@@ -175,8 +175,11 @@ thread_local! {
 
 /// Before a view slot is made: the clock's reading every [`TIMED_EVERY`]th
 /// time on this thread, none otherwise (a reading costs about what a buffer
-/// slot's making does).
+/// slot's making does), and none at all without [`detail`].
 pub(crate) fn kind_timer() -> Option<std::time::Instant> {
+    if !detail() {
+        return None;
+    }
     let n = MAKINGS.with(|c| {
         let n = c.get().wrapping_add(1);
         c.set(n);
@@ -260,6 +263,34 @@ pub(crate) const RECENT_FRAMES: u32 = 8;
 const RECENT_SLOTS: usize = 1 << 16;
 static RECENT_KEY: [AtomicU64; RECENT_SLOTS] = [const { AtomicU64::new(0) }; RECENT_SLOTS];
 static RECENT_FRAME: [std::sync::atomic::AtomicU32; RECENT_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; RECENT_SLOTS];
+
+/// `VICTORY_HEAP_SYNC_STATS=1` (log only, off by default): the heap sync's
+/// counts and timings that cost it something for every slot, or every 64th:
+/// which view records were made into a slot lately ([`seen_recently`]: two
+/// exchanges in tables of 768 KiB a sampled slot), and what a slot's making
+/// takes by kind ([`kind_timer`]: four readings of the clock). Without it
+/// their parts of the "metal heap sync split" line are left out. The slots
+/// made are the same.
+pub(crate) fn detail() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DETAIL_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HEAP_SYNC_STATS");
+        if on {
+            tracing::info!("VICTORY_HEAP_SYNC_STATS=1: the heap sync counts the view records made lately and times every 64th slot's making (log only)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch for this thread's heap syncs.
+    pub(crate) static DETAIL_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Whether the view record `key` (generation << 32 | index) is one the
 /// heap sync asks [`seen_recently`] about: every 8th index, all of whose
@@ -368,7 +399,7 @@ fn take() -> [u64; COUNTERS] {
 }
 
 /// The two lines' texts for `frames` frames of `taken`.
-fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
+fn lines(t: &[u64; COUNTERS], frames: f64, detail: bool) -> (String, String) {
     let frames = frames.max(1.0);
     let ms = |c: C| t[c as usize] as f64 / 1e6 / frames;
     let n = |c: C| t[c as usize] as f64 / frames;
@@ -409,17 +440,49 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         n(C::BgWaitedFirst),
         n(C::BgWaitedShared),
     );
+    // (Counted and timed with `VICTORY_HEAP_SYNC_STATS=1` alone: [`detail`].)
+    let sampled = if detail {
+        format!(
+            "of the view records sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0}); ",
+            100.0 * t[C::RecentSeen as usize] as f64 / t[C::RecentSampled as usize].max(1) as f64,
+            n(C::RecentSeen),
+            n(C::RecentSampled),
+        )
+    } else {
+        String::new()
+    };
+    let by_kind = if detail {
+        format!(
+            "a view slot's making by kind, about ms (every 64th timed, the clock's own time in it): texture {:.2}, buffer {:.2}, \
+             constants {:.2}, sampler {:.2}, empty or null {:.2}; asked and written from what was kept, about {:.2} ms (timed the same way); ",
+            // The timed makings' time for all the makings.
+            ms(C::KindNsTexture) * f64::from(TIMED_EVERY),
+            ms(C::KindNsBuffer) * f64::from(TIMED_EVERY),
+            ms(C::KindNsConstants) * f64::from(TIMED_EVERY),
+            ms(C::KindNsSampler) * f64::from(TIMED_EVERY),
+            ms(C::KindNsEmpty) * f64::from(TIMED_EVERY),
+            ms(C::KeptNs) * f64::from(TIMED_EVERY),
+        )
+    } else {
+        String::new()
+    };
+    let parts = if detail {
+        format!(
+            "; of the makings' time, about ms: the entry {:.2}, its address words and stride {:.2}, the slot's writing {:.2}",
+            ms(C::PartEntryNs) * f64::from(TIMED_EVERY),
+            ms(C::PartWordsNs) * f64::from(TIMED_EVERY),
+            ms(C::PartWriteNs) * f64::from(TIMED_EVERY),
+        )
+    } else {
+        String::new()
+    };
     let heap = format!(
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
          write {:.2} ms (the changed ones {:.2} ms over the workers); to a view whose record was made before {:.0} (counted with \
          VICTORY_HEAP_SYNC_REPORT=1); slots made, by kind: texture {:.0}, buffer {:.0}, constants {:.0}, sampler {:.0}, empty or \
-         null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); of the view records \
-         sampled (every 8th index) {:.0}% were made into a slot in the last 8 frames ({:.0} of {:.0}); written from what was kept \
-         (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released; a view slot's making by kind, \
-         about ms (every 64th timed, the clock's own time in it): texture {:.2}, buffer {:.2}, constants {:.2}, sampler {:.2}, \
-         empty or null {:.2}; asked and written from what was kept, about {:.2} ms (timed the same way); buffer and constant \
-         views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}; of the makings' time, about ms: the \
-         entry {:.2}, its address words and stride {:.2}, the slot's writing {:.2}",
+         null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); {sampled}written from what was kept \
+         (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released; {by_kind}buffer and constant \
+         views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}{parts}",
         n(C::Takings),
         n(C::Told),
         n(C::Changed),
@@ -438,32 +501,19 @@ fn lines(t: &[u64; COUNTERS], frames: f64) -> (String, String) {
         n(C::MemoryKeyCalls),
         // The timed calls' mean over all the calls.
         ms(C::MemoryKeyTimedNs) * t[C::MemoryKeyCalls as usize] as f64 / t[C::MemoryKeyTimed as usize].max(1) as f64,
-        100.0 * t[C::RecentSeen as usize] as f64 / t[C::RecentSampled as usize].max(1) as f64,
-        n(C::RecentSeen),
-        n(C::RecentSampled),
         n(C::MadeFound),
         n(C::MadeAsked),
         n(C::MadeStale),
-        // The timed makings' time for all the makings.
-        ms(C::KindNsTexture) * f64::from(TIMED_EVERY),
-        ms(C::KindNsBuffer) * f64::from(TIMED_EVERY),
-        ms(C::KindNsConstants) * f64::from(TIMED_EVERY),
-        ms(C::KindNsSampler) * f64::from(TIMED_EVERY),
-        ms(C::KindNsEmpty) * f64::from(TIMED_EVERY),
-        ms(C::KeptNs) * f64::from(TIMED_EVERY),
         n(C::UnkeptTyped),
         n(C::UnkeptPart),
         n(C::UnkeptNoWrap),
-        ms(C::PartEntryNs) * f64::from(TIMED_EVERY),
-        ms(C::PartWordsNs) * f64::from(TIMED_EVERY),
-        ms(C::PartWriteNs) * f64::from(TIMED_EVERY),
     );
     (upload, heap)
 }
 
 /// Logs both lines for the `frames` frames since the last call.
 pub(crate) fn log(frames: f64) {
-    let (upload, heap) = lines(&take(), frames);
+    let (upload, heap) = lines(&take(), frames, detail());
     tracing::info!("metal upload split (per frame): {upload}");
     tracing::info!("metal heap sync split (per frame): {heap}");
 }
@@ -491,7 +541,7 @@ mod tests {
         t[C::Told as usize] = 200;
         t[C::Changed as usize] = 50;
         t[C::SyncNs as usize] = 3_000_000;
-        let (upload, heap) = lines(&t, 2.0);
+        let (upload, heap) = lines(&t, 2.0, true);
         assert!(upload.starts_with("scan 2.00 ms, phase 1 0.00 ms"), "{upload}");
         assert!(upload.contains("looked at 5.0, with work 0.0"), "{upload}");
         // The longest wait and later look are the window's own, not divided by its frames.
@@ -499,14 +549,14 @@ mod tests {
         t[C::WorstUntriedNs as usize] = 7_500_000;
         t[C::UntriedFirst as usize] = 3;
         t[C::BgLeft as usize] = 1;
-        let upload = lines(&t, 2.0).0;
+        let upload = lines(&t, 2.0, true).0;
         assert!(upload.contains("longest single wait 31.00 ms, longest single later look 7.50 ms; later looks' textures never uploaded 1.5; "), "{upload}");
         assert!(upload.ends_with("left to a later submission 0.50, waited for a first upload 0.00, for a texture of the later look 0.00"), "{upload}");
         assert!(heap.starts_with("takings 0.0, told 100, changed 25 "), "{heap}");
         assert!(heap.contains("compare and write 1.50 ms"), "{heap}");
         assert!(heap.contains("whose record was made before 0 (counted with"), "{heap}");
         t[C::SeenBefore as usize] = 40;
-        assert!(lines(&t, 2.0).1.contains("whose record was made before 20 "));
+        assert!(lines(&t, 2.0, true).1.contains("whose record was made before 20 "));
         // By kind per frame; the key's time is the timed calls' mean over all calls; the share is of the sampled.
         let mut tally = [0u64; kind::COUNT];
         tally[usize::from(kind::TEXTURE)] = 30;
@@ -520,7 +570,7 @@ mod tests {
         t[C::MemoryKeyTimedNs as usize] = 5_000;
         t[C::RecentSampled as usize] = 8;
         t[C::RecentSeen as usize] = 6;
-        let heap = lines(&t, 2.0).1;
+        let heap = lines(&t, 2.0, true).1;
         assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls, about 0.160 ms "), "{heap}");
         assert!(heap.contains("75% were made into a slot in the last 8 frames (3 of 4); "), "{heap}");
         assert!(heap.contains("written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 0 of 0 asked, 0.0 kept ones dropped for a wrap released; "), "{heap}");
@@ -530,7 +580,7 @@ mod tests {
         // A kind's time is its timed makings' time for all its makings: 64 times it.
         t[C::KindNsTexture as usize] = 50_000;
         t[C::KindNsBuffer as usize] = 12_500;
-        let heap = lines(&t, 2.0).1;
+        let heap = lines(&t, 2.0, true).1;
         assert!(heap.contains("(VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked, 1.5 kept ones dropped for a wrap released; "), "{heap}");
         assert!(heap.contains("the clock's own time in it): texture 1.60, buffer 0.40, constants 0.00, sampler 0.00, empty or null 0.00; "), "{heap}");
         t[C::KeptNs as usize] = 25_000;
@@ -538,20 +588,30 @@ mod tests {
         add_unkept(9);
         t[C::UnkeptTyped as usize] = 6;
         t[C::UnkeptNoWrap as usize] = 2;
-        let heap = lines(&t, 2.0).1;
+        let heap = lines(&t, 2.0, true).1;
         assert!(
             heap.contains("from what was kept, about 0.80 ms (timed the same way); buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1; "),
             "{heap}"
         );
         t[C::PartEntryNs as usize] = 25_000;
         t[C::PartWriteNs as usize] = 50_000;
-        assert!(lines(&t, 2.0).1.ends_with("of the makings' time, about ms: the entry 0.80, its address words and stride 0.00, the slot's writing 1.60"));
+        assert!(lines(&t, 2.0, true).1.ends_with("of the makings' time, about ms: the entry 0.80, its address words and stride 0.00, the slot's writing 1.60"));
+        // Without `VICTORY_HEAP_SYNC_STATS=1` what is neither counted nor timed is not said.
+        let plain = lines(&t, 2.0, false).1;
+        assert!(!plain.contains("sampled") && !plain.contains("by kind, about ms") && !plain.contains("the makings' time"), "{plain}");
+        assert!(plain.contains("the clock's own time in it); written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked"), "{plain}");
+        assert!(plain.ends_with("released; buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1"), "{plain}");
     }
 
     /// A thread's every 64th making is timed, and its time goes to its kind.
     #[test]
     fn a_making_in_sixty_four_is_timed_by_its_kind() {
         std::thread::spawn(|| {
+            // Without the switch none is, and the thread's count stands still.
+            DETAIL_TEST.set(Some(false));
+            assert!((0..200).all(|_| kind_timer().is_none()));
+            assert_eq!(MAKINGS.get(), 0);
+            DETAIL_TEST.set(Some(true));
             let before = N[C::KindNsBuffer as usize].load(Ordering::Relaxed);
             let timed: Vec<bool> = (0..128).map(|_| kind_timer().is_some()).collect();
             assert_eq!(timed.iter().filter(|&&t| t).count(), 2);

@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 24
+#define ABI 25
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3225,6 +3225,20 @@ static int dxil_has_fp64(u64 dxil, u64 len)
     return (features & 1) != 0;
 }
 
+// VICTORY_MSC_COMPUTE_UNORM=1 (off by default; B4 of the 17 December bundle), with VICTORY_MSC_STAGE_FLAGS=1: the
+// float-to-unorm patch for compute programs too, so that what they write to a UNORM texture is D3D12's (a NaN 0, past 1
+// the largest). From macbox-gdk #171 (1cbc567, GPL-3.0). Without the stage flags every program has it.
+static int msc_compute_unorm(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_MSC_COMPUTE_UNORM");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_MSC_COMPUTE_UNORM=1: compute programs keep the float-to-unorm patch\n");
+    }
+    return on;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10). `plain`: the
@@ -3242,7 +3256,7 @@ static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain, int no
     // VICTORY_MSC_STAGE_FLAGS=1: by the program's stage (see `msc_stage_flags`).
     if (msc_stage_flags()) {
         const int kind = plain ? dxil_kind(dxil, len) : -1;
-        if (kind == 5) { flags &= ~(uint64_t)(2 | 8 | 16); unorm = 0; payload = 0; }
+        if (kind == 5) { flags &= ~(uint64_t)(2 | 8 | 16); unorm = msc_compute_unorm(); payload = 0; }
         else if (kind == 1) { flags &= ~(uint64_t)8; unorm = 0; payload = 0; }
         else if (kind == 0) { flags &= ~(uint64_t)(2 | 16); payload = 0; }
         fp64 = dxil_has_fp64(dxil, len);
@@ -3321,6 +3335,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, int nobound
     if (msc_stage_flags()) {
         static const char probe[] = "msc stage flags 1";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
+        // And VICTORY_MSC_COMPUTE_UNORM=1, the compute programs alone.
+        if (msc_compute_unorm() && mode == PLAIN && dxil_kind(dxil, len) == 5) {
+            static const char unorm[] = "msc compute unorm 1";
+            CC_SHA256_Update(&ctx, unorm, (CC_LONG)(sizeof unorm - 1));
+        }
     }
     // VICTORY_METAL_NOBOUNDS: the same container converted without bounds checks is another program.
     if (nobounds) {
@@ -3619,15 +3638,16 @@ static void conc_drop(u64 handle)
 // VICTORY_METAL_AB=rcp and =loops (with VICTORY_RCP_FAST=1 and VICTORY_LOOP_CONSTANTS): a compute program translated
 // with the switch is another container; its pipeline is the second one of the same program's without it, in the
 // same table (`ab`: NB_BOUNDS, NB_RCP, NB_LOOPS), and runs in its place in the command buffers begun in a B window.
-#define NB_MAX 4096
-enum { NB_BOUNDS, NB_RCP, NB_LOOPS, NB_NOFENCE, NB_SLOTS }; // (`Second` of victory-gpu `mac_switches`)
+#define NB_MAX 8192 // (a long drive makes 3,900 compute pipelines, VICTORY_METAL_AB=bounds_all a second of nearly each)
+enum { NB_BOUNDS, NB_RCP, NB_LOOPS, NB_NOFENCE, NB_SLOTS, NB_ALL }; // (`Second` of victory-gpu `mac_switches`)
 static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used, ab; } nb[NB_MAX];
 // By the first pipeline's handle, its place in `nb` plus one (open addressing; made again when one goes).
 static uint16_t nb_at[4 * NB_MAX];
 // The compute programs with no second pipeline, by why (victory-gpu `mac_switches::SecondMade`): the switch changes
 // nothing in them, they could not be made, VICTORY_METAL_NOBOUNDS has them, the switch's list leaves them out.
 static _Atomic u64 nb_none[4];
-static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 50); } // of 4 * NB_MAX
+static _Atomic u64 nb_first; // first pipelines asked for without bounds checks (VICTORY_METAL_NOBOUNDS_ALL)
+static uint32_t nb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 49); } // of 4 * NB_MAX
 static void nb_enter(int i)
 {
     uint32_t k = nb_hash(nb[i].plain);
@@ -3744,12 +3764,14 @@ static NTSTATUS make_pipeline(void *p)
     // 0x400: its second pipeline, of another container (`threads_x` NB_RCP and on, `threads_y` as above; `threads_z`:
     // it too without bounds checks, as the first one's that runs in the other half).
     const int nobounds = a->kind == 0x100, second = a->kind == 0x400, second_ab = second ? (int)a->threads_x : NB_BOUNDS;
-    const int unchecked = nobounds || (second && a->threads_z && (msc_compat_flags() & 1));
+    // (Kind 0 with 1 in `threads_x`: a first pipeline without them, VICTORY_METAL_NOBOUNDS_ALL.)
+    const int unchecked = nobounds || (a->kind == 0 && a->threads_x == 1 && (msc_compat_flags() & 1)) || (second && a->threads_z && (msc_compat_flags() & 1));
+    if (a->kind == 0 && unchecked) atomic_fetch_add(&nb_first, 1);
     const u64 plain = a->handle, title = a->threads_y;
     if (nobounds) nb_listed = (int)a->threads_x;
     // A mask without the checks (VICTORY_METAL_MSC_FLAGS=0x486) builds both alike, under two keys and at two
     // addresses: a comparison of the two would say 0. No program is swapped then.
-    if (nobounds && !(msc_compat_flags() & 1)) {
+    if ((nobounds || second_ab == NB_ALL) && !(msc_compat_flags() & 1)) {
         static _Atomic int told;
         if (!atomic_exchange(&told, 1))
             fprintf(stderr, "victory_metal: VICTORY_METAL_NOBOUNDS: NO PROGRAM IS SWAPPED: the mask 0x%llx (VICTORY_METAL_MSC_FLAGS) leaves "
@@ -4626,6 +4648,20 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
+// VICTORY_AMBIENT_KEEP=cell (off by default; E2 of the 17 December bundle, `set::SOURCE`'s KEEP_CELL): each cell of the
+// light estimate is the mean of the whole cell, up to 24 x 24 of its texels, not of 25; a texel counts for no more than
+// 4, not 20; and a cell goes 15 to 35 % of the way to its new light a frame. One lamp in 25 texels came and went with
+// the camera by a pixel. Not in one run with VICTORY_METAL_LIGHT_EVERY=2: both change when the estimate's light moves.
+static int ambient_keep_cell(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_AMBIENT_KEEP");
+        on = v && strcmp(v, "cell") == 0;
+    }
+    return on;
+}
+
 // Compute kernels for VICTORY_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
@@ -4665,6 +4701,29 @@ static const char *AMBIENT_SOURCE =
     "                         texture2d<float, access::read> radiance [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= CX || at.y >= CY) return;\n"
     "    float3 sum = float3(0.0f);\n"
+    "#if AMBIENT_KEEP_CELL\n"
+    "    if (s.width == 0u || s.height == 0u) return;\n"
+    "    uint x0 = min(at.x * s.width / CX, s.width - 1u), x1 = min(max(x0 + 1u, (at.x + 1u) * s.width / CX), s.width);\n"
+    "    uint y0 = min(at.y * s.height / CY, s.height - 1u), y1 = min(max(y0 + 1u, (at.y + 1u) * s.height / CY), s.height);\n"
+    "    uint across = max(1u, (x1 - x0 + 23u) / 24u), down = max(1u, (y1 - y0 + 23u) / 24u), count = 0u;\n"
+    "    for (uint y = y0; y < y1; y += down)\n"
+    "        for (uint x = x0; x < x1; x += across) {\n"
+    "            float3 c = radiance.read(uint2(x, y)).xyz;\n"
+    "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "            if (!sane) c = float3(0.0f);\n"
+    "            float peak = max(luma(c), 0.5f * max(c.x, max(c.y, c.z)));\n"
+    "            sum += c / max(1.0f, peak / 4.0f);\n"
+    "            count++;\n"
+    "        }\n"
+    "    float3 now = sum / float(count);\n"
+    "    float4 was = cells[at.y * CX + at.x];\n"
+    "    bool kept = was.w > 0.0f && was.x >= 0.0f && was.y >= 0.0f && was.z >= 0.0f && was.x < 65100.0f && was.y < 65100.0f && was.z < 65100.0f;\n"
+    "    if (kept && s.follow < 1.0f) {\n"
+    "        float a = max(luma(now), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
+    "        if (!(s.jump > 0.0f && max(a / b, b / a) > s.jump)) now = mix(was.xyz, now, clamp(s.follow * 3.0f, 0.15f, 0.35f));\n"
+    "    }\n"
+    "    cells[at.y * CX + at.x] = float4(now, 1.0f);\n"
+    "#else\n"
     "    for (uint y = 0; y < 5; y++)\n"
     "        for (uint x = 0; x < 5; x++) {\n"
     "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
@@ -4675,6 +4734,7 @@ static const char *AMBIENT_SOURCE =
     "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
     "        }\n"
     "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
@@ -4932,10 +4992,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // VICTORY_METAL_AMBIENT_OPT: the macros (options of the default math mode, as nil gives); without it nil.
         const unsigned opt = ambient_opt();
         MTLCompileOptions *co = nil;
-        if (opt & (AO_RECIP | AO_SHADE | AO_UNROLL)) {
+        if ((opt & (AO_RECIP | AO_SHADE | AO_UNROLL)) || ambient_keep_cell()) {
             co = [MTLCompileOptions new];
             co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
-                                      @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0)};
+                                      @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0), @"AMBIENT_KEEP_CELL": @(ambient_keep_cell())};
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -5347,7 +5407,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5359,7 +5419,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6281,15 +6341,15 @@ static void nb_say(int half)
         os_unfair_lock_unlock(&nb_lock);
         // (Without VICTORY_METAL_AB=bounds no halves: that the programs run so, alone.)
         if (!half)
-            snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu\n",
-                     used, nb_listed, built, atomic_exchange(&nb_runs, 0));
+            snprintf(line, sizeof line, "victory_metal: nobounds (5 s): programs %d of %d; pipelines without checks %d, their dispatches %llu; first pipelines without them %llu\n",
+                     used, nb_listed, built, atomic_exchange(&nb_runs, 0), atomic_load(&nb_first));
         else if (strcmp(ab_name(), "bounds") != 0)
             snprintf(line, sizeof line, "victory_metal: ab %s (5 s): programs %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu, all compute %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu, all compute %.3f/%llu; command buffers A %llu, B %llu; second pipelines %d, their dispatches %llu; programs with none: alike %llu, NOT MADE %llu, "
-                 "without bounds checks %llu, not asked %llu\n", ab_name(), used,
+                 "without bounds checks %llu, not asked %llu; first pipelines without them %llu\n", ab_name(), used,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[0][2], nb_ab_n[0][2], nb_ab_ms[1][0], nb_ab_n[1][0],
                  nb_ab_ms[1][1], nb_ab_n[1][1], nb_ab_ms[1][2], nb_ab_n[1][2], nb_ab_cbs[0], nb_ab_cbs[1], built, atomic_exchange(&nb_runs, 0),
-                 atomic_load(&nb_none[0]), atomic_load(&nb_none[1]), atomic_load(&nb_none[2]), atomic_load(&nb_none[3]));
+                 atomic_load(&nb_none[0]), atomic_load(&nb_none[1]), atomic_load(&nb_none[2]), atomic_load(&nb_none[3]), atomic_load(&nb_first));
         else snprintf(line, sizeof line, "victory_metal: ab bounds (5 s): programs %d of %d; A 2815 %.3f/%llu, 4e65 %.3f/%llu; B 2815 %.3f/%llu, "
                  "4e65 %.3f/%llu; command buffers A %llu, B %llu; pipelines without checks %d, their dispatches %llu\n", used, nb_listed,
                  nb_ab_ms[0][0], nb_ab_n[0][0], nb_ab_ms[0][1], nb_ab_n[0][1], nb_ab_ms[1][0], nb_ab_n[1][0], nb_ab_ms[1][1],
@@ -6944,10 +7004,10 @@ static NTSTATUS submit(void *p)
         // `ab_now`: this command buffer's half; AB_ON(name): whether switch `name` works in it (`ab_for`).
         const int ab_now = atomic_load(&ab_b) != 0;
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
-        const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS : 0;
+        const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
-                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0);
+                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0 || strcmp(ab_name(), "bounds_all") == 0);
         const int nb_half = nb_named ? 1 + ab_now : 0;
         // VICTORY_METAL_AB=clearpass: the halves of its passes (1 A, 2 B, 3 both); by frames (`ab_by_frames`), its own.
         int cp_of = ab_by_frames() ? 1 + ab_now : 0;
@@ -9031,14 +9091,17 @@ static NTSTATUS submit(void *p)
                     if (!ca.w) break;
                     compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    // Both scopes, before and after: a typed view of the buffer is a texture to Metal, and dispatches
+                    // that run beside each other read its old texels else (WinMac #254, 3056cd6, GPL-3.0).
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    compute_dirty = 3;
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    compute_dirty = 0;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
@@ -9215,7 +9278,7 @@ static NTSTATUS submit(void *p)
                     gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of);
                 free(gt_copy);
             }
-            if (nb_half || nb_listed) nb_say(nb_half);
+            if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1400];
                 os_unfair_lock_lock(&gt_lock);
@@ -9816,6 +9879,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_look,
     mach_name,
     mach_poll,
+    thread_cpu,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

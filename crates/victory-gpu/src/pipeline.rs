@@ -257,16 +257,26 @@ impl Shader {
         if container.is_empty() {
             return Err("its container is gone".into());
         }
-        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = self.options();
         match which {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
             crate::mac_switches::Second::NoFence => options.own_reads = true,
             crate::mac_switches::Second::Slots => options.halves_site_slots = true,
+            crate::mac_switches::Second::Bounds => options.store_guard_all = true,
         }
         let made = crate::shader_cache::host_shader_with(&container, options).0?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
+    }
+
+    /// What it is translated with: its own options or this run's, and with
+    /// what hangs on its stage.
+    fn options(&self) -> victory_shader::emit::Options {
+        let mut options = self.options.unwrap_or_else(crate::translation_options);
+        // mac: a compute program built without bounds checks guards its writes.
+        options.store_guard_all = self.stage == "compute" && crate::mac_switches::nobounds_all_hash(&self.hash);
+        options
     }
 
     /// mac (`VICTORY_METAL_RECT_VERTEX=1`): vertex program `self` translated to
@@ -278,7 +288,7 @@ impl Shader {
         if container.is_empty() {
             return Err("its container is gone".into());
         }
-        let options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let options = self.options();
         let made = crate::shader_cache::host_shader_with(&container, victory_shader::emit::Options { rect_vertices: true, ..options }).0?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
@@ -299,7 +309,7 @@ impl Shader {
                     }
                     let _ = victory_shader::emit::code_table_loads();
                     let _ = victory_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let done = translate(&container, Some(self.options()));
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -345,12 +355,22 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        // mac, log only: samplers an M1 has no filter for
+                        // (minimum, maximum), the first 64 programs with one.
+                        let extremes: Vec<String> =
+                            t.host.static_samplers.iter().filter(|s| crate::sampler::takes_an_extreme(s.filter)).map(|s| format!("{:#x}", s.filter)).collect();
+                        if !extremes.is_empty() {
+                            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                                tracing::info!(stage = self.stage, hash = %self.hash, filters = ?extremes, "minimum or maximum samplers of its own");
+                            }
+                        }
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error (#132).
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
-                            .filter(|_| crate::shader_cache::under_wine())
+                            .filter(|_| crate::under_wine())
                         {
                             tracing::warn!(
                                 hash = %self.hash,
@@ -504,7 +524,7 @@ fn link_mesh_outputs() -> bool {
         merge_mesh_rows() != 0
             || match std::env::var_os("VICTORY_LINK_MESH_OUTPUTS") {
                 Some(v) => crate::switch::value_is_on(Some(&v)),
-                None => crate::shader_cache::under_wine(),
+                None => crate::under_wine(),
             }
     })
 }
@@ -535,7 +555,7 @@ pub(crate) fn merge_mesh_rows() -> u8 {
         // in the prison yard, as at level 6). `=7` adds a pixel-shader clip
         // for a pair still over the limit (none now), `=6` is the order
         // alone, `=3` the reorder before the measured rule, `=0` off.
-        let default = if crate::shader_cache::under_wine() { 8 } else { 0 };
+        let default = if crate::under_wine() { 8 } else { 0 };
         std::env::var("VICTORY_MERGE_MESH_ROWS").ok().and_then(|v| v.parse().ok()).filter(|m| *m <= 8).unwrap_or(default)
     })
 }
@@ -565,7 +585,7 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_MESH_OVER_LIMIT") {
         Some(v) => !crate::switch::value_is_on(Some(&v)),
-        None => crate::shader_cache::under_wine(),
+        None => crate::under_wine(),
     })
 }
 
@@ -616,7 +636,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let options = crate::translation_options();
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -776,11 +796,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// target alone, with the vertex program of container `vertex`.
 #[cfg(all(test, windows))]
 pub(crate) fn rectangles_for_test(vertex: &[u8]) -> This {
-    let shaders = vec![shader("vertex", vertex)];
-    let mut state = host::GraphicsState::default();
-    state.topology.0 = host::RECTANGLES;
-    state.depth_format.0 = 40;
-    let metal = metal::MetalPipeline::new(&shaders, Some(&state)).expect("the Metal pipeline");
+    pipeline_for_test("vertex", vertex, Some(host::RECTANGLES), |_| {})
+}
+
+/// Tests: a title pipeline (kept for good) of the one program of container
+/// `bytes`, a vertex program into a depth target alone for primitives of
+/// `topology`, else a compute program, its Metal one as `edit` leaves it.
+#[cfg(all(test, windows))]
+pub(crate) fn pipeline_for_test(stage: &'static str, bytes: &[u8], topology: Option<i32>, edit: impl FnOnce(&mut metal::MetalPipeline)) -> This {
+    let shaders = vec![shader(stage, bytes)];
+    let state = topology.map(|kind| {
+        let mut state = host::GraphicsState::default();
+        state.topology.0 = kind;
+        state.depth_format.0 = 40;
+        state
+    });
+    let mut metal = metal::MetalPipeline::new(&shaders, state.as_ref()).expect("the Metal pipeline");
+    edit(&mut metal);
     let made = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -853,7 +885,7 @@ pub(crate) fn translate_merged(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mut options = crate::shader_cache::runtime_options();
+    let mut options = crate::translation_options();
     options.merged_draws = true;
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
@@ -1067,7 +1099,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         None
     } else {
         let container = ms.console_container();
-        let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = ms.options.unwrap_or_else(crate::translation_options);
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;

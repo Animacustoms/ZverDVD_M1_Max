@@ -386,6 +386,30 @@ Texture2D<float4> radiance : register(t0);
 [numthreads(8, 4, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0.0;
+#ifdef KEEP_CELL
+    if (width == 0 || height == 0) return;
+    uint x0 = min(at.x * width / CX, width - 1), x1 = min(max(x0 + 1, (at.x + 1) * width / CX), width);
+    uint y0 = min(at.y * height / CY, height - 1), y1 = min(max(y0 + 1, (at.y + 1) * height / CY), height);
+    uint across = max(1, (x1 - x0 + 23) / 24), down = max(1, (y1 - y0 + 23) / 24), count = 0;
+    for (uint y = y0; y < y1; y += down)
+        for (uint x = x0; x < x1; x += across) {
+            float3 c = radiance.Load(int3((int)x, (int)y, 0)).rgb;
+            bool sane = c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0 && c.r < 65100.0 && c.g < 65100.0 && c.b < 65100.0;
+            if (!sane) c = float3(0.0, 0.0, 0.0);
+            // (A lamp of one colour has little luma for its light.)
+            float peak = max(luma(c), 0.5 * max(c.r, max(c.g, c.b)));
+            sum += c / max(1.0, peak / 4.0);
+            count++;
+        }
+    float3 now = sum / (float)count;
+    float4 was = cells[at.y * CX + at.x];
+    bool kept = was.a > 0.0 && was.r >= 0.0 && was.g >= 0.0 && was.b >= 0.0 && was.r < 65100.0 && was.g < 65100.0 && was.b < 65100.0;
+    if (kept && follow < 1.0) {
+        float a = max(luma(now), 1e-5), b = max(luma(was.rgb), 1e-5);
+        if (!(jump > 0.0 && max(a / b, b / a) > jump)) now = lerp(was.rgb, now, clamp(follow * 3.0, 0.15, 0.35));
+    }
+    cells_out.Store4((at.y * CX + at.x) * 16, asuint(float4(now, 1.0)));
+#else
     for (uint y = 0; y < 5; y++)
         for (uint x = 0; x < 5; x++) {
             uint2 p = (uint2)(((float2)at.xy + (float2(x, y) + 0.5) / 5.0) * float2(width, height) / float2(CX, CY));
@@ -398,6 +422,7 @@ void main(uint3 at : SV_DispatchThreadID) {
             sum += c / max(1.0, luma(c) / 20.0);
         }
     cells_out.Store4((at.y * CX + at.x) * 16, asuint(float4(sum / 25.0, 1.0)));
+#endif
 }
 #endif
 
@@ -632,6 +657,13 @@ pub(crate) fn part(pass: &str) -> String {
         _ => "",
     };
     format!("#define {pass}\n{helpers}{SOURCE}")
+}
+
+/// Whether `VICTORY_AMBIENT_KEEP` asks for whole cells (`cell`): the `KEEP`
+/// pass with `KEEP_CELL`. From WinMac #233 (its keeping alone: its places, its
+/// coarse cells and its floors are not taken; GPL-3.0).
+pub(crate) fn keeps_cells(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("cell")
 }
 
 /// What one pass is given.
@@ -1069,6 +1101,46 @@ pub(crate) mod reference {
                     }
                 }
                 sum.map(|v| v / 25.0)
+            })
+            .collect()
+    }
+
+    /// The `KEEP` pass with `KEEP_CELL`: each cell the mean of all its
+    /// texels (up to 24 x 24), held to about 4, and from what it was (`was`;
+    /// its fourth part 0: nothing) a share of the way, unless it jumped.
+    pub(crate) fn keep_cells(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2], was: &[V4], follow: f32, jump: f32) -> Vec<V4> {
+        let span = |at: u32, size: u32, cells: u32| {
+            let from = (at * size / cells).min(size - 1);
+            let to = ((at + 1) * size / cells).max(from + 1).min(size);
+            (from..to).step_by((to - from).div_ceil(24) as usize)
+        };
+        (0..CELLS)
+            .map(|i| {
+                let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
+                for y in span(i / CX, size[1], CY) {
+                    for x in span(i % CX, size[0], CX) {
+                        let mut c = radiance(x, y);
+                        if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
+                            c = [0.0; 3];
+                        }
+                        let peak = luma(c).max(0.5 * c[0].max(c[1]).max(c[2]));
+                        for k in 0..3 {
+                            sum[k] += c[k] / (peak / 4.0).max(1.0);
+                        }
+                        count += 1.0;
+                    }
+                }
+                let mut now = sum.map(|v| v / count);
+                let [r, g, b, kept] = was[i as usize];
+                let was = [r, g, b];
+                if kept > 0.0 && follow < 1.0 {
+                    let (a, b) = (luma(now).max(1e-5), luma(was).max(1e-5));
+                    if !(jump > 0.0 && (a / b).max(b / a) > jump) {
+                        let part = (follow * 3.0).clamp(0.15, 0.35);
+                        now = [0, 1, 2].map(|k| was[k] + (now[k] - was[k]) * part);
+                    }
+                }
+                [now[0], now[1], now[2], 1.0]
             })
             .collect()
     }
@@ -1586,6 +1658,42 @@ mod tests {
         // Every texel sampled is inside the image, whatever its size.
         for size in [[1280, 720], [64, 36], [1, 1], [1921, 1081]] {
             keep(&|x, y| { assert!(x < size[0] && y < size[1], "{x} {y}"); [0.0; 3] }, size);
+        }
+    }
+
+    /// `VICTORY_AMBIENT_KEEP=cell`: every texel of a cell counts, so that a
+    /// lamp a pixel wide gives its cell the same light wherever in it it is
+    /// (of 25 texels it is in one or none); it counts for no more than 4, or
+    /// for 8 in its one colour; and a cell follows by a share, a jump at once.
+    #[test]
+    fn whole_cells_see_a_lamp_wherever_it_is_in_them() {
+        use super::reference::keep_cells;
+        assert!(keeps_cells(Some("cell")) && !keeps_cells(Some("1")) && !keeps_cells(None));
+        let (size, none) = ([1280, 720], vec![[0.0; 4]; CELLS as usize]);
+        let lamp = |at: (u32, u32), of: V3| move |x: u32, y: u32| if (x, y) == at { of } else { [0.0; 3] };
+        // A cell is 20 x 20 texels.
+        let mut sampled = std::collections::HashSet::new();
+        for at in [(2, 2), (3, 2), (0, 0), (19, 19), (7, 11)] {
+            let whole = keep_cells(&lamp(at, [100.0; 3]), size, &none, 1.0, 3.0);
+            assert!(near(whole[0][0], 4.0 / 400.0, 1e-3), "{at:?}: {:?}", whole[0]);
+            assert!(whole[1..].iter().all(|c| c[..3] == [0.0; 3]), "{at:?}");
+            sampled.insert(keep(&lamp(at, [100.0; 3]), size)[0][0] > 0.0);
+        }
+        assert_eq!(sampled.len(), 2, "the 25 texels see it in some places and not in others");
+        let red = keep_cells(&lamp((5, 5), [1000.0, 0.0, 0.0]), size, &none, 1.0, 3.0);
+        assert!(near(red[0][0], 8.0 / 400.0, 1e-3), "{:?}", red[0]);
+        // Twice the light: a share of the way; ten times: at once.
+        let grey = |v: f32| move |_: u32, _: u32| [v; 3];
+        let first = keep_cells(&grey(0.1), size, &none, 0.1, 3.0);
+        assert!(near(first[7][0], 0.1, 1e-4));
+        let next = keep_cells(&grey(0.2), size, &first, 0.1, 3.0);
+        assert!(near(next[7][0], 0.1 + 0.1 * 0.3, 1e-3), "{:?}", next[7]);
+        let jumped = keep_cells(&grey(1.0), size, &first, 0.1, 3.0);
+        assert!(near(jumped[7][0], 1.0, 1e-4));
+        // Inside the image, whatever its size, and every cell has a texel.
+        for size in [[1280, 720], [64, 36], [1, 1], [1921, 1081], [3840, 2160]] {
+            let cells = keep_cells(&|x, y| { assert!(x < size[0] && y < size[1], "{x} {y}"); [0.5; 3] }, size, &none, 1.0, 0.0);
+            assert!(cells.iter().all(|c| near(c[0], 0.5, 1e-4)), "{size:?}");
         }
     }
 

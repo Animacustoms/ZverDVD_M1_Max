@@ -698,6 +698,26 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And that with the median of a NaN and the sign of a zero before a
+    // reciprocal as the console has them (`VICTORY_MED3_NAN=1`); off, nothing.
+    let key = if options.fast_minmax && options.med3_nan {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"med3 nan 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And gathers at a level that read inside it alone
+    // (`VICTORY_GATHER_CLAMP=1`); off, nothing.
+    let key = if options.gather_clamp {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"gather clamp 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And reciprocals the host may take its own for (mac,
     // `VICTORY_RCP_FAST=1`); off, nothing.
     let key = if options.rcp_fast {
@@ -781,6 +801,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"store guard");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the writes that guard leaves out (`VICTORY_METAL_NOBOUNDS_ALL`,
+    // compute programs); off, nothing.
+    let key = if options.store_guard && options.store_guard_all {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"store guard all 1");
         *h.finalize().as_bytes()
     } else {
         key
@@ -914,6 +944,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         rect_vertices: false,
         // Per program (`host_shader_with`, `VICTORY_METAL_NOBOUNDS`).
         store_guard: false,
+        // Per compute program (`crate::pipeline::Shader::options`,
+        // `VICTORY_METAL_NOBOUNDS_ALL`).
+        store_guard_all: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),
@@ -926,6 +959,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_daz: crate::mac_switches::host_daz(),
         // mac: `VICTORY_FAST_MINMAX`.
         fast_minmax: crate::mac_switches::fast_minmax(),
+        gather_clamp: crate::mac_switches::gather_clamp(),
+        med3_nan: crate::mac_switches::med3_nan(),
         // mac: `VICTORY_RCP_FAST`.
         rcp_fast: crate::mac_switches::rcp_fast() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Rcp),
         // mac: `VICTORY_LOOP_CONSTANTS`.
@@ -999,7 +1034,7 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // The depth pyramid's first level from minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     // Stores kept inside their views in the programs built without bounds checks.
-    options.store_guard = crate::mac_switches::nobounds_for(container);
+    options.store_guard = crate::mac_switches::nobounds_for(container) || options.store_guard_all;
     // Reciprocals left exact where the host's own cost registers (mac).
     options.rcp_fast &= !crate::mac_switches::rcp_exact_for(container);
     // Loops' constants shared in the programs asked for, and in none built
@@ -1524,7 +1559,9 @@ mod tests {
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
     /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
-    /// `slots`: `Options::halves_site_slots`), without it to
+    /// `slots`: `Options::halves_site_slots`; `med3`: `Options::med3_nan`;
+    /// `gather`: `Options::gather_clamp`; `guard_all`:
+    /// `Options::store_guard_all`), without it to
     /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
     /// list of `crate::mac_switches::RCP_EXACT` is made from what they compile
     /// to.
@@ -1559,6 +1596,10 @@ mod tests {
                                 "nofence" => victory_shader::emit::Options { own_reads: with, ..base },
                                 "slots" => victory_shader::emit::Options { halves_site_slots: with, ..base },
                                 "rcp" => victory_shader::emit::Options { rcp_fast: with, ..base },
+                                "med3" => victory_shader::emit::Options { med3_nan: with, ..base },
+                                "gather" => victory_shader::emit::Options { gather_clamp: with, ..base },
+                                // (`VICTORY_METAL_NOBOUNDS_ALL`'s translation; the second is built without bounds checks.)
+                                "guard_all" => victory_shader::emit::Options { store_guard: with || base.store_guard, store_guard_all: with, ..base },
                                 other => panic!("VICTORY_TEST_DUMP_WHICH={other}"),
                             };
                             victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)

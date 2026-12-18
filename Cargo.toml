@@ -42,6 +42,9 @@ miniz_oxide = "0.9.1"
 # Whole-buffer DEFLATE/zlib (the C library is MIT, the bindings Apache-2.0):
 # the optional inflater of hardware decompression (victory-formats' `zlib`).
 libdeflate-sys = "1.27.1"
+# BCPack unpacking with AVX2 (MIT OR Apache-2.0), as in WinMac #263
+# (5f2e861): `VICTORY_BCPACK_FAST=1`.
+fast-bcpack = "=0.2.0"
 # Only for the inflate microtest (victory-formats' `zlib-rs` feature).
 zlib-rs = "0.6.9"
 walkdir = "2.5.1"
@@ -67,9 +70,16 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Across crates: the title's calls enter victory-hle and cross into
+# victory-gpu, and without this nothing is inlined over that line (as WinMac
+# #288 and #224 have it).
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = false
+codegen-units = 16

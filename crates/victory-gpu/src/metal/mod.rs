@@ -12,6 +12,7 @@ pub(crate) mod buffer_sources;
 pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
+pub(crate) mod frame_thread;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
@@ -29,6 +30,7 @@ pub(crate) mod streaming;
 pub(crate) mod texture;
 pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
+mod unpaid;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -69,6 +71,13 @@ pub(crate) struct Metal {
 
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
+/// The calling thread's processor time so far in nanoseconds; `None` without
+/// the Metal bridge, which asks macOS for it (Wine's own answer is the
+/// process's).
+pub fn thread_cpu_ns() -> Option<u64> {
+    metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
+}
+
 pub(crate) fn metal() -> Option<&'static Metal> {
     static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
@@ -276,7 +285,14 @@ impl Metal {
         self.pipeline_of_kind(0, dxil, 0, [0; 3])
     }
 
-    /// The bridge's compute pipeline entry: kind 0 makes one; 0x100, 0x200
+    /// [`Metal::compute_pipeline`] without the converter's bounds checks
+    /// (`VICTORY_METAL_NOBOUNDS_ALL`).
+    pub(crate) fn compute_pipeline_unchecked(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.pipeline_of_kind(0, dxil, 0, [1, 0, 0])
+    }
+
+    /// The bridge's compute pipeline entry: kind 0 makes one (without bounds
+    /// checks where the first word of `more` is 1); 0x100, 0x200
     /// and 0x300 are about the one at `plain` ([`Metal::without_bounds`],
     /// [`Metal::time_chain`]), with `more` in the first two thread words.
     fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 3]) -> Result<ComputePipeline, String> {

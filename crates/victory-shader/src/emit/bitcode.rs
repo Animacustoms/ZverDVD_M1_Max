@@ -366,6 +366,26 @@ impl Module {
         walk(self, v, &mut HashMap::new())
     }
 
+    /// Mac (`lower::Mac::med3_nan`): whether float `v` is a constant that is
+    /// a number (or the bits of one).
+    pub fn known_number(&self, v: V) -> bool {
+        let bits = match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => bits,
+                _ => return false,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, of) => match self.int_value(of) {
+                    Some(bits) => bits as u32,
+                    None => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        };
+        !f32::from_bits(bits).is_nan()
+    }
+
     /// Mac (`lower::Mac::host_daz`, from macbox-gdk 97e8ef7): whether `v` is
     /// a float add, subtract or multiply of type `ty`, or `dx.op.tertiary`
     /// FMad (46), with no operand [`Self::maybe_constant`] (the host's

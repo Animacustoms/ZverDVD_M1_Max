@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 24;
+pub(crate) const ABI: u64 = 25;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +48,7 @@ pub(crate) enum Call {
     MachLook = 19,
     MachName = 20,
     MachPoll = 21,
+    ThreadCpu = 22,
 }
 
 /// `mach_poll`: for `count` ports at `ports`, each one's Mach run state and
@@ -521,6 +522,16 @@ impl Bridge {
         // SAFETY: the entry's struct; with a wrong ABI it only writes it.
         unsafe { self.call(Call::Init, &mut init) };
         init.abi
+    }
+
+    /// The calling thread's processor time so far in nanoseconds, as macOS
+    /// counts it. (Under Wine `GetThreadTimes` gives the whole process's for
+    /// the calling thread, and 0 for another.)
+    pub(crate) fn thread_cpu_ns(&self) -> u64 {
+        let mut ns = 0u64;
+        // SAFETY: the entry's struct, one word it writes.
+        unsafe { self.call(Call::ThreadCpu, &mut ns) };
+        ns
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.

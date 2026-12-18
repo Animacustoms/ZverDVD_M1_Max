@@ -417,6 +417,35 @@ pub(crate) fn fast_minmax() -> bool {
     })
 }
 
+/// mac: [`fast_minmax`]'s medians of a NaN, and the zeros a reciprocal, a
+/// root or a logarithm reads, are the console's
+/// (`victory_shader::emit::Options::med3_nan`). Only with
+/// `VICTORY_MED3_NAN=1` (B3 and B5 of the 17 December bundle).
+pub(crate) fn med3_nan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_MED3_NAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_MED3_NAN=1: a median of a NaN is the least of the others, and a zero keeps its sign before a reciprocal (with VICTORY_FAST_MINMAX=1)");
+        }
+        on
+    })
+}
+
+/// mac: a gather at a level gives 0 for a texel outside the level without
+/// reading there (`victory_shader::emit::Options::gather_clamp`). Only with
+/// `VICTORY_GATHER_CLAMP=1` (A2 of the 17 December bundle).
+pub(crate) fn gather_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_GATHER_CLAMP").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_GATHER_CLAMP=1: gathers at a level read no texel outside it");
+        }
+        on
+    })
+}
+
 /// mac: the programs (the title's hashes) that keep exact reciprocals with
 /// `VICTORY_RCP_FAST=1`: compiled with the host's own they take more spill
 /// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program
@@ -499,13 +528,15 @@ pub(crate) enum Second {
     Loops = 2,
     NoFence = 3,
     Slots = 4,
+    /// Built without bounds checks, its writes guarded ([`nobounds_all`]).
+    Bounds = 5,
 }
 
 impl Second {
     /// Whether a program `VICTORY_METAL_NOBOUNDS` lists is made the second way
     /// too (both ways without bounds checks).
     pub(crate) fn with_nobounds(self) -> bool {
-        matches!(self, Second::NoFence | Second::Slots)
+        matches!(self, Second::NoFence | Second::Slots | Second::Bounds)
     }
 }
 
@@ -613,6 +644,7 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
         Second::Loops => loop_constants_list().as_ref().is_some_and(|l| l.is_empty() || l.iter().any(|h| h == hash)),
         Second::NoFence => nofence_programs().is_some_and(|p| p.take(hash)),
         Second::Slots => site_slots_programs().is_some_and(|p| p.take(hash)),
+        Second::Bounds => nobounds_all_takes(hash),
     }
 }
 
@@ -621,7 +653,8 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
 /// the compute programs it changes a second time with it; the bridge runs
 /// the second pipelines in every other window of the run. (Graphics programs
 /// are without it in both.) And so `=nofence` with `VICTORY_NOFENCE`, `=slots`
-/// with `VICTORY_HALVES_SITE_SLOTS`, in every other 64 presents.
+/// with `VICTORY_HALVES_SITE_SLOTS`, `=bounds_all` with [`nobounds_all`], in
+/// every other 64 presents.
 pub(crate) fn ab_second() -> Option<Second> {
     static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
@@ -629,6 +662,7 @@ pub(crate) fn ab_second() -> Option<Second> {
         Some("loops") if loop_constants() => Some(Second::Loops),
         Some("nofence") if nofence() => Some(Second::NoFence),
         Some("slots") if site_slots() => Some(Second::Slots),
+        Some("bounds_all") if nobounds_all() => Some(Second::Bounds),
         Some(ab @ ("rcp" | "loops" | "nofence" | "slots")) => {
             tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS, VICTORY_NOFENCE, VICTORY_HALVES_SITE_SLOTS) is off");
             None
@@ -948,6 +982,161 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(list)
+}
+
+/// mac: `VICTORY_METAL_LIGHT_TILES=3` (off by default; B2 of the 17 December
+/// bundle): draws with the light proxies' pixel program (5ad3a82b1c3cc63a,
+/// `ps_light_proxy_conservative`) are repeated with the viewport moved by half
+/// a pixel each way, eight times more. The title bins its lamps by drawing
+/// them over 32-pixel tiles and asks for conservative rasterization, which
+/// Metal has not: a lamp that touches a tile and not its middle is dropped from
+/// all of it, a dark square that moves with the camera. The program only adds
+/// lamps to a tile, so a repeat changes nothing already there. `5`: by
+/// quarters, 24 times more. From macbox-gdk #250 (bf3b58a, GPL-3.0), where
+/// every such pipeline was repeated (12 ms a frame): here that program alone.
+pub(crate) fn light_tiles(hash: &str) -> bool {
+    light_tile_steps() > 1 && hash == "5ad3a82b1c3cc63a"
+}
+
+/// The places an axis [`light_tiles`] samples a pixel at: 1 (off), 3 or 5.
+pub(crate) fn light_tile_steps() -> u32 {
+    static STEPS: OnceLock<u32> = OnceLock::new();
+    *STEPS.get_or_init(|| {
+        let steps = match std::env::var("VICTORY_METAL_LIGHT_TILES").ok().as_deref().map(str::trim) {
+            Some("3") => 3,
+            Some("5") => 5,
+            None | Some("" | "0" | "1") => 1,
+            Some(other) => {
+                tracing::warn!(other, "VICTORY_METAL_LIGHT_TILES is neither 0, 3 nor 5: off");
+                1
+            }
+        };
+        if steps > 1 {
+            tracing::info!(steps, "VICTORY_METAL_LIGHT_TILES: the light proxies' draws are repeated at parts of a pixel");
+        }
+        steps
+    })
+}
+
+/// mac: `VICTORY_METAL_UNORM_CLEARS=1` (off by default; E3 of the 17 December
+/// bundle): whole numbers cleared into a normalized texture are its channels'
+/// bits, as in D3D12 (255 into R8 is 1.0), not floats of that size (which all
+/// but 0 fill the channel). `crate::list::metal`'s `uint_clear_words`.
+pub(crate) fn unorm_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_UNORM_CLEARS").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_UNORM_CLEARS=1: whole numbers cleared into a normalized texture are its channels' bits");
+        }
+        on
+    })
+}
+
+/// mac: `VICTORY_METAL_BARRIER_AFTER_PIPES=<hash,...>` (unset: none; A3 of the
+/// 17 December bundle, from WinMac #254, 3056cd6, GPL-3.0): the compute
+/// programs, by the title's hashes, each of whose dispatches is followed by a
+/// barrier: for d511f57ab09c0a90, which clears the exposure's histogram, and
+/// whose reader the title does not make wait. An unreadable list is none.
+pub(crate) fn barrier_after(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BARRIER_AFTER_PIPES").unwrap_or_default())
+            .inspect(|list| {
+                if !list.is_empty() {
+                    tracing::info!(programs = ?list, "VICTORY_METAL_BARRIER_AFTER_PIPES: a barrier after each dispatch of these");
+                }
+            })
+            .unwrap_or_else(|bad| {
+                tracing::warn!(bad, "VICTORY_METAL_BARRIER_AFTER_PIPES: not a list of 16-digit hashes: none");
+                Vec::new()
+            })
+    });
+    list.iter().any(|h| h == hash)
+}
+
+/// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
+/// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
+/// title's is built without the converter's bounds checks, but those
+/// `VICTORY_METAL_BOUNDS_KEEP=<hashes>` names; graphics keep theirs. Their
+/// writes to buffer views of the heap stay inside the view
+/// (`victory_shader::emit::Options::store_guard_all`); their reads are not
+/// checked. One pipeline a program, unchecked. With
+/// `VICTORY_METAL_AB=bounds_all` two ([`Second::Bounds`]): in half A (64
+/// presents) each is translated and built as without the switch, with the
+/// checks and no guard (`VICTORY_METAL_NOBOUNDS`'s programs as ever), in B
+/// with the guards and without the checks. Read once; said once.
+pub(crate) fn nobounds_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_NOBOUNDS_ALL").ok().as_deref(), false);
+        if on {
+            tracing::info!(kept = ?bounds_kept(), "VICTORY_METAL_NOBOUNDS_ALL=1: compute programs are built without bounds checks, their writes kept inside their views");
+        }
+        on
+    })
+}
+
+/// `VICTORY_METAL_BOUNDS_KEEP`'s programs. An unreadable list keeps every
+/// program's checks (`None`): it was to keep some.
+fn bounds_kept() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BOUNDS_KEEP").unwrap_or_default())
+            .map_err(|bad| tracing::warn!(bad, "VICTORY_METAL_BOUNDS_KEEP: not a list of 16-digit hashes; every program keeps its bounds checks"))
+            .ok()
+    })
+    .as_deref()
+}
+
+/// Whether [`nobounds_all`] takes the compute program of hash `hash`.
+fn nobounds_all_takes(hash: &str) -> bool {
+    nobounds_all() && bounds_kept().is_some_and(|kept| !kept.iter().any(|h| h == hash))
+}
+
+/// [`nobounds_all_takes`] for a program's first translation and pipeline: in
+/// a run of halves those are as without the switch.
+pub(crate) fn nobounds_all_hash(hash: &str) -> bool {
+    !bounds_all_halves() && nobounds_all_takes(hash)
+}
+
+/// `VICTORY_METAL_AB=bounds_all` with [`nobounds_all`].
+fn bounds_all_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_all");
+        if asked && !nobounds_all() {
+            tracing::warn!("VICTORY_METAL_AB=bounds_all does nothing: its switch (VICTORY_METAL_NOBOUNDS_ALL=1) is off");
+        }
+        asked && nobounds_all()
+    })
+}
+
+/// How compute program `hash` is built for its bounds checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bounds {
+    /// With them.
+    Checked,
+    /// Without them, alone.
+    Unchecked,
+    /// With them, and a second pipeline without.
+    Both,
+}
+
+/// [`Bounds`] of program `hash`, with [`nobounds_all`] or without it (and in
+/// a run of its halves as without it: the other half's is [`Second::Bounds`]).
+pub(crate) fn bounds_of(hash: &str) -> Bounds {
+    bounds_by(nobounds_hash(hash), (nobounds_all() && !bounds_all_halves()).then(|| nobounds_all_hash(hash)))
+}
+
+/// `listed` by `VICTORY_METAL_NOBOUNDS`; `all`: the other switch, where it is
+/// on, and whether it takes the program.
+fn bounds_by(listed: bool, all: Option<bool>) -> Bounds {
+    match all {
+        None if listed => Bounds::Both,
+        None | Some(false) => Bounds::Checked,
+        Some(true) => Bounds::Unchecked,
+    }
 }
 
 /// How many programs `VICTORY_METAL_NOBOUNDS` lists.
@@ -2847,7 +3036,24 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod nobounds_tests {
-    use super::nobounds;
+    use super::{Bounds, bounds_by, nobounds};
+
+    /// Without `VICTORY_METAL_NOBOUNDS_ALL` (and in a run of its halves) a
+    /// listed program has both pipelines, the others their checks; with it the
+    /// programs it takes have the unchecked one alone, one kept its checks.
+    #[test]
+    fn each_program_is_built_for_what_runs_it() {
+        for (listed, all, want) in [
+            (false, None, Bounds::Checked),
+            (true, None, Bounds::Both),
+            (false, Some(true), Bounds::Unchecked),
+            (true, Some(true), Bounds::Unchecked),
+            (false, Some(false), Bounds::Checked),
+            (true, Some(false), Bounds::Checked),
+        ] {
+            assert_eq!(bounds_by(listed, all), want, "listed {listed}, all {all:?}");
+        }
+    }
 
     /// `VICTORY_METAL_NOBOUNDS`: a list of hashes, each once; anything else
     /// in it and nobody is listed.

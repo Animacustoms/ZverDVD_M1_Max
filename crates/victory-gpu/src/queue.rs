@@ -821,6 +821,9 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    #[cfg(windows)]
+    let _time = crate::metal::frame_thread::presenting();
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
     // What may run before the frame is shown does.

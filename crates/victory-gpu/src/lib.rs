@@ -141,6 +141,7 @@ mod primitive;
 // mac: a sampling profile of the process's threads (`VICTORY_PROFILE`).
 pub mod profile;
 pub mod query;
+mod queries;
 pub mod queue;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -319,6 +320,14 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     }
 }
 
+/// mac: the calling thread's processor time so far in nanoseconds, asked of
+/// macOS through the Metal bridge (`None` without it): under Wine
+/// `GetThreadTimes` gives the whole process's.
+#[cfg(windows)]
+pub fn metal_thread_cpu_ns() -> Option<u64> {
+    if metal::on() { metal::thread_cpu_ns() } else { None }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
@@ -369,6 +378,16 @@ pub use watch::{
 pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(shader_cache::under_wine)
+}
+
+/// [`shader_cache::runtime_options`], asked once: it asks Wine for its version
+/// twice and every switch, at each translation. Each is read once a run, so
+/// the answer is always the same. Here for the reason [`under_wine`] is.
+/// (After macbox-gdk #262, b32e877, GPL-3.0.)
+#[cfg(windows)]
+pub(crate) fn translation_options() -> victory_shader::emit::Options {
+    static OPTIONS: std::sync::OnceLock<victory_shader::emit::Options> = std::sync::OnceLock::new();
+    *OPTIONS.get_or_init(shader_cache::runtime_options)
 }
 
 /// A whole file, read without asking for its size or other metadata.

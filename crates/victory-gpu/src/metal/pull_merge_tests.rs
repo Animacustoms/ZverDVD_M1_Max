@@ -389,6 +389,109 @@ fn pulled_draws_in_runs_write_what_they_write_one_by_one() {
     cases(merging);
 }
 
+/// Copies beside compute work and pulled draws, one after another in one
+/// stream: each pass's records are copied into the one place all of them read
+/// theirs from, just before it, and what its kernels wrote is copied out just
+/// after it; every fourth pass follows another at once with the same records,
+/// so that its prep opens its own encoder (where a copy left one open before a
+/// pass, the prep goes there and the kernels have one of their own). Run it
+/// with `VICTORY_METAL_PULL_ONE_ENC=1` and
+/// `VICTORY_METAL_COPIES_IN_COMPUTE=1` together, each alone, and without: both
+/// move the encoders' boundaries the order hangs on.
+#[test]
+fn copies_between_pulled_passes_keep_their_order() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED copies_between_pulled_passes_keep_their_order: no Metal bridge or converter");
+        return;
+    }
+    const PASSES: usize = 24;
+    const DRAWS: usize = 12;
+    let m = metal().expect("the bridge");
+    let b = &mut Bench::new(m);
+    let (staged, kept, marks) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(64 << 20).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    // (Its lines say which path was taken after five seconds: 600 rounds.)
+    let rounds = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    for round in 0..rounds {
+        let merged = if round % 2 == 0 { 0 } else { b.merged.pipeline };
+        // (The fourth of each four draws what the third does.)
+        let again = |p: usize| p % 4 == 3;
+        let passes: Vec<Vec<Draw>> = (0..PASSES).map(|p| if again(p) { p - 1 } else { p }).map(|p| (0..DRAWS).map(|i| d([1, 0, 3, 2, 5][(i * (p + 1) + round) % 5])).collect()).collect();
+        let total = |draws: &[Draw]| draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
+        // (The ring starts again where the bridge's does: `pull_prep`.)
+        let first = *b.cursor;
+        if first + passes.iter().map(|p| total(p)).sum::<u64>() > RING {
+            break;
+        }
+        let mut s = Stream::default();
+        let (mut from, mut at) = (first, 0);
+        let mut places = Vec::new();
+        for (p, draws) in passes.iter().enumerate() {
+            for (i, draw) in draws.iter().enumerate() {
+                // SAFETY: the GPU is idle; inside the 64 KiB.
+                unsafe { (staged.cpu as *mut [u32; 4]).add(p * DRAWS + i).write([draw.groups, 1, 1, 0]) };
+            }
+            if !again(p) {
+                // (A dispatch of the bridge's own: an open compute encoder.)
+                s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                s.barrier();
+                s.copy((staged.handle, (16 * DRAWS * p) as u64), (b.args.handle, 0), (16 * DRAWS) as u64);
+                if p % 3 == 0 {
+                    s.barrier();
+                }
+            }
+            b.record(&mut s, draws, merged, false);
+            let bytes = total(draws);
+            places.push((from, at, bytes));
+            (from, at) = (from + bytes, at + bytes);
+            if p + 1 < PASSES && again(p + 1) {
+                continue;
+            }
+            if p % 3 != 1 {
+                s.barrier();
+            }
+            if p % 2 == 0 {
+                s.clear_uav(0, marks.handle, 4096 + 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                s.barrier();
+            }
+            for &(from, at, bytes) in &places[if again(p) { p - 1 } else { p }..] {
+                s.copy((b.ring.handle, from), (kept.handle, at), bytes);
+            }
+        }
+        assert!(from <= RING && at <= 64 << 20);
+        *b.cursor = from;
+        // SAFETY: the GPU is idle; the buffers' ranges. The records the passes
+        // read are there once copied alone.
+        unsafe {
+            std::ptr::write_bytes(b.args.cpu as *mut u8, 0, 16 * DRAWS);
+            std::ptr::write_bytes((b.ring.cpu + first as usize) as *mut u8, 0x5a, (from - first) as usize);
+            std::ptr::write_bytes(kept.cpu as *mut u8, 0x77, at as usize);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        for (p, (draws, (from, at, bytes))) in passes.iter().zip(places).enumerate() {
+            // SAFETY: the GPU is done; what was copied there.
+            let mut got = unsafe { std::slice::from_raw_parts((kept.cpu + at as usize) as *const u32, bytes as usize / 4) }.to_vec();
+            let mut place = 0;
+            for draw in draws {
+                let slots = u64::from(draw.groups) * THREADS;
+                for w in &mut got[(place + slots * STRIDE) as usize / 4..][..3 * slots as usize] {
+                    *w = w.wrapping_sub((from / STRIDE) as u32);
+                }
+                place += need(u64::from(draw.groups));
+            }
+            let want = Bench::model(draws, |_| PLAIN_Z);
+            assert_eq!(got.len(), want.len());
+            if let Some(k) = (0..got.len()).find(|&k| got[k] != want[k]) {
+                panic!("round {round}, pass {p}: dword {k} of {} is {:#x}, not {:#x}", got.len(), got[k], want[k]);
+            }
+        }
+    }
+    for h in [staged, kept, marks] {
+        m.release(h.handle);
+    }
+}
+
 /// `VICTORY_METAL_AB=merge` over its windows (`pull_say`, five seconds
 /// each): every pass runs wholly one by one or wholly in runs, with the
 /// right bytes in the ring, and both halves come, A first, in turn.

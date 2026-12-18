@@ -149,6 +149,10 @@ fn copies_beside_dispatches_land_in_order() {
     m.release(pipeline.handle);
 }
 
+/// The light estimate's cells and points are the bridge's, one set a process:
+/// its tests run one at a time.
+static LIGHT_ESTIMATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `VICTORY_METAL_LIGHT_EVERY=2`: the light estimate shows each frame's light
 /// without the switch; with it every second frame shows the light of the one
 /// before, never of an older one, and not where the near plane changed. The
@@ -160,6 +164,7 @@ fn the_light_estimate_is_gathered_every_frame_or_every_second() {
     use crate::ambient_estimate_set::{CX, CY, PX, PY, Pass, constants};
     let name = "the_light_estimate_is_gathered_every_frame_or_every_second";
     let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
     let every_second = std::env::var("VICTORY_METAL_LIGHT_EVERY").is_ok_and(|v| v == "2");
     let texture = |r| crate::metal::texture::texture(r).expect("a texture");
     let radiance = texture(crate::resource::test_target(64, 64, 26));
@@ -237,6 +242,129 @@ fn the_light_estimate_is_gathered_every_frame_or_every_second() {
         }
     }
     m.release(out.handle);
+}
+
+/// The light estimate on the GPU, in the bridge's own kernels, is that of the
+/// arithmetic on the CPU (`ambient_estimate_set::reference`), over two
+/// frames of a 1290 x 730 picture with lamps a pixel wide, texels that are no
+/// light and a wall of three depths. With `VICTORY_AMBIENT_KEEP=cell` the
+/// arithmetic is that one's, the second frame's cells a share of the way from
+/// the first's. (Run the suite with it and without.)
+#[test]
+fn the_light_estimate_is_the_arithmetics() {
+    use crate::ambient_estimate_set::{CX, CY, MIX, PX, PY, Pass, constants, keeps_cells, reference};
+    let name = "the_light_estimate_is_the_arithmetics";
+    let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var("VICTORY_METAL_LIGHT_EVERY").is_ok_and(|v| v == "2") {
+        println!("SKIPPED {name}: every second frame shows the one before");
+        return;
+    }
+    let cell = keeps_cells(std::env::var("VICTORY_AMBIENT_KEEP").ok().as_deref());
+    // (The 25 texels of a cell lie on no edge of a texel.)
+    const SIZE: [u32; 2] = [1290, 730];
+    const LIGHT: [u32; 2] = [128, 72];
+    let radiance_at = |frame: u32, x: u32, y: u32| -> [f32; 3] {
+        let gain = [1.0, 1.6][frame as usize];
+        // (A lamp every third cell, elsewhere in its cell in each.)
+        let (i, j) = (x / 20, y / 20);
+        if (i + 2 * j) % 3 == 0 && [x % 20, y % 20] == [(7 * i + 3 * frame) % 20, (11 * j + 5 * frame) % 20] {
+            return [[90.0, 70.0, 40.0], [400.0, 0.0, 0.0]][(i % 2) as usize];
+        }
+        match (x, y) {
+            (33, 47) => [f32::NAN, 1.0, 1.0],
+            (34, 47) => [f32::INFINITY, 0.0, 0.0],
+            (35, 47) => [-1.0, 0.5, 0.5],
+            _ if y > 500 => [0.02 * gain, 0.02 * gain, 0.03 * gain],
+            _ if x < 600 => [0.5 * gain, 0.2 * gain, 0.05 * gain],
+            _ => [0.05 * gain, 0.08 * gain, 0.3 * gain],
+        }
+    };
+    let depth_at = |x: u32, y: u32| if y > 50 { 0.1 } else if x < 50 { 0.03 } else { 0.02 };
+    let texture = |size: [u32; 2], format| crate::metal::texture::texture(crate::resource::test_texture_written(size[0].into(), size[1], format)).expect("a texture");
+    let (radiance, depth, light) = (texture(SIZE, 2), texture(LIGHT, 41), texture(LIGHT, 42));
+    let colours = m.new_buffer((SIZE[0] * SIZE[1] * 16) as usize).expect("a buffer");
+    let (depths, out) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    for y in 0..LIGHT[1] {
+        for x in 0..LIGHT[0] {
+            // SAFETY: the GPU is idle; inside the 64 KiB.
+            unsafe { (depths.cpu as *mut f32).add((y * LIGHT[0] + x) as usize).write(depth_at(x, y)) };
+        }
+    }
+    let scene = reference::Scene { depth: &depth_at, size: LIGHT, near: 0.1, tan_y: 0.45 };
+    let (mut was, mut slow) = (vec![[0.0f32; 4]; (CX * CY) as usize], [0.0f32; 4]);
+    for frame in 0..2u32 {
+        let given = Pass {
+            level: 0.75,
+            shade: [1.0, 0.6, 0.1, 0.45],
+            // (The first whole: the cells are another test's.)
+            follow: [1.0, 0.1][frame as usize],
+            most: 0.0,
+            size: SIZE,
+            flat: false,
+            air: 0.0,
+            slices: 0,
+            jump: 0.0,
+            fresh: 0.0,
+            dt: 0.25,
+            held: 0.5,
+            mix: MIX,
+            sky: [0.0, 0.0, 1.0],
+            floor: [0.0; 3],
+            sky_size: [0, 0],
+            reflect_least: 0.0,
+        };
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let [r, g, b] = radiance_at(frame, x, y);
+                // SAFETY: as above.
+                unsafe { (colours.cpu as *mut [f32; 4]).add((y * SIZE[0] + x) as usize).write([r, g, b, 1.0]) };
+            }
+        }
+        let bytes = |size| -> Vec<u8> { constants(&Pass { size, ..given }).into_iter().flat_map(u32::to_le_bytes).collect() };
+        let mut s = Stream::default();
+        let row = 16 * u64::from(SIZE[0]);
+        s.upload(colours.handle, 0, row, row * u64::from(SIZE[1]), radiance.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.upload(depths.handle, 0, 512, 512 * 72, depth.handle, 0, 0, [0; 3], [LIGHT[0], LIGHT[1], 1]);
+        s.barrier();
+        s.ambient(0, 0, radiance.handle, 0, [CX / 8, CY / 4, 1], &bytes(SIZE));
+        s.ambient(1, 0, radiance.handle, 0, [1, 1, 1], &bytes(SIZE));
+        s.ambient(2, 0, depth.handle, 0, [CX / 8, CY / 4, 1], &bytes(LIGHT));
+        s.ambient(3, 0, depth.handle, 0, [PX / 8, PY / 2, 1], &bytes(LIGHT));
+        s.ambient(4, light.handle, depth.handle, 0, [16, 9, 1], &bytes(LIGHT));
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [LIGHT[0], LIGHT[1], 1], out.handle, 0, 512, 512 * 72);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let there = |x, y| radiance_at(frame, x, y);
+        was = if cell {
+            reference::keep_cells(&there, SIZE, &was, given.follow, given.jump)
+        } else {
+            reference::keep(&there, SIZE).into_iter().map(|[r, g, b]| [r, g, b, 1.0]).collect()
+        };
+        let cells: Vec<reference::V3> = was.iter().map(|c| [c[0], c[1], c[2]]).collect();
+        slow = reference::mean(&cells, slow, given.follow, given.jump, given.dt);
+        let points = scene.gather(&cells, &scene.place());
+        // SAFETY: the GPU is done; 72 rows of 128 texels.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (LIGHT[0] * LIGHT[1]) as usize) };
+        let mut odd = Vec::new();
+        for (i, &got) in got.iter().enumerate() {
+            let p = [i as i32 % LIGHT[0] as i32, i as i32 / LIGHT[0] as i32];
+            let want = reference::unpack(reference::pack(scene.raise_over(p, &points, slow, &Pass { size: LIGHT, ..given }, [0.0; 3], [0.0; 3])));
+            let got = reference::unpack(got);
+            let top = got.iter().chain(&want).fold(0.0f32, |m, &v| m.max(v));
+            if (0..3).any(|k| (got[k] - want[k]).abs() > top / 50.0 + 1e-5) {
+                odd.push((p, got, want));
+            }
+        }
+        // (One at a depth's edge may round the other way.)
+        println!("{name}: whole cells {cell}, frame {frame}: {} of {} texels differ; the slow mean {slow:?}", odd.len(), got.len());
+        assert!(odd.len() <= got.len() / 100, "frame {frame}: {} texels, the first {:?}", odd.len(), &odd[..4.min(odd.len())]);
+    }
+    for b in [colours, depths, out] {
+        m.release(b.handle);
+    }
 }
 
 /// Title memory the write watch guards is read-only when it is wrapped;
