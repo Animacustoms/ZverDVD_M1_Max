@@ -247,6 +247,14 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    // leonida, from WinMac 6228e31: `VICTORY_PROCESS_PRIORITY=1` runs the
+    // process above normal so background host work does not starve audio.
+    if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "1") {
+        use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, SetPriorityClass};
+        // SAFETY: a plain process setting.
+        let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+        tracing::info!(set, "process runs above normal priority (VICTORY_PROCESS_PRIORITY=1)");
+    }
 }
 
 #[cfg(test)]
