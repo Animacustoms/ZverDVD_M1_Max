@@ -1061,7 +1061,10 @@ pub(crate) fn barrier_after(hash: &str) -> bool {
 /// makes what we replace with our own estimate (`VICTORY_AMBIENT=estimate`)
 /// or leave out (`VICTORY_ALPHA_LIGHT=0`). What they wrote stays as it last
 /// was; a program that reads it reads that. With `VICTORY_METAL_AB=skip` in
-/// every other 64 presents. Not `VICTORY_SKIP_PIPELINES`, which makes no
+/// every other 64 presents. On for a whole run (no halves) they never write
+/// at all, and their readers see the textures as they began: before it goes
+/// to the base that is to be run so and looked at (the review of 17
+/// December). Not `VICTORY_SKIP_PIPELINES`, which makes no
 /// pipeline at all and cannot turn by halves. An unreadable list is none.
 pub(crate) fn skip_dispatch(hash: &str) -> bool {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
