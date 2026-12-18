@@ -2161,18 +2161,17 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Remap);
     let mut g = guards();
     // mac: how often there is nothing of ours in the range, and the lock was
-    // taken for nothing (`VICTORY_METAL_DELIVERY_LOG=1`, log only).
-    if crate::delivery_log::on() {
+    // taken for nothing (`VICTORY_METAL_DELIVERY_LOG=1`, log only; every 8th
+    // remap is looked at, as the look is made under the lock).
+    if crate::delivery_log::remap_looked() {
         let none = |pages: Option<&usize>| pages.is_none();
-        if none(g.protected.range(first..last).next())
+        let empty = none(g.protected.range(first..last).next())
             && none(g.holders.range(first..last).next().map(|(page, _)| page))
             && none(g.open.range(first..last).next().map(|(page, _)| page))
             && none(g.vetted.range(first..last).next().map(|(page, _)| page))
             && none(g.alias_of.range(first..last).next().map(|(page, _)| page))
-            && !g.busy.iter().any(|&(a, b)| a < last && first < b)
-        {
-            crate::delivery_log::remap_empty();
-        }
+            && !g.busy.iter().any(|&(a, b)| a < last && first < b);
+        crate::delivery_log::remap_found(empty);
     }
     // What it showed is gone already: nothing to keep.
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);

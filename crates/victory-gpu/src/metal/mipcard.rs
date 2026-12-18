@@ -120,6 +120,23 @@ pub(crate) struct Hosted {
     bytes: u64,
     #[cfg(windows)]
     texture: OnceLock<Option<Arc<MetalTexture>>>,
+    /// mac: a thread has begun to make it ([`Self::texture`]): one that
+    /// comes meanwhile waits for that thread, and its wait is counted.
+    #[cfg(windows)]
+    making: std::sync::atomic::AtomicBool,
+}
+
+/// mac: asks for a handle's texture that found another thread making it,
+/// the time they waited for it (ns) and the longest such wait, since the
+/// line (`crate::mips::line`). With `VICTORY_MIPS_TEXTURE_EARLY=1` the
+/// maker may be a storage worker and the one that waits the drain on the
+/// submitting thread, which is on the frame's path (Timur's review of 18
+/// December): this is where it shows.
+static MET_MAKING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// [`MET_MAKING`] since the last call: asks, ns waited, the longest wait.
+pub(crate) fn take_met_making() -> [u64; 3] {
+    [0, 1, 2].map(|i| MET_MAKING[i].swap(0, Relaxed))
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +175,8 @@ impl Hosted {
             bytes,
             #[cfg(windows)]
             texture: OnceLock::new(),
+            #[cfg(windows)]
+            making: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -174,6 +193,27 @@ impl Hosted {
     /// The Metal texture, made here if it is not yet; none: Metal made none.
     #[cfg(windows)]
     pub(crate) fn texture(&self) -> Option<&Arc<MetalTexture>> {
+        // Made already: the usual case, one load.
+        if let Some(made) = self.texture.get() {
+            return made.as_ref();
+        }
+        // mac: another thread has begun to make it: this one waits for it
+        // below, and the wait is counted (log only).
+        let waiting = self.making.swap(true, Relaxed).then(std::time::Instant::now);
+        let made = self.texture_made();
+        if let Some(waiting) = waiting {
+            let ns = waiting.elapsed().as_nanos() as u64;
+            MET_MAKING[0].fetch_add(1, Relaxed);
+            MET_MAKING[1].fetch_add(ns, Relaxed);
+            MET_MAKING[2].fetch_max(ns, Relaxed);
+        }
+        made
+    }
+
+    /// [`Self::texture`]: made here unless it is made, or being made (then
+    /// this waits for it).
+    #[cfg(windows)]
+    fn texture_made(&self) -> Option<&Arc<MetalTexture>> {
         self.texture
             .get_or_init(|| {
                 let made = super::texture::for_handle(&resource_desc(&self.key), self.first).map(Arc::new);

@@ -2046,6 +2046,16 @@ pub(crate) fn line(frames: u64) {
     if early != 0 {
         tracing::info!("mip handles, {frames} frames: textures made by the storage worker that detiled their read {early}");
     }
+    // mac: asks for a handle's texture that waited for another thread's
+    // making of it (the drain behind a storage worker, with that switch).
+    let [met, ns, longest] = mipcard::take_met_making();
+    if met != 0 {
+        tracing::info!(
+            "mip handles, {frames} frames: a texture found being made by another thread {met} times, waited {:.2} ms in all, the longest {:.2} ms",
+            ns as f64 / 1e6,
+            longest as f64 / 1e6
+        );
+    }
     tracing::info!(
         "kept mip textures, {frames} frames: changes answered from a shown texture {}, from a kept one {}, not found {}; \
          reads not made {} ({:.1} MiB); textures kept {}, dropped for the ceiling {} ({:.1} MiB), kept ones replaced {}, \

@@ -28,8 +28,13 @@
 //!   recording threads: [`closed_list`]) are counted apart (series 5,
 //!   report_eva_delivery.md, instruments 1 and 3), and so are the takes that
 //!   were "other": a view's memory mapped anew (with how many found nothing
-//!   of the guards' in its range), a tracker made, a tracker gone, two
-//!   addresses linked.
+//!   of the guards' in its range, looked at for every 8th), a tracker made,
+//!   a tracker gone, two addresses linked.
+//!
+//!   The line's numbers against builds before series 5: the guard lock's
+//!   "other" is less by "view remaps", "new trackers", "trackers gone" and
+//!   "address links", which were in it; the faults' "other threads" is less
+//!   by "threads closing lists". Add them up to compare.
 //! - With the switch on, the "metal guards per frame" line too
 //!   (`crate::watch::frame_line`: faults on blocks found open and the like).
 //!
@@ -160,8 +165,14 @@ const ROW_NAMES: [&str; FAULT_ROWS] = ["other threads", "submitting", "presentin
 const ROW_ORDER: [usize; FAULT_ROWS] = [Role::Presents as usize, Role::Submits as usize, CLOSING, Role::Other as usize];
 /// Per row: write faults that took the lock, ns waited, longest wait (ns).
 static FAULT_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
-/// Remaps of a view's memory that found nothing of the guards' in their range.
+/// Remaps of a view's memory looked at ([`remap_looked`]: every
+/// [`REMAP_LOOK_EVERY`]th), and those of them that found nothing of the
+/// guards' in their range.
+static REMAPS_LOOKED: AtomicU64 = AtomicU64::new(0);
 static REMAPS_EMPTY: AtomicU64 = AtomicU64::new(0);
+static REMAPS: AtomicU64 = AtomicU64::new(0);
+/// A remap in this many is looked at.
+const REMAP_LOOK_EVERY: u64 = 8;
 
 thread_local! {
     static ROLE: Cell<Role> = const { Cell::new(Role::Other) };
@@ -198,11 +209,24 @@ fn fault_row(now: u64) -> usize {
     }
 }
 
-/// A remap of a view's memory found nothing of the guards' in its range
-/// (no page guarded, held by a tracker, open, vetted or linked): it took
-/// the lock for nothing.
-pub(crate) fn remap_empty() {
-    REMAPS_EMPTY.fetch_add(1, Relaxed);
+/// Whether this remap of a view's memory is one to look at: every
+/// [`REMAP_LOOK_EVERY`]th with the switch on. The look is some lookups made
+/// while the guard lock is held exclusively, the very lock this line
+/// measures, up to 160 times a frame in a dip (Timur's review of 18
+/// December): at every 8th it adds well under a microsecond to 20 holds a
+/// frame. Called under that lock, so the count is not contended.
+pub(crate) fn remap_looked() -> bool {
+    on() && REMAPS.fetch_add(1, Relaxed).is_multiple_of(REMAP_LOOK_EVERY)
+}
+
+/// A remap looked at found `empty`: nothing of the guards' in its range
+/// (no page guarded, held by a tracker, open, vetted, linked or being
+/// written): it took the lock for nothing.
+pub(crate) fn remap_found(empty: bool) {
+    REMAPS_LOOKED.fetch_add(1, Relaxed);
+    if empty {
+        REMAPS_EMPTY.fetch_add(1, Relaxed);
+    }
 }
 
 /// This thread did `role` on the queue (presenting outranks submitting).
@@ -301,12 +325,13 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!(
         "metal delivery split (per frame): second phase, thread time: {}; written pages hashed by what marked them \
-         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; view remaps that found nothing of the guards' in their range {:.1}; \
+         (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; of the view remaps looked at (every 8th) {} found nothing of the guards' in their range {}; \
          write faults' waits by thread: {}",
         steps.join(", "),
         marks.join(", "),
         guards.join("; "),
-        REMAPS_EMPTY.swap(0, Relaxed) as f64 / f,
+        REMAPS_LOOKED.swap(0, Relaxed),
+        REMAPS_EMPTY.swap(0, Relaxed),
         faults.join("; ")
     );
 }
