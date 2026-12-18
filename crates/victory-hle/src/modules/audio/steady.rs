@@ -31,10 +31,18 @@ static STREAMS: AtomicU64 = AtomicU64::new(0);
 static MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn on() -> bool {
-    retry()
+    super::super::priority::start_live();
+    retry() || super::super::priority::live_on()
 }
 
 fn retry() -> bool {
+    if super::super::priority::live_on() {
+        return super::super::priority::live().steady;
+    }
+    retry_static()
+}
+
+fn retry_static() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_AUDIO_STEADY").as_deref() == Ok("1"))
 }

@@ -67,8 +67,84 @@ pub(crate) fn audio_realtime() -> bool {
     })
 }
 
+/// leonida: `VICTORY_AUDIO_LIVE=1` makes the audio fixes switchable while the
+/// game runs, from `Z:\tmp\leonida-audio-live` (`steady=0|1 rt=0|1 prio=0|1`),
+/// read every 250 ms. Each change is logged (`leonida audio live`), so one run
+/// can measure each fix on and off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Live {
+    pub steady: bool,
+    pub rt: bool,
+    pub prio: bool,
+}
+
+pub(crate) fn live_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AUDIO_LIVE").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn parse_live(text: &str) -> Live {
+    let mut l = Live { steady: true, rt: true, prio: true };
+    for word in text.split_whitespace() {
+        let on = word.ends_with("=1");
+        match word.split('=').next() {
+            Some("steady") => l.steady = on,
+            Some("rt") => l.rt = on,
+            Some("prio") => l.prio = on,
+            _ => {}
+        }
+    }
+    l
+}
+
+static LIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b111);
+
+/// The current live settings (all on until the file says otherwise).
+pub(crate) fn live() -> Live {
+    let b = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    Live { steady: b & 1 != 0, rt: b & 2 != 0, prio: b & 4 != 0 }
+}
+
+/// Starts the file poller once; applies `rt` and `prio` on each change.
+pub(crate) fn start_live() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if !live_on() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("leonida audio live".into()).spawn(|| {
+            let mut last = live();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let Ok(text) = std::fs::read_to_string("Z:\\tmp\\leonida-audio-live") else { continue };
+                let now = parse_live(&text);
+                if now == last {
+                    continue;
+                }
+                LIVE.store(now.steady as u8 | (now.rt as u8) << 1 | (now.prio as u8) << 2, std::sync::atomic::Ordering::Relaxed);
+                if now.rt != last.rt {
+                    host::reapply(now.rt);
+                }
+                if now.prio != last.prio {
+                    host::process_priority(now.prio);
+                }
+                tracing::info!(steady = now.steady, rt = now.rt, prio = now.prio, "leonida audio live");
+                last = now;
+            }
+        });
+    });
+}
+
 /// Our XMA decoder thread starting: time critical under the switch.
+static DECODER_THREAD: OnceLock<u32> = OnceLock::new();
+
 pub(crate) fn audio_worker() {
+    #[cfg(windows)]
+    {
+        // SAFETY: a plain query.
+        let _ = DECODER_THREAD.set(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    }
+    start_live();
     if audio_realtime() {
         host::raise_current_to(TIME_CRITICAL);
     }
@@ -193,6 +269,49 @@ mod host {
         }
     }
 
+    /// Every thread the audio switch lifted, back to what it asked (`on`
+    /// false) or lifted again (`on` true).
+    pub(super) fn reapply(on: bool) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenThread, THREAD_SET_INFORMATION, THREAD_QUERY_INFORMATION};
+        let list: Vec<(u32, i32)> = lifted().clone();
+        let mut n = 0;
+        for (id, asked) in list {
+            if asked != super::HIGHEST {
+                continue;
+            }
+            let p = if on { super::TIME_CRITICAL } else { asked };
+            // SAFETY: a thread id we saw; a failed open is skipped.
+            let h = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, id) };
+            if !h.is_null() {
+                // SAFETY: the handle just opened.
+                n += unsafe { set(h, p) } as u32;
+                // SAFETY: as above.
+                unsafe { CloseHandle(h) };
+            }
+        }
+        if let Some(t) = super::DECODER_THREAD.get() {
+            // SAFETY: as above.
+            let h = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, *t) };
+            if !h.is_null() {
+                // SAFETY: as above.
+                unsafe { set(h, if on { super::TIME_CRITICAL } else { 0 }) };
+                // SAFETY: as above.
+                unsafe { CloseHandle(h) };
+            }
+        }
+        tracing::info!(on, threads = n, "leonida audio live: real-time threads reapplied");
+    }
+
+    pub(super) fn process_priority(on: bool) {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+        };
+        let class = if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+        // SAFETY: a plain process setting.
+        unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    }
+
     pub(super) fn raise_current_to(p: i32) {
         // SAFETY: a plain call on our own thread.
         if unsafe { set(GetCurrentThread(), p) } == 0 {
@@ -223,6 +342,49 @@ mod host {
     }
 
     #[allow(dead_code)]
+    /// Every thread the audio switch lifted, back to what it asked (`on`
+    /// false) or lifted again (`on` true).
+    pub(super) fn reapply(on: bool) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenThread, THREAD_SET_INFORMATION, THREAD_QUERY_INFORMATION};
+        let list: Vec<(u32, i32)> = lifted().clone();
+        let mut n = 0;
+        for (id, asked) in list {
+            if asked != super::HIGHEST {
+                continue;
+            }
+            let p = if on { super::TIME_CRITICAL } else { asked };
+            // SAFETY: a thread id we saw; a failed open is skipped.
+            let h = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, id) };
+            if !h.is_null() {
+                // SAFETY: the handle just opened.
+                n += unsafe { set(h, p) } as u32;
+                // SAFETY: as above.
+                unsafe { CloseHandle(h) };
+            }
+        }
+        if let Some(t) = super::DECODER_THREAD.get() {
+            // SAFETY: as above.
+            let h = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, *t) };
+            if !h.is_null() {
+                // SAFETY: as above.
+                unsafe { set(h, if on { super::TIME_CRITICAL } else { 0 }) };
+                // SAFETY: as above.
+                unsafe { CloseHandle(h) };
+            }
+        }
+        tracing::info!(on, threads = n, "leonida audio live: real-time threads reapplied");
+    }
+
+    pub(super) fn process_priority(on: bool) {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+        };
+        let class = if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+        // SAFETY: a plain process setting.
+        unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    }
+
     pub(super) fn raise_current_to(p: i32) {
         // SAFETY: a plain call on our own thread.
         if unsafe { set(GetCurrentThread(), p) } == 0 {
