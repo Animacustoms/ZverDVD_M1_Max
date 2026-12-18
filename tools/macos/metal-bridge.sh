@@ -3813,7 +3813,9 @@ static void skip_drop(u64 handle)
 // What must be true of a group is the list's word, which the bridge does not check: no dispatch of it writes what
 // another reads or writes, nor another's indirect arguments. For the last, VICTORY_METAL_BARRIER_FREE_CHECK=1 (tests
 // and a first run): after such a run the clamp runs again on the same arguments, with a budget of its own, and the
-// records that differ from the first are counted ("arguments changed"; any at all is a stop).
+// records that differ from the first are counted ("arguments changed"; any at all is a stop). (A record the first
+// look cut because the command buffer's budget of threads was spent differs too: the second look's budget is
+// whole. The budget is 2^27 threads a buffer.)
 // With VICTORY_METAL_AB=barrier_free, in every other AB_FRAMES presents. The mesh pull line says the counts.
 #define BF_MAX 1024
 static struct { u64 handle; int group; } bf_list[BF_MAX];
@@ -7360,12 +7362,12 @@ static void pull_say(void)
     if (atomic_load(&bf_n)) {
         const u64 not_sent = atomic_exchange(&bf_skipped, 0);
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_BARRIER_FREE: the title's barriers not sent %llu (%.1f a present), clamp batches "
-                      "gathered through one %llu, the longest run of dispatches with one not sent %llu", not_sent,
+                      "gathered through one %llu, the longest run of dispatches with one not sent %llu (an indirect one's records each)", not_sent,
                       presents ? (double)not_sent / (double)presents : 0.0, atomic_exchange(&bf_joined, 0), atomic_exchange(&bf_longest, 0));
         if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
         if (bf_check())
-            n += snprintf(line + n, sizeof line - n, ", records clamped again %llu, arguments changed %llu", atomic_exchange(&bf_checked, 0),
-                          atomic_exchange(&bf_changed, 0));
+            n += snprintf(line + n, sizeof line - n, ", records clamped again %llu, arguments changed %llu (or cut for the budget the first time)",
+                          atomic_exchange(&bf_checked, 0), atomic_exchange(&bf_changed, 0));
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pad_n()) {
@@ -9734,6 +9736,27 @@ static NTSTATUS submit(void *p)
             }
         }
         if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
+        // VICTORY_METAL_BARRIER_FREE_CHECK: both looks' records, copied after all of the buffer's work for the
+        // completed handler to compare (the scratch itself may be another command buffer's by then): a pair's first
+        // look, then its second, one pair after another.
+        id<MTLBuffer> bfc_buf = nil;
+        if (ok && bfc_pairs_ok) {
+            u64 bytes = 0;
+            for (int q = 0; q < bfc_pairs_ok; q++) bytes += 40ull * bfc_pairs[3 * q + 2];
+            bfc_buf = bytes ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+            if (bfc_buf) {
+                id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+                [copy waitForFence:fence];
+                u64 to = 0;
+                for (int q = 0; q < bfc_pairs_ok; q++) {
+                    const u64 size = 20ull * bfc_pairs[3 * q + 2];
+                    [copy copyFromBuffer:scratch sourceOffset:bfc_pairs[3 * q] toBuffer:bfc_buf destinationOffset:to size:size];
+                    [copy copyFromBuffer:scratch sourceOffset:bfc_pairs[3 * q + 1] toBuffer:bfc_buf destinationOffset:to + size size:size];
+                    to += 2 * size;
+                }
+                [copy endEncoding];
+            }
+        }
         // The mesh draws' arguments (`mq_*`): the scratch up to the last of them, copied after all of the buffer's
         // work for the completed handler to read.
         id<MTLBuffer> mq_buf = nil;
@@ -9823,12 +9846,14 @@ static NTSTATUS submit(void *p)
             (void)tlab;
             // VICTORY_METAL_BARRIER_FREE_CHECK: each record of the clamp's second look against its first.
             if (bfc_pairs) {
-                if (done.status == MTLCommandBufferStatusCompleted && scratch) {
-                    const uint8_t *sc = scratch.contents;
+                if (done.status == MTLCommandBufferStatusCompleted && bfc_buf) {
+                    const uint8_t *sc = bfc_buf.contents;
                     u64 checked = 0, changed = 0;
-                    for (int q = 0; q < bfc_pairs_ok; q++)
-                        for (u64 r = 0; r < bfc_pairs[3 * q + 2]; r++, checked++)
-                            changed += memcmp(sc + bfc_pairs[3 * q] + 20 * r, sc + bfc_pairs[3 * q + 1] + 20 * r, 20) != 0;
+                    for (int q = 0; q < bfc_pairs_ok; q++) {
+                        const u64 records = bfc_pairs[3 * q + 2];
+                        for (u64 r = 0; r < records; r++, checked++) changed += memcmp(sc + 20 * r, sc + 20 * (records + r), 20) != 0;
+                        sc += 40 * records;
+                    }
                     atomic_fetch_add(&bf_checked, checked);
                     atomic_fetch_add(&bf_changed, changed);
                     atomic_fetch_add(&bf_all[2], checked);
