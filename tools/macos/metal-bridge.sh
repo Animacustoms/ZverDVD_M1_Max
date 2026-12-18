@@ -739,6 +739,39 @@ static int mesh_count_on(void)
     if (on < 0) on = getenv("VICTORY_METAL_GPU_TIMES") != NULL;
     return on;
 }
+// The GPU's time in a slow frame (spec_series4_lada.md 2, part B; log only, with VICTORY_METAL_GPU_TIMES): a ring of
+// 64 frames by the number of presents before them; a command buffer's GPU time is added, when it is done, to the
+// frame it was submitted in, and three presents after a frame that took 100 ms or more from the present before, the
+// line "slow present N" says the frame's time and what the GPU ran of it. (The number is the present's, counted
+// here: victory-gpu's "slow frame N parts" counts frames its own way; the two are matched by time and length.)
+enum { SP_RING = 64 };
+static struct { u64 no, took_ns; _Atomic u64 gpu_ns, buffers, longest_ns; } sp_ring[SP_RING];
+static u64 sp_no; // presents so far: the frame command buffers are submitted in now (under the submit lock)
+static void sp_done(u64 frame, u64 gpu_ns)
+{
+    if (!mesh_count_on()) return;
+    typeof(sp_ring[0]) *c = &sp_ring[frame % SP_RING];
+    if (c->no != frame) return; // (done 64 presents late: its frame's place is another's)
+    atomic_fetch_add(&c->gpu_ns, gpu_ns);
+    atomic_fetch_add(&c->buffers, 1);
+    if (gpu_ns > atomic_load(&c->longest_ns)) atomic_store(&c->longest_ns, gpu_ns);
+}
+// A present `took_ns` after the one before (under the submit lock).
+static void sp_present(u64 took_ns)
+{
+    if (!mesh_count_on()) return;
+    sp_ring[sp_no % SP_RING].took_ns = took_ns;
+    sp_no++;
+    typeof(sp_ring[0]) *next = &sp_ring[sp_no % SP_RING];
+    next->no = sp_no; next->took_ns = 0;
+    atomic_store(&next->gpu_ns, 0); atomic_store(&next->buffers, 0); atomic_store(&next->longest_ns, 0);
+    if (sp_no < 4) return;
+    typeof(sp_ring[0]) *c = &sp_ring[(sp_no - 4) % SP_RING];
+    if (c->no == sp_no - 4 && c->took_ns >= 100000000ull)
+        fprintf(stderr, "victory_metal: slow present %llu: %.1f ms since the one before; gpu %.1f ms in %llu command buffers, the longest %.1f ms\n",
+                c->no + 1, (double)c->took_ns * 1e-6, (double)atomic_load(&c->gpu_ns) * 1e-6, atomic_load(&c->buffers),
+                (double)atomic_load(&c->longest_ns) * 1e-6);
+}
 static void mq_note(int kind, u64 groups, u64 threads)
 {
     atomic_fetch_add(&mq_cmds[kind], 1);
@@ -3656,6 +3689,8 @@ static u64 br_runs[BR_BUCKETS], br_run_dispatches[BR_BUCKETS], br_bars[3], br_sa
 // word, bits 40 to 42: 0 of no call with groups, 1 empty, 2 reader to writer, 3 writer to reader, 4 both unordered,
 // 5 general), and the runs as they would be were the empty ones not sent: all the title's groups allow to be
 // dropped without knowing the programs (spec_concurrent_timur.md, 7). Counted only: every barrier is sent as before.
+// (Those runs are the least such a switch would give: the group clamp would no longer stop at an empty barrier
+// either, as with VICTORY_METAL_BARRIER_FREE, which this count does not follow.)
 enum { BR_CLASSES = 6 };
 static const char *const br_class_name[BR_CLASSES] = {"of no groups", "empty", "reader to writer", "writer to reader", "both unordered", "general"};
 static u64 br_by_class[BR_CLASSES], br_runs2[BR_BUCKETS], br_run_dispatches2[BR_BUCKETS];
@@ -6801,6 +6836,7 @@ static void cp_frame(int half)
     static u64 last;
     const u64 now = now_ns(), took = last ? now - last : 0;
     last = now;
+    sp_present(took);
     if (!took) return;
     for (int k = 0; k < 2; k++) {
         const int h = k ? 2 : half;
@@ -7526,6 +7562,7 @@ static NTSTATUS submit(void *p)
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
         // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
         const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
+        const u64 sp_at = sp_no; // (the frame this command buffer is submitted in: "slow present")
         // VICTORY_METAL_BARRIER_FREE: whether this command buffer leaves its groups' barriers out.
         const int bf_now = atomic_load(&bf_n) && AB_ON("barrier_free");
         #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
@@ -9958,6 +9995,8 @@ static NTSTATUS submit(void *p)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
                 atomic_fetch_add(&ab_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             }
+            if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                sp_done(sp_at, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
