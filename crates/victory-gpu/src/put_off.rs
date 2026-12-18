@@ -67,6 +67,51 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether a list's Close leaves the slots put off to the heap sync, and in
+/// which frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseLeaves {
+    Off,
+    On,
+    /// On in every other 64 frames (`VICTORY_METAL_AB=close_slots`).
+    Halves,
+}
+
+fn close_leaves_set() -> CloseLeaves {
+    static SET: OnceLock<CloseLeaves> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "close_slots");
+        if !crate::switch::on("VICTORY_PUT_OFF_CLOSE_LEAVES") || !on() {
+            if asked {
+                tracing::warn!("VICTORY_METAL_AB=close_slots does nothing: its switches (VICTORY_PUT_OFF_CLOSE_LEAVES=1, VICTORY_MIRROR_PUT_OFF=1) are off");
+            }
+            return CloseLeaves::Off;
+        }
+        tracing::info!(halves = asked, "VICTORY_PUT_OFF_CLOSE_LEAVES=1: a list's Close makes none of the slots put off; the heap sync before the submission makes them");
+        if asked { CloseLeaves::Halves } else { CloseLeaves::On }
+    })
+}
+
+/// mac: `VICTORY_PUT_OFF_CLOSE_LEAVES=1` (off by default; series 5,
+/// report_eva_cpu2.md P1), with `VICTORY_MIRROR_PUT_OFF=1`: at a list's
+/// Close the recording thread makes none of the slots put off
+/// (`descriptor::sync_put_off_at_close`): they are left to the heap sync
+/// before the submission, which makes every slot Close left as it is
+/// (`MetalHeap::sync_put_off`), on the submitting thread. The recording
+/// threads made 13,799 slots a frame there in 5.49 ms, 2.2 ms the longest
+/// Close (the base of series 3); the submitting thread has that much to
+/// spare by the probe of series 2, as long as what it does under its hold
+/// of `BUILDING` does not hold the frame (the probe of series 4). The
+/// slots are the same and are made before anything reads them either way.
+/// With `VICTORY_METAL_AB=close_slots` in every other 64 frames.
+pub(crate) fn close_leaves() -> bool {
+    match close_leaves_set() {
+        CloseLeaves::Off => false,
+        CloseLeaves::On => true,
+        CloseLeaves::Halves => half_b(crate::frame::current()),
+    }
+}
+
 /// Whether the heap sync leaves out the slots put off that are made already,
 /// and in which frames.
 #[derive(Clone, Copy, PartialEq, Eq)]

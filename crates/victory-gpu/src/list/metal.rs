@@ -2669,8 +2669,9 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         crate::slow_frame::recorded(thread, reset_at.elapsed());
     }
-    // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`).
-    if put_off {
+    // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`);
+    // with `VICTORY_PUT_OFF_CLOSE_LEAVES=1` they are left to the heap sync.
+    if put_off && !crate::put_off::close_leaves() {
         crate::descriptor::sync_put_off_at_close();
     }
     crate::object::S_OK
