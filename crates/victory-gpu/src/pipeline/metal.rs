@@ -346,6 +346,10 @@ impl MetalPipeline {
             if let (Ok(p), Some(cs)) = (&made, compute) {
                 note_compute(&cs.hash, p.handle, &c, p.threads);
                 no_bounds(m, &cs.hash, p.handle, &c);
+                // mac (`VICTORY_METAL_SKIP_DISPATCH`): the bridge runs none of its dispatches.
+                if crate::mac_switches::skip_dispatch(&cs.hash) {
+                    m.skip_dispatches(p.handle);
+                }
                 second_half(m, cs, p, &layout);
             }
             return match made {

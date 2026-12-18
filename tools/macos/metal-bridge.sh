@@ -3619,9 +3619,46 @@ static int split_pipe(u64 handle)
     return found;
 }
 static void nb_drop(u64 handle);
+// VICTORY_METAL_SKIP_DISPATCH=<hashes> (none by default; C1 of series 3): the compute pipelines of the title's programs
+// it names (victory-gpu tells each when it is made: `make_pipeline`, kind 0x600), whose dispatches, direct and from a
+// buffer, are not encoded, nor the clamp of their groups: the ray chain's, whose light we make ourselves. The barriers
+// around them stay. With VICTORY_METAL_AB=skip, in every other AB_FRAMES presents.
+#define SKIP_MAX 1024
+static u64 skip_handles[SKIP_MAX];
+static _Atomic int skip_n;
+static _Atomic u64 skip_done; // dispatches left out, since the mesh pull line before
+static os_unfair_lock skip_lock = OS_UNFAIR_LOCK_INIT;
+static void skip_add(u64 handle)
+{
+    os_unfair_lock_lock(&skip_lock);
+    const int n = atomic_load(&skip_n);
+    if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
+    os_unfair_lock_unlock(&skip_lock);
+    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
+    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+}
+static int skip_has(u64 handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&skip_lock);
+    const int n = atomic_load(&skip_n);
+    for (int i = 0; i < n && !found; i++) found = skip_handles[i] == handle;
+    os_unfair_lock_unlock(&skip_lock);
+    return found;
+}
+static void skip_drop(u64 handle)
+{
+    if (!atomic_load(&skip_n)) return;
+    os_unfair_lock_lock(&skip_lock);
+    int n = atomic_load(&skip_n);
+    for (int i = 0; i < n; i++) if (skip_handles[i] == handle) { skip_handles[i] = skip_handles[--n]; break; }
+    atomic_store(&skip_n, n);
+    os_unfair_lock_unlock(&skip_lock);
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
+    skip_drop(handle);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -3753,6 +3790,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600) { // its dispatches are left out (VICTORY_METAL_SKIP_DISPATCH)
+        skip_add(a->handle);
         a->ok = 1;
         return 0;
     }
@@ -5411,7 +5453,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, sort, skip, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -5423,7 +5465,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6910,6 +6952,9 @@ static void pull_say(void)
                       "(%.1f a present), their x %u (%.1f a present)", d[PH_N00], presents ? (double)d[PH_N00] / (double)presents : 0.0,
                       d[PH_N00_X], presents ? (double)d[PH_N00_X] / (double)presents : 0.0);
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (atomic_load(&skip_n))
+        n += snprintf(line + n, sizeof line - n, "; dispatches left out (VICTORY_METAL_SKIP_DISPATCH) %llu", atomic_exchange(&skip_done, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pad_n()) {
         // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
         // this window's half, then the other.
@@ -7011,6 +7056,9 @@ static NTSTATUS submit(void *p)
         // `ab_now`: this command buffer's half; AB_ON(name): whether switch `name` works in it (`ab_for`).
         const int ab_now = atomic_load(&ab_b) != 0;
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
+        // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
+        const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
+        #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
         const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
@@ -7408,6 +7456,8 @@ static NTSTATUS submit(void *p)
                 if (!records) break;
                 if (o[0] >= 4 || (o[0] == 0 && o[9] == 1)) atomic_fetch_add(&rect_n[o[0] == 0], 1);
                 u64 off = ~0ull;
+                // (Before any encoder is asked for, and with no clamp of its groups: the scans below pass it over.)
+                if (o[0] == 2 && SKIPPED(o[8])) { atomic_fetch_add(&skip_done, 1); break; }
                 if (o[0] == 2) {
                     COMPUTE
                     // VICTORY_METAL_INDIRECT_NO_CLAMP=1: straight from the title's records.
@@ -7423,7 +7473,7 @@ static NTSTATUS submit(void *p)
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1)) n_jobs++;
+                                if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !indirect_direct(w + si + 1) && !SKIPPED(w[si + 9])) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
                                 break;
@@ -7440,7 +7490,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1] && !indirect_direct(co)) {
+                                    if (!clamped_at[sk] && co[4] && co[1] && !indirect_direct(co) && !SKIPPED(co[8])) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
@@ -7648,6 +7698,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
+                if (SKIPPED(o[0])) { atomic_fetch_add(&skip_done, 1); break; }
                 atomic_fetch_add(&disp_n, 1);
                 want_conc = serial_compute && conc_n && conc_pipe(o[0]);
                 // VICTORY_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that

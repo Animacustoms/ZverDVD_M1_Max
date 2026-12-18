@@ -68,6 +68,85 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_SKIP_DISPATCH`: the dispatches of a pipeline the bridge was
+/// told to leave out do not run, direct or from a buffer; those of another
+/// pipeline of the same program beside them do, and what stands behind them
+/// in the stream too. (count-test.hlsl adds the groups that ran to the first
+/// word of a page. With `VICTORY_METAL_AB=skip` in the shell's environment:
+/// the first half, where they all run.)
+#[cfg(victory_dxc_metal)]
+#[test]
+fn dispatches_left_out_do_not_run_and_their_neighbours_do() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "dispatches_left_out_do_not_run_and_their_neighbours_do";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let made = || m.compute_pipeline(&container);
+    let (kept, left) = match (made(), made()) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        (a, b) => panic!("pipelines: {:?} {:?}", a.err(), b.err()),
+    };
+    assert_ne!(kept.handle, left.handle);
+    m.skip_dispatches(left.handle);
+    let runs = !std::env::var("VICTORY_METAL_AB").is_ok_and(|v| v == "skip");
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let at = |k: usize| (k * PAGE) as u64;
+    // Records of indirect dispatches in page 8: (groups, 1, 1), 16 bytes each.
+    let records = |words: &mut [u32], groups: &[u32]| {
+        for (i, g) in groups.iter().enumerate() {
+            words[8 * PAGE / 4 + 4 * i..][..4].copy_from_slice(&[*g, 1, 1, 0]);
+        }
+    };
+    let words = memory.words();
+    words.fill(0);
+    records(words, &[3, 4, 5]);
+    let mut s = Stream::default();
+    let direct = |s: &mut Stream, p: &ComputePipeline, page: usize, groups: u32| {
+        s.dispatch(p.handle, p.threads, (0, 0), &(w.gpu + at(page)).to_le_bytes(), [groups, 1, 1]);
+    };
+    let from_buffer = |s: &mut Stream, p: &ComputePipeline, page: usize, record: u64| {
+        let arguments = (w.gpu + at(page)).to_le_bytes();
+        let what = stream::Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps: (0, 0), arguments: &arguments };
+        s.indirect(what, (w.handle, at(8) + 16 * record), 16, 1, None, 1 << 20);
+    };
+    // Kept and left in turns, with and without barriers between; into pages of their own.
+    direct(&mut s, &kept, 0, 2);
+    direct(&mut s, &left, 1, 6);
+    s.barrier();
+    direct(&mut s, &left, 1, 6);
+    direct(&mut s, &kept, 0, 7);
+    s.barrier();
+    from_buffer(&mut s, &kept, 2, 0);
+    from_buffer(&mut s, &left, 3, 1);
+    from_buffer(&mut s, &kept, 2, 2);
+    s.barrier();
+    from_buffer(&mut s, &left, 3, 1);
+    s.barrier();
+    direct(&mut s, &kept, 4, 1);
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let words = memory.words();
+    let counted = [0, 1, 2, 3, 4].map(|page| words[page * PAGE / 4]);
+    let all = [9, 12, 8, 8, 1];
+    assert_eq!(counted, if runs { [9, 0, 8, 0, 1] } else { all }, "{name}: groups counted by page");
+    for p in [kept, left] {
+        m.release(p.handle);
+    }
+    m.release(w.handle);
+}
+
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
 /// blit encoder's do: after the work before them, before the work behind, and
 /// in their order where one reads what another wrote. Sizes a kernel does not

@@ -273,6 +273,12 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0, 0]);
     }
 
+    /// `VICTORY_METAL_SKIP_DISPATCH`: the bridge leaves out every dispatch of
+    /// `pipeline` from now on (in the halves `VICTORY_METAL_AB=skip` gives it).
+    pub(crate) fn skip_dispatches(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
