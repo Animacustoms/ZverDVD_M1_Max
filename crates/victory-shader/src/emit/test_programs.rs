@@ -487,6 +487,31 @@ pub fn pixel() -> Vec<u8> {
     s.finish()
 }
 
+/// The container of a pixel program whose colour is the channels `read` of
+/// [`mesh`]'s attribute (bit `c`: channel `c`), and 0 in the others, which
+/// it does not read.
+pub fn pixel_reading(read: u8) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.push(SigElement { usage: read & 0xF, ..element("TEXCOORD", 0, 2, 1) });
+    s.outputs.push(element("SV_Target", 16, 0, 0));
+    let b = s.entry;
+    let mut values = Vec::new();
+    for c in 0..4u8 {
+        values.push(if read >> c & 1 != 0 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+            s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args)
+        } else {
+            s.m.f32(0)
+        });
+    }
+    for (c, v) in values.into_iter().enumerate() {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c as u8), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 fn system(name: &str, kind: u8, row: u32) -> SigElement {
     SigElement { comp: 5, cols: 1, usage: 1, ..element(name, kind, 0, row) }
 }
