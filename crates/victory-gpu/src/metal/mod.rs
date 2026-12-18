@@ -534,6 +534,26 @@ impl Metal {
         // SAFETY: the entry's struct; `memory` holds the region's rows.
         unsafe { self.bridge.call(Call::Region, &mut a) };
     }
+
+    /// Uploads the whole of `level` (of `size`) of a shared 2D texture from
+    /// `memory`, rows `row_bytes` apart, on the CPU.
+    #[cfg(all(test, victory_dxc_metal))]
+    pub(crate) fn texture_level(&self, texture: Handle, level: u32, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
+        let mut a = RegionArgs {
+            texture,
+            write: 1,
+            level: u64::from(level),
+            width: u64::from(size.0),
+            height: u64::from(size.1),
+            depth: 1,
+            memory: memory as u64,
+            row_bytes: row_bytes as u64,
+            image_bytes: (row_bytes * size.1 as usize) as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; `memory` holds the level's rows.
+        unsafe { self.bridge.call(Call::Region, &mut a) };
+    }
 }
 
 /// The window's layer and what presenting cost.
