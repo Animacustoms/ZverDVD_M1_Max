@@ -350,6 +350,10 @@ impl MetalPipeline {
                 if crate::mac_switches::skip_dispatch(&cs.hash) {
                     m.skip_dispatches(p.handle);
                 }
+                // mac (`VICTORY_METAL_BARRIER_RUNS_OF`): its encoders' barriers are counted apart (log only).
+                if crate::mac_switches::barrier_runs_of(&cs.hash) {
+                    m.watch_barrier_runs(p.handle, u64::from_str_radix(&cs.hash, 16).unwrap_or(0));
+                }
                 second_half(m, cs, p, &layout);
             }
             return match made {

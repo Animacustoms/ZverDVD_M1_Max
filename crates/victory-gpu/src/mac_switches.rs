@@ -1083,6 +1083,21 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac: `VICTORY_METAL_BARRIER_RUNS_OF=<hash,...>` (unset: none; log only, with
+/// `VICTORY_METAL_BARRIER_RUNS=1`): the compute programs, by the title's
+/// hashes, whose encoders the bridge's barrier lines count apart (those
+/// whose first dispatch is theirs). An unreadable list is none.
+pub(crate) fn barrier_runs_of(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BARRIER_RUNS_OF").unwrap_or_default()).unwrap_or_else(|bad| {
+            tracing::warn!(bad, "VICTORY_METAL_BARRIER_RUNS_OF: not a list of 16-digit hashes: none");
+            Vec::new()
+        })
+    });
+    list.iter().any(|h| h == hash)
+}
+
 /// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
 /// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
 /// title's is built without the converter's bounds checks, but those

@@ -287,6 +287,12 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
     }
 
+    /// `VICTORY_METAL_BARRIER_RUNS_OF`: the bridge counts apart the compute
+    /// encoders that begin with `pipeline`, of the title's program `hash`.
+    pub(crate) fn watch_barrier_runs(&self, pipeline: Handle, hash: u64) {
+        let _ = self.pipeline_of_kind(0x700, &[], pipeline, [hash, 0, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {

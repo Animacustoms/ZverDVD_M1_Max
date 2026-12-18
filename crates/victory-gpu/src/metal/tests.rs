@@ -147,6 +147,70 @@ fn dispatches_left_out_do_not_run_and_their_neighbours_do() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_BARRIER_RUNS=1`: the bridge's two lines on the title's
+/// compute dispatches between barriers. Nothing is checked here (the lines go
+/// to the bridge's stderr); a frame is three dispatches of a watched
+/// pipeline, a barrier, one of another, a barrier, and two of the watched one
+/// from a buffer, so the lines are to say, a present: runs of 1, 2 and 3-4
+/// one each (1, 2 and 3 dispatches), the title's barriers 2; and of the
+/// watched program two encoders a present (the group clamp ends the first,
+/// or with `VICTORY_METAL_CLAMP_NO_SPLIT=1` one, with a barrier of the
+/// clamp's), an encoder with 2 direct and 1 from a buffer, the longest run
+/// 2.5 and the most 3.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]
+fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "the_barrier_runs_lines_count_the_dispatches_between_barriers";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let (watched, other) = (m.compute_pipeline(&container).expect("a pipeline"), m.compute_pipeline(&container).expect("a pipeline"));
+    m.watch_barrier_runs(watched.handle, 0x0123_4567_89ab_cdef);
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let words = memory.words();
+    words.fill(0);
+    for i in 0..2 {
+        words[8 * PAGE / 4 + 4 * i..][..4].copy_from_slice(&[2, 1, 1, 0]);
+    }
+    let start = std::time::Instant::now();
+    let mut frames = 0u32;
+    while start.elapsed() < Duration::from_millis(5600) {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let mut s = Stream::default();
+        let arguments = w.gpu.to_le_bytes();
+        for _ in 0..3 {
+            s.dispatch(watched.handle, watched.threads, (0, 0), &arguments, [1, 1, 1]);
+        }
+        s.barrier();
+        s.dispatch(other.handle, other.threads, (0, 0), &arguments, [1, 1, 1]);
+        s.barrier();
+        for record in 0..2u64 {
+            let what = stream::Indirect::Dispatch { pipeline: watched.handle, threads: watched.threads, heaps: (0, 0), arguments: &arguments };
+            s.indirect(what, (w.handle, (8 * PAGE) as u64 + 16 * record), 16, 1, None, 1 << 20);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    println!("{frames} frames");
+    for p in [watched, other] {
+        m.release(p.handle);
+    }
+    m.release(w.handle);
+}
+
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
 /// blit encoder's do: after the work before them, before the work behind, and
 /// in their order where one reads what another wrote. Sizes a kernel does not
