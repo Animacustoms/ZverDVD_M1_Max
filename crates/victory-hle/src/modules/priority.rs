@@ -231,19 +231,45 @@ mod host {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, GetThreadId, GetThreadPriority as get, OpenThread,
-        SetThreadPriority as set, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+        SetThreadPriority as set, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION, WaitForSingleObject,
     };
+
+    /// `SYNCHRONIZE`: the right to wait for a thread's end.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     use super::{ABOVE_NORMAL, Halves, IDLE, LOWEST, Mode, given_in, half_words, idle_halves, read_back};
 
-    /// The threads given (or, by halves, at times given) another priority
-    /// than the title asked, with what it asked (few: a list).
-    static LIFTED: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
+    /// A thread given (or, by halves, at times given) another priority than
+    /// the title asked.
+    struct Lifted {
+        id: u32,
+        /// What the title asked.
+        asked: i32,
+        /// By halves (`VICTORY_METAL_AB=idle`): a handle of ours to the
+        /// thread, open while it is listed; 0: none. The halves' thread sets
+        /// the priority through it, never by the thread's number: while a
+        /// handle is open the number is not given to another thread, so a
+        /// thread that ended is never mistaken for one made after it
+        /// (Timur's review of 18 December).
+        handle: usize,
+    }
 
-    fn lifted() -> std::sync::MutexGuard<'static, Vec<(u32, i32)>> {
+    impl Drop for Lifted {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: a handle of ours, closed once.
+                unsafe { CloseHandle(self.handle as *mut c_void) };
+            }
+        }
+    }
+
+    /// The threads lifted (few: a list).
+    static LIFTED: Mutex<Vec<Lifted>> = Mutex::new(Vec::new());
+
+    fn lifted() -> std::sync::MutexGuard<'static, Vec<Lifted>> {
         LIFTED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -272,17 +298,20 @@ mod host {
                     // Under the list's lock, as the title's own asks are
                     // (`set_priority`): a thread it has just set otherwise
                     // is in the list no more.
-                    let list = lifted();
-                    for &(id, _) in list.iter().filter(|&&(_, asked)| asked == IDLE) {
-                        // SAFETY: a thread's number; null if it is gone.
-                        let handle = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, id) };
-                        if !handle.is_null() {
-                            // SAFETY: an open handle, closed once.
-                            unsafe {
-                                set(handle, if now { LOWEST } else { IDLE });
-                                CloseHandle(handle);
-                            }
+                    let mut list = lifted();
+                    // A thread that ended goes (its handle is closed with it).
+                    // SAFETY: handles of ours, open while listed; a wait of no time.
+                    list.retain(|t| {
+                        let gone = t.handle != 0 && unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } == WAIT_OBJECT_0;
+                        if gone {
+                            // (Said, so that its halves are not counted on after it.)
+                            tracing::info!(thread = t.id, asked = t.asked, "VICTORY_METAL_AB=idle: a thread of the halves' list is gone (it ended); it is turned no more");
                         }
+                        !gone
+                    });
+                    for t in list.iter().filter(|t| t.asked == IDLE && t.handle != 0) {
+                        // SAFETY: a handle of ours to a living thread.
+                        unsafe { set(t.handle as *mut c_void, if now { LOWEST } else { IDLE }) };
                     }
                 }
             };
@@ -293,22 +322,30 @@ mod host {
     }
 
     pub(super) fn set_priority(mode: Mode, thread: *mut c_void, asked: i32) -> i32 {
-        let given = given_in(mode, asked, idle_lifted());
         // The list is held over the call, so that the halves' thread never
-        // sets a thread between the title's ask and its entry's change.
+        // sets a thread between the title's ask and its entry's change; and
+        // the half is read under it, so that a turn of the halves is either
+        // before this ask or sees its entry.
         let mut list = lifted();
+        let given = given_in(mode, asked, idle_lifted());
         // SAFETY: the title's own handle and value, passed on.
         let ok = unsafe { set(thread, given) };
         // SAFETY: as above; 0 for a handle that is not a thread's.
         let id = unsafe { GetThreadId(thread) };
         if ok != 0 && id != 0 {
-            list.retain(|&(t, _)| t != id);
-            // An idle thread is listed in half A too: the halves' thread turns it.
-            let idle = mode.idle && asked == IDLE;
-            if given != asked || idle {
-                list.push((id, asked));
+            list.retain(|t| t.id != id);
+            // By halves an idle thread is listed in half A too, with a handle
+            // of ours for the halves' thread to turn it by.
+            let turned = mode.idle && asked == IDLE && idle_halves();
+            if given != asked || turned {
+                // SAFETY: a thread's number, of a thread that lives (the title holds a handle to it); null if refused.
+                let handle = if turned { unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) } as usize } else { 0 };
+                if turned && handle == 0 {
+                    tracing::warn!(thread = id, "VICTORY_METAL_AB=idle: no handle to an idle thread; it stays as set now");
+                }
+                list.push(Lifted { id, asked, handle });
             }
-            if idle && idle_halves() {
+            if turned {
                 turn_with_the_halves();
             }
         }
@@ -339,7 +376,7 @@ mod host {
         if id == 0 || (now != ABOVE_NORMAL && now != LOWEST) {
             return now;
         }
-        let asked = lifted().iter().find(|&&(t, _)| t == id).map(|&(_, asked)| asked);
+        let asked = lifted().iter().find(|t| t.id == id).map(|t| t.asked);
         read_back(now, asked)
     }
 
