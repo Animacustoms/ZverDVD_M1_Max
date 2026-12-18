@@ -332,24 +332,6 @@ fn process(
     result: &mut ApuResult,
 ) {
     let channels = decoder.channels();
-    {
-        // leonida: how often the title asks for a pitch other than 1, which
-        // this decoder does not apply (logged every 4096th command).
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static ALL: AtomicU64 = AtomicU64::new(0);
-        static BENT: AtomicU64 = AtomicU64::new(0);
-        let (ramp, target, first, count) = (
-            command.pitch_ramp,
-            command.target_pitch,
-            command.first_frame,
-            command.frame_count,
-        );
-        let n = ALL.fetch_add(1, Relaxed) + 1;
-        let bent = BENT.fetch_add(u64::from((target - 1.0).abs() > 1e-4 || ramp != 0.0), Relaxed);
-        if n % 4096 == 0 {
-            tracing::info!(n, bent, target, ramp, first, count, "leonida apu pitch");
-        }
-    }
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
     result.input = input;
