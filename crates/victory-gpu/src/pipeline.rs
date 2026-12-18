@@ -1124,6 +1124,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
                 }
                 Err(e) => {
                     tracing::info!(mesh = %ms.hash, error = %e, "mesh pull: compute form not translated; no pull variant");
+                    PULL_REFUSED_WHY.with(|why| *why.borrow_mut() = e.to_string());
                     None
                 }
             }
@@ -1134,6 +1135,18 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
         metal::lean_form_made();
     }
     result
+}
+
+thread_local! {
+    /// Why the last compute form this thread asked [`translate_pull`] for
+    /// was not translated (a form found in its table says none).
+    static PULL_REFUSED_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Why the last compute form this thread asked [`translate_pull`] for was
+/// not translated, if it said; taken.
+pub(crate) fn pull_refused_why() -> String {
+    PULL_REFUSED_WHY.with(|why| std::mem::take(&mut *why.borrow_mut()))
 }
 
 /// mac: `VICTORY_METAL_PULL_LEAN=<list>` (unset: none; series 4, the game

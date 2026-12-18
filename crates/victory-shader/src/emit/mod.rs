@@ -1500,6 +1500,21 @@ pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
     if less { PullKept::Lean(keep) } else { PullKept::Whole }
 }
 
+/// Mac ([`PullKeep::half`], `VICTORY_METAL_PULL_LEAN=f16`): whether the
+/// lean form of the mesh program in console `container` with `keep` has an
+/// element to hold as its 16 bits: one the console declares a 16-bit float,
+/// with a channel kept. A form without one is the same program with `half`
+/// or without, so it is asked for without (under the shader cache key of
+/// `reads` alone: Eva's review of 18 December). Read from the container's
+/// output signature, in its order, as the translation reads it.
+pub fn pull_packs(container: &[u8], keep: &PullKeep) -> bool {
+    let Some(outputs) = Container::parse(container).ok().and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok()) else {
+        return false;
+    };
+    let half = PullKeep { half: true, ..*keep };
+    lower::mesh::pull_places(&outputs, Some(&half)).0.iter().any(|p| p.is_some_and(|p| p.packed))
+}
+
 /// Mac ([`Options::mesh_pull`]): what a compute form's container holds: the
 /// bytes of a vertex in the scratch ring, the vertex program's container
 /// (without a root signature; it binds the ring alone, root SRV
@@ -3040,6 +3055,41 @@ mod tests {
         assert_eq!(shape(&lean), shape(&pull_vertex(&outs)));
         assert_ne!(lean, pull_vertex(&outs));
         assert_eq!(pull_vertex_with(&outs, None), pull_vertex(&outs));
+    }
+
+    /// [`pull_packs`]: a lean form asks for `half` only where a kept
+    /// element is one the console declares a 16-bit float.
+    #[test]
+    fn a_form_packs_only_where_a_kept_element_is_a_16_bit_float() {
+        let el = |kind: u8, row: u32, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        let outs = [el(3, 0, 4), el(0, 1, 4), el(0, 2, 2)];
+        // The console's signature: element 1 a 16-bit float (component type 6), the rest 32-bit.
+        let mut part = container::signature(&outs, false);
+        part[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&6u32.to_le_bytes());
+        let console = crate::dxbc::build(&[(FourCC::OSG1, &part)]);
+        let read = signature(&part).unwrap();
+        assert_eq!(read.iter().map(|e| e.half).collect::<Vec<_>>(), [false, true, false]);
+        let mut keep = PullKeep { count: 3, masks: [0; 32], half: false };
+        keep.masks[..3].copy_from_slice(&[0b1111, 0b0011, 0b0011]);
+        assert!(pull_packs(&console, &keep));
+        // The 16-bit element kept in no channel: nothing to pack.
+        keep.masks[1] = 0;
+        assert!(!pull_packs(&console, &keep));
+        // No 16-bit element at all.
+        let plain = crate::dxbc::build(&[(FourCC::OSG1, &container::signature(&outs, false))]);
+        assert!(!pull_packs(&plain, &PullKeep { count: 3, masks: [0b1111; 32], half: false }));
+        assert!(!pull_packs(b"not a container", &keep));
     }
 
     /// `PullKeep::half`: an element the console holds as 16-bit floats takes
