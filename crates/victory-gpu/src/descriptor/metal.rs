@@ -157,7 +157,7 @@ fn building_short() -> bool {
 
 /// Slots a heap sync makes under one hold of `BUILDING` with the switch
 /// (to the end of the stripe it is in).
-const SHORT_CHUNK: usize = 256;
+pub(crate) const SHORT_CHUNK: usize = 256;
 
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]
@@ -1908,6 +1908,41 @@ impl MetalHeap {
         (drop_item, wrap_noted)
     }
 
+    /// `VICTORY_SAMPLER_SECOND_BIAS=1` with `VICTORY_METAL_AB=bias2`, at a
+    /// turn of the halves: every slot of this sampler heap (its title slots
+    /// from `start`, `step` apart) that holds a console sampler with a
+    /// second bias is made again from its record, as it is now to be; the
+    /// slots made. A slot written meanwhile is left to its writer.
+    pub(crate) fn remake_biased_samplers(&self, start: u64, step: u64) -> u64 {
+        if !self.sampler {
+            return 0;
+        }
+        let mut made = 0;
+        for index in 0..self.count {
+            let i = index as usize;
+            let key = self.keys[i].load(Ordering::Acquire);
+            if key == 0 || key == FORGOTTEN_KEY {
+                continue;
+            }
+            // (The pin is dropped after the locks below, outside them.)
+            let Some((view, recorded)) = super::view_and_key(start + u64::from(index) * step) else { continue };
+            let View::ConsoleSampler(words) = &*view else { continue };
+            if recorded != key || !crate::sampler::has_second_bias(words) {
+                continue;
+            }
+            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            if self.keys[i].load(Ordering::Acquire) != key {
+                continue;
+            }
+            let mut meta = SlotMeta::default();
+            let entry = entry(&view, true, &mut meta);
+            self.set(index, entry, false, None);
+            made += 1;
+        }
+        made
+    }
+
     /// Makes slot `index`'s entry from the title's record at `handle`.
     pub(crate) fn mirror(&self, index: u32, handle: u64) {
         if index >= self.count {
@@ -2557,7 +2592,8 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::ConsoleSampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
-            let d = crate::sampler::console(words, true);
+            // mac (`VICTORY_SAMPLER_SECOND_BIAS=1`): with its second bias, in the halves that have it.
+            let d = crate::sampler::console_with(words, true, crate::sampler::second_bias_now());
             if crate::sampler::takes_an_extreme(d.Filter.0 as u32) {
                 crate::sampler::note_extreme(d.Filter.0 as u32, words);
             }
@@ -5934,6 +5970,54 @@ mod tests {
         assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 7, 0), "slot forgotten after moving twin");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_SAMPLER_SECOND_BIAS=1` with `VICTORY_METAL_AB=bias2`: at a
+    /// turn of the halves the slots that hold a console sampler with a
+    /// second bias are made again, with it or without as the half is (the
+    /// bias is a slot's third word), and no other slot is.
+    #[test]
+    fn at_a_turn_of_the_halves_only_the_samplers_with_a_second_bias_are_made_again() {
+        use crate::sampler::SECOND_BIAS_TEST;
+        let name = "at_a_turn_of_the_halves_only_the_samplers_with_a_second_bias_are_made_again";
+        let Some(heap) = MetalHeap::new(true, 4) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // The title's four slots, 16 bytes each: a sampler with a second
+        // bias, one with a first alone, one with both, and an empty slot.
+        let slots = Box::leak(Box::new([[0u32; 4]; 4]));
+        let start = slots.as_ptr() as u64;
+        let sampler = |bias: f32, second: f32| {
+            let mut words = [0u32; 27];
+            (words[1], words[2], words[3]) = (1, 1, 2);
+            (words[11], words[12]) = (bias.to_bits(), second.to_bits());
+            words[10] = 12.0f32.to_bits();
+            View::ConsoleSampler(words)
+        };
+        let made = [sampler(0.0, -1.585), sampler(0.5, 0.0), sampler(0.25, -1.0)];
+        let bias = |i: usize| {
+            // SAFETY: inside the entries.
+            f32::from_bits(unsafe { heap.entries.add(i).read() }.metadata as u32)
+        };
+        SECOND_BIAS_TEST.store(1, Ordering::Relaxed);
+        for (i, view) in made.iter().enumerate() {
+            let handle = start + 16 * i as u64;
+            crate::descriptor::record_for_test(handle, view.clone());
+            heap.mirror(i as u32, handle);
+        }
+        assert_eq!([bias(0), bias(1), bias(2)], [0.0, 0.5, 0.25], "{name}: without the second bias");
+        let empty = unsafe { heap.entries.add(3).read() };
+        // The half with it.
+        SECOND_BIAS_TEST.store(2, Ordering::Relaxed);
+        assert_eq!(heap.remake_biased_samplers(start, 16), 2, "{name}: the two with a second bias");
+        assert_eq!([bias(0), bias(1), bias(2)], [-1.585, 0.5, 0.25 - 1.0], "{name}: with it");
+        // And back.
+        SECOND_BIAS_TEST.store(1, Ordering::Relaxed);
+        assert_eq!(heap.remake_biased_samplers(start, 16), 2);
+        assert_eq!([bias(0), bias(1), bias(2)], [0.0, 0.5, 0.25]);
+        assert_eq!(unsafe { heap.entries.add(3).read() }, empty, "{name}: an empty slot is left alone");
+        SECOND_BIAS_TEST.store(0, Ordering::Relaxed);
     }
 
     #[test]

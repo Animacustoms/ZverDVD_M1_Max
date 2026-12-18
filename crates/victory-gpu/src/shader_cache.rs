@@ -795,6 +795,20 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a pulled mesh program that writes only the channels its pixel
+    // program reads (`VICTORY_METAL_PULL_LEAN=reads`): by the channels kept,
+    // in the order of the vertex program's outputs; none, nothing.
+    let key = match options.pull_keep.filter(|_| options.mesh_pull && !options.mesh_pull_merged) {
+        Some(keep) => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"mesh pull keep");
+            h.update(&[keep.count]);
+            h.update(keep.masks());
+            *h.finalize().as_bytes()
+        }
+        None => key,
+    };
     // And stores kept inside their buffer views (`VICTORY_METAL_NOBOUNDS`,
     // the programs it lists); off, nothing.
     let key = if options.store_guard {
@@ -939,6 +953,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         mesh_pull: false,
         mesh_pull_clip: false,
         mesh_pull_merged: false,
+        // Only for a pull variant's lean form, which asks for it
+        // (`VICTORY_METAL_PULL_LEAN=reads`).
+        pull_keep: None,
         // Only for a rectangle list's second vertex program
         // (`crate::pipeline::Shader::translate_rectangles`).
         rect_vertices: false,

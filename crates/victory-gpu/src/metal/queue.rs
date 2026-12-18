@@ -358,6 +358,10 @@ pub(crate) fn present(
     crate::exposure_rate::presented();
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
+    // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
+    crate::barrier_classes::presented();
+    // mac (`VICTORY_METAL_AB=bias2`): the sampler slots of the second bias follow the half.
+    crate::descriptor::sampler_bias_turned();
     // mac: where the samplers with a second LOD bias are (log only).
     crate::descriptor::metal::second_bias::presented();
     let Some(m) = super::metal() else {
@@ -679,6 +683,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::debug_delay::report();
     // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`).
     crate::mirror_cover::report();
+    // mac: a slow frame's parts (log only): this execute, from here (the frame may have changed just above).
+    let _in_execute = crate::slow_frame::execute();
     // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
     crate::put_off::report();
     // mac: unmappings that met our writes to come (`VICTORY_PAID_BEFORE_UNMAP`).
@@ -695,15 +701,19 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // index them run (as the D3D12 path syncs before each submission).
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
+    // mac: a probe of the frame's path, counted with the heap sync (`VICTORY_DEBUG_DELAY_US=heap_sync:<us>`; one load without it).
+    crate::debug_delay::heap_sync();
     super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
     crate::put_off::synced(synced.elapsed());
     super::frame_thread::add(super::frame_thread::Part::HeapSync, synced.elapsed());
+    crate::slow_frame::heap_synced(synced.elapsed());
     if let Some(r) = &mut report {
         r.synced();
     }
     let viewed = std::time::Instant::now();
     upload_viewed();
     super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
+    crate::slow_frame::uploaded(viewed.elapsed());
     if let Some(r) = &mut report {
         r.uploaded();
     }

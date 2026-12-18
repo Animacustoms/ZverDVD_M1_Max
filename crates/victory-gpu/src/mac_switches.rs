@@ -1083,6 +1083,57 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac: `VICTORY_METAL_BARRIER_FREE=<group;group;...>` (unset: none; series 4,
+/// for the test of 18 December): each group is compute programs, by the
+/// title's hashes with commas between, that the list declares independent
+/// of one another: none writes what another reads or writes, nor another's
+/// indirect arguments. Between two dispatches of one group the bridge sends
+/// no barrier of the title's, and clamps the groups of the run's indirect
+/// dispatches before the first of them (`metal-bridge.sh`, `bf_free`). The
+/// list is believed, not checked: it is knowledge of the title, kept out of
+/// the repository. With `VICTORY_METAL_AB=barrier_free` in every other 64
+/// presents. The group of `hash`, from 1; none where it is in no group or
+/// the list is not read (then none at all).
+pub(crate) fn barrier_free_group(hash: &str) -> Option<u32> {
+    static GROUPS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    let groups = GROUPS.get_or_init(|| {
+        let groups = barrier_free_groups(&std::env::var("VICTORY_METAL_BARRIER_FREE").unwrap_or_default()).unwrap_or_else(|bad| {
+            tracing::warn!(bad, "VICTORY_METAL_BARRIER_FREE: not groups of 16-digit hashes (hash,hash;hash,hash): none");
+            Vec::new()
+        });
+        if !groups.is_empty() {
+            tracing::info!(
+                groups = groups.len(),
+                programs = groups.iter().map(Vec::len).sum::<usize>(),
+                "VICTORY_METAL_BARRIER_FREE: no barrier of the title's is sent between two dispatches of one group, and their groups are clamped before the first"
+            );
+        }
+        groups
+    });
+    groups.iter().position(|g| g.iter().any(|h| h == hash)).map(|at| at as u32 + 1)
+}
+
+/// The switch's groups; the bad part where it is not read. A program in two
+/// groups is of the first.
+fn barrier_free_groups(list: &str) -> Result<Vec<Vec<String>>, String> {
+    list.split(';').map(str::trim).filter(|g| !g.is_empty()).map(nobounds).collect()
+}
+
+/// mac: `VICTORY_METAL_BARRIER_RUNS_OF=<hash,...>` (unset: none; log only, with
+/// `VICTORY_METAL_BARRIER_RUNS=1`): the compute programs, by the title's
+/// hashes, whose encoders the bridge's barrier lines count apart (those
+/// whose first dispatch is theirs). An unreadable list is none.
+pub(crate) fn barrier_runs_of(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BARRIER_RUNS_OF").unwrap_or_default()).unwrap_or_else(|bad| {
+            tracing::warn!(bad, "VICTORY_METAL_BARRIER_RUNS_OF: not a list of 16-digit hashes: none");
+            Vec::new()
+        })
+    });
+    list.iter().any(|h| h == hash)
+}
+
 /// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
 /// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
 /// title's is built without the converter's bounds checks, but those

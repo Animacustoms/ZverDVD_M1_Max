@@ -407,6 +407,13 @@ pub(crate) struct Recording {
     /// and whether the draw being bound is.
     rect_vertex: Option<bool>,
     rect_draw: bool,
+    /// mac (`VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`): whether
+    /// this list's pulled draws take their pipelines' lean variants
+    /// ([`Recording::lean_pulls`]).
+    lean_pulls: Option<bool>,
+    /// mac (`crate::slow_frame`, with `VICTORY_METAL_FRAME_THREAD=1`): when
+    /// the list was Reset, for its time by the clock at its Close.
+    reset_at: Option<std::time::Instant>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -767,6 +774,23 @@ impl Recording {
         Some(p)
     }
 
+    /// Log only (`crate::barrier_classes`): a call with groups is about to
+    /// be recorded as a barrier for everything; what it meets is counted,
+    /// and its class noted for the barrier's word.
+    fn barrier_groups_seen(&mut self, call: &crate::barrier_classes::Call) {
+        let pass_open = self.pass.is_some();
+        let own_target = pass_open
+            && call.named.iter().any(|&res| {
+                let handle = crate::metal::texture::texture(res).map(|t| t.handle);
+                let is = |r: This| r == res || (handle.is_some() && crate::metal::texture::texture(r).map(|t| t.handle) == handle);
+                self.colors.iter().flatten().any(|c| is(c.resource)) || self.depth.is_some_and(|d| is(d.resource))
+            });
+        let clears = self.pending_clears.len() as u64;
+        let unnamed = self.pending_clears.iter().filter(|c| !call.named.contains(&c.resource)).count() as u64;
+        crate::barrier_classes::note(call, pass_open, own_target, clears, unnamed);
+        self.current.stream.barrier_class(call.class);
+    }
+
     /// A barrier the title records: `global` (for no resource, or one that
     /// must be: aliasing, a depth twin sync), `need` (else for the resources
     /// `touched`), `syncs` (depth twins to bring up to date after it).
@@ -967,8 +991,16 @@ impl Recording {
             .get_or_insert_with(|| crate::mac_switches::rect_vertex() && (!rect_halves() || half_b(crate::frame::current())))
     }
 
-    /// With `VICTORY_METAL_AB=clearpass` or `=rects`, has the passes recorded
-    /// from here on say their half.
+    /// `VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`: whether this
+    /// list's pulled draws take the lean variants. Decided once a list, by
+    /// the frame now, as [`Recording::rects_by_vertices`]: a draw's compute
+    /// form, vertex and render pipeline are of one variant either way.
+    fn lean_pulls(&mut self) -> bool {
+        *self.lean_pulls.get_or_insert_with(|| half_b(crate::frame::current()))
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass`, `=rects` or `=lean`, has the passes
+    /// recorded from here on say their half.
     #[inline]
     fn mark_half(&mut self) {
         if clear_past_pass() == PastPass::Halves {
@@ -976,6 +1008,9 @@ impl Recording {
             self.current.stream.set_half_b(b);
         } else if rect_halves() {
             let b = self.rects_by_vertices();
+            self.current.stream.set_half_b(b);
+        } else if crate::pipeline::pull_lean_halves() {
+            let b = self.lean_pulls();
             self.current.stream.set_half_b(b);
         }
     }
@@ -2136,7 +2171,12 @@ impl Recording {
                 return None;
             }
         }
-        Some(pull)
+        // `VICTORY_METAL_AB=lean`: the lean variant beside it, in the lists
+        // of half B. (Without the halves the variant is the lean one itself.)
+        match pull.lean.as_deref() {
+            Some(lean) if self.lean_pulls() => Some(lean),
+            _ => Some(pull),
+        }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -2617,10 +2657,18 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     crate::metal::frame_thread::closed();
     let uploads = list_uploads(this);
     let mut put_off = false;
+    let mut reset_at = None;
     with_state(this, |r| {
         put_off = std::mem::take(&mut r.put_off_any);
+        reset_at = r.reset_at.take();
         r.close_with(uploads);
     });
+    // mac: a slow frame's parts (log only): the list's time by the clock, on this thread.
+    if let Some(reset_at) = reset_at {
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        crate::slow_frame::recorded(thread, reset_at.elapsed());
+    }
     // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`).
     if put_off {
         crate::descriptor::sync_put_off_at_close();
@@ -2637,7 +2685,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::new_list() };
+        // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
+        let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
@@ -3200,7 +3250,13 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
-    with_state(this, |r| r.barrier_recorded(global_barrier, need_barrier, &touched, syncs));
+    with_state(this, |r| {
+        // (Log only: a call without groups has no class of them.)
+        if !groups {
+            r.current.stream.no_barrier_class();
+        }
+        r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
+    });
     0
 }
 
@@ -3208,7 +3264,18 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 /// (`VICTORY_METAL_ENHANCED_BARRIERS=1|2`, which read the groups, is gone:
 /// +2.75 ms and a GPU fault, closed by the owner 10 December; back from
 /// fbb7e8c7.)
-extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
+///
+/// Log only, with `VICTORY_METAL_BARRIER_RUNS=1` (`crate::barrier_classes`):
+/// the groups are read for what their accesses say, which is counted and
+/// goes with the barrier as its class. What is recorded is the same one
+/// barrier.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if crate::barrier_classes::on() && count != 0 && !groups.is_null() {
+        let twin = |res: This| crate::metal::texture::texture(res).is_some_and(|t| format::has_depth(t.format) && t.depth_twin().is_some());
+        // SAFETY: the title passes `count` groups.
+        let call = unsafe { crate::barrier_classes::read(count, groups, twin) };
+        with_state(this, |r| r.barrier_groups_seen(&call));
+    }
     barrier_for(this, 0, std::ptr::null(), true);
 }
 

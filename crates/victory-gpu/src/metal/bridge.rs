@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 26;
+pub(crate) const ABI: u64 = 27;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +51,22 @@ pub(crate) enum Call {
     ThreadCpu = 22,
     #[cfg(test)]
     PadCount = 23,
+    #[cfg(test)]
+    BarrierFreeCount = 24,
+}
+
+/// `bf_count`: `VICTORY_METAL_BARRIER_FREE`'s counts since the start: the
+/// title's barriers not sent, the group clamp's batches gathered through
+/// one, and with `VICTORY_METAL_BARRIER_FREE_CHECK=1` the records clamped
+/// again and those that differed.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BarrierFreeCount {
+    pub(crate) skipped: u64,
+    pub(crate) joined: u64,
+    pub(crate) checked: u64,
+    pub(crate) changed: u64,
 }
 
 /// `pad_count`: `VICTORY_METAL_PAD`'s counts since the start: mesh pull
@@ -554,6 +570,15 @@ impl Bridge {
         // SAFETY: the entry's struct, three words it writes.
         unsafe { self.call(Call::ThreadCpu, &mut words) };
         words
+    }
+
+    /// [`BarrierFreeCount`] as it stands.
+    #[cfg(test)]
+    pub(crate) fn barrier_free_count(&self) -> BarrierFreeCount {
+        let mut count = BarrierFreeCount::default();
+        // SAFETY: the entry's struct, which it writes.
+        unsafe { self.call(Call::BarrierFreeCount, &mut count) };
+        count
     }
 
     /// [`PadCount`] as it stands.

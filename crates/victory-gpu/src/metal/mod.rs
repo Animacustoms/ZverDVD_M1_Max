@@ -287,6 +287,18 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
     }
 
+    /// `VICTORY_METAL_BARRIER_FREE`: `pipeline` is of group `group` (from 1)
+    /// of programs independent of one another.
+    pub(crate) fn barrier_free(&self, pipeline: Handle, group: u32) {
+        let _ = self.pipeline_of_kind(0x800, &[], pipeline, [u64::from(group), 0, 0]);
+    }
+
+    /// `VICTORY_METAL_BARRIER_RUNS_OF`: the bridge counts apart the compute
+    /// encoders that begin with `pipeline`, of the title's program `hash`.
+    pub(crate) fn watch_barrier_runs(&self, pipeline: Handle, hash: u64) {
+        let _ = self.pipeline_of_kind(0x700, &[], pipeline, [hash, 0, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
@@ -583,9 +595,12 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let presenting = Instant::now();
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
+        // mac: a slow frame's parts (log only).
+        crate::slow_frame::presented(now - presenting);
         let since = *p.since.get_or_insert(now);
         if let Some(last) = p.last.replace(now) {
             let ns = (now - last).as_nanos() as u64;
@@ -703,6 +718,9 @@ impl Metal {
                     other,
                     "metal mesh pull variants (VICTORY_METAL_MESH_PULL); then pipelines without one, by reason"
                 );
+                if crate::pipeline::pull_lean_reads() {
+                    tracing::info!("VICTORY_METAL_PULL_LEAN=reads: {}", crate::pipeline::metal::lean_text());
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.worst_ns, p.under5, p.under8) = (0, 0, 0);

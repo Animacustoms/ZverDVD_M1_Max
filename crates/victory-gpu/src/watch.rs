@@ -340,6 +340,22 @@ static FAULTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn fault(kind: usize) {
     FAULTS[kind].fetch_add(1, Ordering::Relaxed);
+    // (The title's write faults on our guards: opened, found writable, found open.)
+    if matches!(kind, 0 | 1 | 4) {
+        GUARD_TOTALS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// mac: since the start, microseconds waited for the guard lock and the
+/// title's write faults on our guards; and the longest such wait since it
+/// was last asked for (`crate::slow_frame`, a frame's by difference).
+static GUARD_TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// (Microseconds waited, write faults) since the start, and the longest
+/// wait in microseconds since the last call.
+pub(crate) fn guard_totals() -> (u64, u64, u64) {
+    let [waited, faults, longest] = &GUARD_TOTALS;
+    (waited.load(Ordering::Relaxed), faults.load(Ordering::Relaxed), longest.swap(0, Ordering::Relaxed))
 }
 
 thread_local! {
@@ -481,6 +497,8 @@ fn waited_for_guards(started: std::time::Instant) {
     let k = usize::from(!IN_FAULT.with(|f| f.get()));
     let waited = started.elapsed().as_micros() as u64;
     TIMES[k].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+    GUARD_TOTALS[0].fetch_add(waited, Ordering::Relaxed);
+    GUARD_TOTALS[2].fetch_max(waited, Ordering::Relaxed);
     // mac: and by thread (`crate::serial_clocks`), log only.
     use crate::serial_clocks::Role;
     let role = if k == 0 {

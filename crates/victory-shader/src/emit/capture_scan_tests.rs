@@ -1089,3 +1089,223 @@ fn minmax_scan() {
         }
     }
 }
+
+/// Mac (`Options::mesh_pull`): every mesh program in `PULL_HASH_DIR`
+/// (`*.mesh.cdxil`, the first 16 characters of a file's name its hash)
+/// translated as a run on Metal translates it, as its compute form, as that
+/// with clip distances and as a run's form, and one number for the lot: two
+/// builds whose numbers are the same make the same forms, byte for byte.
+/// Ignored by default and does nothing without `PULL_HASH_DIR`.
+/// Usage: PULL_HASH_DIR=<folder>
+///   cargo test -p victory-shader --lib pull_forms_hash -- --ignored --nocapture
+#[test]
+#[ignore]
+fn pull_forms_hash() {
+    let Ok(dir) = std::env::var("PULL_HASH_DIR") else {
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".mesh.cdxil"))
+        .collect();
+    files.sort();
+    std::thread::scope(|sc| {
+        std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(sc, || pull_forms_hash_files(&files)).unwrap();
+    });
+}
+
+fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
+    use std::hash::Hasher;
+    let mut all = std::collections::hash_map::DefaultHasher::new();
+    // By form: translated, refused, bytes.
+    let mut counts = [[0u64; 3]; 4];
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let Some(hash) = name.get(..16) else { continue };
+        let bytes = std::fs::read(path).unwrap();
+        let run = metal_run_options(hash);
+        let pull = crate::emit::Options { mesh_pull: true, ..run };
+        let forms = [
+            run,
+            pull,
+            crate::emit::Options { mesh_pull_clip: true, ..pull },
+            crate::emit::Options { mesh_pull_merged: true, ..pull },
+        ];
+        for (k, options) in forms.into_iter().enumerate() {
+            all.write(hash.as_bytes());
+            all.write_usize(k);
+            match catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, options))) {
+                Ok(Ok(s)) => {
+                    counts[k][0] += 1;
+                    counts[k][2] += s.dxil.len() as u64;
+                    all.write(&s.dxil);
+                }
+                Ok(Err(e)) => {
+                    counts[k][1] += 1;
+                    all.write(e.to_string().as_bytes());
+                }
+                Err(_) => {
+                    counts[k][1] += 1;
+                    all.write(b"panicked");
+                }
+            }
+        }
+    }
+    for (name, [made, refused, bytes]) in ["mesh", "pull", "pull with clip", "pull for a run"].into_iter().zip(counts) {
+        println!("pull_forms_hash: {name}: translated {made}, refused {refused}, {bytes} bytes");
+    }
+    println!("pull_forms_hash: {} programs, the lot {:016x}", files.len(), all.finish());
+}
+
+/// Mac (`Options::pull_keep`): what `VICTORY_METAL_PULL_LEAN=reads` does to
+/// the pairs a run made pull variants of, out of the game. `PULL_PAIRS` is a
+/// file with a pair a line, the mesh program's hash and, after a comma, the
+/// pixel program's (none: a pipeline without one), as a run's "metal render
+/// pipeline ... kind=\"mesh pull\"" lines give them; the programs are
+/// `<hash>.mesh.cdxil` and `<hash>.pixel.cdxil` in `PULL_HASH_DIR`. Says how
+/// many pairs get a lean form, how many read every channel, how many are
+/// refused and why, the different forms, and the bytes of a vertex before
+/// and after. Ignored by default and does nothing without `PULL_PAIRS`.
+/// Usage: PULL_HASH_DIR=<folder> PULL_PAIRS=<file>
+///   cargo test -p victory-shader --lib pull_lean_pairs -- --ignored --nocapture
+#[test]
+#[ignore]
+fn pull_lean_pairs() {
+    let (Ok(dir), Ok(pairs)) = (std::env::var("PULL_HASH_DIR"), std::env::var("PULL_PAIRS")) else {
+        return;
+    };
+    let pairs = std::fs::read_to_string(pairs).unwrap();
+    std::thread::scope(|sc| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(sc, || pull_lean_pairs_of(std::path::Path::new(&dir), &pairs))
+            .unwrap();
+    });
+}
+
+fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
+    use crate::emit::{Options, PullKeep, PullKept, pull_keep, pull_parts, translate_with};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let translated = |hash: &str, stage: &str, options: Options| -> Option<Vec<u8>> {
+        let bytes = std::fs::read(dir.join(format!("{hash}.{stage}.cdxil"))).ok()?;
+        catch_unwind(AssertUnwindSafe(|| translate_with(&bytes, options))).ok()?.ok().map(|s| s.dxil)
+    };
+    // A mesh program's plain form: the options it took, its vertex program
+    // and the bytes of its vertex; none where it has no form.
+    let mut plains: HashMap<String, Option<(Options, Vec<u8>, u32)>> = HashMap::new();
+    let mut pixels: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    let mut leans: HashMap<(String, PullKeep), Option<u32>> = HashMap::new();
+    let (mut whole, mut lean, mut no_form, mut no_pixel, mut absent) = (0u64, 0u64, 0u64, 0u64, [0u64; 2]);
+    let there = |hash: &str, stage: &str| dir.join(format!("{hash}.{stage}.cdxil")).exists();
+    let mut refused: BTreeMap<&'static str, u64> = BTreeMap::new();
+    // Bytes of a vertex: of the pairs with a lean form before and after,
+    // and of every pair with a form before.
+    let (mut before, mut after, mut all) = (0u64, 0u64, 0u64);
+    // Of the pairs without a pixel program: looked at, with a lean form,
+    // a vertex's bytes before and after.
+    let mut alone = [0u64; 4];
+    let mut forms: HashSet<String> = HashSet::new();
+    let mut total = 0u64;
+    for line in pairs.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        total += 1;
+        let (mesh, pixel) = match line.split_once(',') {
+            Some((m, p)) => (m.trim(), Some(p.trim())),
+            None => (line, None),
+        };
+        // (A folder of another day's programs has not all of a run's.)
+        if !there(mesh, "mesh") {
+            absent[0] += 1;
+            continue;
+        }
+        if pixel.is_some_and(|p| !there(p, "pixel")) {
+            absent[1] += 1;
+            continue;
+        }
+        let plain = plains.entry(mesh.to_owned()).or_insert_with(|| {
+            let pull = Options { mesh_pull: true, ..metal_run_options(mesh) };
+            // (With clip distances only where the program has no form without.)
+            [pull, Options { mesh_pull_clip: true, ..pull }].into_iter().find_map(|options| {
+                let (stride, vertex, _) = pull_parts(&translated(mesh, "mesh", options)?)?;
+                Some((options, vertex, stride))
+            })
+        });
+        let Some((options, vertex, stride)) = plain.clone() else {
+            no_form += 1;
+            continue;
+        };
+        forms.insert(mesh.to_owned());
+        all += u64::from(stride);
+        let without_pixel = pixel.is_none();
+        alone[0] += u64::from(without_pixel);
+        let pixel = match pixel {
+            Some(hash) => {
+                let made = pixels.entry(hash.to_owned()).or_insert_with(|| translated(hash, "pixel", metal_run_options(hash)));
+                let Some(made) = made.clone() else {
+                    no_pixel += 1;
+                    continue;
+                };
+                Some(made)
+            }
+            None => None,
+        };
+        match pull_keep(&vertex, pixel.as_deref()) {
+            PullKept::Whole => whole += 1,
+            PullKept::Refused(why) => *refused.entry(why).or_default() += 1,
+            PullKept::Lean(keep) => {
+                let made = leans.entry((mesh.to_owned(), keep)).or_insert_with(|| {
+                    let dxil = translated(mesh, "mesh", Options { pull_keep: Some(keep), ..options })?;
+                    Some(pull_parts(&dxil)?.0)
+                });
+                match *made {
+                    Some(bytes) if bytes < stride => {
+                        lean += 1;
+                        before += u64::from(stride);
+                        after += u64::from(bytes);
+                        if without_pixel {
+                            alone[1] += 1;
+                            alone[2] += u64::from(stride);
+                            alone[3] += u64::from(bytes);
+                        }
+                    }
+                    Some(_) => *refused.entry("its vertex is no shorter").or_default() += 1,
+                    None => *refused.entry("it is not translated").or_default() += 1,
+                }
+            }
+        }
+    }
+    let looked = total - absent[0] - absent[1];
+    println!(
+        "pull_lean_pairs: {total} pairs, {looked} looked at (not in the folder: the mesh program of {}, the pixel program of {}); \
+         no pull form {no_form}, pixel program not translated {no_pixel}",
+        absent[0], absent[1]
+    );
+    println!("pull_lean_pairs: a lean form {lean}, every channel read {whole}, refused {}", refused.values().sum::<u64>());
+    for (why, n) in &refused {
+        println!("pull_lean_pairs:   refused, {why}: {n}");
+    }
+    let per = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
+    println!(
+        "pull_lean_pairs: a vertex of the pairs with a lean form: {:.1} bytes, {:.1} before ({:.1}% less); of every pair with a form: {:.1} before",
+        per(after, lean),
+        per(before, lean),
+        if before == 0 { 0.0 } else { 100.0 * (before - after) as f64 / before as f64 },
+        per(all, looked - no_form)
+    );
+    println!(
+        "pull_lean_pairs: of them pairs without a pixel program: {} looked at, a lean form {}, a vertex {:.1} bytes, {:.1} before; \
+         pairs with one: a lean form {}, a vertex {:.1} bytes, {:.1} before",
+        alone[0],
+        alone[1],
+        per(alone[3], alone[1]),
+        per(alone[2], alone[1]),
+        lean - alone[1],
+        per(after - alone[3], lean - alone[1]),
+        per(before - alone[2], lean - alone[1])
+    );
+    println!(
+        "pull_lean_pairs: plain forms {}, lean forms {} (different sets of channels of a program)",
+        forms.len(),
+        leans.values().filter(|l| l.is_some()).count()
+    );
+}

@@ -21,7 +21,34 @@ fn element(name: &str, kind: u8, interp: u8, row: u32) -> SigElement {
 /// group `g` writes the vertex `(x + size * (t & 1), y + size * (t & 2), z,
 /// 1)` with the attribute `(tint, g, t, size)`, and the primitive `(t, 1, 2)`.
 pub fn mesh(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    let words = [
+    mesh_of(z, false, options)
+}
+
+/// [`mesh`] with a product that both the position and the attribute take:
+/// the vertex is `(x + size * (t & 1), y + size * t, z, 1)` and the attribute
+/// `(tint, size * t, t, size)`, the two `size * t` one multiply. A compute
+/// form that writes the attribute keeps that product for it; one that does
+/// not has it for the position's add alone, where a compiler that fuses a
+/// multiply and an add would round once, not twice.
+pub fn mesh_sharing_a_product(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_of(z, true, options)
+}
+
+fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderError> {
+    // The vertex's y: `s10 + s8 * v3`, or `s10 + v14` with `v14 = s8 * t`.
+    let y: &[u32] = if shared {
+        &[
+            0x7E16_0D01, // v_cvt_f32_u32 v11, v1
+            0x101C_1608, // v_mul_f32 v14, s8, v11
+            0x0610_1C0A, // v_add_f32 v8, s10, v14
+        ]
+    } else {
+        &[
+            0x1010_0608, // v_mul_f32 v8, s8, v3
+            0x0610_100A, // v_add_f32 v8, s10, v8
+        ]
+    };
+    let head = [
         0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
         0x0001_00C1,
         0x7E04_0505, // v_readfirstlane_b32 s2, v5: the group times the stride
@@ -32,9 +59,9 @@ pub fn mesh(z: f32, options: Options) -> Result<HostShader, ShaderError> {
         0x7E06_0D03, // v_cvt_f32_u32 v3, v3
         0x1008_0408, // v_mul_f32 v4, s8, v2
         0x0608_0809, // v_add_f32 v4, s9, v4
-        0x1010_0608, // v_mul_f32 v8, s8, v3
-        0x0610_100A, // v_add_f32 v8, s10, v8
-        0x7E0C_02FF, // v_mov_b32 v6, z
+    ];
+    let tail = [
+        0x7E0C_02FFu32, // v_mov_b32 v6, z
         z.to_bits(),
         0x7E0E_02F2, // v_mov_b32 v7, 1.0
         0x7E14_0C02, // v_cvt_f32_u32 v10, s2
@@ -43,14 +70,15 @@ pub fn mesh(z: f32, options: Options) -> Result<HostShader, ShaderError> {
         0x7E1A_0208, // v_mov_b32 v13, s8
         0x3812_02FF, // v_or_b32 v9, 1 << 10 | 2 << 20, v1
         0x0020_0400,
-        0xF800_020F, // exp param0 v12, v10, v11, v13
-        0x0D0B_0A0C,
+        0xF800_020F, // exp param0 v12, v10 (the group) or v14 (the product), v11, v13
+        if shared { 0x0D0B_0E0C } else { 0x0D0B_0A0C },
         0xF800_0941, // exp prim v9, off, off, off done
         0x0000_0009,
         0xF800_08CF, // exp pos0 v4, v8, v6, v7 done
         0x0706_0804,
         0xBF81_0000, // s_endpgm
     ];
+    let words: Vec<u32> = head.iter().chain(y).chain(&tail).copied().collect();
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: false,
@@ -481,6 +509,31 @@ pub fn pixel() -> Vec<u8> {
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
         let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The container of a pixel program whose colour is the channels `read` of
+/// [`mesh`]'s attribute (bit `c`: channel `c`), and 0 in the others, which
+/// it does not read.
+pub fn pixel_reading(read: u8) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.push(SigElement { usage: read & 0xF, ..element("TEXCOORD", 0, 2, 1) });
+    s.outputs.push(element("SV_Target", 16, 0, 0));
+    let b = s.entry;
+    let mut values = Vec::new();
+    for c in 0..4u8 {
+        values.push(if read >> c & 1 != 0 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+            s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args)
+        } else {
+            s.m.f32(0)
+        });
+    }
+    for (c, v) in values.into_iter().enumerate() {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c as u8), v];
         s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
     }
     s.m.terminate(b, Term::Ret);

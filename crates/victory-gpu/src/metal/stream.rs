@@ -197,6 +197,9 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Log only: the class of the title's barrier call the next barrier
+    /// word is of ([`Stream::barrier_class`]; 0: none noted).
+    class_next: u8,
     /// Log only (`super::barrier_stats`): whether a compute dispatch was
     /// recorded with nothing but barriers since, and those barriers.
     dry_prev: bool,
@@ -313,15 +316,37 @@ impl Stream {
     /// for both (so a plain barrier after a hinted one is a plain one).
     pub(crate) fn barrier_scoped(&mut self, hints: u64) {
         super::barrier_stats::stream(!self.last_barrier);
+        let class = u64::from(std::mem::take(&mut self.class_next));
         if !self.last_barrier {
             let at = self.words.len();
             self.push(Kind::Barrier, &[]);
-            self.words[at] |= hints;
+            self.words[at] |= hints | class << Self::BARRIER_CLASS_SHIFT;
         } else if let Some(last) = self.words.last_mut() {
-            // (A barrier that coalesces is one word, the last.)
-            *last = Self::merged_barrier(*last, hints);
+            // (A barrier that coalesces is one word, the last. Of two with
+            // a class it has the stricter; one with none, a call without
+            // groups or a barrier of ours, leaves the two without.)
+            let was = (*last & Self::BARRIER_CLASS_BITS) >> Self::BARRIER_CLASS_SHIFT;
+            let class = if was == 0 || class == 0 { 0 } else { was.max(class) };
+            *last = Self::merged_barrier(*last & !Self::BARRIER_CLASS_BITS, hints) | class << Self::BARRIER_CLASS_SHIFT;
         }
     }
+
+    /// Log only (`crate::barrier_classes`, `VICTORY_METAL_BARRIER_RUNS=1`): the
+    /// barrier recorded next is of a call of the title's of this class (1 to
+    /// 5); it goes in the barrier's word, in bits the bridge counts by and
+    /// does nothing else with. Never called without the switch, and then a
+    /// barrier's word is what it always was.
+    pub(crate) fn barrier_class(&mut self, class: u8) {
+        self.class_next = self.class_next.max(class.min(7));
+    }
+
+    /// The barrier recorded next is of no call with groups.
+    pub(crate) fn no_barrier_class(&mut self) {
+        self.class_next = 0;
+    }
+
+    pub(crate) const BARRIER_CLASS_SHIFT: u32 = 40;
+    pub(crate) const BARRIER_CLASS_BITS: u64 = 7 << Self::BARRIER_CLASS_SHIFT;
 
     /// A barrier for one to eight Metal resources alone (`handles`), with
     /// hints; for none or more, [`Stream::barrier_scoped`]. It never joins
@@ -983,6 +1008,50 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Stream::barrier_class` (log only): the class goes in bits of the
+    /// barrier's word that are apart from its hints; without it the word is
+    /// what it always was, and with it the stream is the same but for those
+    /// bits. Of two barriers in a row with a class the word has the
+    /// stricter; one without a class leaves the two without.
+    #[test]
+    fn a_barriers_class_changes_nothing_but_its_own_bits() {
+        let record = |classes: Option<[u8; 3]>| {
+            let mut s = Stream::default();
+            let mut barrier = |s: &mut Stream, k: usize, hints: u64| {
+                if let Some(classes) = classes {
+                    s.barrier_class(classes[k]);
+                }
+                s.barrier_scoped(hints);
+            };
+            barrier(&mut s, 0, 0);
+            s.push(Kind::EndPass, &[]);
+            barrier(&mut s, 1, Stream::BARRIER_NO_RENDER_BIT);
+            barrier(&mut s, 2, Stream::BARRIER_NO_RENDER_BIT);
+            s.words().to_vec()
+        };
+        let plain = record(None);
+        assert_eq!(plain[0], Stream::BARRIER_WORD);
+        assert_eq!(*plain.last().unwrap(), Stream::BARRIER_WORD | Stream::BARRIER_NO_RENDER_BIT);
+        let classed = record(Some([1, 2, 4]));
+        let class = |word: u64| (word & Stream::BARRIER_CLASS_BITS) >> Stream::BARRIER_CLASS_SHIFT;
+        assert_eq!((class(classed[0]), class(*classed.last().unwrap())), (1, 4), "its own, and the stricter of two in a row");
+        let bare: Vec<u64> = classed.iter().map(|w| w & !Stream::BARRIER_CLASS_BITS).collect();
+        assert_eq!(bare, plain, "the same stream but for the class");
+        assert_eq!(Stream::BARRIER_CLASS_BITS & (Stream::BARRIER_SCOPE_BITS | Stream::BARRIER_NO_COMPUTE_BIT | Stream::BARRIER_NO_RENDER_BIT | Stream::BARRIER_FRAGMENT_BIT | 0xffff_ffff), 0);
+        // A barrier of no class after one with: none.
+        let mut s = Stream::default();
+        s.barrier_class(3);
+        s.barrier();
+        s.barrier();
+        assert_eq!(s.words()[0], Stream::BARRIER_WORD);
+        // A class noted and then a call without groups: none either.
+        let mut s = Stream::default();
+        s.barrier_class(3);
+        s.no_barrier_class();
+        s.barrier();
+        assert_eq!(s.words()[0], Stream::BARRIER_WORD);
+    }
 
     #[test]
     fn barriers_one_after_another_keep_the_hints_of_both() {

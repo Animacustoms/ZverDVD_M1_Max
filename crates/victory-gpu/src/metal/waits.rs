@@ -45,6 +45,9 @@ pub(crate) const NAMES: [&str; KINDS] = [
 ];
 
 static NS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+/// The same since the start, never taken (`crate::slow_frame` reads a
+/// frame's as a difference).
+static TOTAL_NS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 /// Adds one span of `kind`.
@@ -52,6 +55,12 @@ pub(crate) fn add(kind: Wait, spent: Duration) {
     let i = kind as usize;
     NS[i].fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
     COUNT[i].fetch_add(1, Ordering::Relaxed);
+    TOTAL_NS[i].fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Each kind's time in ns since the start, in [`NAMES`] order.
+pub(crate) fn totals() -> [u64; KINDS] {
+    std::array::from_fn(|i| TOTAL_NS[i].load(Ordering::Relaxed))
 }
 
 /// Each kind's (time in ns, spans) since the last call, in [`NAMES`] order.

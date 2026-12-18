@@ -280,6 +280,8 @@ pub(crate) struct Mac {
     pub mesh_pull_clip: bool,
     /// And one that runs once for a run of draws (`emit::Options::mesh_pull_merged`).
     pub mesh_pull_merged: bool,
+    /// And the channels of a vertex it writes, if not all (`emit::Options::pull_keep`).
+    pub pull_keep: Option<crate::emit::PullKeep>,
     /// A store to a heap's buffer view only where it lies inside it
     /// (`emit::Options::store_guard`).
     pub store_guard: bool,

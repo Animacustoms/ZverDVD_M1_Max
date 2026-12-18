@@ -147,6 +147,207 @@ fn dispatches_left_out_do_not_run_and_their_neighbours_do() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_BARRIER_FREE`: between two dispatches of pipelines the
+/// bridge was told are of one group, with only barriers between them, the
+/// title's barrier is not sent; between two groups, and between a group's
+/// dispatch and one of no group, it is. The clamp of indirect dispatches'
+/// groups gathers through a barrier not sent: one batch for the run, and each
+/// record clamped as without (a record that asks too many groups runs none).
+/// What the dispatches count is what they count without the switch: they add
+/// with atomics, to pages of their own or to one, so the test also says the
+/// list is believed and not checked. With `VICTORY_METAL_BARRIER_FREE_CHECK=1`
+/// a dispatch that writes the next one's indirect record is seen: that
+/// record differs when the clamp looks again. (With
+/// `VICTORY_METAL_AB=barrier_free` in the shell's environment: the first
+/// half, where every barrier is sent.)
+#[cfg(victory_dxc_metal)]
+#[test]
+fn barriers_between_dispatches_of_one_group_are_not_sent() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "barriers_between_dispatches_of_one_group_are_not_sent";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let made = || m.compute_pipeline(&container).expect("a pipeline");
+    // Two of group 1, one of group 2, one of none.
+    let (a, b, other, alone) = (made(), made(), made(), made());
+    m.barrier_free(a.handle, 1);
+    m.barrier_free(b.handle, 1);
+    m.barrier_free(other.handle, 2);
+    let halves = std::env::var("VICTORY_METAL_AB").is_ok_and(|v| v == "barrier_free");
+    let check = std::env::var("VICTORY_METAL_BARRIER_FREE_CHECK").is_ok_and(|v| v == "1");
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let at = |k: usize| (k * PAGE) as u64;
+    let direct = |s: &mut Stream, p: &ComputePipeline, page: usize, groups: u32| {
+        s.dispatch(p.handle, p.threads, (0, 0), &(w.gpu + at(page)).to_le_bytes(), [groups, 1, 1]);
+    };
+    // (The record of an indirect dispatch: 16 bytes at `record_at` of the wrap.)
+    let from_buffer = |s: &mut Stream, p: &ComputePipeline, page: usize, record_at: u64| {
+        let arguments = (w.gpu + at(page)).to_le_bytes();
+        let what = stream::Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps: (0, 0), arguments: &arguments };
+        s.indirect(what, (w.handle, record_at), 16, 1, None, 1 << 20);
+    };
+    let run = |s: &mut Stream| {
+        let before = m.bridge.barrier_free_count();
+        let serial = m.submit(s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // (The check's count comes from the buffer's completed handler.)
+        std::thread::sleep(Duration::from_millis(50));
+        let after = m.bridge.barrier_free_count();
+        [after.skipped - before.skipped, after.joined - before.joined, after.checked - before.checked, after.changed - before.changed]
+    };
+    let words = memory.words();
+    words.fill(0);
+    // 1. Direct dispatches: a|b|a of one group (two barriers not sent), then
+    // the other group, the one of none, and the group again (all sent).
+    let mut s = Stream::default();
+    direct(&mut s, &a, 0, 2);
+    s.barrier();
+    direct(&mut s, &b, 1, 3);
+    s.barrier();
+    s.barrier();
+    direct(&mut s, &a, 0, 4);
+    s.barrier();
+    direct(&mut s, &other, 2, 5);
+    s.barrier();
+    direct(&mut s, &alone, 3, 6);
+    s.barrier();
+    direct(&mut s, &a, 1, 7);
+    s.barrier();
+    let counted = run(&mut s);
+    let words = memory.words();
+    assert_eq!([0, 1, 2, 3].map(|page| words[page * PAGE / 4]), [6, 10, 5, 6], "{name}: groups counted by page");
+    // (Two barriers in a row are one in the stream.)
+    assert_eq!(counted[..2], if halves { [0, 0] } else { [2, 0] }, "{name}: barriers not sent between a, b and a alone");
+    // 2. Indirect dispatches of the group with barriers between: one batch
+    // of the clamp; the record that asks too many groups runs none; a
+    // dispatch that adds to a page another of the group adds to is not kept
+    // apart either.
+    words.fill(0);
+    let record = |words: &mut [u32], k: usize, groups: [u32; 3]| words[8 * PAGE / 4 + 4 * k..][..3].copy_from_slice(&groups);
+    record(words, 0, [3, 1, 1]);
+    record(words, 1, [0x7fff_ffff, 0x7fff_ffff, 1]);
+    record(words, 2, [4, 1, 1]);
+    let mut s = Stream::default();
+    for (k, p) in [&a, &b, &a].into_iter().enumerate() {
+        from_buffer(&mut s, p, if k == 1 { 1 } else { 0 }, at(8) + 16 * k as u64);
+        s.barrier();
+    }
+    let counted = run(&mut s);
+    let words = memory.words();
+    assert_eq!([words[0], words[PAGE / 4]], [7, 0], "{name}: groups counted, and none for the record past the clamp");
+    assert_eq!(counted[..2], if halves { [0, 0] } else { [2, 1] }, "{name}: one batch of the clamp through two barriers");
+    if check && !halves {
+        assert_eq!(counted[2..], [3, 0], "{name}: three records looked at again, none changed");
+    }
+    // 3. A dispatch of the group that writes the next one's indirect record
+    // (its counter is the record's first word): the list said otherwise, and
+    // the check sees it. The record was clamped before that dispatch ran, so
+    // the indirect dispatch runs the 2 groups it asked for then.
+    words.fill(0);
+    record(words, 0, [1, 1, 1]);
+    words[9 * PAGE / 4..][..3].copy_from_slice(&[2, 1, 1]);
+    let mut s = Stream::default();
+    from_buffer(&mut s, &a, 0, at(8));
+    s.barrier();
+    direct(&mut s, &b, 9, 5);
+    s.barrier();
+    from_buffer(&mut s, &a, 1, at(9));
+    s.barrier();
+    let counted = run(&mut s);
+    let words = memory.words();
+    if halves {
+        assert_eq!([words[0], words[PAGE / 4], words[9 * PAGE / 4]], [1, 7, 7], "{name}: in turn, the record is read after it was written");
+    } else {
+        assert_eq!([words[0], words[PAGE / 4], words[9 * PAGE / 4]], [1, 2, 7], "{name}: the record as it was clamped before the run");
+        assert_eq!(counted[..2], [2, 1], "{name}");
+        if check {
+            assert_eq!(counted[2..], [2, 1], "{name}: the second record changed inside the run");
+        }
+    }
+    for p in [a, b, other, alone] {
+        m.release(p.handle);
+    }
+    m.release(w.handle);
+}
+
+/// `VICTORY_METAL_BARRIER_RUNS=1`: the bridge's two lines on the title's
+/// compute dispatches between barriers. Nothing is checked here (the lines go
+/// to the bridge's stderr); a frame is three dispatches of a watched
+/// pipeline, a barrier, one of another, a barrier, and two of the watched one
+/// from a buffer, so the lines are to say, a present: runs of 1, 2 and 3-4
+/// one each (1, 2 and 3 dispatches), the title's barriers 2; and of the
+/// watched program two encoders a present (the group clamp ends the first,
+/// or with `VICTORY_METAL_CLAMP_NO_SPLIT=1` one, with a barrier of the
+/// clamp's), an encoder with 2 direct and 1 from a buffer, the longest run
+/// 2.5 and the most 3. The first barrier is of a call whose groups say
+/// "empty" and the second "writer to reader": the line by the title's groups
+/// is to say one of each a present, and the runs without the empty ones 2
+/// and 3-4 one each (2 and 4 dispatches).
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]
+fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "the_barrier_runs_lines_count_the_dispatches_between_barriers";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let (watched, other) = (m.compute_pipeline(&container).expect("a pipeline"), m.compute_pipeline(&container).expect("a pipeline"));
+    m.watch_barrier_runs(watched.handle, 0x0123_4567_89ab_cdef);
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const PAGE: usize = 0x1_0000;
+    let words = memory.words();
+    words.fill(0);
+    for i in 0..2 {
+        words[8 * PAGE / 4 + 4 * i..][..4].copy_from_slice(&[2, 1, 1, 0]);
+    }
+    let start = std::time::Instant::now();
+    let mut frames = 0u32;
+    while start.elapsed() < Duration::from_millis(5600) {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let mut s = Stream::default();
+        let arguments = w.gpu.to_le_bytes();
+        for _ in 0..3 {
+            s.dispatch(watched.handle, watched.threads, (0, 0), &arguments, [1, 1, 1]);
+        }
+        // (As a call of the title's whose groups say "empty", then one that says "writer to reader".)
+        s.barrier_class(crate::barrier_classes::EMPTY);
+        s.barrier();
+        s.dispatch(other.handle, other.threads, (0, 0), &arguments, [1, 1, 1]);
+        s.barrier_class(crate::barrier_classes::WRITER_READER);
+        s.barrier();
+        for record in 0..2u64 {
+            let what = stream::Indirect::Dispatch { pipeline: watched.handle, threads: watched.threads, heaps: (0, 0), arguments: &arguments };
+            s.indirect(what, (w.handle, (8 * PAGE) as u64 + 16 * record), 16, 1, None, 1 << 20);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    println!("{frames} frames");
+    for p in [watched, other] {
+        m.release(p.handle);
+    }
+    m.release(w.handle);
+}
+
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
 /// blit encoder's do: after the work before them, before the work behind, and
 /// in their order where one reads what another wrote. Sizes a kernel does not
