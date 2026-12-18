@@ -3702,6 +3702,39 @@ static u64 br_encoders, br_after_compute;
 static _Atomic u64 br_presents;
 static struct { u64 handle, title, encoders, direct, indirect, game, clamp, longest_sum, longest_most, by_class[BR_CLASSES], longest2_sum, longest2_most; } br_of[BR_OF_MAX];
 static int br_of_n;
+// The runs of one dispatch (series 5; Timur's spec of 18 December): which programs run alone between two of the
+// points that end a run, and what those are on each side: a barrier of the title's (by the class of its call), one
+// of the group clamp's, another of ours, the encoder's edge. By the first pipeline's handle (the stream's; a
+// program's second pipelines run in its place), 256 of them, the rest counted together; under br_lock, emptied by
+// the line. `br_last_pipe` and `br_last_indirect`: the last dispatch of the open run; `br_left`: what ended the run
+// before it (BR_EDGE at an encoder's start), and `br_left_class` the title's barrier's class there.
+enum { BR_TITLE, BR_CLAMP, BR_OURS, BR_EDGE, BR_ENDS };
+enum { BR_ONE_MAX = 256 };
+static struct { u64 pipe, n, direct, indirect, left[BR_ENDS], right[BR_ENDS]; } br_one[BR_ONE_MAX];
+static u64 br_one_others, br_one_all, br_one_titles, br_one_clamp, br_one_edge, br_one_class[2][BR_CLASSES];
+static u64 br_last_pipe;
+static int br_last_indirect, br_left = BR_EDGE, br_left_class;
+// A run of one dispatch ended by `right` (with the title's barrier's class `right_class`).
+static void br_one_note(int right, int right_class)
+{
+    uint32_t k = (uint32_t)((br_last_pipe >> 4) * 0x9E3779B97F4A7C15ull >> 56);
+    int at = -1;
+    for (int i = 0; i < BR_ONE_MAX; i++, k = (k + 1) % BR_ONE_MAX) {
+        if (br_one[k].pipe == br_last_pipe || !br_one[k].pipe) { at = (int)k; break; }
+    }
+    br_one_all++;
+    br_one_titles += br_left == BR_TITLE && right == BR_TITLE;
+    br_one_clamp += br_left == BR_CLAMP || right == BR_CLAMP;
+    br_one_edge += br_left == BR_EDGE || right == BR_EDGE;
+    if (br_left == BR_TITLE) br_one_class[0][br_left_class]++;
+    if (right == BR_TITLE) br_one_class[1][right_class]++;
+    if (at < 0) { br_one_others++; return; }
+    br_one[at].pipe = br_last_pipe;
+    br_one[at].n++;
+    if (br_last_indirect) br_one[at].indirect++; else br_one[at].direct++;
+    br_one[at].left[br_left]++;
+    br_one[at].right[right]++;
+}
 // The open compute encoder (under the submit lock): the dispatches since its last barrier, and its own counts.
 static u64 br_run, br_run2;
 static struct { int seen, of; u64 direct, indirect, game, clamp, longest, by_class[BR_CLASSES], longest2; } br_enc;
@@ -3711,12 +3744,21 @@ static void br_watch(u64 handle, u64 title)
     if (br_of_n < BR_OF_MAX) { br_of[br_of_n].handle = handle; br_of[br_of_n].title = title; br_of_n++; }
     os_unfair_lock_unlock(&br_lock);
 }
-static void br_close_run(void)
+// The open run ends at `end` (BR_*; `end_class` the class of a title's barrier there), which is what begins the next.
+static void br_close_run(int end, int end_class)
 {
+    const int left = br_left, left_class = br_left_class;
+    br_left = end; br_left_class = end_class;
     if (!br_run) return;
     const int b = br_run <= 1 ? 0 : br_run == 2 ? 1 : br_run <= 4 ? 2 : br_run <= 8 ? 3 : br_run <= 16 ? 4 : 5;
     os_unfair_lock_lock(&br_lock);
     br_runs[b]++; br_run_dispatches[b] += br_run;
+    if (br_run == 1) {
+        const int now_left = br_left, now_class = br_left_class;
+        br_left = left; br_left_class = left_class;
+        br_one_note(end, end_class);
+        br_left = now_left; br_left_class = now_class;
+    }
     os_unfair_lock_unlock(&br_lock);
     if (br_run > br_enc.longest) br_enc.longest = br_run;
     br_run = 0;
@@ -3735,6 +3777,7 @@ static void br_close_run2(void)
 static void br_begin_encoder(int after_compute)
 {
     if (!barrier_runs()) return;
+    br_left = BR_EDGE; br_left_class = 0;
     os_unfair_lock_lock(&br_lock);
     br_encoders++; br_after_compute += after_compute != 0;
     os_unfair_lock_unlock(&br_lock);
@@ -3752,13 +3795,14 @@ static void br_dispatch(u64 pipe, int indirect)
     }
     br_run++; br_run2++;
     if (indirect) br_enc.indirect++; else br_enc.direct++;
+    br_last_pipe = pipe; br_last_indirect = indirect;
 }
 // A barrier sent in the compute encoder: `who` 0 the title's, 1 the group clamp's, 2 another of ours.
 static void br_barrier(int who)
 {
     if (!barrier_runs()) return;
-    br_close_run();
     const int class = who == 0 && br_game_class < BR_CLASSES ? br_game_class : 0;
+    br_close_run(who == 0 ? BR_TITLE : who == 1 ? BR_CLAMP : BR_OURS, class);
     if (!(who == 0 && class == 1)) br_close_run2();
     os_unfair_lock_lock(&br_lock);
     br_bars[who]++;
@@ -3769,7 +3813,7 @@ static void br_barrier(int who)
 static void br_end_encoder(void)
 {
     if (!barrier_runs()) return;
-    br_close_run();
+    br_close_run(BR_EDGE, 0);
     br_close_run2();
     if (br_enc.seen && br_enc.of >= 0) {
         os_unfair_lock_lock(&br_lock);
@@ -3786,12 +3830,57 @@ static void br_end_encoder(void)
 }
 #define BR_BAR(who_, ...) do { __VA_ARGS__; br_barrier(who_); } while (0)
 static u64 now_ns(void);
+static u64 pf_find(u64 handle);
+// The runs of one dispatch (`br_one`), taken under br_lock: the 20 programs with most, in `out`, and the summary.
+static void br_one_lines(double per, char *out, size_t cap, char *sum, size_t sum_cap)
+{
+    typeof(br_one[0]) top[20];
+    int n_top = 0;
+    u64 rest = br_one_others;
+    for (int i = 0; i < BR_ONE_MAX; i++) {
+        if (!br_one[i].pipe) continue;
+        // Kept in order by count: a new one goes in where it belongs, the twentieth falls out to the rest.
+        int at = n_top;
+        while (at > 0 && top[at - 1].n < br_one[i].n) at--;
+        if (at < 20) {
+            if (n_top == 20) rest += top[19].n; else n_top++;
+            memmove(&top[at + 1], &top[at], sizeof top[0] * (size_t)(n_top - 1 - at));
+            top[at] = br_one[i];
+        } else {
+            rest += br_one[i].n;
+        }
+    }
+    int n = snprintf(out, cap, "victory_metal: barrier runs of one (5 s): the programs that run alone between two ends of a run "
+                     "(a present; the ends before and after it: the title's barrier/the group clamp's/another of ours/the encoder's edge):");
+    for (int i = 0; i < n_top && n < (int)cap - 200; i++) {
+        const typeof(top[0]) *t = &top[i];
+        // (The handle where the pipeline's hash is not known.)
+        const u64 fnv = pf_find(t->pipe);
+        n += snprintf(out + n, cap - (size_t)n, " %016llx%s %.1f (%.1f direct, %.1f from a buffer; before %.1f/%.1f/%.1f/%.1f, after %.1f/%.1f/%.1f/%.1f);",
+                      fnv ? fnv : t->pipe, fnv ? "" : " (a handle)", (double)t->n * per, (double)t->direct * per, (double)t->indirect * per,
+                      (double)t->left[0] * per, (double)t->left[1] * per, (double)t->left[2] * per, (double)t->left[3] * per,
+                      (double)t->right[0] * per, (double)t->right[1] * per, (double)t->right[2] * per, (double)t->right[3] * per);
+    }
+    snprintf(out + n, cap - (size_t)n, " others %.1f\n", (double)rest * per);
+    int m = snprintf(sum, sum_cap, "victory_metal: barrier runs of one by their ends (5 s, a present): runs of one %.1f; the title's barriers on both "
+                     "sides %.1f; the group clamp's on a side at least %.1f; an encoder's edge on a side at least %.1f; the title's barriers' "
+                     "classes before:", (double)br_one_all * per, (double)br_one_titles * per, (double)br_one_clamp * per, (double)br_one_edge * per);
+    for (int side = 0; side < 2; side++) {
+        if (side) m += snprintf(sum + m, sum_cap - (size_t)m, " after:");
+        for (int c = 1; c <= BR_CLASSES; c++)
+            m += snprintf(sum + m, sum_cap - (size_t)m, " %s %.1f%s", br_class_name[c % BR_CLASSES], (double)br_one_class[side][c % BR_CLASSES] * per,
+                          c < BR_CLASSES ? "," : side ? "\n" : ";");
+    }
+    memset(br_one, 0, sizeof br_one);
+    br_one_others = br_one_all = br_one_titles = br_one_clamp = br_one_edge = 0;
+    memset(br_one_class, 0, sizeof br_one_class);
+}
 // The lines, every 5 s, from a completed handler.
 static void br_say(void)
 {
     if (!barrier_runs()) return;
     const u64 now = now_ns();
-    char line[1200], classes[900], of[BR_OF_MAX][700];
+    char line[1200], classes[900], of[BR_OF_MAX][700], ones[5200], ones_sum[900];
     int n_of = 0;
     os_unfair_lock_lock(&br_lock);
     if (!br_said_ns) br_said_ns = now;
@@ -3819,6 +3908,7 @@ static void br_say(void)
     memset(br_runs, 0, sizeof br_runs); memset(br_run_dispatches, 0, sizeof br_run_dispatches); memset(br_bars, 0, sizeof br_bars);
     memset(br_by_class, 0, sizeof br_by_class); memset(br_runs2, 0, sizeof br_runs2); memset(br_run_dispatches2, 0, sizeof br_run_dispatches2);
     br_encoders = br_after_compute = 0;
+    br_one_lines(per, ones, sizeof ones, ones_sum, sizeof ones_sum);
     for (int i = 0; i < br_of_n; i++) {
         typeof(br_of[0]) *o = &br_of[i];
         if (!o->encoders) continue;
@@ -3838,6 +3928,8 @@ static void br_say(void)
     os_unfair_lock_unlock(&br_lock);
     fputs(line, stderr);
     fputs(classes, stderr);
+    fputs(ones, stderr);
+    fputs(ones_sum, stderr);
     for (int i = 0; i < n_of; i++) fputs(of[i], stderr);
 }
 // VICTORY_METAL_SKIP_DISPATCH=<hashes> (none by default; C1 of series 3): the compute pipelines of the title's programs
@@ -4206,9 +4298,11 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels() || barrier_runs()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            // VICTORY_METAL_BARRIER_RUNS=1: the hash by handle for the line of runs of one dispatch.
+            if (barrier_runs()) pf_note(a->handle, h);
             // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
             if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).

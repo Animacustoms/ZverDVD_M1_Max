@@ -291,6 +291,14 @@ fn barriers_between_dispatches_of_one_group_are_not_sent() {
 /// "empty" and the second "writer to reader": the line by the title's groups
 /// is to say one of each a present, and the runs without the empty ones 2
 /// and 3-4 one each (2 and 4 dispatches).
+///
+/// The runs of one (series 5): the other pipeline's dispatch is the only run
+/// of one, between the title's two barriers: "barrier runs of one" is to say
+/// one a present of its hash (the watched one's: the same container), 1.0
+/// direct, before 1.0/0.0/0.0/0.0 and after 1.0/0.0/0.0/0.0, others 0.0; and
+/// "by their ends" one a present, the title's barriers on both sides 1.0,
+/// the clamp's and an edge 0.0, before "empty" 1.0 and after "writer to
+/// reader" 1.0.
 #[cfg(victory_dxc_metal)]
 #[test]
 #[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]

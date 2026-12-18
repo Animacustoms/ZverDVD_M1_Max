@@ -172,7 +172,7 @@ fn frames_by_half(from: u64, to: u64) -> [u64; 2] {
 }
 
 /// Heap syncs before a submission by the half they fell in (A, B), and their
-/// time (`VICTORY_METAL_AB=skip_ready`).
+/// time (`VICTORY_METAL_AB=skip_ready` and `=close_slots`).
 static SYNCS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SYNC_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Slots put off the heap sync took, by half, and those made already.
@@ -351,7 +351,16 @@ pub(crate) fn report() {
     let of = |all: &[AtomicU64; 2]| [all[0].swap(0, Relaxed), all[1].swap(0, Relaxed)];
     let (syncs, ns, taken, ready) = (of(&SYNCS), of(&SYNC_NS), of(&TAKEN), of(&READY));
     tracing::info!("{}; made already when the heap sync came {:.1} slots", line(frames, window()), (ready[0] + ready[1]) as f64 / frames as f64);
-    if skip_ready_set() == SkipReady::Halves {
+    // By half, with the switch the run's halves differ by (`skip_ready`, or
+    // `close_slots`: what P1 moves to this thread, the submitting one).
+    let named = if skip_ready_set() == SkipReady::Halves {
+        Some("skip_ready")
+    } else if close_leaves_set() == CloseLeaves::Halves {
+        Some("close_slots")
+    } else {
+        None
+    };
+    if let Some(name) = named {
         let half = |h: usize| {
             let per = |n: u64| n as f64 / halves[h].max(1) as f64;
             format!(
@@ -363,7 +372,7 @@ pub(crate) fn report() {
                 per(ready[h])
             )
         };
-        tracing::info!("ab skip_ready (5 s; per frame): A {}; B {}", half(0), half(1));
+        tracing::info!("ab {name} (5 s; per frame): A {}; B {}", half(0), half(1));
     }
 }
 
