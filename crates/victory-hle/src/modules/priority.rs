@@ -36,13 +36,42 @@ pub struct Mode {
     pub title: bool,
     /// The DirectStorage workers run above normal.
     pub streaming: bool,
+    /// leonida: `VICTORY_AUDIO_REALTIME=1`: a thread the title sets to
+    /// highest runs time critical (Mach 63, fixed: never preempted by the
+    /// render threads), and so does our XMA decoder. The cure measured on
+    /// BareMetalVI (the title's mixer made 68 to 84 of its 100 passes a
+    /// second; real time brought it to 100), idea from neonframes and
+    /// MTrv0/AMD-UM#6 (`VICTORY_XMA_PRIORITY`).
+    pub audio: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
 pub(crate) const ABOVE_NORMAL: i32 = 1;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming }
+    Mode { title, streaming, audio: false }
+}
+
+pub(crate) const HIGHEST: i32 = 2;
+pub(crate) const TIME_CRITICAL: i32 = 15;
+
+/// `VICTORY_AUDIO_REALTIME`, read once.
+pub(crate) fn audio_realtime() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_AUDIO_REALTIME").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_AUDIO_REALTIME: highest -> time critical, XMA decoder time critical");
+        }
+        on
+    })
+}
+
+/// Our XMA decoder thread starting: time critical under the switch.
+pub(crate) fn audio_worker() {
+    if audio_realtime() {
+        host::raise_current_to(TIME_CRITICAL);
+    }
 }
 
 /// The switch's value: `title`, `title_ds` or `ds`; anything else is off.
@@ -59,7 +88,8 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse(std::env::var("VICTORY_THREAD_PRIORITY").ok().as_deref());
+        let mut mode = parse(std::env::var("VICTORY_THREAD_PRIORITY").ok().as_deref());
+        mode.audio = audio_realtime();
         if mode != Mode::default() {
             tracing::info!(
                 title = mode.title,
@@ -76,6 +106,8 @@ pub(crate) fn mode() -> Mode {
 pub(crate) fn given(mode: Mode, asked: i32) -> i32 {
     if mode.title && asked == BELOW_NORMAL {
         ABOVE_NORMAL
+    } else if mode.audio && asked == HIGHEST {
+        TIME_CRITICAL
     } else {
         asked
     }
@@ -110,12 +142,12 @@ mod host {
         GetCurrentThread, GetThreadId, GetThreadPriority as get, SetThreadPriority as set,
     };
 
-    use super::{ABOVE_NORMAL, BELOW_NORMAL, Mode, given};
+    use super::{ABOVE_NORMAL, Mode, given};
 
     /// The threads given above normal for a below-normal ask (few: a list).
-    static LIFTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static LIFTED: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
 
-    fn lifted() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    fn lifted() -> std::sync::MutexGuard<'static, Vec<(u32, i32)>> {
         LIFTED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -127,9 +159,9 @@ mod host {
         let id = unsafe { GetThreadId(thread) };
         if ok != 0 && id != 0 {
             let mut list = lifted();
-            list.retain(|&t| t != id);
+            list.retain(|&(t, _)| t != id);
             if given != asked {
-                list.push(id);
+                list.push((id, asked));
             }
         }
         static SEEN: AtomicU32 = AtomicU32::new(0);
@@ -152,10 +184,19 @@ mod host {
         let now = unsafe { get(thread) };
         // SAFETY: as above.
         let id = unsafe { GetThreadId(thread) };
-        if now == ABOVE_NORMAL && id != 0 && lifted().contains(&id) {
-            BELOW_NORMAL
+        if id != 0
+            && let Some(&(_, asked)) = lifted().iter().find(|&&(t, _)| t == id)
+        {
+            asked
         } else {
             now
+        }
+    }
+
+    pub(super) fn raise_current_to(p: i32) {
+        // SAFETY: a plain call on our own thread.
+        if unsafe { set(GetCurrentThread(), p) } == 0 {
+            tracing::warn!("VICTORY_AUDIO_REALTIME: a thread was not raised");
         }
     }
 
@@ -182,6 +223,13 @@ mod host {
     }
 
     #[allow(dead_code)]
+    pub(super) fn raise_current_to(p: i32) {
+        // SAFETY: a plain call on our own thread.
+        if unsafe { set(GetCurrentThread(), p) } == 0 {
+            tracing::warn!("VICTORY_AUDIO_REALTIME: a thread was not raised");
+        }
+    }
+
     pub(super) fn raise_current() {}
 }
 
@@ -221,6 +269,16 @@ mod tests {
             assert_eq!(given(mode, BELOW_NORMAL), ABOVE_NORMAL);
         }
         assert_eq!(given(Mode::default(), BELOW_NORMAL), BELOW_NORMAL);
+    }
+
+    #[test]
+    fn audio_lifts_only_highest() {
+        let m = Mode { audio: true, ..Mode::default() };
+        for p in [-15, -2, BELOW_NORMAL, 0, ABOVE_NORMAL, 15] {
+            assert_eq!(given(m, p), p);
+        }
+        assert_eq!(given(m, HIGHEST), TIME_CRITICAL);
+        assert_eq!(given(Mode::default(), HIGHEST), HIGHEST);
     }
 
     /// A thread the title sets below normal runs above normal, the title
