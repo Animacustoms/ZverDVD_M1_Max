@@ -877,9 +877,14 @@ fn lean_form(ms: &Shader, plain: &Arc<super::Pulled>, pixel: Option<&Arc<Shader>
         },
         None => None,
     };
-    let Some(keep) = victory_shader::emit::pull_keep(&plain.vertex, reads.as_deref()) else {
-        LEAN[LEAN_WHOLE].fetch_add(1, Ordering::Relaxed);
-        return None;
+    use victory_shader::emit::PullKept;
+    let keep = match victory_shader::emit::pull_keep(&plain.vertex, reads.as_deref()) {
+        PullKept::Lean(keep) => keep,
+        PullKept::Whole => {
+            LEAN[LEAN_WHOLE].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        PullKept::Refused(why) => return refused(why),
     };
     let Some(lean) = super::translate_pull(ms, false, Some(keep)) else {
         return refused("it is not translated");

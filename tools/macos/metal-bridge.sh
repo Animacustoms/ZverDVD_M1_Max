@@ -5558,7 +5558,9 @@ static int ab_clearpass(void)
     if (on < 0) on = ab_name() && (strcmp(ab_name(), "clearpass") == 0 || strcmp(ab_name(), "rects") == 0 || strcmp(ab_name(), "lean") == 0);
     return on;
 }
-static struct cp_half { double gpu, compute, vertex, fragment, gaps, gaps_pull, gaps_blit, gaps_pass, empty_ms; u64 cbs, passes, empty, empty_timed; } cp[2];
+// (`prep`: its compute encoders of pass prep and mesh pull kernels, with VICTORY_METAL_PULL_ONE_ENC one encoder for
+// both; `ring`: 64-byte units of the scratch ring its command buffers took, `cp_ring`.)
+static struct cp_half { double gpu, compute, vertex, fragment, gaps, gaps_pull, gaps_blit, gaps_pass, empty_ms, prep; u64 cbs, passes, empty, empty_timed, ring; } cp[2];
 static u64 cp_mixed, cp_none, cp_said_ns;
 // VICTORY_METAL_LIGHT_EVERY=2 (off by default; C6 of the 17 December plan): the light estimate's cells are placed and
 // gathered (`ambient_place`, `ambient_gather`) every second frame; the frame between shades (`ambient_raise`) with the
@@ -6542,6 +6544,18 @@ static int cp_frame_text(char *line, size_t size, int h)
     const u64 worst = atomic_exchange(&cp_frames[h][CPF_WORST], 0);
     return snprintf(line, size, " frame time %.1f ms, frames over 100 ms %llu, the longest %.1f ms,", (double)ns * 1e-6, slow, (double)worst * 1e-6);
 }
+// The scratch ring's units taken since the command buffer before finished go to this one's half (`half` as for
+// `cp_note`; under gt_lock, from the completed handler). The GPU counts them as a pass's prep runs, and a buffer's
+// handler may come when the next one's prep has run: a buffer at the turn of the halves may have some of its
+// neighbour's.
+static void cp_ring(int half)
+{
+    static uint32_t seen;
+    if (!pull_head_buf) return;
+    const uint32_t units = ((const uint32_t *)pull_head_buf.contents)[PH_UNITS];
+    if (half == 1 || half == 2) cp[half - 1].ring += (uint32_t)(units - seen);
+    seen = units;
+}
 // Counts command buffer's half `half` (1 A, 2 B, 3 both, 0 no pass), under gt_lock; the line when it is due.
 static int cp_note(int half, char *line, size_t size)
 {
@@ -6557,9 +6571,11 @@ static int cp_note(int half, char *line, size_t size)
         char frames[120];
         cp_frame_text(frames, sizeof frames, h);
         n += snprintf(line + n, size - (size_t)n, " %c frames %llu,%s command buffers %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, "
-                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu);", 'A' + h, atomic_exchange(&cp_presents[h], 0), frames, c->cbs, c->gpu, c->compute,
+                      "gaps %.3f (before mesh pull %.3f, blit %.3f, pass %.3f), idle %.3f (holes %.3f), passes %llu, without draws %llu (%.3f ms, timed %llu), "
+                      "pass prep and mesh pull kernels %.3f ms, scratch ring taken %.1f MiB;", 'A' + h, atomic_exchange(&cp_presents[h], 0), frames, c->cbs, c->gpu, c->compute,
                       c->vertex, c->fragment, c->gaps, c->gaps_pull, c->gaps_blit, c->gaps_pass, (double)atomic_exchange(&cp_idle_ns[h], 0) * 1e-6,
-                      (double)atomic_exchange(&cp_hole_ns[h], 0) * 1e-6, c->passes, c->empty, c->empty_ms, c->empty_timed);
+                      (double)atomic_exchange(&cp_hole_ns[h], 0) * 1e-6, c->passes, c->empty, c->empty_ms, c->empty_timed, c->prep,
+                      (double)c->ring * 64.0 / 1048576.0);
     }
     if (pull_sort())
         n += snprintf(line + n, size - (size_t)n, " compute pipelines set by mesh pull kernels: A %llu, B %llu;", atomic_exchange(&pull_psets_ab[0], 0),
@@ -6601,7 +6617,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
-            if (k == 0) { const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE; gt.cause_ms[cz] += ms; gt.cause_n[cz]++; }
+            if (k == 0) {
+                const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
+                gt.cause_ms[cz] += ms; gt.cause_n[cz]++;
+                if (half && (cz == ENC_PASS_PREP || cz == ENC_MESH_PULL)) half->prep += ms;
+            }
             // A render pass's stages: vertex start `a`, vertex end, fragment start, fragment end `b`.
             double vms = -1, wms = 0, fms = 0;
             if (k == 1 && gt_q == 4) {
@@ -9494,8 +9514,9 @@ static NTSTATUS submit(void *p)
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (ab_clearpass() || ab_by_frames()) {
-                char text[1700];
+                char text[1900];
                 os_unfair_lock_lock(&gt_lock);
+                cp_ring(cp_of);
                 const int due = cp_note(cp_of, text, sizeof text);
                 os_unfair_lock_unlock(&gt_lock);
                 if (due) fputs(text, stderr);

@@ -1154,6 +1154,13 @@ pub(crate) fn pull_lean_reads() -> bool {
             tracing::warn!(?other, "VICTORY_METAL_PULL_LEAN: only reads is made so far; these do nothing");
         }
         let on = reads && mesh_pull();
+        if on && pull_merge() {
+            // (A lean variant has no form for a run of draws: its draws run one by one.)
+            tracing::warn!(
+                "VICTORY_METAL_PULL_LEAN with VICTORY_METAL_PULL_MERGE=1: the lean variants' draws do not run in runs, so with \
+                 VICTORY_METAL_AB=lean the halves differ by that too"
+            );
+        }
         if on {
             tracing::info!(
                 halves = pull_lean_halves(),

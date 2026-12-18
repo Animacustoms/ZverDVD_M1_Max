@@ -759,7 +759,11 @@ fn a_lean_form_writes_what_is_read_and_draws_the_same_picture() {
     let m = metal().expect("the bridge");
     let mut b = Bench::new(m);
     let plain_vertex = b.plain[0].vertex.clone();
-    assert_eq!(emit::pull_keep(&plain_vertex, Some(&test_programs::pixel_reading(0b1111))), None, "every channel read: no lean form");
+    assert_eq!(
+        emit::pull_keep(&plain_vertex, Some(&test_programs::pixel_reading(0b1111))),
+        emit::PullKept::Whole,
+        "every channel read: no lean form"
+    );
     const GROUPS: u32 = 2;
     let slots = u64::from(GROUPS) * THREADS;
     // What a pixel program reads (none: no pixel program), then the first
@@ -774,7 +778,7 @@ fn a_lean_form_writes_what_is_read_and_draws_the_same_picture() {
     ];
     for (name, read, (first, cols)) in cases {
         let pixel = read.map(test_programs::pixel_reading);
-        let keep = emit::pull_keep(&plain_vertex, pixel.as_deref()).unwrap_or_else(|| panic!("{name}: less than every channel"));
+        let keep = emit::pull_keep(&plain_vertex, pixel.as_deref()).lean().unwrap_or_else(|| panic!("{name}: less than every channel"));
         let (lean, stride) = form_with(m, test_programs::mesh, PLAIN_Z, Options { mesh_pull: true, pull_keep: Some(keep), ..Options::default() });
         assert_eq!(stride, 16 + 4 * cols as u64, "{name}: the position and the channels kept");
         let plain = &b.plain[0];
@@ -930,7 +934,7 @@ fn the_position_is_the_same_bits_whichever_channels_a_form_leaves_out() {
         ("the last channel", Some(0b1000), 20),
     ] {
         let pixel = pixel.map(test_programs::pixel_reading);
-        let keep = emit::pull_keep(&vertex, pixel.as_deref()).unwrap_or_else(|| panic!("{name}: less than every channel"));
+        let keep = emit::pull_keep(&vertex, pixel.as_deref()).lean().unwrap_or_else(|| panic!("{name}: less than every channel"));
         let (stride, lean) = positions(name, Options { pull_keep: Some(keep), ..pull });
         assert_eq!(stride, bytes, "{name}");
         total += stride;
