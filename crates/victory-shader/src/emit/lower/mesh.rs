@@ -898,12 +898,20 @@ impl Lower<'_> {
     /// element, channel, the bits; sorted) to the scratch ring, in the
     /// current block: neighbouring channels in one store. Of them only the
     /// channels that have a place there (`Mac::pull_keep`).
-    pub(super) fn pull_vertex(&mut self, stores: &[(usize, u8, V)]) {
+    pub(super) fn pull_vertex(&mut self, stores: &[(usize, u8, V)]) -> Result<(), Why> {
         let (ring, vertex, ..) = self.pull_base();
         let places = pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref()).0;
         let mut i = 0;
         while i < stores.len() {
             let (id, col, _) = stores[i];
+            // A packed element (`PullKeep::half`): the export's stores of it
+            // all at once, two 16-bit values a dword.
+            if let Some(place) = places[id].filter(|p| p.packed) {
+                let end = i + stores[i..].iter().take_while(|s| s.0 == id).count();
+                self.pull_packed(ring, vertex, place, &stores[i..end])?;
+                i = end;
+                continue;
+            }
             let mut n = 1;
             while n < 4
                 && i + n < stores.len()
@@ -928,6 +936,56 @@ impl Lower<'_> {
             }
             i += n;
         }
+        Ok(())
+    }
+
+    /// The stores of one export for a packed element at `place`
+    /// (`PullKeep::half`): `stores` hold each channel's 16 bits in the low
+    /// bits of a dword (`Lower::export`). The two channels of a dword of
+    /// the ring are written together or not at all: a store of one alone
+    /// would need the other read back from the ring, which a compute form
+    /// does not do. Such a program is refused, and is translated without
+    /// `half`.
+    fn pull_packed(&mut self, ring: V, vertex: V, place: PullPlace, stores: &[(usize, u8, V)]) -> Result<(), Why> {
+        // By channel; of two stores of one channel the later stands.
+        let mut halves: [Option<V>; 8] = [None; 8];
+        for &(_, col, x) in stores {
+            if let Some(slot) = halves.get_mut(usize::from(col)) {
+                *slot = Some(x);
+            }
+        }
+        let in_ring = |c: u8| c >= place.first && c < place.first + place.cols;
+        let mut words: Vec<(u32, V)> = Vec::new();
+        for d in 0..place.dwords() {
+            let low = place.first + 2 * d as u8;
+            let (lo, hi) = (halves[usize::from(low)], halves.get(usize::from(low) + 1).copied().flatten().filter(|_| in_ring(low + 1)));
+            let word = match (lo, hi, in_ring(low + 1)) {
+                (None, None, _) => continue,
+                (Some(lo), None, false) => lo,
+                (Some(lo), Some(hi), true) => {
+                    let c = self.cur;
+                    let k16 = self.s.m.i32(16);
+                    let high = self.s.m.bin(c, Bin::Shl, hi, k16);
+                    self.s.m.bin(c, Bin::Or, lo, high)
+                }
+                _ => return Err("mesh pull: the two 16-bit channels of a dword come by different exports"),
+            };
+            words.push((d, word));
+        }
+        // Dwords side by side in one store, up to four.
+        let mut i = 0;
+        while i < words.len() {
+            let mut n = 1;
+            while n < 4 && i + n < words.len() && words[i + n].0 == words[i].0 + n as u32 {
+                n += 1;
+            }
+            let values: Vec<V> = words[i..i + n].iter().map(|w| w.1).collect();
+            let byte = self.s.m.i32(place.at + 4 * words[i].0);
+            let at = self.s.m.bin(self.cur, Bin::Add, vertex, byte);
+            self.pull_store(ring, at, &values);
+            i += n;
+        }
+        Ok(())
     }
 
     /// One to four dwords at byte `at` of raw buffer `ring`.
@@ -1440,11 +1498,31 @@ pub(crate) fn pull_layout(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
 /// vertex of the scratch ring: `cols` of them from channel `first`, at byte
 /// `at` of the vertex. Without `Mac::pull_keep` every channel, from 0; with
 /// it `cols` is 0 for an element nothing reads.
+///
+/// `packed` (`PullKeep::half`): the element's channels are the console's
+/// 16-bit floats, two a dword from `at`: channel `first + k` is the low half
+/// of dword `k / 2` for an even `k`, the high half for an odd one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PullPlace {
     pub(crate) at: u32,
     pub(crate) first: u8,
     pub(crate) cols: u8,
+    pub(crate) packed: bool,
+}
+
+impl PullPlace {
+    /// The dwords its channels take in a vertex.
+    pub(crate) fn dwords(&self) -> u32 {
+        if self.packed { u32::from(self.cols.div_ceil(2)) } else { u32::from(self.cols) }
+    }
+}
+
+/// Whether element `e` is packed in a ring of `keep` (`PullKeep::half`):
+/// one the console holds as 16-bit floats, with no system value. (Its every
+/// store is then a half of a dword of the console's: `Lower::export` refuses
+/// a program that stores such an element any other way.)
+fn packs(e: &SigElement, keep: Option<&crate::emit::PullKeep>) -> bool {
+    keep.is_some_and(|k| k.half) && e.half && e.kind == 0 && e.comp == 9
 }
 
 /// Every channel of an element, as a mask from its channel 0.
@@ -1492,9 +1570,9 @@ pub(crate) fn pull_places(outputs: &[SigElement], keep: Option<&crate::emit::Pul
                     0 => (0, 0),
                     m => (m.trailing_zeros() as u8, (8 - m.leading_zeros() - m.trailing_zeros()) as u8),
                 };
-                let at = bytes;
-                bytes += 4 * u32::from(cols);
-                PullPlace { at, first, cols }
+                let place = PullPlace { at: bytes, first, cols, packed: cols != 0 && packs(e, keep) };
+                bytes += 4 * place.dwords();
+                place
             })
         })
         .collect();
@@ -1567,16 +1645,18 @@ pub(crate) fn pull_vertex_with(outputs: &[SigElement], keep: Option<&crate::emit
     let base = s.m.bin(b, Bin::Mul, vertex, bytes);
     for (id, &(e, place)) in kept.iter().enumerate() {
         let float = e.comp == 9;
-        let (load, ret, store) = if float {
-            ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32")
-        } else {
-            ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32")
+        // (A packed element's dwords are loaded as integers: two 16-bit
+        // floats each, `PullKeep::half`.)
+        let (load, ret, store) = match (float, place.packed) {
+            (true, false) => ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32"),
+            (true, true) => ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.f32"),
+            (false, _) => ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32"),
         };
         // (An element none of whose channels is in the ring loads nothing.)
         let loaded = (place.cols != 0).then(|| {
             let byte = s.m.i32(place.at);
             let at = s.m.bin(b, Bin::Add, base, byte);
-            let (mask, align) = (s.m.i8(((1u16 << place.cols) - 1) as u8), s.m.i32(4));
+            let (mask, align) = (s.m.i8(((1u16 << place.dwords()) - 1) as u8), s.m.i32(4));
             s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align])
         });
         // Every value first, then the stores, side by side (`Lower::export`
@@ -1584,6 +1664,21 @@ pub(crate) fn pull_vertex_with(outputs: &[SigElement], keep: Option<&crate::emit
         let mut values: Vec<V> = Vec::with_capacity(usize::from(e.cols));
         for c in 0..e.cols {
             values.push(match loaded {
+                Some(loaded) if place.packed && c >= place.first && c < place.first + place.cols => {
+                    // Its 16 bits out of their dword, widened as the compute
+                    // form widens them without `half` (`Lower::f16_to_f32`).
+                    let k = u32::from(c - place.first);
+                    let word = s.m.extract(b, loaded, k / 2);
+                    let bits = if k % 2 == 1 {
+                        let k16 = s.m.i32(16);
+                        s.m.bin(b, Bin::LShr, word, k16)
+                    } else {
+                        let low = s.m.i32(0xFFFF);
+                        s.m.bin(b, Bin::And, word, low)
+                    };
+                    let f32t = s.t.f32;
+                    s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits])
+                }
                 Some(loaded) if c >= place.first && c < place.first + place.cols => {
                     s.m.extract(b, loaded, u32::from(c - place.first))
                 }

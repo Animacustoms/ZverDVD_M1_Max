@@ -543,7 +543,10 @@ static PULL_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// pixel program reads every channel (none needed), lean forms refused, the
 /// different lean forms translated, and of the variants with one the bytes
 /// of a vertex before and after, summed.
-static LEAN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LEAN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// `VICTORY_METAL_PULL_LEAN=f16`: lean forms made without it, as the form
+/// with it was not translated (after `LEAN_BYTES`' two).
+const LEAN_F16_WIDE: usize = 6;
 const LEAN_MADE: usize = 0;
 const LEAN_WHOLE: usize = 1;
 const LEAN_REFUSED: usize = 2;
@@ -559,8 +562,10 @@ pub(crate) fn lean_form_made() {
 pub(crate) fn lean_text() -> String {
     let n = LEAN.each_ref().map(|r| r.load(Ordering::Relaxed));
     let per = |bytes: u64| if n[LEAN_MADE] == 0 { 0.0 } else { bytes as f64 / n[LEAN_MADE] as f64 };
+    // (`f16`: named only where a form was left without it.)
+    let wide = if n[LEAN_F16_WIDE] == 0 { String::new() } else { format!(", lean forms left without f16 {}", n[LEAN_F16_WIDE]) };
     format!(
-        "pull variants with a lean form {} ({} different forms; a vertex {:.1} bytes, {:.1} before), with every channel read {}, lean forms refused {}",
+        "pull variants with a lean form {} ({} different forms; a vertex {:.1} bytes, {:.1} before), with every channel read {}, lean forms refused {}{wide}",
         n[LEAN_MADE],
         n[LEAN_FORMS],
         per(n[LEAN_BYTES + 1]),
@@ -887,14 +892,30 @@ fn lean_form(ms: &Shader, plain: &Arc<super::Pulled>, pixel: Option<&Arc<Shader>
     };
     use victory_shader::emit::PullKept;
     let keep = match victory_shader::emit::pull_keep(&plain.vertex, reads.as_deref()) {
-        PullKept::Lean(keep) => keep,
+        // (`f16`: with the 16-bit elements as they are.)
+        PullKept::Lean(keep) => victory_shader::emit::PullKeep { half: super::pull_lean_f16(), ..keep },
         PullKept::Whole => {
             LEAN[LEAN_WHOLE].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         PullKept::Refused(why) => return refused(why),
     };
-    let Some(lean) = super::translate_pull(ms, false, Some(keep)) else {
+    // (`f16`: a form not translated with it is tried without: a program
+    // may write the two channels of a dword by different exports.)
+    let with_f16 = super::translate_pull(ms, false, Some(keep));
+    let lean = match with_f16 {
+        Some(lean) => Some(lean),
+        None if keep.half => {
+            let wide = super::translate_pull(ms, false, Some(victory_shader::emit::PullKeep { half: false, ..keep }));
+            if wide.is_some() {
+                LEAN[LEAN_F16_WIDE].fetch_add(1, Ordering::Relaxed);
+                tracing::info!(mesh = %ms.hash, "VICTORY_METAL_PULL_LEAN=f16: the form with 16-bit elements as they are is not translated; the lean form is without it");
+            }
+            wide
+        }
+        None => None,
+    };
+    let Some(lean) = lean else {
         return refused("it is not translated");
     };
     let alike = match (lean.compute.translated(), plain.compute.translated()) {

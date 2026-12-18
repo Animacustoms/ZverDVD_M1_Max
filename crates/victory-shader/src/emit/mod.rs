@@ -1392,10 +1392,17 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
 /// `count` are meant. An element's kept channels are one run, from the first
 /// read to the last (one store, one load), so two sets of read channels
 /// with the same runs are the same value here, and the same form.
+///
+/// `half` (series 5, the game side's MM2; `VICTORY_METAL_PULL_LEAN=f16`): an
+/// element the console holds as 16-bit floats is in the ring as those 16
+/// bits, two channels a dword, and the vertex program widens them, by the
+/// operation the compute form widened them by. The values are the same; a
+/// vertex is shorter by half of such an element's dwords (rounded up).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PullKeep {
     pub count: u8,
     pub masks: [u8; 32],
+    pub half: bool,
 }
 
 impl PullKeep {
@@ -1478,7 +1485,7 @@ pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
         }
         None => lower::KeptOutputs::new(),
     };
-    let mut keep = PullKeep { count, masks: [0; 32] };
+    let mut keep = PullKeep { count, masks: [0; 32], half: false };
     let mut less = false;
     for (k, e) in outputs.iter().enumerate() {
         let all = lower::mesh::all_channels(e);
@@ -3002,14 +3009,14 @@ mod tests {
             el(0, Some(4), 4),
             el(0, Some(5), 2),
         ];
-        let at = |at: u32, first: u8, cols: u8| Some(PullPlace { at, first, cols });
+        let at = |at: u32, first: u8, cols: u8| Some(PullPlace { at, first, cols, packed: false });
         let plain = (vec![at(0, 0, 4), at(16, 0, 2), None, at(24, 0, 4), at(40, 0, 3), at(52, 0, 4), at(68, 0, 2)], 76);
         assert_eq!(pull_places(&outs, None), plain);
         assert_eq!(pull_layout(&outs).1, 76);
         // (The masks for the position and the distances ask for nothing:
         // they are whole all the same. Bits past an element's channels are
         // not its.)
-        let mut keep = PullKeep { count: 6, masks: [0; 32] };
+        let mut keep = PullKeep { count: 6, masks: [0; 32], half: false };
         keep.masks[..6].copy_from_slice(&[0, 0, 0b1010, 0, 0b1100, 0b1111]);
         assert_eq!(
             pull_places(&outs, Some(&keep)),
@@ -3020,7 +3027,7 @@ mod tests {
         // The masks go by register, as the vertex program's signature lists
         // its outputs; the places by the elements' own order.
         let turned = [el(0, Some(2), 2), el(3, Some(0), 4), el(0, Some(1), 4)];
-        let mut by_register = PullKeep { count: 3, masks: [0; 32] };
+        let mut by_register = PullKeep { count: 3, masks: [0; 32], half: false };
         by_register.masks[..3].copy_from_slice(&[0, 0b0001, 0b0010]);
         assert_eq!(pull_places(&turned, Some(&by_register)), (vec![at(0, 1, 1), at(4, 0, 4), at(20, 0, 1)], 24));
         // The vertex program: the same declaration either way, and without
@@ -3033,6 +3040,57 @@ mod tests {
         assert_eq!(shape(&lean), shape(&pull_vertex(&outs)));
         assert_ne!(lean, pull_vertex(&outs));
         assert_eq!(pull_vertex_with(&outs, None), pull_vertex(&outs));
+    }
+
+    /// `PullKeep::half`: an element the console holds as 16-bit floats takes
+    /// a dword for every two of its kept channels; integers, system values
+    /// and 32-bit elements are as before, and so is everything without it.
+    /// The vertex program declares what it did, and is another program.
+    #[test]
+    fn a_ring_with_16_bit_elements_as_they_are_has_two_channels_a_dword() {
+        use lower::mesh::{PullPlace, pull_places, pull_vertex_with};
+        let el = |kind: u8, comp: u8, half: bool, row: u32, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: 0,
+            half,
+        };
+        // The position (16-bit or not, it is whole and wide), a 16-bit
+        // element of four channels, one of three, a 32-bit one, a 16-bit
+        // integer one.
+        let outs = [el(3, 9, true, 0, 4), el(0, 9, true, 1, 4), el(0, 9, true, 2, 3), el(0, 9, false, 3, 2), el(0, 5, true, 4, 2)];
+        let at = |at: u32, first: u8, cols: u8, packed: bool| Some(PullPlace { at, first, cols, packed });
+        let mut keep = PullKeep { count: 5, masks: [0; 32], half: false };
+        keep.masks[..5].copy_from_slice(&[0b1111, 0b1111, 0b0111, 0b0011, 0b0011]);
+        let wide = (vec![at(0, 0, 4, false), at(16, 0, 4, false), at(32, 0, 3, false), at(44, 0, 2, false), at(52, 0, 2, false)], 60);
+        assert_eq!(pull_places(&outs, Some(&keep)), wide);
+        assert_eq!(pull_places(&outs, None), wide);
+        let half = PullKeep { half: true, ..keep };
+        // 16 + 8 (four halves) + 8 (three halves: two dwords) + 8 + 8.
+        assert_eq!(
+            pull_places(&outs, Some(&half)),
+            (vec![at(0, 0, 4, false), at(16, 0, 4, true), at(24, 0, 3, true), at(32, 0, 2, false), at(40, 0, 2, false)], 48)
+        );
+        // With channels left out: the kept run's halves, from its first channel.
+        let mut some = half;
+        some.masks[..5].copy_from_slice(&[0b1111, 0b0110, 0b0100, 0, 0]);
+        assert_eq!(
+            pull_places(&outs, Some(&some)),
+            (vec![at(0, 0, 4, false), at(16, 1, 2, true), at(20, 2, 1, true), at(24, 0, 0, false), at(24, 0, 0, false)], 24)
+        );
+        let shape = |vertex: &[u8]| {
+            let declared = signature(Container::parse(vertex).unwrap().part(FourCC::OSG1).unwrap().data).unwrap();
+            declared.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>()
+        };
+        let (packed, plain) = (pull_vertex_with(&outs, Some(&half)), pull_vertex_with(&outs, Some(&keep)));
+        assert_eq!(shape(&packed), shape(&plain));
+        assert_ne!(packed, plain);
     }
 
     /// [`pull_keep`]: from the plain form's vertex program and the pixel

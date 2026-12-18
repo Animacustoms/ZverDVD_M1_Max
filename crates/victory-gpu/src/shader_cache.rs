@@ -805,6 +805,11 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             h.update(b"mesh pull keep");
             h.update(&[keep.count]);
             h.update(keep.masks());
+            // (`VICTORY_METAL_PULL_LEAN=f16`; nothing without it, so the
+            // forms of `reads` alone keep their place.)
+            if keep.half {
+                h.update(b"16-bit elements as they are");
+            }
             *h.finalize().as_bytes()
         }
         None => key,
