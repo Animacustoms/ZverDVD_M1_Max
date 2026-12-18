@@ -71,9 +71,9 @@ setting, so it is recorded here as an open problem.
 On M1 Max this build is the fastest listed (14.7 fps median, 16.4 max, development `eddccd8`), ahead of MacBox GDK
 srt54558 (8.2) and 0xjohnny (about 10). The 25 to 36 fps entries are M4 and M5 Pro, a different GPU class.
 
-## 17 December: about 20 fps real, about 44 fps with frame generation (M1 Max 32 GB)
+## 17 December: about 20 fps real, about 44 fps with frame generation (M1 Max 64 GB)
 
-Build: `development` `be5a7171`, MacBookPro18,2 (M1 Max, 32-core GPU, 32 GB), macOS 27.3. Profile `recomendado` with
+Build: `development` `be5a7171`, MacBookPro18,2 (M1 Max, 32-core GPU, 64 GB), macOS 27.3. Profile `recomendado` with
 every switch of the README's 17 December command, plus frame generation and the DualSense set:
 
 ```sh
