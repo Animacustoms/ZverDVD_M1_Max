@@ -908,8 +908,10 @@ fn lean_form(ms: &Shader, plain: &Arc<super::Pulled>, pixel: Option<&Arc<Shader>
         None if keep.half => {
             let wide = super::translate_pull(ms, false, Some(victory_shader::emit::PullKeep { half: false, ..keep }));
             if wide.is_some() {
-                LEAN[LEAN_F16_WIDE].fetch_add(1, Ordering::Relaxed);
-                tracing::info!(mesh = %ms.hash, "VICTORY_METAL_PULL_LEAN=f16: the form with 16-bit elements as they are is not translated; the lean form is without it");
+                // (Said for the first 16; the line counts them all.)
+                if LEAN[LEAN_F16_WIDE].fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::info!(mesh = %ms.hash, "VICTORY_METAL_PULL_LEAN=f16: the form with 16-bit elements as they are is not translated; the lean form is without it (said for the first 16)");
+                }
             }
             wide
         }

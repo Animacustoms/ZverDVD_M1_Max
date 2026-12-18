@@ -216,6 +216,7 @@ fn mine(end: bool, f: impl FnOnce(&mut Open)) {
         let window = open.get_or_insert_with(Open::new);
         f(window);
         if end && window.epoch != EPOCH.load(Relaxed) {
+            window.commands += COMMANDS.with(|c| c.replace(0));
             let next = Open::new();
             let closed = window.closed(&next);
             *window = next;
@@ -264,11 +265,18 @@ pub(crate) fn closed() {
     }
 }
 
+thread_local! {
+    /// The draws and dispatches the thread recorded since its window last
+    /// took them: a plain count beside the window, as there are thousands a
+    /// frame (Timur's review of 18 December).
+    static COMMANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The calling thread recorded a draw or a dispatch.
 #[inline]
 pub(crate) fn command() {
     if on() {
-        mine(false, |w| w.commands += 1);
+        COMMANDS.with(|c| c.set(c.get() + 1));
     }
 }
 
