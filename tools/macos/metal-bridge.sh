@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -658,6 +658,8 @@ static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
+static void pad_present(void);
+static void pad_present_apart(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
@@ -2668,10 +2670,16 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     atomic_fetch_add(&present_no, 1);
     @autoreleasepool {
-        if (!layer) return 0;
+        if (!layer) {
+            // (A test's present: it counts for the mesh pull windows as one shown does.)
+            atomic_fetch_add(&pull_presents, 1);
+            pad_present_apart();
+            return 0;
+        }
         u64 start = now_ns();
         if (a->refit) fit_layer();
         if (fg_on() && a->texture && make_present_pipeline() && blend_pipeline) {
+            pad_present_apart();
             fg_submit(a);
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
@@ -2707,6 +2715,7 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
+        pad_present();
         if (ab_by_frames()) {
             static u64 presents;
             const int b = atomic_load(&ab_b);
@@ -5638,6 +5647,13 @@ static _Atomic u64 extra_sent; // since the mesh pull line before
 // zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
 // present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them. The
 // picture does not change.
+//
+// Never more than 2 N a present (`pad_left`), and the rate is taken only from a window of the world, one with
+// PAD_WORLD kernels a present or more (`pad_rate_of`). On 17 December the first window was the menu's, 3 kernels
+// in 1156 presents: the rate came to 385333 empty kernels a kernel, the first frame of the world encoded them
+// until the driver had no room for the command buffer, and the process ended without a word (354 bytes and
+// 0.3 us an empty dispatch out of the game, miron_tools/bench/pad.m). The mesh pull line counts the empty
+// kernels the ceiling left out.
 static u64 pad_n(void)
 {
     static long long n = -1;
@@ -5645,25 +5661,72 @@ static u64 pad_n(void)
         const char *v = getenv("VICTORY_METAL_PAD");
         n = v ? atoll(v) : 0;
         if (n < 0) n = 0;
-        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present (the mesh pull line counts them)\n", n);
+        if (n > 1000000) n = 1000000;
+        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present, 2 x that at most "
+                       "(the mesh pull line counts them)\n", n);
     }
     return (u64)n;
 }
+enum { PAD_WORLD = 100 }; // kernels a present: the world's windows have 1700 and more (series 2 of 17 December)
 static _Atomic u64 pad_rate;             // empty kernels a kernel, 16.16 (0: none yet)
-static _Atomic u64 pad_kernels, pad_done; // in the window: pull kernels encoded, empty ones added
+static _Atomic u64 pad_kernels, pad_done, pad_cut; // in the window: pull kernels encoded, empty ones added, left out
+static _Atomic u64 pad_all[3];           // since the start: kernels, empty ones added, left out (`pad_count`)
 static u64 pad_acc;                      // under the submit lock, as the encoding
+static u64 pad_left;                     // under the submit lock: empty kernels this present may still have
+static int pad_left_set;
 static id<MTLBuffer> pad_zero;           // 16 zero bytes: the indirect groups of an empty kernel
+// The rate for the next window from this one's: `n` a present over its kernels a present, or `old` where the
+// window is not the world's (few kernels a present, or none).
+static u64 pad_rate_of(u64 n, u64 presents, u64 kernels, u64 old)
+{
+    if (!presents || kernels / presents < PAD_WORLD) return old;
+    return (n * presents << 16) / kernels; // at most n / PAD_WORLD a kernel
+}
+// A present (under the submit lock): the ceiling starts again.
+static void pad_present(void)
+{
+    if (!pad_n()) return;
+    pad_left = 2 * pad_n();
+    pad_left_set = 1;
+}
+// The same from a present that does not take the submit lock itself (one with no window, one of frame
+// generation's).
+static void pad_present_apart(void)
+{
+    if (!pad_n()) return;
+    pthread_mutex_lock(&submit_lock);
+    pad_present();
+    pthread_mutex_unlock(&submit_lock);
+}
 // Whether the kernel just encoded gets empty ones after it, and how many.
 static u64 pad_after(void)
 {
     const u64 n = pad_n();
     if (!n || !ab_for("pad")) return 0;
+    if (!pad_left_set) { pad_left = 2 * n; pad_left_set = 1; }
     u64 rate = atomic_load(&pad_rate);
-    if (!rate) rate = (n << 16) / 3000; // before the first window: about 3000 kernels a present
+    if (!rate) rate = (n << 16) / 3000; // before the first window of the world: about 3000 kernels a present
     pad_acc += rate;
-    const u64 k = pad_acc >> 16;
+    u64 k = pad_acc >> 16;
     pad_acc &= 0xffff;
+    if (k > pad_left) {
+        atomic_fetch_add(&pad_cut, k - pad_left);
+        atomic_fetch_add(&pad_all[2], k - pad_left);
+        k = pad_left;
+    }
+    pad_left -= k;
     return k;
+}
+// For the tests: the counts since the start.
+struct pad_count_args { u64 kernels, added, cut, rate; };
+static NTSTATUS pad_count(void *p)
+{
+    struct pad_count_args *a = p;
+    a->kernels = atomic_load(&pad_all[0]);
+    a->added = atomic_load(&pad_all[1]);
+    a->cut = atomic_load(&pad_all[2]);
+    a->rate = atomic_load(&pad_rate);
+    return 0;
 }
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
@@ -6959,10 +7022,16 @@ static void pull_say(void)
         // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
         // this window's half, then the other.
         const u64 kernels = atomic_exchange(&pad_kernels, 0), pads = atomic_exchange(&pad_done, 0);
-        if (kernels && presents) atomic_store(&pad_rate, (pad_n() * presents << 16) / kernels);
+        const u64 cut = atomic_exchange(&pad_cut, 0), was = atomic_load(&pad_rate);
+        const u64 rate = pad_rate_of(pad_n(), presents, kernels, was);
+        atomic_store(&pad_rate, rate);
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PAD %llu: empty kernels added %llu (%.0f a present) to %llu "
-                      "(%.0f a present)", pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
-                      presents ? (double)kernels / (double)presents : 0.0);
+                      "(%.0f a present), left out by the ceiling of %llu a present %llu; the next window's rate %.3f a kernel%s",
+                      pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
+                      presents ? (double)kernels / (double)presents : 0.0, 2 * pad_n(), cut,
+                      (double)(rate ? rate : (pad_n() << 16) / 3000) / 65536.0,
+                      !presents || kernels / presents >= PAD_WORLD ? "" : rate ? " (kept: this window is not the world's)"
+                                                                               : " (the first: this window is not the world's)");
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
@@ -8540,6 +8609,8 @@ static NTSTATUS submit(void *p)
                     if (pad_on) {
                         atomic_fetch_add(&pad_kernels, kernels);
                         atomic_fetch_add(&pad_done, pads);
+                        atomic_fetch_add(&pad_all[0], kernels);
+                        atomic_fetch_add(&pad_all[1], pads);
                     }
                     if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
@@ -9941,6 +10012,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_name,
     mach_poll,
     thread_cpu,
+    pad_count,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

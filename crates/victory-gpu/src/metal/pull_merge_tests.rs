@@ -527,6 +527,80 @@ fn the_halves_of_an_ab_run_take_turns() {
     assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
 }
 
+/// `VICTORY_METAL_PAD=1000` after a window of the menu, as on 17 December
+/// (3 kernels in 1156 presents, then the world): the rate is not taken from
+/// such a window, and whatever the rate, a present has at most twice the
+/// asked empty kernels. Before the ceiling the first frame here would have
+/// had 385333 a kernel.
+#[test]
+#[ignore = "12 seconds; needs VICTORY_METAL_PAD=1000 and no VICTORY_METAL_AB; alone (--test-threads=1)"]
+fn empty_kernels_keep_to_their_ceiling_after_a_window_of_the_menu() {
+    let m = metal().expect("the bridge");
+    let asked: u64 = std::env::var("VICTORY_METAL_PAD").ok().and_then(|v| v.parse().ok()).expect("VICTORY_METAL_PAD");
+    assert_eq!(asked, 1000, "the numbers below are for 1000");
+    let mut b = Bench::new(m);
+    let present = || {
+        // (No window here: the bridge counts it for the mesh pull windows.)
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+    };
+    let one = [d(1)];
+    // Ends a mesh pull window (`pull_say`, five seconds) with one more
+    // kernel, whose completed handler says the line and takes the rate.
+    let turn = |b: &mut Bench, since: std::time::Instant| {
+        std::thread::sleep(Duration::from_millis(5300).saturating_sub(since.elapsed()));
+        b.run(&one, 0, false);
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // The frame's empty kernels added and left out.
+    let frame = |b: &mut Bench, kernels: usize| {
+        present();
+        let before = m.bridge.pad_count();
+        b.run(&vec![d(1); kernels], 0, false);
+        let after = m.bridge.pad_count();
+        assert_eq!(after.kernels - before.kernels, kernels as u64, "each draw has its kernel");
+        (after.added - before.added, after.cut - before.cut)
+    };
+
+    // The menu's window: the first kernel's completed handler starts it.
+    b.run(&one, 0, false);
+    let menu = std::time::Instant::now();
+    b.run(&one, 0, false);
+    for _ in 0..1156 {
+        present();
+    }
+    turn(&mut b, menu);
+    let world = std::time::Instant::now();
+    let count = m.bridge.pad_count();
+    assert_eq!(count.kernels, 3, "the test runs alone");
+    assert_eq!(count.rate, 0, "no rate from 3 kernels in 1156 presents");
+    // The first frame of the world, at the rate of before any window.
+    let (added, cut) = frame(&mut b, 8);
+    println!("after the menu's window: 8 kernels had {added} empty ones, {cut} left out");
+    assert!(added <= 2 * asked, "{added} empty kernels in a present");
+    assert!((2..=3).contains(&added) && cut == 0, "a third of an empty kernel a kernel: {added}, {cut} left out");
+
+    // A window of the world: 110 kernels a present and more. Its rate is
+    // 1000 a present over them, 9 a kernel.
+    for _ in 0..11 {
+        let (added, cut) = frame(&mut b, 120);
+        assert!((39..=41).contains(&added) && cut == 0, "{added} empty kernels to 120, {cut} left out");
+    }
+    turn(&mut b, world);
+    let rate = m.bridge.pad_count().rate as f64 / 65536.0;
+    println!("after the world's window: {rate:.3} empty kernels a kernel");
+    assert!((8.9..9.2).contains(&rate), "1000 x 12 presents over 1329 kernels: {rate}");
+    // A frame of more kernels than the window had a present: the ceiling.
+    let (added, cut) = frame(&mut b, 400);
+    println!("400 kernels at that rate: {added} empty ones, {cut} left out");
+    assert_eq!(added, 2 * asked, "the ceiling of a present");
+    assert!((1550..=1700).contains(&cut), "the rest of 9 x 400 left out: {cut}");
+    // And the present after it starts again.
+    let (added, cut) = frame(&mut b, 100);
+    assert!((890..=920).contains(&added) && cut == 0, "{added} empty kernels to 100, {cut} left out");
+}
+
 /// A pulled draw a step, for other tests that need the bridge's mesh pull
 /// windows to go on (`pull_say`).
 pub(crate) struct Pulled(Bench);

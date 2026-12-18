@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 25;
+pub(crate) const ABI: u64 = 26;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +49,22 @@ pub(crate) enum Call {
     MachName = 20,
     MachPoll = 21,
     ThreadCpu = 22,
+    #[cfg(test)]
+    PadCount = 23,
+}
+
+/// `pad_count`: `VICTORY_METAL_PAD`'s counts since the start: mesh pull
+/// kernels encoded, empty ones added, empty ones its ceiling of a present
+/// left out; and the rate now, empty kernels a kernel in 16.16 (0: none
+/// taken from a window yet).
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct PadCount {
+    pub(crate) kernels: u64,
+    pub(crate) added: u64,
+    pub(crate) cut: u64,
+    pub(crate) rate: u64,
 }
 
 /// `mach_poll`: for `count` ports at `ports`, each one's Mach run state and
@@ -532,6 +548,15 @@ impl Bridge {
         // SAFETY: the entry's struct, one word it writes.
         unsafe { self.call(Call::ThreadCpu, &mut ns) };
         ns
+    }
+
+    /// [`PadCount`] as it stands.
+    #[cfg(test)]
+    pub(crate) fn pad_count(&self) -> PadCount {
+        let mut count = PadCount::default();
+        // SAFETY: the entry's struct, which it writes.
+        unsafe { self.call(Call::PadCount, &mut count) };
+        count
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.
