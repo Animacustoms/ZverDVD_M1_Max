@@ -620,6 +620,17 @@ impl Bridge {
         [a.end, a.passes, a.hoisted, a.why]
     }
 
+    /// `VICTORY_METAL_PASS_HOIST`: the passes of a group found with the
+    /// encoder closed before them since the start (`ph_test` with no stream
+    /// and `len` 1).
+    #[cfg(test)]
+    pub(crate) fn ph_broken(&self) -> u64 {
+        let mut a = PhTest { len: 1, ..PhTest::default() };
+        // SAFETY: the entry's struct, which it writes; no stream is read.
+        unsafe { self.call(Call::PhTest, &mut a) };
+        a.end
+    }
+
     /// [`BarrierFreeCount`] as it stands.
     #[cfg(test)]
     pub(crate) fn barrier_free_count(&self) -> BarrierFreeCount {

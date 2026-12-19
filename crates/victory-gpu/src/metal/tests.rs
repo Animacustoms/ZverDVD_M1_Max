@@ -2383,7 +2383,10 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
     const COLOURS: [[f32; 4]; 3] = [[0.125, 0.0, 0.0, 0.25], [0.0, 0.25, 0.0, 0.25], [0.0, 0.0, 0.5, 0.25]];
     let want = [32u8, 64, 128, 191];
     println!("{name}: VICTORY_METAL_PASS_HOIST {level}, acting {acts}");
-    for barrier in [false, true] {
+    // A barrier before the third pass; or (`closed`) a clear of a buffer at the second pass's end, which opens a
+    // compute encoder and so closes the render encoder inside the group (Timur's review): the third pass makes its
+    // prep again, counted, and draws the same.
+    for (barrier, closed) in [(false, false), (true, false), (false, true)] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -2402,25 +2405,37 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
             s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
             const TRIANGLE: u64 = 3;
             s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 16 * i as u64), 16, 1, None, 1 << 20);
+            if closed && i == 1 {
+                // 16 words at 32 KiB, away from the records.
+                s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+            }
             s.end_pass();
         }
         let before = m.bridge.ph_counts();
+        let broken = m.bridge.ph_broken();
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         let after = m.bridge.ph_counts();
         let counts: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        let broken = m.bridge.ph_broken() - broken;
         let mut pixels = vec![0u8; 64 * 64 * 4];
         m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-        println!("{name}: barrier {barrier}: groups, passes after the first, with prep, taken into the encoder {counts:?}; first pixel {:?}", &pixels[..4]);
-        assert_eq!(wrong, 0, "barrier {barrier}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
-        let expect: [u64; 4] = match (acts, barrier, level) {
-            (false, _, _) => [0; 4],
-            (true, true, 1) => [1, 1, 1, 1],
-            (true, _, _) => [1, 2, 2, 2],
+        println!(
+            "{name}: barrier {barrier}, closed {closed}: groups, passes after the first, with prep, taken into the encoder {counts:?}, \
+             found closed {broken}; first pixel {:?}",
+            &pixels[..4]
+        );
+        assert_eq!(wrong, 0, "barrier {barrier}, closed {closed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        let expect: [u64; 4] = match (acts, barrier, closed, level) {
+            (false, ..) => [0; 4],
+            (true, true, _, 1) => [1, 1, 1, 1],
+            (true, _, true, _) => [1, 2, 2, 1],
+            (true, ..) => [1, 2, 2, 2],
         };
-        assert_eq!(counts, expect, "barrier {barrier}: the group's counts");
+        assert_eq!(counts, expect, "barrier {barrier}, closed {closed}: the group's counts");
+        assert_eq!(broken, u64::from(acts && closed), "barrier {barrier}, closed {closed}: passes found with the encoder closed");
         m.release(target.handle);
     }
     m.release(w.handle);

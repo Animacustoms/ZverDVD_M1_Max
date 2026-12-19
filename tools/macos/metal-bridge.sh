@@ -4954,12 +4954,13 @@ static struct ph_found ph_group(const u64 *w, u64 words, u64 at, const u64 *firs
 // For the tests (`ph_test`): `ph_group` of stream `words` (`len` of them) from the K_PASS at word `pass`; with no
 // stream (`words` 0), VICTORY_METAL_PASS_HOIST's counts since the start (`ph_all`): groups in `end`, the passes in them
 // after the first in `passes`, of those with prep in `hoisted`, the passes the encoding took into a group's encoder
-// in `why`.
+// in `why`; with no stream and `len` 1, in `end` the passes of a group found with the encoder closed (`ph_broken`).
 struct ph_test_args { u64 words, len, pass, level, first_prep, barriers, pass_max, ring, end, passes, hoisted, why; };
-static _Atomic u64 ph_all[4];
+static _Atomic u64 ph_all[5];
 static NTSTATUS ph_test(void *p)
 {
     struct ph_test_args *a = p;
+    if (!a->words && a->len == 1) { a->end = atomic_load(&ph_all[4]); return 0; }
     if (!a->words) {
         a->end = atomic_load(&ph_all[0]); a->passes = atomic_load(&ph_all[1]); a->hoisted = atomic_load(&ph_all[2]); a->why = atomic_load(&ph_all[3]);
         return 0;
@@ -5002,6 +5003,9 @@ static int pass_hoist_level(void)
 // and by what kept a pass with prep out of a group that would have been the first's alone (`ph_none`: the limit, a
 // barrier, a pass of rectangle expansions); the overflows of the windows with groups (`ph_overflowed`).
 static _Atomic u64 ph_groups, ph_passes, ph_hoisted, ph_ended[PH_WHYS], ph_none[PH_WHYS], ph_overflowed, ph_window_groups;
+// Passes of a group found with the encoder closed before them (a command inside the group that opens a compute or blit
+// encoder, Timur's review of C3): they and the group's passes after them make their prep again.
+static _Atomic u64 ph_broken;
 static _Atomic u64 ph_pass_max;
 static _Atomic int ph_off;
 // For the mesh pull line: the counters since the last line, as text (none without the switch).
@@ -5013,11 +5017,11 @@ static int ph_text(char *line, size_t size)
     return snprintf(line, size, "; VICTORY_METAL_PASS_HOIST%s: groups %llu, passes in them after the first %llu (with prep of ours %llu); "
                     "groups ended by the ring's limit %llu, a barrier %llu, a pass of rectangle expansions %llu, otherwise %llu; "
                     "no group for the ring's limit %llu, a barrier %llu, rectangle expansions %llu; the largest pass %.1f MiB; "
-                    "overflows in windows with groups %llu",
+                    "overflows in windows with groups %llu; passes of a group whose encoder was closed before them (prep made again) %llu",
                     atomic_load(&ph_off) ? " (off: an overflow)" : "",
                     atomic_exchange(&ph_groups, 0), atomic_exchange(&ph_passes, 0), atomic_exchange(&ph_hoisted, 0),
                     e[PH_LIMIT], e[PH_BARRIER], e[PH_RECTS], e[PH_STREAM] + e[PH_NOT_CONTINUED], n[PH_LIMIT], n[PH_BARRIER], n[PH_RECTS],
-                    (double)atomic_load(&ph_pass_max) / 1048576.0, atomic_load(&ph_overflowed));
+                    (double)atomic_load(&ph_pass_max) / 1048576.0, atomic_load(&ph_overflowed), atomic_exchange(&ph_broken, 0));
 }
 // The counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
 static int mp_text(char *line, size_t size, const char *lead)
@@ -8914,6 +8918,7 @@ static NTSTATUS submit(void *p)
                 // then run to the end of the group's last pass (`ph_end`), the rectangle expansions' alone not
                 // (a group has none after its first pass).
                 const int ph_in = mp_join && ph_end && at <= ph_end;
+                if (!ph_in && ph_end && at <= ph_end) { atomic_fetch_add(&ph_broken, 1); atomic_fetch_add(&ph_all[4], 1); }
                 if (!ph_in) ph_end = 0;
                 else atomic_fetch_add(&ph_all[3], 1);
                 if (ph_now && !mp_join) {
