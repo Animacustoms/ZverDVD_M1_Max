@@ -35,6 +35,7 @@ use crate::{HleModule, hle_export};
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
 mod stats;
+mod store;
 mod unpack;
 
 /// The factory interface Grand Theft Auto VI asks for.
@@ -149,8 +150,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let generation = FILE_GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    // mac (`VICTORY_DSTORAGE_STORE`): the file as the store tells it apart.
+    let id = store::asked().and_then(|_| store::FileId::of(&name, &file));
     let file =
-        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation });
+        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation, id });
     put(out, file)
 }
 
@@ -286,6 +289,9 @@ struct File {
     /// inflate cache keys a file by (`VICTORY_DSTORAGE_INFLATE_CACHE`), since
     /// an object's address may be a later open's.
     generation: u64,
+    /// mac: its path, size and modification time, for the store
+    /// (`VICTORY_DSTORAGE_STORE`); none without it.
+    id: Option<store::FileId>,
 }
 
 /// The last [`File::generation`] given.
@@ -1424,6 +1430,32 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     } else {
         None
     };
+    // mac (`VICTORY_DSTORAGE_STORE`): a BCPack request from a file the
+    // store holds is written from there (with `_CHECK=1` only if a decode
+    // of it gives the same bytes); one it does not hold is kept after its
+    // decode.
+    let wanted = store::wanted(request, file_id(request));
+    if let Some(wanted) = &wanted
+        && let Some(stored) = wanted.get()
+    {
+        let bytes = stored.bytes();
+        let serve = !store::check() || wanted.checked(request, bytes, decoded(request, input, bc, tables, size).as_deref());
+        if serve {
+            let n = bytes.len().min(size);
+            into_destination(request, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })?;
+            tracing::trace!(offset = request.offset, size, "dstorage: request done (store)");
+            return Ok(());
+        }
+    }
+    let kept = std::cell::Cell::new(None);
+    let keep = |out: &[u8]| {
+        if let Some(wanted) = &wanted {
+            kept.set(wanted.keep(out));
+        }
+    };
     let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     let done = || {
         tracing::trace!(
@@ -1439,7 +1471,10 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         let unpack = |packed: &[u8]| {
             into_destination_with(request, size, Some(&SCATTERED), |out| {
                 unpack::unpack(bc, packed, out, tables, || place_of(request))
-                    .map(|()| out.len())
+                    .map(|()| {
+                        keep(out);
+                        out.len()
+                    })
                     .map_err(|e| fail(INVALID_DATA, &e.to_string()))
             })
         };
@@ -1452,6 +1487,9 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
             })?;
         } else {
             unpack(&source)?;
+        }
+        if let Some(kept) = kept.into_inner() {
+            kept.put();
         }
         done();
         return Ok(());
@@ -1467,12 +1505,48 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     };
     into_destination(request, size, |out| match tables {
         Some(tables) => unpack::unpack(bc, &source, out, tables, || place_of(request))
-            .map(|()| out.len())
+            .map(|()| {
+                keep(out);
+                out.len()
+            })
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    if let Some(kept) = kept.into_inner() {
+        kept.put();
+    }
     done();
     Ok(())
+}
+
+/// mac (`VICTORY_DSTORAGE_STORE_CHECK=1`): a BCPack request decoded anew
+/// into memory of its own, to be compared with what the store holds; none
+/// when the read or a stage fails.
+fn decoded(request: &Request, input: &mut Vec<u8>, bc: u8, tables: Option<&Tables>, size: usize) -> Option<Vec<u8>> {
+    let tables = tables?;
+    let source = read_source(request, input).ok()?;
+    let packed = if request.options & ZLIB != 0 {
+        let mut packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).ok()?;
+        packed.truncate(n);
+        Cow::Owned(packed)
+    } else {
+        source
+    };
+    let mut out = vec![0; size];
+    unpack::unpack(bc, &packed, &mut out, tables, || place_of(request)).ok()?;
+    Some(out)
+}
+
+/// The store's name for a request's file (none for a memory source, or
+/// without `VICTORY_DSTORAGE_STORE`).
+fn file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.id.as_ref()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2638,6 +2712,46 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    /// `VICTORY_DSTORAGE_STORE=<folder>` (from the shell: read once; with
+    /// `VICTORY_DSTORAGE_STORE_CHECK=1` too): a BCPack request from a file
+    /// is decoded and kept; once the store's writer has it, the same request
+    /// is written from the store, the same bytes, by the plain path and by
+    /// the workers' buffers' (`VICTORY_DSTORAGE_BCPACK_DIRECT`); with the
+    /// check every hit is compared and none differs.
+    #[test]
+    fn a_kept_bcpack_result_is_served_again_from_the_store() {
+        let name = "a_kept_bcpack_result_is_served_again_from_the_store";
+        if store::asked().is_none() {
+            println!("SKIPPED {name}: needs VICTORY_DSTORAGE_STORE=<an absolute folder outside any checkout>");
+            return;
+        }
+        with_test_tables();
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        let run = |direct| {
+            let mut out = [0u8; 16];
+            let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88);
+            assert_eq!(execute_as(&r, &mut Vec::new(), direct), Ok(()), "{name}: direct {direct}");
+            out
+        };
+        let before = store::counts();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while store::counts().hits == before.hits {
+            assert_eq!(run(false), bc4_blocks(), "{name}: decoded or served");
+            assert!(Instant::now() < deadline, "{name}: never served from the store ({:?})", store::counts());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hits = store::counts().hits;
+        assert_eq!(run(true), bc4_blocks(), "{name}: served, the workers' buffers");
+        let after = store::counts();
+        assert!(after.hits > hits, "{name}: the workers' buffers' path is served too ({after:?})");
+        if store::check() {
+            assert!(after.checked > before.checked && after.different == before.different, "{name}: {after:?}");
+        }
+        println!("{name}: {after:?}");
     }
 
     #[test]
