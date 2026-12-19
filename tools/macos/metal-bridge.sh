@@ -4951,17 +4951,73 @@ static struct ph_found ph_group(const u64 *w, u64 words, u64 at, const u64 *firs
     }
     return f;
 }
-// For the tests (`ph_test`): `ph_group` of stream `words` (`len` of them) from the K_PASS at word `pass`.
+// For the tests (`ph_test`): `ph_group` of stream `words` (`len` of them) from the K_PASS at word `pass`; with no
+// stream (`words` 0), VICTORY_METAL_PASS_HOIST's counts since the start (`ph_all`): groups in `end`, the passes in them
+// after the first in `passes`, of those with prep in `hoisted`, the passes the encoding took into a group's encoder
+// in `why`.
 struct ph_test_args { u64 words, len, pass, level, first_prep, barriers, pass_max, ring, end, passes, hoisted, why; };
+static _Atomic u64 ph_all[4];
 static NTSTATUS ph_test(void *p)
 {
     struct ph_test_args *a = p;
+    if (!a->words) {
+        a->end = atomic_load(&ph_all[0]); a->passes = atomic_load(&ph_all[1]); a->hoisted = atomic_load(&ph_all[2]); a->why = atomic_load(&ph_all[3]);
+        return 0;
+    }
     const u64 *w = (const u64 *)(uintptr_t)a->words;
     if (a->pass + 53 > a->len || (w[a->pass] & 0xffff) != K_PASS || ((w[a->pass] >> 16) & 0xffff) != 53) { a->why = ~0ull; return 0; }
     const struct ph_found f = ph_group(w, a->len, a->pass + 53, w + a->pass + 1, (int)a->level, (int)a->first_prep, (int)a->barriers,
                                        a->pass_max, a->ring);
     a->end = f.end; a->passes = (u64)f.passes; a->hoisted = (u64)f.hoisted; a->why = (u64)f.why;
     return 0;
+}
+// VICTORY_METAL_PASS_HOIST=1 or =2 (mac, off by default; series 6, C3 of series 3): at a pass that opens a render
+// encoder, `ph_group`'s group of the passes after it; the clamps, the mesh pull prep and the kernels made there are
+// for the draws of them all (one place in the ring, one fence), and the passes stay in the first one's encoder.
+// `barriers` of `ph_group`: 1, a pass with a barrier of the title's before it ends the group; 2, it does not. Acts
+// only with VICTORY_METAL_MERGE_PASSES, VICTORY_METAL_RR_FRAG_WAIT=3 and without VICTORY_MERGE_DRAWS (said once if
+// not); with VICTORY_METAL_AB=hoist in half B alone (`ab_by_frames`).
+// What it gives up: a later pass's prep runs before the earlier passes' draws. With VICTORY_METAL_RR_FRAG_WAIT=3 the
+// base's prep encoder after a render pass waits for `gfence` alone (the compute and blit work before the pass before)
+// already, not for that pass's draws, so no order the base kept is given up; that no pass of a group writes what a
+// later pass's prep reads (indirect records, mesh inputs) is assumed as there, not shown by the commands.
+// The ring: `ph_group`'s limit by the largest pass of the drive so far (`ph_largest`, bytes: the GPU's running
+// maximum, kept by `pull_say` every 5 s in `ph_pass_max`; none yet: no group; a group's place counts as one pass, so
+// the limit only tightens). A command buffer with no pulled draw has no limit: its prep is clamps, in its scratch. A window of `pull_say` with groups and an overflow turns the switch off for the rest of the run
+// (`ph_off`, said with the frame and the sizes): such a run does not count.
+static int pass_hoist_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        const char *e = getenv("VICTORY_METAL_PASS_HOIST");
+        level = e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "2") ? 2 : 0;
+        if (level)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_PASS_HOIST=%d: the clamps, mesh pull prep and kernels of the passes that continue a "
+                    "pass that opens an encoder run before it, for them all, and the passes stay in its encoder (%s)\n", level,
+                    level == 2 ? "through the title's barriers too" : "a barrier of the title's ends the group");
+    }
+    return level;
+}
+// Groups made, the passes in them after the first and of those the ones with prep; by what ended them (`ph_ended`),
+// and by what kept a pass with prep out of a group that would have been the first's alone (`ph_none`: the limit, a
+// barrier, a pass of rectangle expansions); the overflows of the windows with groups (`ph_overflowed`).
+static _Atomic u64 ph_groups, ph_passes, ph_hoisted, ph_ended[PH_WHYS], ph_none[PH_WHYS], ph_overflowed, ph_window_groups;
+static _Atomic u64 ph_pass_max;
+static _Atomic int ph_off;
+// For the mesh pull line: the counters since the last line, as text (none without the switch).
+static int ph_text(char *line, size_t size)
+{
+    if (!pass_hoist_level()) return 0;
+    u64 e[PH_WHYS], n[PH_WHYS];
+    for (int i = 0; i < PH_WHYS; i++) { e[i] = atomic_exchange(&ph_ended[i], 0); n[i] = atomic_exchange(&ph_none[i], 0); }
+    return snprintf(line, size, "; VICTORY_METAL_PASS_HOIST%s: groups %llu, passes in them after the first %llu (with prep of ours %llu); "
+                    "groups ended by the ring's limit %llu, a barrier %llu, a pass of rectangle expansions %llu, otherwise %llu; "
+                    "no group for the ring's limit %llu, a barrier %llu, rectangle expansions %llu; the largest pass %.1f MiB; "
+                    "overflows in windows with groups %llu",
+                    atomic_load(&ph_off) ? " (off: an overflow)" : "",
+                    atomic_exchange(&ph_groups, 0), atomic_exchange(&ph_passes, 0), atomic_exchange(&ph_hoisted, 0),
+                    e[PH_LIMIT], e[PH_BARRIER], e[PH_RECTS], e[PH_STREAM] + e[PH_NOT_CONTINUED], n[PH_LIMIT], n[PH_BARRIER], n[PH_RECTS],
+                    (double)atomic_load(&ph_pass_max) / 1048576.0, atomic_load(&ph_overflowed));
 }
 // The counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
 static int mp_text(char *line, size_t size, const char *lead)
@@ -6105,7 +6161,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6366,6 +6422,18 @@ static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull 
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_N00, PH_N00_X,
        PH_WORDS = 16 };
 static id<MTLBuffer> pull_ring_buf, pull_head_buf;
+// VICTORY_METAL_PASS_HOIST: the largest pass of the drive so far, for `ph_group`'s limit: the most `pull_say` took
+// from the GPU's running maximum, or that maximum as it stands since (the header is shared memory; a value a pass
+// old is as good: it only grows within a window).
+static u64 ph_largest(void)
+{
+    u64 most = atomic_load(&ph_pass_max);
+    if (pull_head_buf) {
+        const u64 now = ((volatile const uint32_t *)pull_head_buf.contents)[PH_PASS_MOST];
+        if (now > most) most = now;
+    }
+    return most;
+}
 static _Atomic u64 pull_passes, pull_cmds, pull_encs, pull_unplaced, pull_said_ns, pull_none, pull_waits, pull_psets;
 // Log only: runs of pulled passes one after another in a command buffer with no compute encoder of the title's
 // (dispatches, depth syncs, clears) and no blit encoder opened between two of them: what one prep and one kernels'
@@ -7681,6 +7749,9 @@ static void pull_say(void)
     if (!last || !pull_head_buf) { atomic_store(&ab_gpu_ns, 0); return; } // the first window starts here
     uint32_t cur[PH_WORDS], d[PH_WORDS];
     memcpy(cur, pull_head_buf.contents, sizeof cur);
+    // VICTORY_METAL_PASS_HOIST: the largest pass of the drive so far (a group's place counts as one pass).
+    if (cur[PH_PASS_MOST] > atomic_load(&ph_pass_max)) atomic_store(&ph_pass_max, cur[PH_PASS_MOST]);
+    const u64 ph_window = atomic_exchange(&ph_window_groups, 0);
     os_unfair_lock_lock(&pull_lock);
     // (The most a pass took is the GPU's running maximum: taken and started again here.)
     ((uint32_t *)pull_head_buf.contents)[PH_PASS_MOST] = 0;
@@ -7691,6 +7762,15 @@ static void pull_say(void)
     pull_kernel_n = pull_pass_n = 0;
     os_unfair_lock_unlock(&pull_lock);
     u64 presents = atomic_exchange(&pull_presents, 0);
+    // VICTORY_METAL_PASS_HOIST: an overflow in a window with groups turns it off for the rest of the run.
+    if (d[PH_OVERFLOWS] && ph_window) {
+        atomic_fetch_add(&ph_overflowed, d[PH_OVERFLOWS]);
+        if (!atomic_exchange(&ph_off, 1))
+            fprintf(stderr, "victory_metal: VICTORY_METAL_PASS_HOIST: off for the rest of the run (this run does not count): %u overflows "
+                    "of the ring in the 5 s before present %llu, with %llu groups; the largest pass %.1f MiB, the ring %llu MiB\n",
+                    d[PH_OVERFLOWS], (unsigned long long)sp_no, ph_window, (double)atomic_load(&ph_pass_max) / 1048576.0,
+                    PULL_RING_BYTES >> 20);
+    }
     double mib = (double)d[PH_UNITS] * 64.0 / 1048576.0;
     char line[2800];
     int n = snprintf(line, sizeof line, "victory_metal: mesh pull (5 s, %llu presents): pull draws %u, groups %u, overflows %u (draws left out: "
@@ -7706,6 +7786,8 @@ static void pull_say(void)
     if (gt_enabled())
         n += snprintf(line + n, sizeof line - n, "; gpu: kernels %.1f ms in %llu encoders, passes with pull draws %.1f ms in %llu (vertex stage %.1f "
                       "ms, fragment stage %.1f ms)", kms, kn, pms, pn, vms, fms);
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    n += ph_text(line + n, sizeof line - n);
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (n00_count() && n < (int)sizeof line - 1)
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_N00_COUNT: draws of no group with x above 0 and y or z 0 %u "
@@ -8173,6 +8255,17 @@ static NTSTATUS submit(void *p)
         // K_PASS to continue; whether the open encoder has a viewport, a scissor set.
         const int mp_level = merge_passes_level();
         int mp_next = 0, mp_vp = 0, mp_sc = 0;
+        // VICTORY_METAL_PASS_HOIST: whether it acts in this command buffer, and the K_PASS word of the open group's
+        // last pass (0, or behind `at`: none ahead), whose prep the group's first pass made.
+        const int ph_level = pass_hoist_level();
+        if (ph_level && !(mp_level && g3 && !merge_draws_on())) {
+            static _Atomic int said;
+            if (!atomic_exchange(&said, 1))
+                fprintf(stderr, "victory_metal: VICTORY_METAL_PASS_HOIST does nothing: it needs VICTORY_METAL_MERGE_PASSES, "
+                        "VICTORY_METAL_RR_FRAG_WAIT=3 and no VICTORY_MERGE_DRAWS\n");
+        }
+        const int ph_now = ph_level && mp_level && g3 && !merge_draws_on() && !atomic_load(&ph_off) && AB_ON("hoist");
+        u64 ph_end = 0;
         // The open pass's run of direct mesh draws and its pipelines (`dm_*`, `pp_*`; past 64 different pipelines
         // every further one counts as new).
         int dmr_prev = 0, dmr_args_only = 0, dmr_len = 0, pp_n = 0, pp_sets_here = 0, pp_returns_here = 0;
@@ -8816,6 +8909,39 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 END_RENDER
                 }
+                // VICTORY_METAL_PASS_HOIST: a pass of the open group (its prep was made by the group's first pass);
+                // else, at a pass that opens an encoder, the group it begins: the clamp and mesh pull scans below
+                // then run to the end of the group's last pass (`ph_end`), the rectangle expansions' alone not
+                // (a group has none after its first pass).
+                const int ph_in = mp_join && ph_end && at <= ph_end;
+                if (!ph_in) ph_end = 0;
+                else atomic_fetch_add(&ph_all[3], 1);
+                if (ph_now && !mp_join) {
+                    int first_prep = 0;
+                    for (u64 i = at + len; i < a->words;) {
+                        const u64 hk = w[i] & 0xffff, l = (w[i] >> 16) & 0xffff;
+                        if (!l || hk == K_END_PASS || hk == K_PASS) break;
+                        if (hk == K_INDIRECT || hk == K_PARGS) { first_prep = 1; break; }
+                        i += l;
+                    }
+                    // (Without pulled draws in this command buffer the prep is clamps alone, in its scratch: no
+                    // place in the ring, no limit.)
+                    const struct ph_found f = ph_group(w, a->words, at + len, o, mp_level, first_prep, ph_level,
+                                                       pull_draws ? ph_largest() : 1, pull_draws ? PULL_RING_BYTES : ~0ull);
+                    if (f.end) {
+                        ph_end = f.end;
+                        atomic_fetch_add(&ph_all[0], 1);
+                        atomic_fetch_add(&ph_all[1], (u64)f.passes);
+                        atomic_fetch_add(&ph_all[2], (u64)f.hoisted);
+                        atomic_fetch_add(&ph_groups, 1);
+                        atomic_fetch_add(&ph_window_groups, 1);
+                        atomic_fetch_add(&ph_passes, (u64)f.passes);
+                        atomic_fetch_add(&ph_hoisted, (u64)f.hoisted);
+                        atomic_fetch_add(&ph_ended[f.why], 1);
+                    } else if (f.why == PH_LIMIT || f.why == PH_BARRIER || f.why == PH_RECTS) atomic_fetch_add(&ph_none[f.why], 1);
+                }
+                // The scans' end: the open pass's K_END_PASS, or with a group the one after `ph_end`.
+                #define PH_SCAN_END(i_, hk_) (((hk_) == K_END_PASS || (hk_) == K_PASS) && (i_) > ph_end)
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
                 u64 prep_jobs = 0; // the pass's clamp, merge and rectangle jobs, for VICTORY_METAL_GPU_TIMES
@@ -9014,7 +9140,7 @@ static NTSTATUS submit(void *p)
                 // indirect with one record and no count; not in a merged run): each one's 64 bytes of scratch, its
                 // arguments with the addresses of its record and of the ring, and its prep job.
                 const u64 pull_first = pull_n;
-                if (pull_draws && scratch) {
+                if (pull_draws && scratch && !ph_in) {
                     const u64 *pp = NULL; // the K_PARGS since the last mesh draw
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
@@ -9032,7 +9158,7 @@ static NTSTATUS submit(void *p)
                     } while (0)
                     for (u64 i = at + len, k = indirect_seen, dk = dmesh_seen; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
-                        if (l == 0 || hk == K_END_PASS || hk == K_PASS) break;
+                        if (l == 0 || PH_SCAN_END(i, hk)) break;
                         const u64 *c = w + i + 1;
                         if (hk == K_PARGS && l == 15) pp = c;
                         else if (hk == K_INDIRECT && l == 17) {
@@ -9147,11 +9273,11 @@ static NTSTATUS submit(void *p)
                 }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts (not the
                 // merged ones: `merge_runs` reads their arguments; nor the pulled ones, whose prep reads theirs).
-                if (clamped_at && scratch) {
+                if (clamped_at && scratch && !ph_in) {
                     u64 n_jobs = 0;
                     for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
-                        if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                        if (l == 0 || PH_SCAN_END(i, h & 0xffff)) break;
                         if ((h & 0xffff) == K_INDIRECT && l == 17) {
                             if (w[i + 1] != 2 && w[i + 5] && w[i + 2] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) n_jobs++;
                             k++;
@@ -9165,7 +9291,7 @@ static NTSTATUS submit(void *p)
                         u64 ji = 0;
                         for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff;
-                            if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                            if (l == 0 || PH_SCAN_END(i, h & 0xffff)) break;
                             if ((h & 0xffff) == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
                                 if (c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) {
@@ -9430,6 +9556,7 @@ static NTSTATUS submit(void *p)
                     #undef PULL_PIPE
                     compute_dirty = 3;
                 }
+                #undef PH_SCAN_END
                 END_COMPUTE
                 if (mp_join && render) {
                     // (Were a compute encoder opened above after all, the pass before is ended and this one
@@ -9552,7 +9679,9 @@ static NTSTATUS submit(void *p)
             case K_END_PASS:
                 if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
                 bpx_open = 0;
-                if (mp_level && render && have_cur && mp_continues(w, a->words, at + len, cur_begin, mp_vp, mp_sc, mp_level)) {
+                // (VICTORY_METAL_PASS_HOIST: the next pass is of the open group, as its first pass found.)
+                if (mp_level && render && have_cur
+                    && (at < ph_end || mp_continues(w, a->words, at + len, cur_begin, mp_vp, mp_sc, mp_level))) {
                     mp_next = 1; // the next K_PASS goes on in this encoder
                     rect_expanded_next = 0;
                     break;

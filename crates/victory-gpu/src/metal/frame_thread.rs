@@ -103,6 +103,11 @@ struct Open {
     half_processor: u64,
     half_frame: u64,
     by_half: [(u64, u64); 2],
+    /// Its lists' time by the clock ([`Part::Recording`], ns) by the half of
+    /// the frame each Close came in: with `VICTORY_METAL_AB=title` (series 6,
+    /// Lada's ask) a lift shows as the clock less the processor, the waits
+    /// for a core.
+    recording_by_half: [u64; 2],
 }
 
 /// Counts the times the lines were said: a thread whose window is of an
@@ -163,6 +168,7 @@ impl Open {
             half_processor: processor,
             half_frame: frame,
             by_half: [(0, 0); 2],
+            recording_by_half: [0; 2],
         }
     }
 
@@ -200,6 +206,7 @@ impl Open {
             frames: next.frame.saturating_sub(self.frame).max(1),
             processor: next.processor.saturating_sub(self.processor) as f64 / 1e4,
             parts: self.ns.map(|ns| ns as f64 / 1e6),
+            recording_by_half: self.recording_by_half.map(|ns| ns as f64 / 1e6),
             calls: self.calls,
             waits: next.waits.saturating_sub(self.waits) as f64 / 1e6,
         }
@@ -228,7 +235,12 @@ fn mine(end: bool, f: impl FnOnce(&mut Open)) {
 /// Counts `time` to the calling thread's `part`.
 pub(crate) fn add(part: Part, time: Duration) {
     if on() {
-        mine(false, |w| w.ns[part as usize] += time.as_nanos() as u64);
+        mine(false, |w| {
+            w.ns[part as usize] += time.as_nanos() as u64;
+            if matches!(part, Part::Recording) {
+                w.recording_by_half[usize::from(half_b(crate::frame::current()))] += time.as_nanos() as u64;
+            }
+        });
     }
 }
 
@@ -317,6 +329,8 @@ struct Window {
     commands: u64,
     /// The processor time (ms) and the frames of half A and of half B.
     by_half: [(f64, u64); 2],
+    /// Its lists by the clock (ms) in half A and in half B.
+    recording_by_half: [f64; 2],
 }
 
 impl Window {
@@ -325,11 +339,14 @@ impl Window {
     fn recording(&self) -> String {
         let per = |ms: f64| ms / self.frames as f64;
         let half = |(ms, frames): (f64, u64)| if frames == 0 { "-".to_string() } else { format!("{:.2}", ms / frames as f64) };
+        let clock = |h: usize| half((self.recording_by_half[h], self.by_half[h].1));
         format!(
-            "(A {}, B {}), recording {:.2} ms by the clock, slots while recording ~{:.2} ms, at Close {:.2} ms, {:.0} commands",
+            "(A {}, B {}), recording {:.2} ms by the clock (A {}, B {}), slots while recording ~{:.2} ms, at Close {:.2} ms, {:.0} commands",
             half(self.by_half[0]),
             half(self.by_half[1]),
             per(self.parts[Part::Recording as usize]),
+            clock(0),
+            clock(1),
             per(self.parts[Part::Slots as usize]),
             per(self.parts[Part::CloseSlots as usize]),
             per(self.commands as f64),
@@ -564,6 +581,8 @@ mod tests {
             waits: 500.0,
             commands,
             by_half: [(processor - b.0, 100 - b.1), b],
+            // The lists' clock: 2/3 of it in half A.
+            recording_by_half: [parts[Part::Recording as usize] * 2.0 / 3.0, parts[Part::Recording as usize] / 3.0],
         };
         let out = lines(vec![
             w(3, 900.0, [0, 0, 400], [0.0; PARTS], 0, (0.0, 0)),
@@ -574,10 +593,10 @@ mod tests {
             "frame thread 1 submits and presents and closes 1.0 lists (5.0 s, 100 frames of 50.0 ms; per frame): processor 25.00 ms; \
              in execute 8.00 ms (3.0 times: heap_sync 3.00, upload_viewed 1.00, the rest 4.00); in present 2.00 ms (behind the one before 0.50); \
              GPU waits 5.00 ms; the title's own and other waits 35.00 ms; its lists: processor by half (A 26.67, B 22.50), \
-             recording 12.00 ms by the clock, slots while recording ~1.50 ms, at Close 0.20 ms, 300 commands",
-            "frame threads closing lists alone (per frame): 4 processor 12.00 ms (A 13.33, B 10.00), recording 31.00 ms by the clock, \
+             recording 12.00 ms by the clock (A 13.33, B 10.00), slots while recording ~1.50 ms, at Close 0.20 ms, 300 commands",
+            "frame threads closing lists alone (per frame): 4 processor 12.00 ms (A 13.33, B 10.00), recording 31.00 ms by the clock (A 34.44, B 25.83), \
              slots while recording ~3.90 ms, at Close 0.70 ms, 1830 commands, 2.0 lists, GPU waits 5.00 ms | \
-             3 processor 9.00 ms (A 9.00, B -), recording 0.00 ms by the clock, slots while recording ~0.00 ms, at Close 0.00 ms, \
+             3 processor 9.00 ms (A 9.00, B -), recording 0.00 ms by the clock (A 0.00, B -), slots while recording ~0.00 ms, at Close 0.00 ms, \
              0 commands, 4.0 lists, GPU waits 5.00 ms",
         ]);
     }

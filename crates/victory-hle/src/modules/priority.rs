@@ -11,6 +11,11 @@
 //!
 //! - `title`: a thread the title sets below normal runs above normal
 //!   (27 -> 36); `GetThreadPriority` still answers below normal for it.
+//!   mac: with `VICTORY_METAL_AB=title` (series 6; the idea of the fork of
+//!   the same base, ~/larp-ref-1219 79a3a467, `LARP_OPT_RECORD_PRIORITY`'s
+//!   `ab`; GPL-3.0-or-later, no code of theirs) only in every other 64
+//!   frames, turned as `idle`'s are below; a lift the macbox port kept on
+//!   ended in a lower frame rate (N-253), so it is measured by halves.
 //! - `title_ds`: that, and the DirectStorage workers run above normal too
 //!   (31 -> 36), level with those threads, so the lift takes no core from
 //!   streaming.
@@ -98,7 +103,7 @@ pub(crate) fn mode() -> Mode {
                 streaming = mode.streaming,
                 log = mode.log,
                 idle = mode.idle,
-                halves = idle_halves_of(mode),
+                halves = halves_of(mode).is_some(),
                 "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
                  streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2)"
             );
@@ -107,22 +112,36 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// Whether `VICTORY_METAL_AB=idle` is asked with `mode`: the idle threads'
-/// lift comes and goes with the halves.
-fn idle_halves_of(mode: Mode) -> bool {
-    mode.idle && std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "idle")
+/// Whose lift `ab` (`VICTORY_METAL_AB`) asks for by halves with `mode`: the
+/// priority the title asks that is lifted in half B alone (`idle`: -15,
+/// `title`: below normal); none, every lift is always.
+fn halves_named(mode: Mode, ab: Option<&str>) -> Option<i32> {
+    match ab.map(str::trim) {
+        Some("idle") if mode.idle => Some(IDLE),
+        Some("title") if mode.title => Some(BELOW_NORMAL),
+        _ => None,
+    }
 }
 
-/// [`idle_halves_of`] the switch, read once.
+/// [`halves_named`] with the run's `VICTORY_METAL_AB`.
+fn halves_of(mode: Mode) -> Option<i32> {
+    halves_named(mode, std::env::var("VICTORY_METAL_AB").ok().as_deref())
+}
+
+/// [`halves_of`] the switch, read once.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn idle_halves() -> bool {
-    static HALVES: OnceLock<bool> = OnceLock::new();
+fn halves() -> Option<i32> {
+    static HALVES: OnceLock<Option<i32>> = OnceLock::new();
     *HALVES.get_or_init(|| {
-        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "idle");
-        if asked && !mode().idle {
-            tracing::warn!("VICTORY_METAL_AB=idle does nothing: its switch (VICTORY_THREAD_PRIORITY=idle) is off");
+        let ab = std::env::var("VICTORY_METAL_AB").ok();
+        match ab.as_deref().map(str::trim) {
+            Some("idle") if !mode().idle => tracing::warn!("VICTORY_METAL_AB=idle does nothing: its switch (VICTORY_THREAD_PRIORITY=idle) is off"),
+            Some("title") if !mode().title => {
+                tracing::warn!("VICTORY_METAL_AB=title does nothing: its switch (VICTORY_THREAD_PRIORITY=title or title_ds) is off")
+            }
+            _ => {}
         }
-        idle_halves_of(mode())
+        halves_of(mode())
     })
 }
 
@@ -133,13 +152,13 @@ pub(crate) fn given(mode: Mode, asked: i32) -> i32 {
     given_in(mode, asked, true)
 }
 
-/// [`given`]; `idle_lifted`: whether the idle threads are lifted now (in
-/// half B, with `VICTORY_METAL_AB=idle`; always without it).
+/// [`given`]; `lifted`: whether the threads are lifted now (in half B, by
+/// halves: `VICTORY_METAL_AB=idle` or `=title`; always without them).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn given_in(mode: Mode, asked: i32, idle_lifted: bool) -> i32 {
-    if mode.title && asked == BELOW_NORMAL {
+pub(crate) fn given_in(mode: Mode, asked: i32, lifted: bool) -> i32 {
+    if mode.title && asked == BELOW_NORMAL && lifted {
         ABOVE_NORMAL
-    } else if mode.idle && asked == IDLE && idle_lifted {
+    } else if mode.idle && asked == IDLE && lifted {
         LOWEST
     } else {
         asked
@@ -162,7 +181,7 @@ fn read_back(now: i32, asked: Option<i32>) -> i32 {
 /// that was measured over, in half A and in half B.
 type Halves = [[u64; 4]; 2];
 
-/// The line's words on a thread's halves (`VICTORY_METAL_AB=idle`).
+/// The line's words on a thread's halves (`VICTORY_METAL_AB=idle`; `log`'s line).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn half_words(halves: &Halves) -> String {
     let one = |name: &str, [orders, submits, processor, over]: [u64; 4]| {
@@ -240,7 +259,7 @@ mod host {
     /// `SYNCHRONIZE`: the right to wait for a thread's end.
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    use super::{ABOVE_NORMAL, Halves, IDLE, LOWEST, Mode, given_in, half_words, idle_halves, read_back};
+    use super::{ABOVE_NORMAL, Halves, LOWEST, Mode, given_in, half_words, halves, mode, read_back};
 
     /// A thread given (or, by halves, at times given) another priority than
     /// the title asked.
@@ -248,7 +267,7 @@ mod host {
         id: u32,
         /// What the title asked.
         asked: i32,
-        /// By halves (`VICTORY_METAL_AB=idle`): a handle of ours to the
+        /// By halves (`VICTORY_METAL_AB=idle` or `=title`): a handle of ours to the
         /// thread, open while it is listed; 0: none. The halves' thread sets
         /// the priority through it, never by the thread's number: while a
         /// handle is open the number is not given to another thread, so a
@@ -273,52 +292,59 @@ mod host {
         LIFTED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the idle threads are lifted now: in half B with
-    /// `VICTORY_METAL_AB=idle`, always without it.
-    fn idle_lifted() -> bool {
-        !idle_halves() || victory_gpu::ab_half_b()
+    /// Whether a thread the title asks `asked` for is lifted now: in half B
+    /// where the halves are of that ask's lift (`VICTORY_METAL_AB=idle` or
+    /// `=title`), always otherwise.
+    fn lifted_now(asked: i32) -> bool {
+        halves() != Some(asked) || victory_gpu::ab_half_b()
     }
 
-    /// With `VICTORY_METAL_AB=idle`: a thread of ours that gives the idle
-    /// threads -2 when half B begins and -15 when half A does. It looks
-    /// every 20 ms (a half is 64 frames, seconds). Started at the first
-    /// idle thread.
+    /// By halves: a thread of ours that gives the threads it turns what
+    /// [`given_in`] gives them when half B begins (idle ones -2, below-normal
+    /// ones +1) and what the title asked when half A does. It looks every
+    /// 20 ms (a half is 64 frames, seconds). Started at the first such
+    /// thread.
     fn turn_with_the_halves() {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let turn = || {
-                let mut was = idle_lifted();
+                let mut was = victory_gpu::ab_half_b();
                 loop {
                     std::thread::sleep(Duration::from_millis(20));
-                    let now = idle_lifted();
-                    if now == was {
-                        continue;
-                    }
-                    was = now;
-                    // Under the list's lock, as the title's own asks are
-                    // (`set_priority`): a thread it has just set otherwise
-                    // is in the list no more.
-                    let mut list = lifted();
-                    // A thread that ended goes (its handle is closed with it).
-                    // SAFETY: handles of ours, open while listed; a wait of no time.
-                    list.retain(|t| {
-                        let gone = t.handle != 0 && unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } == WAIT_OBJECT_0;
-                        if gone {
-                            // (Said, so that its halves are not counted on after it.)
-                            tracing::info!(thread = t.id, asked = t.asked, "VICTORY_METAL_AB=idle: a thread of the halves' list is gone (it ended); it is turned no more");
-                        }
-                        !gone
-                    });
-                    for t in list.iter().filter(|t| t.asked == IDLE && t.handle != 0) {
-                        // SAFETY: a handle of ours to a living thread.
-                        unsafe { set(t.handle as *mut c_void, if now { LOWEST } else { IDLE }) };
+                    let now = victory_gpu::ab_half_b();
+                    if now != was {
+                        was = now;
+                        turn_listed(now);
                     }
                 }
             };
             if std::thread::Builder::new().name("victory idle halves".into()).spawn(turn).is_err() {
-                tracing::warn!("VICTORY_METAL_AB=idle: its thread did not start; the idle threads stay as first set");
+                tracing::warn!("VICTORY_METAL_AB (idle, title): its thread did not start; the threads stay as first set");
             }
         });
+    }
+
+    /// The halves' turn to half B (`half_b`) or A: the threads listed with a
+    /// handle of ours (the halves' own, `set_priority`) get what they are
+    /// given in that half; one that ended goes. Under the list's lock, as
+    /// the title's own asks are: a thread it has just set otherwise is in
+    /// the list no more.
+    pub(super) fn turn_listed(half_b: bool) {
+        let mut list = lifted();
+        // A thread that ended goes (its handle is closed with it).
+        // SAFETY: handles of ours, open while listed; a wait of no time.
+        list.retain(|t| {
+            let gone = t.handle != 0 && unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } == WAIT_OBJECT_0;
+            if gone {
+                // (Said, so that its halves are not counted on after it.)
+                tracing::info!(thread = t.id, asked = t.asked, "VICTORY_METAL_AB (idle, title): a thread of the halves' list is gone (it ended); it is turned no more");
+            }
+            !gone
+        });
+        for t in list.iter().filter(|t| t.handle != 0) {
+            // SAFETY: a handle of ours to a living thread.
+            unsafe { set(t.handle as *mut c_void, given_in(mode(), t.asked, half_b)) };
+        }
     }
 
     pub(super) fn set_priority(mode: Mode, thread: *mut c_void, asked: i32) -> i32 {
@@ -327,21 +353,21 @@ mod host {
         // the half is read under it, so that a turn of the halves is either
         // before this ask or sees its entry.
         let mut list = lifted();
-        let given = given_in(mode, asked, idle_lifted());
+        let given = given_in(mode, asked, lifted_now(asked));
         // SAFETY: the title's own handle and value, passed on.
         let ok = unsafe { set(thread, given) };
         // SAFETY: as above; 0 for a handle that is not a thread's.
         let id = unsafe { GetThreadId(thread) };
         if ok != 0 && id != 0 {
             list.retain(|t| t.id != id);
-            // By halves an idle thread is listed in half A too, with a handle
-            // of ours for the halves' thread to turn it by.
-            let turned = mode.idle && asked == IDLE && idle_halves();
+            // By halves an idle (or below-normal) thread is listed in half A
+            // too, with a handle of ours for the halves' thread to turn it by.
+            let turned = halves() == Some(asked) && given_in(mode, asked, true) != asked;
             if given != asked || turned {
                 // SAFETY: a thread's number, of a thread that lives (the title holds a handle to it); null if refused.
                 let handle = if turned { (unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) }) as usize } else { 0 };
                 if turned && handle == 0 {
-                    tracing::warn!(thread = id, "VICTORY_METAL_AB=idle: no handle to an idle thread; it stays as set now");
+                    tracing::warn!(thread = id, asked, "VICTORY_METAL_AB (idle, title): no handle to the thread; it stays as set now");
                 }
                 list.push(Lifted { id, asked, handle });
             }
@@ -391,7 +417,7 @@ mod host {
         is: Option<(Instant, u64)>,
         /// Its priority as macOS has it, base and current, as it last read it.
         mac: Option<[u32; 2]>,
-        /// With `VICTORY_METAL_AB=idle`: its orders, submits and time by half.
+        /// By halves: its orders, submits and time by half.
         halves: Halves,
     }
 
@@ -425,7 +451,7 @@ mod host {
         watched(|w| {
             let t = w.entry(id).or_default();
             t.ordered[usize::from(submit)] += 1;
-            let half = idle_halves().then(|| usize::from(victory_gpu::ab_half_b()));
+            let half = halves().is_some().then(|| usize::from(victory_gpu::ab_half_b()));
             if let Some(half) = half {
                 t.halves[half][usize::from(submit)] += 1;
             }
@@ -474,7 +500,7 @@ mod host {
             let ordered = std::mem::take(&mut t.ordered);
             let halves = std::mem::take(&mut t.halves);
             if now < 0 || t.asked.is_some_and(|a| a < 0) || ordered != [0; 2] {
-                let by_half = if idle_halves() { half_words(&halves) } else { String::new() };
+                let by_half = if super::halves().is_some() { half_words(&halves) } else { String::new() };
                 said.push((id, super::words(id, t.asked, now, t.mac, percent, ordered) + &by_half));
             }
             true
@@ -606,6 +632,79 @@ mod tests {
         .unwrap();
     }
 
+    /// `title` by halves (`VICTORY_METAL_AB=title`): +1 in half B alone; the
+    /// halves' names go with their own switch alone.
+    #[test]
+    fn title_by_halves_lifts_in_half_b_alone() {
+        let (title, idle) = (parse(Some("title")), parse(Some("idle")));
+        assert_eq!((given_in(title, BELOW_NORMAL, true), given_in(title, BELOW_NORMAL, false)), (ABOVE_NORMAL, BELOW_NORMAL));
+        assert_eq!(given_in(parse(Some("title_ds")), BELOW_NORMAL, false), BELOW_NORMAL);
+        assert_eq!((given_in(title, IDLE, true), given_in(title, 0, true)), (IDLE, 0));
+        assert_eq!((halves_named(title, Some(" title ")), halves_named(parse(Some("title_ds")), Some("title"))), (Some(BELOW_NORMAL), Some(BELOW_NORMAL)));
+        assert_eq!((halves_named(title, Some("idle")), halves_named(idle, Some("title")), halves_named(title, None)), (None, None, None));
+        assert_eq!((halves_named(idle, Some("idle")), halves_named(Mode::default(), Some("title"))), (Some(IDLE), None));
+    }
+
+    /// By halves (`VICTORY_THREAD_PRIORITY=title` with
+    /// `VICTORY_METAL_AB=title`, from the shell: both are read once): a
+    /// thread the title sets below normal is listed with a handle of ours;
+    /// the halves' turn gives it above normal in half B and below normal in
+    /// half A, the title reads back below normal in both, and once the title
+    /// sets it otherwise the turn leaves it alone.
+    #[test]
+    #[cfg(windows)]
+    fn a_below_normal_thread_turns_with_the_halves() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority as real, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        let name = "a_below_normal_thread_turns_with_the_halves";
+        if halves() != Some(BELOW_NORMAL) {
+            println!("SKIPPED {name}: needs VICTORY_THREAD_PRIORITY=title and VICTORY_METAL_AB=title");
+            return;
+        }
+        // The thread's priority as it has it, read from here.
+        let has = |id: u32| {
+            // SAFETY: a living thread's number (it waits below); the handle is closed once.
+            unsafe {
+                let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+                assert!(!h.is_null());
+                let p = real(h);
+                CloseHandle(h);
+                p
+            }
+        };
+        let (to_main, from_thread) = std::sync::mpsc::channel::<u32>();
+        let (to_thread, from_main) = std::sync::mpsc::channel::<i32>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: the pseudo-handle of this thread; plain calls.
+            let (me, id) = unsafe { (GetCurrentThread(), GetCurrentThreadId()) };
+            while let Ok(ask) = from_main.recv() {
+                if ask == i32::MIN {
+                    to_main.send(host::get_priority(me) as u32).unwrap();
+                } else {
+                    assert_ne!(host::set_priority(mode(), me, ask), 0);
+                    to_main.send(id).unwrap();
+                }
+            }
+        });
+        let ask = |p: i32| {
+            to_thread.send(p).unwrap();
+            from_thread.recv().unwrap()
+        };
+        let reads = || ask(i32::MIN) as i32;
+        let id = ask(BELOW_NORMAL);
+        for half_b in [true, false, true, false] {
+            host::turn_listed(half_b);
+            let want = if half_b { ABOVE_NORMAL } else { BELOW_NORMAL };
+            assert_eq!((has(id), reads()), (want, BELOW_NORMAL), "{name}: half B {half_b}");
+        }
+        // Set otherwise by the title: no longer turned.
+        ask(0);
+        host::turn_listed(true);
+        assert_eq!((has(id), reads()), (0, 0), "{name}: after the title's own 0");
+        drop(to_thread);
+        thread.join().unwrap();
+    }
+
     #[test]
     fn only_below_normal_is_lifted() {
         for mode in [parse(Some("title")), parse(Some("title_ds"))] {
@@ -623,6 +722,10 @@ mod tests {
     #[cfg(windows)]
     fn a_lifted_thread_reads_back_as_asked() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
+        if std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "title") {
+            println!("SKIPPED a_lifted_thread_reads_back_as_asked: by halves (VICTORY_METAL_AB=title) the frame's half says which");
+            return;
+        }
         std::thread::spawn(|| {
             let title = parse(Some("title"));
             // SAFETY: the pseudo-handle of this thread.

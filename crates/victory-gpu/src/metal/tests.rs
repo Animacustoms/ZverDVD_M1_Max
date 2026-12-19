@@ -2324,3 +2324,105 @@ fn a_pass_hoist_group_takes_the_passes_its_rules_allow() {
     let (p, g) = group(&mut made(&with_rects, None), true, 1, 100);
     assert_eq!((g.end, g.hoisted, g.why), (p[1], 1, rects), "rectangle expansions");
 }
+
+/// `VICTORY_METAL_PASS_HOIST` on the GPU (series 6, C3): three render passes
+/// on one target, the first clearing it, an indirect draw each (clamped
+/// before its pass) of draw-test.hlsl's triangle adding its colour, with the
+/// title's barrier before the third or without. The target is the three
+/// colours' sum whatever the switches: no draw lost its clamped record. With
+/// the switch acting (`VICTORY_METAL_PASS_HOIST=1` or `=2`,
+/// `VICTORY_METAL_MERGE_PASSES`, `VICTORY_METAL_RR_FRAG_WAIT=3`, no
+/// `VICTORY_MERGE_DRAWS`, `VICTORY_METAL_AB` not `hoist`), the counts since
+/// the start say the group the first pass made and the passes the encoding
+/// took into its encoder: the two after it; with the barrier, at `=1` the
+/// second alone (the third begins an encoder of its own and no group), at
+/// `=2` both.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "passes_whose_prep_their_groups_first_pass_made_draw_as_without_it";
+    let Some(m) = bridge(name) else { return };
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string());
+    let level = match env("VICTORY_METAL_PASS_HOIST").as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    };
+    let acts = level > 0
+        && matches!(env("VICTORY_METAL_MERGE_PASSES").as_deref(), Some("1" | "2"))
+        && env("VICTORY_METAL_RR_FRAG_WAIT").is_some_and(|v| v.parse::<i32>().is_ok_and(|n| n >= 3))
+        && env("VICTORY_MERGE_DRAWS").as_deref() != Some("1")
+        && env("VICTORY_METAL_AB").as_deref() != Some("hoist");
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    // One, one, add: each draw adds its colour.
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // A record a pass, 16 bytes apart: three vertices, one instance.
+    for i in 0..3 {
+        memory.words()[i * 4..i * 4 + 4].copy_from_slice(&[3, 1, 0, 0]);
+    }
+    const COLOURS: [[f32; 4]; 3] = [[0.125, 0.0, 0.0, 0.25], [0.0, 0.25, 0.0, 0.25], [0.0, 0.0, 0.5, 0.25]];
+    let want = [32u8, 64, 128, 191];
+    println!("{name}: VICTORY_METAL_PASS_HOIST {level}, acting {acts}");
+    for barrier in [false, true] {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let mut s = Stream::default();
+        for (i, colour) in COLOURS.iter().enumerate() {
+            if barrier && i == 2 {
+                s.barrier();
+            }
+            let attachment = stream::Attachment { texture: target.handle, load: u8::from(i == 0), ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            const TRIANGLE: u64 = 3;
+            s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 16 * i as u64), 16, 1, None, 1 << 20);
+            s.end_pass();
+        }
+        let before = m.bridge.ph_counts();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let after = m.bridge.ph_counts();
+        let counts: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+        println!("{name}: barrier {barrier}: groups, passes after the first, with prep, taken into the encoder {counts:?}; first pixel {:?}", &pixels[..4]);
+        assert_eq!(wrong, 0, "barrier {barrier}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        let expect: [u64; 4] = match (acts, barrier, level) {
+            (false, _, _) => [0; 4],
+            (true, true, 1) => [1, 1, 1, 1],
+            (true, _, _) => [1, 2, 2, 2],
+        };
+        assert_eq!(counts, expect, "barrier {barrier}: the group's counts");
+        m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}

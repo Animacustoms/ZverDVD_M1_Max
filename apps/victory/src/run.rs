@@ -211,6 +211,19 @@ pub fn run(
     ) {
         println!("turn limit     {line}");
     }
+    // The race in the title's 16-bit range allocator fixed: its slot ensure
+    // under the allocator's lock, its free-node check rejecting -1
+    // (`VICTORY_RANGE_ALLOCATOR_FIX=1`; off unless asked), from the fork of
+    // the same base (larp d3ef0dae, there from Victory-xmem PR #466).
+    #[cfg(windows)]
+    if let Some(line) = victory_loader::range_allocator::at_start(
+        std::env::var(victory_loader::range_allocator::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("range alloc    {line}");
+    }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
     // `VICTORY_UI_SIZE`; each off without it), ported from

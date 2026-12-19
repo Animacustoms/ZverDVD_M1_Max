@@ -70,6 +70,12 @@ fn way() -> (Way, Option<&'static fast::Tables>) {
     (*way, tables.as_ref())
 }
 
+/// Whether the title gets fast-bcpack's results (`VICTORY_BCPACK_FAST=1`
+/// with its tables): what the store keys a decoder by (`super::store`).
+pub(super) fn fast_way() -> bool {
+    way().0 == Way::Fast
+}
+
 fn avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     return std::arch::is_x86_feature_detected!("avx2");
