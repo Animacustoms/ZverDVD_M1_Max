@@ -5546,6 +5546,116 @@ mod tests {
         assert!(got.iter().all(|&w| w == 0), "reads past the end give 0: {got:x?}");
     }
 
+    #[cfg(victory_dxc_metal)]
+    const BOUNDS_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bounds-ps.dxil"));
+    #[cfg(victory_dxc_metal)]
+    const DRAW_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-vs.dxil"));
+
+    /// `VICTORY_METAL_NOBOUNDS_PS` (series 6, C2): a render pipeline given its
+    /// second without the pixel program's bounds checks is drawn with the
+    /// second in its place. bounds-test.hlsl's pixel form reads a raw view of
+    /// 256 bytes at a byte offset, over a buffer of 64 KiB whose word i holds
+    /// 0x5000_0000 + i: inside the view both pipelines read the word; past its
+    /// end the first reads 0 and the second the buffer's word (what the
+    /// bounds checks were). Not with `VICTORY_METAL_AB=bounds_ps` (the second
+    /// would be set in half B alone).
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn a_pixel_programs_second_without_bounds_checks_is_drawn_in_the_firsts_place() {
+        use crate::metal::{Program, RenderTargets, TextureArgs, blend_word, stream};
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "a_pixel_programs_second_without_bounds_checks_is_drawn_in_the_firsts_place";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        if std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_ps") {
+            println!("SKIPPED {name}: VICTORY_METAL_AB=bounds_ps sets the second in half B alone");
+            return;
+        }
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(false),
+        };
+        let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+        let pixel = with_root_signature(BOUNDS_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+        const R32_UINT: u64 = 53;
+        let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+        targets.colors[0] = R32_UINT;
+        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+        let plain = match m.render_pipeline(Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => p,
+            Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, heap) = (alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        pages::name_buffer(data, 1 << 16);
+        // SAFETY: inside `data`.
+        for (i, w) in unsafe { std::slice::from_raw_parts_mut(data as *mut u32, 1 << 14) }.iter_mut().enumerate() {
+            *w = 0x5000_0000 + i as u32;
+        }
+        let entries = [Entry::default(), buffer(data, 256, &mut SlotMeta::default())];
+        // SAFETY: the heap's first two entries.
+        unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), heap as *mut Entry, 2) };
+        let heap_wrap = m.wrap(heap as *const u8, 1 << 16).expect("wrap the heap");
+        let target = m
+            .texture(TextureArgs { kind: 2, format: R32_UINT, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        // The word every pixel of one draw read, at byte `at` (all pixels alike, or the first two that are not).
+        let read = |at: u32| -> u32 {
+            let arguments: Vec<u8> = [1u32, 0, 0, at].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut s = crate::metal::Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(plain.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (heap_wrap.handle, 0), &arguments);
+            const TRIANGLE: u64 = 3;
+            s.draw(TRIANGLE, 0, 3, 1, 0);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = [0u32; 64];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr().cast(), 8 * 4);
+            assert!(pixels.iter().all(|&p| p == pixels[0]), "the pixels differ: {pixels:x?}");
+            pixels[0]
+        };
+        // Inside the view (its first and last word), just past its end, and 4 KiB on.
+        const AT: [u32; 4] = [0, 252, 256, 4096];
+        let word = |at: u32| 0x5000_0000 + at / 4;
+        let first: Vec<u32> = AT.iter().map(|&at| read(at)).collect();
+        println!("{name}: the first pipeline reads {first:x?}");
+        assert_eq!(first, [word(0), word(252), 0, 0], "with bounds checks");
+        match m.render_without_bounds(Program::Vertex(&vertex), &pixel, &targets, &[], plain.handle, 0xc2) {
+            Ok(()) => {
+                let second: Vec<u32> = AT.iter().map(|&at| read(at)).collect();
+                println!("{name}: with its second made, the draws read {second:x?}");
+                assert_eq!(second, [word(0), word(252), word(256), word(4096)], "the second, without bounds checks, in the first's place");
+            }
+            Err(e) if e.contains("no bounds checks to leave out") => println!("SKIPPED the second's half of {name}: {e}"),
+            Err(e) => panic!("the second: {e}"),
+        }
+        pages::buffer_released(data, 1 << 16);
+        crate::metal::memory::unwrap(data as usize, 0);
+        for h in [heap_wrap.handle, target.handle, plain.handle] {
+            m.release(h);
+        }
+        for at in [data, heap] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn null_views_name_a_texture_of_their_type_and_kind() {
         if crate::metal::metal().is_none() {

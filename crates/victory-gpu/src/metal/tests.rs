@@ -2274,7 +2274,7 @@ fn a_pass_hoist_group_takes_the_passes_its_rules_allow() {
             at += len.max(1) as usize;
         }
         let a = PhTest { pass: passes[0], level: 1, first_prep: u64::from(first_prep), barriers, pass_max, ring: 1000, ..Default::default() };
-        (passes, m.ph_test(&words, a))
+        (passes, m.bridge.ph_test(&words, a))
     };
     const T: Handle = 0x1000;
     const U: Handle = 0x1100;

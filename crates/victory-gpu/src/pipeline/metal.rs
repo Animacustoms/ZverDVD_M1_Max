@@ -1294,6 +1294,58 @@ mod tests {
         println!("{} pipelines of the title's made", kept.len());
     }
 
+    /// `VICTORY_METAL_NOBOUNDS_PS` on the title's own pixel programs: of
+    /// each it lists that a folder of them has (`VICTORY_TEST_MESH_DIR`,
+    /// files `<hash>.pixel.cdxil`), whether its render pipelines would have
+    /// a second without bounds checks or it keeps them as it may write more
+    /// than its targets (`pixel_without_bounds`'s rule), and why. Says the
+    /// counts and the programs kept.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR and VICTORY_METAL_NOBOUNDS_PS"]
+    fn the_listed_pixel_programs_by_whether_they_lose_their_checks() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_MESH_DIR") else { return };
+        let list = std::env::var("VICTORY_METAL_NOBOUNDS_PS").expect("a list");
+        let (mut missing, mut untranslated, mut lose, mut kept) = (Vec::new(), Vec::new(), 0, Vec::new());
+        let mut by = [0usize; 4];
+        for hash in list.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+            assert!(crate::mac_switches::nobounds_ps(hash), "the switch lists {hash}");
+            let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.pixel.cdxil"))) else {
+                missing.push(hash.to_string());
+                continue;
+            };
+            let shader = Shader::new("pixel", &bytes);
+            assert_eq!(shader.hash, hash);
+            let Some(t) = shader.translated() else {
+                untranslated.push(hash.to_string());
+                continue;
+            };
+            let h = &t.host;
+            let why = [h.heap_writes, h.uav_writes, !h.root_uavs.is_empty(), h.memory_writes];
+            if why.iter().any(|&w| w) {
+                for (n, &w) in by.iter_mut().zip(&why) {
+                    *n += usize::from(w);
+                }
+                kept.push(format!("{hash} (heap {}, view {}, root {}, memory {})", why[0], why[1], why[2], why[3]));
+            } else {
+                lose += 1;
+            }
+        }
+        println!(
+            "listed pixel programs: lose their checks {lose}, keep them {} (heap writes {}, unordered views {}, root views {}, title memory {}), not in the folder {}, not translated {}",
+            kept.len(),
+            by[0],
+            by[1],
+            by[2],
+            by[3],
+            missing.len(),
+            untranslated.len()
+        );
+        for k in &kept {
+            println!("  keeps: {k}");
+        }
+        println!("  not in the folder: {missing:?}; not translated: {untranslated:?}");
+    }
+
     /// `VICTORY_METAL_PULL_MERGE` on a folder of the title's mesh programs
     /// (`VICTORY_TEST_MESH_DIR`, files `*.mesh.cdxil`): each that has a
     /// compute form has the merged one too, which binds as the plain one
