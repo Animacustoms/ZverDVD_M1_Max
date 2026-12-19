@@ -1168,7 +1168,10 @@ fn what_runs_save() {
 /// `VICTORY_METAL_MERGE_PASSES`, `VICTORY_METAL_RR_FRAG_WAIT=3`, no
 /// `VICTORY_MERGE_DRAWS`, `VICTORY_METAL_AB` not `hoist`), the three passes
 /// are one group: one prep and one kernels' encoder for the three, the two
-/// after the first in its render encoder (the counts since the start).
+/// after the first in its render encoder (the counts since the start). Its
+/// limit is the ring less the run's largest pass: after another test's
+/// larger passes (the whole suite) the group may end after its first pass,
+/// so then one pass with prep in a group is what is asserted.
 #[test]
 fn pulled_passes_in_a_group_draw_as_one_pass_does() {
     let name = "pulled_passes_in_a_group_draw_as_one_pass_does";
@@ -1193,6 +1196,9 @@ fn pulled_passes_in_a_group_draw_as_one_pass_does() {
     for (p, part) in draws.chunks(12).enumerate() {
         b.record_from(&mut s, part, 0, true, 12 * p, p == 0);
     }
+    // The bridge's ring is taken for these as for `run`'s: the tests after
+    // this one find their draws where the cursor says.
+    *b.cursor += draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
     s.download(b.target.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], b.texels.handle, 0, u64::from(SIDE) * 16, u64::from(SIDE * SIDE) * 16);
     let before = m.bridge.ph_counts();
     let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
@@ -1205,5 +1211,11 @@ fn pulled_passes_in_a_group_draw_as_one_pass_does() {
     let differ = one.iter().zip(&three).filter(|(a, b)| a != b).count();
     println!("{name}: acting {acts}; groups, passes after the first, with prep, taken into the encoder {counts:?}; texels drawn {drawn}, differing {differ}");
     assert_eq!(differ, 0, "{name}: the pictures differ");
-    assert_eq!(counts, if acts { vec![1, 2, 2, 2] } else { vec![0; 4] }, "{name}: the group's counts");
+    let alone = std::env::var_os("VICTORY_TEST_ALONE").is_some();
+    let want: &[&[u64]] = match (acts, alone) {
+        (false, _) => &[&[0; 4]],
+        (true, true) => &[&[1, 2, 2, 2]],
+        (true, false) => &[&[1, 2, 2, 2], &[1, 1, 1, 1]],
+    };
+    assert!(want.contains(&counts.as_slice()), "{name}: the group's counts {counts:?}, not one of {want:?}");
 }
