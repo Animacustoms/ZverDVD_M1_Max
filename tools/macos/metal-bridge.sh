@@ -79,7 +79,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4043,9 +4043,11 @@ static int bf_check(void)
     }
     return on;
 }
+static void rb_drop(u64 plain);
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
+    rb_drop(handle);
     skip_drop(handle);
     bf_drop(handle);
     if (!conc_n && !split_n) return;
@@ -4360,9 +4362,89 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// VICTORY_METAL_NOBOUNDS_PS=<title hashes> (series 3's C2; victory-gpu `mac_switches::nobounds_ps`): a render
+// pipeline whose pixel program is listed has a second one, made alike with the pixel program converted without
+// bounds checks (`make_graphics` with kind bit 0x10, the first's handle in `handle`, the program's hash in
+// `threads[0]`), which a draw sets in its place: always, or with VICTORY_METAL_AB=bounds_ps in the command buffers of
+// half B (`ab_by_frames`). The container is the same, so the IR cache tells the two apart by its key, as for
+// VICTORY_METAL_NOBOUNDS; the binary archive keeps both (another fragment function). By the first's handle, open
+// addressing, a slot gone keeps RB_GONE; under rb_lock. Every 5 s a line (`rb_say`).
+#define RB_CAP 8192
+#define RB_GONE 1ull
+static u64 rb_plain[RB_CAP], rb_title[RB_CAP];
+static __strong id<MTLRenderPipelineState> rb_pipe[RB_CAP];
+static _Atomic int rb_n;             // seconds made (and not gone)
+static int rb_used;                  // slots ever taken, gone ones too (taken again first; full at 3/4)
+static _Atomic u64 rb_sets, rb_made, rb_said_ns;
+static os_unfair_lock rb_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t rb_hash(u64 handle) { return (uint32_t)((handle >> 4) * 0x9E3779B97F4A7C15ull >> 51) % RB_CAP; }
+static int rb_add(u64 plain, id<MTLRenderPipelineState> pipe, u64 title)
+{
+    os_unfair_lock_lock(&rb_lock);
+    // Its own slot if it has one; else the first slot gone on its way, taken again; else the empty one at the end
+    // (only these count toward the table's 3/4, so a long drive of pipelines made and dropped does not fill it).
+    uint32_t k = rb_hash(plain);
+    int64_t gone = -1;
+    while (rb_plain[k] && rb_plain[k] != plain) {
+        if (rb_plain[k] == RB_GONE && gone < 0) gone = k;
+        k = (k + 1) % RB_CAP;
+    }
+    int ok = 1;
+    if (!rb_plain[k]) {
+        if (gone >= 0) k = (uint32_t)gone;
+        else if (rb_used >= RB_CAP / 4 * 3) ok = 0;
+        else rb_used++;
+        if (ok) atomic_fetch_add(&rb_n, 1);
+    }
+    if (ok) { rb_plain[k] = plain; rb_pipe[k] = pipe; rb_title[k] = title; }
+    os_unfair_lock_unlock(&rb_lock);
+    if (ok) atomic_fetch_add(&rb_made, 1);
+    return ok;
+}
+// The pipeline to set for `plain`: its second, if it has one.
+static u64 rb_swap(u64 plain)
+{
+    u64 to = plain;
+    os_unfair_lock_lock(&rb_lock);
+    for (uint32_t k = rb_hash(plain); rb_plain[k]; k = (k + 1) % RB_CAP) {
+        if (rb_plain[k] == plain) { to = (u64)(uintptr_t)(__bridge void *)rb_pipe[k]; break; }
+    }
+    os_unfair_lock_unlock(&rb_lock);
+    if (to != plain) atomic_fetch_add(&rb_sets, 1);
+    return to;
+}
+// The first pipeline goes: its second with it.
+static void rb_drop(u64 plain)
+{
+    if (!atomic_load(&rb_n)) return;
+    os_unfair_lock_lock(&rb_lock);
+    for (uint32_t k = rb_hash(plain); rb_plain[k]; k = (k + 1) % RB_CAP) {
+        if (rb_plain[k] == plain) { rb_plain[k] = RB_GONE; rb_pipe[k] = nil; rb_title[k] = 0; atomic_fetch_sub(&rb_n, 1); break; }
+    }
+    os_unfair_lock_unlock(&rb_lock);
+}
+// Every 5 s, from a completed handler: the seconds standing, made and set since.
+static void rb_say(void)
+{
+    const u64 now = now_ns();
+    u64 was = atomic_load(&rb_said_ns);
+    if (!was) { atomic_compare_exchange_strong(&rb_said_ns, &was, now); return; }
+    if (now - was < 5000000000ull || !atomic_compare_exchange_strong(&rb_said_ns, &was, now)) return;
+    fprintf(stderr, "victory_metal: nobounds_ps (5 s): render pipelines with a second without the pixel program's bounds checks %d "
+            "(made since the last line %llu), set in place of the first %llu times\n",
+            atomic_load(&rb_n), atomic_exchange(&rb_made, 0), atomic_exchange(&rb_sets, 0));
+}
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // VICTORY_METAL_NOBOUNDS_PS: a second without the pixel program's bounds checks (kind bit 0x10).
+    const int rb_second = (a->kind & 0x10) != 0;
+    const u64 rb_of = rb_second ? a->handle : 0, rb_program = rb_second ? a->threads[0] : 0;
+    a->kind &= ~(u64)0x10;
+    if (rb_second && (!a->fragment || !(msc_compat_flags() & 1))) {
+        SAY(a->err, a->fragment ? "the converter's mask has no bounds checks to leave out" : "no pixel program");
+        return 0;
+    }
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4383,7 +4465,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, 0, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, rb_second, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
@@ -4552,6 +4634,14 @@ static NTSTATUS make_graphics(void *p)
             a->build_us = (now_ns() - t) / 1000;
             if (!pipeline) {
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                return 0;
+            }
+            if (rb_second) {
+                // Never the checked one again, from whatever cache: that would measure nothing.
+                if ((u64)(uintptr_t)(__bridge void *)pipeline == rb_of) { SAY(a->err, "the first pipeline came back"); return 0; }
+                if (!rb_add(rb_of, pipeline, rb_program)) { SAY(a->err, "more than %d second render pipelines", RB_CAP / 4 * 3); return 0; }
+                a->handle = 0;
+                a->ok = 1;
                 return 0;
             }
             a->handle = hand_out(pipeline);
@@ -4779,6 +4869,99 @@ static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_
         i += l;
     }
     return 1;
+}
+// VICTORY_METAL_PASS_HOIST (series 3's C3; spec_series3_timur.md, the rules agreed on 17 December): written
+// 18 December as `ph_group` and its test entry alone, which the encoding does not call yet (it is to be put into
+// K_PASS step by step, each step built and tested). A pass that continues the open one but for the work of ours it
+// needs before it (indirect draws' clamps, pulled mesh draws' prep and kernels) ends the encoder today; done for a
+// group of such passes at its first pass, the passes would stay in one encoder.
+// What ended a group (`ph_found.why`): the stream (no K_END_PASS and K_PASS after it), a pass that does not continue
+// the one before, the title's barrier before a pass (with `barriers` 1), the ring's limit, a pass of rectangle
+// expansions (K_EXPAND_RECTS_INDIRECT; G1's vertex programs need none, so such a pass is rare and is let be).
+enum { PH_STREAM, PH_NOT_CONTINUED, PH_BARRIER, PH_LIMIT, PH_RECTS, PH_WHYS };
+// A group: the K_PASS word of its last pass with prep (0: none, no group), the passes it takes after the first, of
+// them those with prep, and what ended it.
+struct ph_found { u64 end; int passes, hoisted, why; };
+// Whether pass `o` (K_PASS operands, its commands from word `at`) may continue the pass before it (`cur`; `vp_set`,
+// `sc_set`: whether the encoder will have a viewport, a scissor set): as `mp_continues`, but prep of ours allowed
+// (`*prep`: it has some), counting nothing, and a pass of rectangle expansions never (`*why` PH_RECTS).
+static int ph_continues(const u64 *w, u64 words, u64 at, const u64 *o, const u64 *cur, int vp_set, int sc_set, int level, int *prep, int *why)
+{
+    int clear = 0;
+    *prep = 0;
+    if (!bpx_same_targets(o, cur, &clear) || clear) return 0;
+    for (int q = 0; q < 10; q++) {
+        const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
+        if (o[i] && ((o[i + 2] >> 8) & 0xff) % 2 != ((cur[i + 2] >> 8) & 0xff) % 2) return 0;
+    }
+    if (level < 2 && o[40] && (o[42] & K_PASS_DEPTH_READ_ONLY) && !(cur[42] & K_PASS_DEPTH_READ_ONLY)) return 0;
+    int vp = 0, sc = 0, drawn = 0;
+    for (u64 i = at; i < words;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || i + l > words || k == K_END_PASS || k == K_PASS) break;
+        if (k == K_EXPAND_RECTS_INDIRECT) { *why = PH_RECTS; return 0; }
+        if (k == K_INDIRECT || k == K_PARGS) *prep = 1;
+        if (k == K_VIEWPORTS) vp = 1;
+        else if (k == K_SCISSORS) sc = 1;
+        else if (!drawn && (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY || k == K_INDIRECT)) {
+            drawn = 1;
+            if ((vp_set && !vp) || (sc_set && !sc)) return 0;
+        }
+        i += l;
+    }
+    return 1;
+}
+// The group the pass whose K_PASS operands are `first` and whose commands begin at word `at` would begin: the passes
+// after it that continue the one before each (prep of ours allowed), up to the last of them with prep; a pass after
+// that without prep continues as today (`mp_continues`). `first_prep`: whether the first pass has prep of its own.
+// The group's prep takes one place in the ring, so it is closed before a pass with prep that would make the passes
+// with prep times the largest pass of the drive (`pass_max` bytes of the ring; 0, not known yet: no group) more than a
+// quarter of the ring (`ring` bytes). `barriers`: 1, a pass with a barrier of the title's before it ends the group;
+// 2, the group goes on through it (with VICTORY_METAL_RR_FRAG_WAIT=3 a prep encoder does not wait for the pass
+// before it either).
+static struct ph_found ph_group(const u64 *w, u64 words, u64 at, const u64 *first, int level, int first_prep, int barriers,
+                                u64 pass_max, u64 ring)
+{
+    struct ph_found f = {0, 0, 0, PH_STREAM};
+    const u64 *cur = first;
+    int vp = 0, sc = 0, preps = first_prep != 0, passes = 0;
+    for (;;) {
+        // To the open pass's end, with what it sets.
+        while (at < words) {
+            const u64 k = w[at] & 0xffff, l = (w[at] >> 16) & 0xffff;
+            if (!l || at + l > words || k == K_END_PASS || k == K_PASS) break;
+            if (k == K_VIEWPORTS) vp = 1;
+            else if (k == K_SCISSORS) sc = 1;
+            at += l;
+        }
+        if (at >= words || (w[at] & 0xffff) != K_END_PASS || !((w[at] >> 16) & 0xffff)) { f.why = PH_STREAM; break; }
+        u64 nx = at + ((w[at] >> 16) & 0xffff);
+        int barrier = 0;
+        while (nx < words && (w[nx] & 0xffff) == K_BARRIER && ((w[nx] >> 16) & 0xffff)) { barrier = 1; nx += (w[nx] >> 16) & 0xffff; }
+        if (nx >= words || (w[nx] & 0xffff) != K_PASS || ((w[nx] >> 16) & 0xffff) != 53 || nx + 53 > words) { f.why = PH_STREAM; break; }
+        if (barrier && barriers < 2) { f.why = PH_BARRIER; break; }
+        const u64 *o = w + nx + 1;
+        int prep = 0, why = PH_NOT_CONTINUED;
+        if (!ph_continues(w, words, nx + 53, o, cur, vp, sc, level, &prep, &why)) { f.why = why; break; }
+        if (prep && (!pass_max || !ring || (u64)(preps + 1) * pass_max > ring / 4)) { f.why = PH_LIMIT; break; }
+        passes++;
+        if (prep) { preps++; f.end = nx; f.hoisted++; f.passes = passes; }
+        cur = o;
+        at = nx + 53;
+    }
+    return f;
+}
+// For the tests (`ph_test`): `ph_group` of stream `words` (`len` of them) from the K_PASS at word `pass`.
+struct ph_test_args { u64 words, len, pass, level, first_prep, barriers, pass_max, ring, end, passes, hoisted, why; };
+static NTSTATUS ph_test(void *p)
+{
+    struct ph_test_args *a = p;
+    const u64 *w = (const u64 *)(uintptr_t)a->words;
+    if (a->pass + 53 > a->len || (w[a->pass] & 0xffff) != K_PASS || ((w[a->pass] >> 16) & 0xffff) != 53) { a->why = ~0ull; return 0; }
+    const struct ph_found f = ph_group(w, a->len, a->pass + 53, w + a->pass + 1, (int)a->level, (int)a->first_prep, (int)a->barriers,
+                                       a->pass_max, a->ring);
+    a->end = f.end; a->passes = (u64)f.passes; a->hoisted = (u64)f.hoisted; a->why = (u64)f.why;
+    return 0;
 }
 // The counters since the last line, as text (" | " first on the VICTORY_METAL_CPU_TIMES line).
 static int mp_text(char *line, size_t size, const char *lead)
@@ -5922,7 +6105,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -7695,6 +7878,10 @@ static NTSTATUS submit(void *p)
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        // VICTORY_METAL_NOBOUNDS_PS: the pipeline set for `cur_rpipe` (its second where this command buffer swaps it),
+        // and whether it does.
+        u64 cur_rrun = 0;
+        const int rb_now = atomic_load(&rb_n) && AB_ON("bounds_ps");
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
@@ -8320,7 +8507,7 @@ static NTSTATUS submit(void *p)
                                          threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                     MQ_ADD(mr->args_off, MQ_MERGED, o[8] * o[9] * o[10]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rrun)];
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -9376,7 +9563,12 @@ static NTSTATUS submit(void *p)
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
+                if (cur_rpipe != o[0]) {
+                    cur_rrun = rb_now ? rb_swap(o[0]) : o[0];
+                    [render setRenderPipelineState:OBJ(cur_rrun)];
+                    cur_rpipe = o[0];
+                    ED_POST(render, "draws", o[0]);
+                }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -9591,7 +9783,7 @@ static NTSTATUS submit(void *p)
                            threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
                     if (mq_on) mq_note(MQ_MERGED, mr->groups, o[3] * o[4] * o[5]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rrun)];
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -10072,6 +10264,7 @@ static NTSTATUS submit(void *p)
                 free(gt_copy);
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
+            if (atomic_load(&rb_n) || atomic_load(&rb_sets)) rb_say();
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1900];
                 os_unfair_lock_lock(&gt_lock);
@@ -10678,6 +10871,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     thread_cpu,
     pad_count,
     bf_count,
+    ph_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

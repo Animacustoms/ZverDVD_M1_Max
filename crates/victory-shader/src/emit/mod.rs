@@ -676,6 +676,12 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
+    /// Whether it takes any unordered access view as a descriptor, from a
+    /// table, the heap or a root view (the translation's `uav_handle`, which
+    /// its pixel programs' early depth test asks too): it may write through
+    /// it. Mac (`VICTORY_METAL_NOBOUNDS_PS`: a pixel program with one keeps
+    /// its bounds checks).
+    pub uav_writes: bool,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -2063,6 +2069,7 @@ fn emit_form_with(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
     })
@@ -2715,6 +2722,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            uav_writes: false,
             view_marks: false,
             host_reads: Default::default(),
         };
@@ -2734,6 +2742,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                uav_writes: false,
                 view_marks: false,
                 host_reads: Default::default(),
             })

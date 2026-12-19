@@ -12,3 +12,11 @@ void main(uint i : SV_DispatchThreadID)
     out_buf.Store2(i * 8, uint2(raw.Load(ud.w + i * 4), typed[ud.w / 4 + i]));
     out_buf.Store(ud.w + i * 4, 0xdeadbeef);
 }
+
+// The pixel form (VICTORY_METAL_NOBOUNDS_PS's test, src/descriptor/metal.rs): every pixel reads raw
+// SRV ud.x at byte ud.w, past its view's end or not.
+uint ps_past() : SV_Target0
+{
+    ByteAddressBuffer raw = ResourceDescriptorHeap[ud.x];
+    return raw.Load(ud.w);
+}

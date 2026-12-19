@@ -61,6 +61,7 @@ fn main() {
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
+    compile("ps_6_6", "ps_past", std::path::Path::new("src/metal/bounds-test.hlsl"), "metal-bounds-ps.dxil");
     println!("cargo:rerun-if-changed=src/metal/bias-test.hlsl");
     compile("ps_6_6", "ps_main", std::path::Path::new("src/metal/bias-test.hlsl"), "metal-bias-ps.dxil");
     println!("cargo:rustc-cfg=victory_dxc_metal");

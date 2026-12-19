@@ -1083,6 +1083,44 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac: `VICTORY_METAL_NOBOUNDS_PS=<hash,hash,...>` (unset: none; series 3's
+/// C2, spec_series3_timur.md): the title's pixel programs, by hash, whose
+/// render pipelines have a second one with the pixel program built without
+/// the converter's bounds checks, which the bridge sets in place of the
+/// first: always, or with `VICTORY_METAL_AB=bounds_ps` in every other 64
+/// frames. A pixel program that writes anything but its targets (views of
+/// the heap it may write, root views it writes) is left with its checks,
+/// and said: its writes would go unchecked (`pipeline::metal`). Reads past a
+/// view's end are not checked any more (`VICTORY_METAL_NULL_GUARD=1` gives
+/// null views memory to read). An unreadable list is none. Read once.
+fn nobounds_ps_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_METAL_NOBOUNDS_PS").unwrap_or_default();
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_ps");
+        match nobounds(&value) {
+            Ok(list) => {
+                if !list.is_empty() {
+                    tracing::info!(programs = list.len(), halves = asked, "VICTORY_METAL_NOBOUNDS_PS: these pixel programs are also built without bounds checks");
+                } else if asked {
+                    tracing::warn!("VICTORY_METAL_AB=bounds_ps does nothing: its switch (VICTORY_METAL_NOBOUNDS_PS=<hashes>) lists no program");
+                }
+                list
+            }
+            Err(bad) => {
+                tracing::warn!(bad, "VICTORY_METAL_NOBOUNDS_PS: not a list of 16-digit hashes; no pixel program loses its bounds checks");
+                Vec::new()
+            }
+        }
+    })
+}
+
+/// Whether pixel program `hash` is of [`nobounds_ps_list`].
+pub(crate) fn nobounds_ps(hash: &str) -> bool {
+    let list = nobounds_ps_list();
+    !list.is_empty() && list.iter().any(|h| h == hash)
+}
+
 /// mac: `VICTORY_RECORDING_CHEAP=<list>` (unset: none; series 5, the plan of
 /// 18 December for the threads that record lists, report_eva_cpu2.md P2 to
 /// P4): writes to memory every recording thread shares, left out where
