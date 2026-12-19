@@ -609,6 +609,17 @@ impl Bridge {
         a
     }
 
+    /// `VICTORY_METAL_PASS_HOIST`'s counts since the start (`ph_test` with
+    /// no stream): groups, the passes in them after the first, of those the
+    /// ones with prep, the passes the encoding took into a group's encoder.
+    #[cfg(test)]
+    pub(crate) fn ph_counts(&self) -> [u64; 4] {
+        let mut a = PhTest::default();
+        // SAFETY: the entry's struct, which it writes; no stream is read.
+        unsafe { self.call(Call::PhTest, &mut a) };
+        [a.end, a.passes, a.hoisted, a.why]
+    }
+
     /// [`BarrierFreeCount`] as it stands.
     #[cfg(test)]
     pub(crate) fn barrier_free_count(&self) -> BarrierFreeCount {

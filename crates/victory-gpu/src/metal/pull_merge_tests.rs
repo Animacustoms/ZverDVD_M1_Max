@@ -215,14 +215,21 @@ impl Bench {
 
     /// One pass of `draws` into `s` (`run`).
     fn record(&self, s: &mut Stream, draws: &[Draw], merged: Handle, own_ring: bool) {
+        self.record_from(s, draws, merged, own_ring, 0, true);
+    }
+
+    /// [`Bench::record`], the draws numbered from `base` (their user data and
+    /// records), the pass clearing the target or (`clear` false) loading it.
+    fn record_from(&self, s: &mut Stream, draws: &[Draw], merged: Handle, own_ring: bool, base: usize, clear: bool) {
         let args = self.args.cpu as *mut [u32; 4];
-        let attachment = Attachment { texture: self.target.handle, load: 1, ..Default::default() };
+        let attachment = Attachment { texture: self.target.handle, load: u8::from(clear), ..Default::default() };
         s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
         s.render_pipeline(self.render, 0);
         s.raster(0, 0, 0, [0.0; 3], 0);
         s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
         s.scissors(&[[0, 0, SIDE, SIDE]]);
         for (i, draw) in draws.iter().enumerate() {
+            let i = base + i;
             let f = &self.plain[draw.pipe];
             // The form's arguments, then a place for the ring's address
             // (where it is not to reach the program) and `other`.
@@ -1152,4 +1159,51 @@ fn what_runs_save() {
         });
         println!("groups {groups}, {run} draws a pipeline: one by one {alone:.3} ms, in runs {runs:.3} ms ({:+.3}) a frame of 4400 draws", runs - alone);
     }
+}
+
+/// `VICTORY_METAL_PASS_HOIST` with pulled draws (series 6, C3): 36 draws in
+/// one pass, and the same in three passes on the target, the first clearing
+/// it, the bridge's ring: the pictures are the same (no blending: the draws'
+/// order shows). With the switch acting (`=1` or `=2`, with
+/// `VICTORY_METAL_MERGE_PASSES`, `VICTORY_METAL_RR_FRAG_WAIT=3`, no
+/// `VICTORY_MERGE_DRAWS`, `VICTORY_METAL_AB` not `hoist`), the three passes
+/// are one group: one prep and one kernels' encoder for the three, the two
+/// after the first in its render encoder (the counts since the start).
+#[test]
+fn pulled_passes_in_a_group_draw_as_one_pass_does() {
+    let name = "pulled_passes_in_a_group_draw_as_one_pass_does";
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED {name}: no Metal bridge or converter");
+        return;
+    }
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string());
+    let acts = matches!(env("VICTORY_METAL_PASS_HOIST").as_deref(), Some("1" | "2"))
+        && matches!(env("VICTORY_METAL_MERGE_PASSES").as_deref(), Some("1" | "2"))
+        && env("VICTORY_METAL_RR_FRAG_WAIT").is_some_and(|v| v.parse::<i32>().is_ok_and(|n| n >= 3))
+        && env("VICTORY_MERGE_DRAWS").as_deref() != Some("1")
+        && env("VICTORY_METAL_AB").as_deref() != Some("hoist");
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let draws: Vec<Draw> = (0..36).map(|i| Draw { pipe: i % 2, ..d([1, 0, 2, 3][i % 4]) }).collect();
+    // One pass: as the base draws them (and the GPU's largest pass is known after it).
+    let one = b.picture(&draws, 0);
+    let drawn = one.iter().filter(|t| t[0] != 0.0).count();
+    assert!(drawn > 500, "{name}: {drawn} texels drawn");
+    let mut s = Stream::default();
+    for (p, part) in draws.chunks(12).enumerate() {
+        b.record_from(&mut s, part, 0, true, 12 * p, p == 0);
+    }
+    s.download(b.target.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], b.texels.handle, 0, u64::from(SIDE) * 16, u64::from(SIDE * SIDE) * 16);
+    let before = m.bridge.ph_counts();
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let after = m.bridge.ph_counts();
+    let counts: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    // SAFETY: the GPU finished; the buffer holds the texels.
+    let three = unsafe { std::slice::from_raw_parts(b.texels.cpu as *const [f32; 4], (SIDE * SIDE) as usize) }.to_vec();
+    let differ = one.iter().zip(&three).filter(|(a, b)| a != b).count();
+    println!("{name}: acting {acts}; groups, passes after the first, with prep, taken into the encoder {counts:?}; texels drawn {drawn}, differing {differ}");
+    assert_eq!(differ, 0, "{name}: the pictures differ");
+    assert_eq!(counts, if acts { vec![1, 2, 2, 2] } else { vec![0; 4] }, "{name}: the group's counts");
 }
