@@ -854,6 +854,8 @@ pub struct MetalPhysicalHeap {
     len: usize,
     /// mac (`VICTORY_MEMORY_LEDGER`): its pages ever mapped or written.
     ledger: Option<std::sync::Arc<crate::metal::ledger::Section>>,
+    /// mac (`VICTORY_METAL_PHYS_LAZY=map`): made without residency.
+    lazy: Option<std::sync::Arc<crate::metal::lazy_sections::Lazy>>,
 }
 
 impl MetalPhysicalHeap {
@@ -870,7 +872,47 @@ impl MetalPhysicalHeap {
             address: buf.cpu,
             len,
             ledger: crate::metal::ledger::section_made(buf.cpu, len),
+            lazy: None,
         })
+    }
+
+    /// [`Self::new`] left out of the residency set until a title view is
+    /// first mapped onto it ([`Self::resident_now`];
+    /// `VICTORY_METAL_PHYS_LAZY=map`, `crate::metal::lazy_sections`). Its
+    /// own buffer, never in the buffer heaps; zero as Metal makes it.
+    pub fn new_lazy(len: usize) -> Option<Self> {
+        if len == 0 || !len.is_multiple_of(PAGE) {
+            return None;
+        }
+        let buf = crate::metal::metal()?.new_buffer_deferred(len, crate::metal::buffer_sources::Source::Section)?;
+        Some(Self {
+            handle: buf.handle,
+            gpu: buf.gpu,
+            address: buf.cpu,
+            len,
+            ledger: crate::metal::ledger::section_made(buf.cpu, len),
+            lazy: Some(crate::metal::lazy_sections::made(buf.handle, len)),
+        })
+    }
+
+    /// Made without residency ([`Self::new_lazy`]): its calls into the
+    /// bridge to be made resident (one at most); `None` for one made resident.
+    pub fn lazy_calls(&self) -> Option<u64> {
+        self.lazy.as_ref().map(|l| l.calls())
+    }
+
+    /// Whether it was made without residency and is not resident yet.
+    pub fn waits(&self) -> bool {
+        self.lazy.as_ref().is_some_and(|l| !l.resident())
+    }
+
+    /// Made without residency ([`Self::new_lazy`]): resident on return (the
+    /// first caller commits, a second waits for it). To be called holding
+    /// no lock, before a view of it is mapped. Nothing for one made resident.
+    pub fn resident_now(&self) {
+        if let Some(l) = &self.lazy {
+            l.resident_now(crate::metal::lazy_sections::Why::Mapped);
+        }
     }
 
     /// mac (`VICTORY_MEMORY_LEDGER`): the title's `XMemAllocatePhysicalPages`
@@ -947,6 +989,9 @@ impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
         if let Some(l) = &self.ledger {
             l.gone();
+        }
+        if let Some(l) = &self.lazy {
+            crate::metal::lazy_sections::gone(l);
         }
         crate::metal::memory::bury(self.handle);
     }

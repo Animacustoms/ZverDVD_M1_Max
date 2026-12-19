@@ -2450,7 +2450,9 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
 fn the_ledger_call_reads_the_device_and_the_process() {
     use bridge::ledger_words as lw;
     let Some(m) = bridge("the_ledger_call_reads_the_device_and_the_process") else { return };
-    let a = m.ledger(false);
+    let light = m.ledger(lw::LIGHT);
+    assert!(light.w[lw::DEVICE] > 0 && light.w[lw::WORKING_SET] == 0, "the light call: the device alone");
+    let a = m.ledger(lw::FULL);
     assert!(a.w[lw::DEVICE] > 0, "no device size");
     assert_eq!(a.w[lw::DEVICE], a.w[lw::NOW + lw::S_DEVICE]);
     assert!(a.w[lw::WORKING_SET] > 0);
@@ -2469,7 +2471,7 @@ fn the_ledger_call_reads_the_device_and_the_process() {
     let memory = Memory::new(32 << 20);
     memory.bytes().fill(1);
     let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
-    let c = m.ledger(true);
+    let c = m.ledger(lw::WALK);
     assert!(c.w[lw::REGION_N] > 10, "regions {}", c.w[lw::REGION_N]);
     let (mut resident, mut size) = (0u64, 0u64);
     for k in 0..lw::REGION_KINDS {
@@ -2487,11 +2489,44 @@ fn the_ledger_call_reads_the_device_and_the_process() {
 #[test]
 fn the_ledger_lines_come_from_the_bridge() {
     let Some(m) = bridge("the_ledger_lines_come_from_the_bridge") else { return };
-    let w = m.ledger(true).w;
+    let w = m.ledger(bridge::ledger_words::WALK).w;
     let lines = ledger::tests_lines(&w);
     for l in &lines {
         println!("{l}");
     }
     assert!(lines[0].starts_with("memory ledger (a test, 0 s), device: allocated"), "{}", lines[0]);
     assert!(lines.iter().any(|l| l.starts_with("memory ledger, regions (")));
+}
+
+/// `VICTORY_METAL_PHYS_LAZY`'s half in the bridge: a buffer made without
+/// residency is its own (in no heap, even at 32 MiB, which a resident one
+/// would be) and out of the set until `resident` (entry 27), in it after;
+/// one made resident is in it already. A lazy section's buffer goes in once
+/// however many threads ask, and its pages read as zero.
+#[test]
+fn a_buffer_made_without_residency_joins_the_set_when_asked() {
+    let Some(m) = bridge("a_buffer_made_without_residency_joins_the_set_when_asked") else { return };
+    let lazy = m.new_buffer_deferred(32 << 20, buffer_sources::Source::Other).expect("deferred buffer");
+    let first = m.resident_args(lazy.handle);
+    assert_eq!((first.was, first.in_heap), (0, 0), "out of the set and of the heaps until asked");
+    assert_eq!(m.resident_args(lazy.handle).was, 1, "in the set once asked");
+    let resident = m.new_buffer(64 << 20).expect("buffer");
+    assert_eq!(m.resident_args(resident.handle).was, 1, "a buffer made resident is in the set");
+    m.release(lazy.handle);
+    m.release(resident.handle);
+    // A section: four threads ask, one call.
+    let heap = crate::alias::MetalPhysicalHeap::new_lazy(8 << 20).expect("lazy section");
+    assert!(heap.waits());
+    // SAFETY: the section's 8 MiB, live while `heap` is.
+    let bytes = unsafe { std::slice::from_raw_parts(heap.cpu_address() as *const u8, 8 << 20) };
+    assert!(bytes.iter().step_by(4096).all(|&b| b == 0), "zero as Metal makes it");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| heap.resident_now());
+        }
+    });
+    assert!(!heap.waits());
+    assert_eq!(heap.lazy_calls(), Some(1), "one call for four threads");
+    heap.resident_now();
+    assert_eq!(heap.lazy_calls(), Some(1));
 }

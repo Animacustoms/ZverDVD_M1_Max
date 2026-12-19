@@ -1088,6 +1088,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     if super::metal().is_none() || len == 0 || handle == 0 {
         return;
     }
+    // mac (`VICTORY_METAL_PHYS_LAZY=map`): a section made without residency
+    // is resident before either way in below names it in the page tables
+    // (XMem has made it so already, before its own lock; this counts a way
+    // it did not see). No lock of ours is held here.
+    super::lazy_sections::resident_by_handle(handle);
     // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
     // takes no wrap's place enters under the wraps' lock alone.
     if view_nolock() {
@@ -1576,6 +1581,7 @@ fn drain_deferred_ids() {
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     super::buffer_sources::maybe_log();
     super::ledger::tick();
+    super::lazy_sections::maybe_log();
     crate::descriptor::metal::maybe_sweep_shadows(frame);
     if frame.is_multiple_of(15) && frame > 0 {
         super::texture::evict_unused(frame);

@@ -56,6 +56,20 @@ pub(crate) enum Call {
     #[cfg(test)]
     PhTest = 25,
     Ledger = 26,
+    Resident = 27,
+}
+
+/// `resident` (`VICTORY_METAL_PHYS_LAZY`): a buffer made without residency
+/// (`make_buffer` with `ok` 2) is resident when the call is back; out, what
+/// it took (ns), and for tests whether it was in the residency set already
+/// and whether it lies in a heap.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ResidentArgs {
+    pub(crate) handle: u64,
+    pub(crate) ns: u64,
+    pub(crate) was: u64,
+    pub(crate) in_heap: u64,
 }
 
 /// `ledger` (`VICTORY_MEMORY_LEDGER=1`, `super::ledger`): the bridge's half of
@@ -76,6 +90,12 @@ impl Default for LedgerArgs {
 /// The words of [`LedgerArgs`] (the library's `LA_*`, `LG_*` and `LS_*`).
 pub(crate) mod ledger_words {
     pub(crate) const CENSUS: usize = 0;
+    /// Word [`CENSUS`]'s values in: the light call (the device's size, the
+    /// task's figures and the ring's counters only, no lock of the pools),
+    /// the whole one, and the whole one with the walk of the address space.
+    pub(crate) const LIGHT: u64 = 0;
+    pub(crate) const FULL: u64 = 1;
+    pub(crate) const WALK: u64 = 2;
     pub(crate) const DEVICE: usize = 1;
     pub(crate) const WORKING_SET: usize = 2;
     pub(crate) const RESIDENT_SET: usize = 3;

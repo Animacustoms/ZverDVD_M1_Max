@@ -187,6 +187,8 @@ static NSMutableArray *res_pending_remove;
 static u64 res_last_flush;
 static _Atomic u64 res_commits, res_commit_ns;
 static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
+static int detach_on(void);
+static void keep_resident(void);
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -1227,7 +1229,8 @@ static void *res_worker(void *arg)
                 [residency commit];
                 residency_dirty = 0;
                 // As submit's own commit does: asked for at once, not left to the GPU's first use.
-                if (res_batch() && residency_unrequested) { [residency requestResidency]; residency_unrequested = 0; }
+                if (detach_on()) { keep_resident(); residency_unrequested = 0; }
+                else if (res_batch() && residency_unrequested) { [residency requestResidency]; residency_unrequested = 0; }
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
             os_unfair_lock_unlock(&residency_lock);
@@ -1288,6 +1291,128 @@ static void make_resident_now(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// VICTORY_METAL_RESIDENCY_DETACH=1 (after winmac's switch of that name, GPL-3.0, tools/macos/metal-bridge.sh): the
+// residency set is not attached to the queue, here or to a queue made after a dead one; it is asked to be resident
+// after each of its commits instead (whatever VICTORY_METAL_RESIDENCY_BATCH says) and every
+// VICTORY_METAL_RESIDENCY_KEEP ms (250 unless set) by a thread of its own. Attached, every submission requires the
+// whole set to be wired, and the GPU driver's collector of wired memory, above its low water mark, unwires 8 to 12
+// GiB that the next submission wires again for 100 to 240 ms (winmac's finding, docs/macos.md). Without the
+// thread's asking winmac saw the picture black for seconds: with DETACH the thread is on whatever KEEP says but 0.
+// Off by default.
+static int detach_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_RESIDENCY_DETACH"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+// The keeping thread's period in ms (0: none): VICTORY_METAL_RESIDENCY_KEEP, by default 250 with DETACH and 0
+// without; with DETACH at least 1.
+static int keep_ms(void)
+{
+    static int ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("VICTORY_METAL_RESIDENCY_KEEP");
+        ms = e ? atoi(e) : (detach_on() ? 250 : 0);
+        if (ms < 0) ms = 0;
+        if (detach_on() && ms == 0) ms = 250;
+    }
+    return ms;
+}
+// Whether a commit of the set asks for its residency at once.
+static int ask_after_commit(void) { return res_batch() || detach_on(); }
+static _Atomic u64 keep_ns, keep_n, keep_worst;
+// Asks for the set's residency, timed for the keeping thread's line. Called with residency_lock held.
+static void keep_resident(void)
+{
+    u64 t = now_ns();
+    [residency requestResidency];
+    u64 d = now_ns() - t;
+    atomic_fetch_add(&keep_ns, d);
+    atomic_fetch_add(&keep_n, 1);
+    u64 w = atomic_load(&keep_worst);
+    while (d > w && !atomic_compare_exchange_weak(&keep_worst, &w, d)) {}
+}
+// VICTORY_METAL_WIRED_WATCH=1 (log only; on with the keeping thread too): the host's wired memory read every 250 ms
+// (host_statistics64), and a line whenever it has fallen more than 0.5 GiB below its high since the line before:
+// the driver's collector at work. vm_stat every 5 s catches a fall that is back within 240 ms one time in 20.
+static int wired_watch_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_METAL_WIRED_WATCH"); on = (e && strcmp(e, "0") != 0) || keep_ms() > 0; }
+    return on;
+}
+static u64 wired_bytes(void)
+{
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return 0;
+    return (u64)vs.wire_count * vm_kernel_page_size;
+}
+static void *keep_worker(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("victory-keep");
+    const int ms = keep_ms();
+    const u64 step_us = ms > 0 ? (u64)ms * 1000 : 250000, watch_ns = 250000000ull;
+    u64 said = now_ns(), watched = 0, high = 0, high_at = 0, falls = 0;
+    for (;;) {
+        usleep((useconds_t)(step_us < 250000 ? step_us : 250000));
+        u64 now = now_ns();
+        static u64 asked;
+        if (ms > 0 && now - asked >= (u64)ms * 1000000ull) {
+            asked = now;
+            @autoreleasepool {
+                os_unfair_lock_lock(&residency_lock);
+                keep_resident();
+                os_unfair_lock_unlock(&residency_lock);
+            }
+        }
+        if (now - watched >= watch_ns) {
+            watched = now;
+            u64 w = wired_bytes();
+            if (w >= high) { high = w; high_at = now; }
+            else if (high - w > (512ull << 20)) {
+                falls++;
+                fprintf(stderr, "victory_metal: wired fell %.2f GiB (%.2f to %.2f GiB) in %.0f ms since its high, at %.1f s; falls %llu\n",
+                        (high - w) / 1073741824.0, high / 1073741824.0, w / 1073741824.0, (now - high_at) / 1e6, tl_now(), falls);
+                high = w; high_at = now;
+            }
+        }
+        if (ms > 0 && now - said >= 5000000000ull) {
+            said = now;
+            u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
+            fprintf(stderr, "victory_metal: residency requests (5 s, detached %d, keep %d ms): %llu, %.1f ms in all, longest %.1f ms\n",
+                    detach_on(), ms, n, ns / 1e6, w / 1e6);
+        }
+    }
+    return NULL;
+}
+
+// 27: makes a buffer made without residency (make_buffer with `ok` 2 on entry) resident, and is back only when it
+// is: added, committed and asked for here, under the residency lock, as make_resident_now does, not left to the
+// background commit or the next submission (after winmac's call 17, GPL-3.0: one of its submissions failed with
+// "Invalid Resource" when the buffer was only on the pending list). The caller asks once a buffer. Out: what it
+// took, and (for tests) whether the buffer was in the set already and whether it lies in a heap.
+struct resident_args { u64 handle, ns, was, in_heap; };
+static NTSTATUS resident(void *p)
+{
+    struct resident_args *a = p;
+    @autoreleasepool {
+        if (!a->handle) return 0;
+        id<MTLAllocation> b = (id<MTLAllocation>)OBJ(a->handle);
+        u64 t = now_ns();
+        os_unfair_lock_lock(&residency_lock);
+        a->was = [residency containsAllocation:b];
+        os_unfair_lock_unlock(&residency_lock);
+        make_resident_now(b);
+        a->ns = now_ns() - t;
+        a->in_heap = [(id<MTLResource>)b heap] != nil;
+    }
+    return 0;
+}
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
@@ -1315,7 +1440,12 @@ static NTSTATUS init(void *p)
             residency = [device newResidencySetWithDescriptor:rd error:&e];
             if (residency) {
                 [residency requestResidency];
-                [queue addResidencySet:residency];
+                if (!detach_on()) [queue addResidencySet:residency];
+            }
+            if (residency && wired_watch_on()) {
+                pthread_t th;
+                pthread_create(&th, NULL, keep_worker, NULL);
+                pthread_detach(th);
             }
             init_cache();
         }
@@ -6910,7 +7040,7 @@ static void recover_queue_locked(void)
             return;
         }
         os_unfair_lock_lock(&residency_lock);
-        [nq addResidencySet:residency];
+        if (!detach_on()) [nq addResidencySet:residency];
         os_unfair_lock_unlock(&residency_lock);
         if (!dead_queues) dead_queues = [NSMutableArray new];
         [dead_queues addObject:queue];
@@ -8325,6 +8455,8 @@ static NTSTATUS submit(void *p)
                             break;
                         }
                     }
+                    // No slot free: used by this submission alone and let go with it.
+                    if (scratch_slot < 0) lg_sub(LG_SCRATCH, scratch);
                 }
             }
             if (scratch) memset(scratch.contents, 0, 16);
@@ -8365,6 +8497,8 @@ static NTSTATUS submit(void *p)
                             break;
                         }
                     }
+                    // No slot free: used by this submission alone and let go with it.
+                    if (tlab_slot < 0) lg_sub(LG_SCRATCH, tlab);
                 }
             }
             if (tlab) {
@@ -10435,14 +10569,15 @@ static NTSTATUS submit(void *p)
         if (residency_dirty) {
             u64 rc0 = now_ns();
             [residency commit];
-            if (res_batch()) { [residency requestResidency]; residency_unrequested = 0; }
+            if (detach_on()) { keep_resident(); residency_unrequested = 0; }
+            else if (res_batch()) { [residency requestResidency]; residency_unrequested = 0; }
             residency_dirty = 0;
             atomic_fetch_add(&res_commits, 1);
             atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
             if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
-        } else if (res_batch() && residency_unrequested) {
+        } else if (ask_after_commit() && residency_unrequested) {
             // Committed by the background thread since: still to be asked for before this buffer goes.
-            [residency requestResidency];
+            if (detach_on()) keep_resident(); else [residency requestResidency];
             residency_unrequested = 0;
         }
         os_unfair_lock_unlock(&residency_lock);
@@ -10943,10 +11078,16 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
+// With `ok` 2 on entry (VICTORY_METAL_PHYS_LAZY) a buffer of its own, never in a
+// heap, left out of the residency set until call 27 (`resident`) puts it there:
+// a page no one wired or touched does not exist (Metal zeroes a new buffer, so
+// no memset either, which would make every page exist).
 struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
     struct new_buffer_args *a = p;
+    const int deferred = a->ok == 2;
+    a->ok = 0;
     @autoreleasepool {
         if (a->len == 0) return 0;
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
@@ -10954,7 +11095,7 @@ static NTSTATUS make_buffer(void *p)
         int pooled = 0;
         // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
-        if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
                 os_unfair_lock_lock(&buf_heap_lock);
@@ -11006,7 +11147,7 @@ static NTSTATUS make_buffer(void *p)
             if (!b) return 0;
             atomic_fetch_add(&sb_solo_n, 1); atomic_fetch_add(&sb_solo_b, a->len);
             atomic_fetch_add(&mem_buf, (long long)a->len);
-            make_resident(b);
+            if (!deferred) make_resident(b);
         }
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
@@ -11169,12 +11310,20 @@ static NTSTATUS ledger(void *p)
 {
     struct ledger_args *a = p;
     u64 *w = a->w;
-    const int census = w[LA_CENSUS] != 0;
+    // Word 0 in: 0 the light call (the device, the task's figures and the ring's counters, no lock of the pools), 1
+    // the whole one, 2 the whole one with the walk of the address space.
+    const u64 how = w[LA_CENSUS];
+    const int census = how == 2;
     memset(w, 0, sizeof a->w);
     if (!device) return 0;
     @autoreleasepool {
         lg_snap(&w[LA_NOW]);
         w[LA_DEVICE] = w[LA_NOW + LS_DEVICE];
+        // (The most taken between two presents and the presents counted start again with each call.)
+        w[LA_LG + LG_RING_FRAME_MOST] = atomic_exchange(&lg_v[LG_RING_FRAME_MOST], 0);
+        w[LA_LG + LG_RING_FRAMES] = atomic_exchange(&lg_v[LG_RING_FRAMES], 0);
+        w[LA_LG + LG_RING_UNITS] = atomic_exchange(&lg_v[LG_RING_UNITS], 0);
+        if (how == 0) return 0;
         w[LA_WORKING_SET] = device.recommendedMaxWorkingSetSize;
         os_unfair_lock_lock(&residency_lock);
         w[LA_RESIDENT_SET] = residency.allocatedSize;
@@ -11190,11 +11339,9 @@ static NTSTATUS ledger(void *p)
         os_unfair_lock_lock(&buf_heap_lock);
         for (id<MTLHeap> h in buf_heaps) { w[LA_BUF_HEAPS] += h.size; w[LA_BUF_USED] += h.usedSize; w[LA_BUF_N]++; }
         os_unfair_lock_unlock(&buf_heap_lock);
-        for (int i = 0; i < LG_N; i++) w[LA_LG + i] = atomic_load(&lg_v[i]);
-        // (The most taken between two presents and the presents counted start again with each call.)
-        w[LA_LG + LG_RING_FRAME_MOST] = atomic_exchange(&lg_v[LG_RING_FRAME_MOST], 0);
-        w[LA_LG + LG_RING_FRAMES] = atomic_exchange(&lg_v[LG_RING_FRAMES], 0);
-        w[LA_LG + LG_RING_UNITS] = atomic_exchange(&lg_v[LG_RING_UNITS], 0);
+        for (int i = 0; i < LG_N; i++) {
+            if (i != LG_RING_FRAME_MOST && i != LG_RING_FRAMES && i != LG_RING_UNITS) w[LA_LG + i] = atomic_load(&lg_v[i]);
+        }
         w[LA_RING_PASS_MOST] = pull_ring_buf || pull_head_buf ? ph_largest() : 0;
         w[LA_ARCHIVES_N] = (u64)arc_loaded_n;
         w[LA_ARCHIVES_BYTES] = arc_loaded;
@@ -11263,6 +11410,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bf_count,
     ph_test,
     ledger,
+    resident,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

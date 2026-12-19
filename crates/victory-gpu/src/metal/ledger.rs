@@ -243,21 +243,36 @@ impl Section {
         [pages.div_ceil(per) as u64, touched]
     }
 
-    /// Counts the pages not zero now (`=2`): reads every word of them.
+    /// Counts the pages not zero now (`=2`), of those ever mapped or written:
+    /// the rest are zero as Metal made them (every write comes through a
+    /// view or DirectStorage), and reading them could make them exist
+    /// (`VICTORY_METAL_PHYS_LAZY`). In pieces of 64 MiB, the sections' lock
+    /// taken for each (its going takes it, and its buffer outlives that by a
+    /// few frames in the grave).
     fn read(&self) {
-        let _sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.alive.load(Relaxed) || self.cpu == 0 {
-            return;
-        }
+        const PIECE: usize = 1024;
         let words = PAGE / 8;
+        let pages = self.len / PAGE;
         let mut nonzero = 0u64;
-        for page in 0..self.len / PAGE {
-            let at = (self.cpu + page * PAGE) as *mut u64;
-            // SAFETY: the section's buffer is live (`alive`, under the lock
-            // its going takes) and holds `len` bytes; plain loads of words
-            // other threads may be writing (relaxed atomics, no tearing).
-            let any = (0..words).any(|k| unsafe { AtomicU64::from_ptr(at.add(k)) }.load(Relaxed) != 0);
-            nonzero += u64::from(any);
+        let mut first = 0;
+        while first < pages {
+            let _sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Relaxed) || self.cpu == 0 {
+                return;
+            }
+            for page in first..(first + PIECE).min(pages) {
+                let (word, bit) = (page / 64, 1u64 << (page % 64));
+                if (self.mapped[word].load(Relaxed) | self.written[word].load(Relaxed)) & bit == 0 {
+                    continue;
+                }
+                let at = (self.cpu + page * PAGE) as *mut u64;
+                // SAFETY: the section's buffer is live (`alive`, under the lock
+                // its going takes) and holds `len` bytes; plain loads of words
+                // other threads may be writing (relaxed atomics, no tearing).
+                let any = (0..words).any(|k| unsafe { AtomicU64::from_ptr(at.add(k)) }.load(Relaxed) != 0);
+                nonzero += u64::from(any);
+            }
+            first += PIECE;
         }
         self.nonzero.store(nonzero, Relaxed);
         self.read_at.store(start().elapsed().as_secs().max(1), Relaxed);
@@ -336,6 +351,16 @@ struct Ring {
     ever: u64,
 }
 
+impl Ring {
+    /// A call's ring counters (the bridge starts them again with each).
+    fn add(&mut self, w: &[u64; lw::WORDS]) {
+        self.most = self.most.max(w[lw::RING_FRAME_MOST]);
+        self.ever = self.ever.max(w[lw::RING_FRAME_MOST]);
+        self.frames += w[lw::RING_FRAMES];
+        self.taken += w[lw::RING_TAKEN];
+    }
+}
+
 fn run() {
     let Some(m) = super::metal() else { return };
     let mut ring = Ring::default();
@@ -343,19 +368,25 @@ fn run() {
     let mut high = 0u64;
     let mut last_peak: Option<Instant> = None;
     let mut last_read: Option<Instant> = None;
+    let mut last_walk_ns = 0u64;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let elapsed = start().elapsed();
         let due = elapsed >= Duration::from_secs(60 * (minute + 1));
-        let a = m.ledger(due);
-        ring.most = ring.most.max(a.w[lw::RING_FRAME_MOST]);
-        ring.ever = ring.ever.max(a.w[lw::RING_FRAME_MOST]);
-        ring.frames += a.w[lw::RING_FRAMES];
-        ring.taken += a.w[lw::RING_TAKEN];
-        let device = a.w[lw::DEVICE];
+        // Every second the light call (the device and the ring's counters,
+        // no lock of the bridge's pools); the whole one only for a line.
+        let light = m.ledger(lw::LIGHT);
+        ring.add(&light.w);
+        let device = light.w[lw::DEVICE];
         let peak = device > high + PEAK_STEP && last_peak.is_none_or(|t| t.elapsed() >= PEAK_SPACE);
         if !due && !peak {
             continue;
+        }
+        let walk = due && walk_due(elapsed.as_secs() / 60, last_walk_ns);
+        let a = m.ledger(if walk { lw::WALK } else { lw::FULL });
+        ring.add(&a.w);
+        if walk {
+            last_walk_ns = a.w[lw::REGION_NS];
         }
         if level() > 1 && due && last_read.is_none_or(|t| t.elapsed() >= READ_SPACE) {
             last_read = Some(Instant::now());
@@ -377,6 +408,13 @@ fn run() {
         }
         ring = Ring { ever: ring.ever, ..Ring::default() };
     }
+}
+
+/// Whether minute `minute`'s line walks the address space: minutes 1, 2
+/// and 5, then every fifth; the second not if the first took more than 50
+/// ms (the walk holds the task's map lock as it goes).
+fn walk_due(minute: u64, last_ns: u64) -> bool {
+    minute == 1 || (minute == 2 && last_ns <= 50_000_000) || (minute > 0 && minute.is_multiple_of(5))
 }
 
 fn gib(b: u64) -> f64 {
@@ -488,41 +526,67 @@ fn lines(w: &[u64; lw::WORDS], when: &str, secs: f64, ring: &Ring) -> Vec<String
         let mut l = String::from("memory ledger, sections (the title's physical pages, 64 KiB each):");
         let mut all = [0u64; 4];
         let mut pieces = [0u64; 4];
-        for (i, s) in sections.iter().filter(|s| s.alive.load(Relaxed)).enumerate() {
+        // By the title's call (`VICTORY_METAL_PHYS_LAZY` makes one call's
+        // pages many sections): sections, bytes, pages [all, mapped, written,
+        // either], pieces [32 MiB n, touched, 1 MiB n, touched], not zero
+        // and the latest read.
+        #[derive(Default)]
+        struct Call {
+            flags: u64,
+            asked: u64,
+            made: f64,
+            sections: u64,
+            bytes: u64,
+            pages: [u64; 4],
+            pieces: [u64; 4],
+            nonzero: u64,
+            read_at: u64,
+        }
+        let mut calls: std::collections::BTreeMap<u64, Call> = std::collections::BTreeMap::new();
+        for s in sections.iter().filter(|s| s.alive.load(Relaxed)) {
             let p = s.pages();
+            let (big, small) = (s.pieces(512), s.pieces(16));
+            let c = calls.entry(s.call.load(Relaxed)).or_default();
+            if c.sections == 0 {
+                (c.flags, c.asked, c.made) = (s.flags.load(Relaxed), s.asked.load(Relaxed), s.made);
+            }
+            c.sections += 1;
+            c.bytes += s.len as u64;
             for k in 0..4 {
+                c.pages[k] += p[k];
                 all[k] += p[k];
             }
-            let (big, small) = (s.pieces(512), s.pieces(16));
-            pieces[0] += big[0];
-            pieces[1] += big[1];
-            pieces[2] += small[0];
-            pieces[3] += small[1];
-            let read_at = s.read_at.load(Relaxed);
+            for (k, v) in [big[0], big[1], small[0], small[1]].into_iter().enumerate() {
+                c.pieces[k] += v;
+                pieces[k] += v;
+            }
+            c.nonzero += s.nonzero.load(Relaxed);
+            c.read_at = c.read_at.max(s.read_at.load(Relaxed));
+        }
+        for (call, c) in &calls {
             let _ = write!(
                 l,
-                " #{} {:.0} MiB (call {} flags {:#x}, {} pages asked, at {:.1} s): pages ever mapped {} ({:.0} MiB), \
-                 written by DirectStorage {} ({:.0} MiB), either {} ({:.0} MiB: the most touched), the highest at {:.0} MiB; \
-                 pieces with a page ever mapped: of 32 MiB {} of {}, of 1 MiB {} of {}{};",
-                i + 1,
-                mib(s.len as u64),
-                s.call.load(Relaxed),
-                s.flags.load(Relaxed),
-                s.asked.load(Relaxed),
-                s.made,
-                p[1],
-                mib(p[1] * PAGE as u64),
-                p[2],
-                mib(p[2] * PAGE as u64),
-                p[3],
-                mib(p[3] * PAGE as u64),
-                mib(p[4] * PAGE as u64),
-                big[1],
-                big[0],
-                small[1],
-                small[0],
-                if read_at > 0 {
-                    format!(", not zero {} ({:.0} MiB) at {} s", s.nonzero.load(Relaxed), mib(s.nonzero.load(Relaxed) * PAGE as u64), read_at)
+                " call {call} {:.0} MiB in {} section{} (flags {:#x}, {} pages asked, at {:.1} s): pages ever mapped {} ({:.0} MiB), \
+                 written by DirectStorage {} ({:.0} MiB), either {} ({:.0} MiB: the most touched); pieces with a page ever \
+                 mapped: of 32 MiB {} of {}, of 1 MiB {} of {}{};",
+                mib(c.bytes),
+                c.sections,
+                if c.sections == 1 { "" } else { "s" },
+                c.flags,
+                c.asked,
+                c.made,
+                c.pages[1],
+                mib(c.pages[1] * PAGE as u64),
+                c.pages[2],
+                mib(c.pages[2] * PAGE as u64),
+                c.pages[3],
+                mib(c.pages[3] * PAGE as u64),
+                c.pieces[1],
+                c.pieces[0],
+                c.pieces[3],
+                c.pieces[2],
+                if c.read_at > 0 {
+                    format!(", not zero {} ({:.0} MiB) at {} s", c.nonzero, mib(c.nonzero * PAGE as u64), c.read_at)
                 } else {
                     String::new()
                 },

@@ -878,9 +878,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // mac: the "buffer sources" line's count of the title's allocations.
     victory_gpu::note_physical_allocation(n);
     if victory_gpu::metal_physical_heaps() {
-        let Some(sections) = allocate_sections(n, |pages| {
+        // mac (`VICTORY_METAL_PHYS_LAZY=map`): a large allocation in sections
+        // of `phys_lazy_pages` pages made resident when first mapped.
+        let lazy = victory_gpu::phys_lazy_on() && n >= victory_gpu::phys_lazy_least();
+        let Some(sections) = allocate_sections(n, if lazy { victory_gpu::phys_lazy_pages() } else { n }, |pages| {
             let size = pages * PAGE;
-            let metal_heap = victory_gpu::MetalPhysicalHeap::new(size)?;
+            let metal_heap = if lazy {
+                victory_gpu::MetalPhysicalHeap::new_lazy(size)?
+            } else {
+                victory_gpu::MetalPhysicalHeap::new(size)?
+            };
             // SAFETY: plain section creation; file supplies Wine's placeholder metadata.
             let handle = unsafe {
                 CreateFileMappingW(
@@ -1017,10 +1024,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 }
 
 /// Splits a physical-page allocation across multiple Metal heaps if a single
-/// allocation exceeds Metal's maximum buffer length.
-fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
+/// allocation exceeds Metal's maximum buffer length, or into sections of at
+/// most `limit` pages (`VICTORY_METAL_PHYS_LAZY`; `n` otherwise).
+fn allocate_sections<T>(n: usize, limit: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
     let mut left = n;
-    let mut limit = n;
+    let mut limit = limit.clamp(1, n.max(1));
     let mut sections = Vec::new();
     while left != 0 {
         let size = left.min(limit);
@@ -1238,6 +1246,15 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`VICTORY_ALIAS_PHYSICAL` set), else nothing.
     let counting = victory_gpu::physical_counts();
+    if victory_gpu::phys_lazy_on() && !pages.is_null() {
+        // SAFETY: the title passes `n` page numbers.
+        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        let waiting = {
+            let physical = physical();
+            waiting_sections(pages.iter().filter_map(|p| physical.pages.get(p)))
+        };
+        resident_now(waiting);
+    }
     let mut physical = physical();
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
@@ -1352,6 +1369,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`VICTORY_ALIAS_PHYSICAL` set), else nothing.
     let counting = victory_gpu::physical_counts();
+    if victory_gpu::phys_lazy_on() && from != 0 {
+        let waiting = {
+            let physical = physical();
+            let slices: Vec<Slice> = (0..len).step_by(PAGE).filter_map(|k| slice_at(&physical, from + k)).collect();
+            waiting_sections(slices.iter())
+        };
+        resident_now(waiting);
+    }
     let mut physical = physical();
     if from != 0
         && (0..len).step_by(PAGE).all(|k| {
@@ -1428,6 +1453,33 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         victory_gpu::physical_pages_changed(tally);
     }
     true
+}
+
+/// mac (`VICTORY_METAL_PHYS_LAZY=map`): of `slices`, the sections made
+/// without residency and not resident yet, once each (read under the
+/// physical lock, made resident after it by [`resident_now`]).
+fn waiting_sections<'a>(slices: impl Iterator<Item = &'a Slice>) -> Vec<Arc<Section>> {
+    let mut waiting: Vec<Arc<Section>> = Vec::new();
+    for slice in slices {
+        if slice.section.metal.as_ref().is_some_and(|m| m.waits())
+            && !waiting.iter().any(|s| Arc::ptr_eq(s, &slice.section))
+        {
+            waiting.push(slice.section.clone());
+        }
+    }
+    waiting
+}
+
+/// mac (`VICTORY_METAL_PHYS_LAZY=map`): `sections` resident before a view
+/// of them is mapped, with no lock of ours held: the commit takes
+/// milliseconds, and the GPU reaches a page from the moment its view is in
+/// the page tables. A section freed meanwhile is held by its `Arc` here.
+fn resident_now(sections: Vec<Arc<Section>>) {
+    for section in sections {
+        if let Some(metal) = &section.metal {
+            metal.resident_now();
+        }
+    }
 }
 
 /// mac: the key in `shown` of the page a title view shows at `at`, if any
@@ -2681,6 +2733,57 @@ mod tests {
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_METAL_PHYS_LAZY=map`; run with `_PAGES=2`, `_MIN=3`):
+    /// an allocation past `_MIN` in sections of `_PAGES`; a view across two
+    /// is two views; each section is made resident once, before its first
+    /// view, however often it is mapped; one never mapped stays waiting.
+    #[test]
+    fn lazy_sections_split_and_go_resident_once() {
+        if !victory_gpu::phys_lazy_on() || !victory_gpu::metal_physical_heaps() || victory_gpu::phys_lazy_pages() != 2 {
+            println!("SKIPPED lazy_sections_split_and_go_resident_once: VICTORY_METAL_PHYS_LAZY=map, _PAGES=2 and Metal heaps");
+            return;
+        }
+        assert!(victory_gpu::phys_lazy_least() <= 5);
+        let pages = allocate(5);
+        let sections: Vec<Arc<Section>> = {
+            let physical = physical();
+            pages.iter().map(|p| physical.pages[p].section.clone()).collect()
+        };
+        let metal = |k: usize| sections[k].metal.as_ref().expect("Metal-backed");
+        assert!(Arc::ptr_eq(&sections[0], &sections[1]) && Arc::ptr_eq(&sections[2], &sections[3]));
+        assert!(!Arc::ptr_eq(&sections[1], &sections[2]) && !Arc::ptr_eq(&sections[3], &sections[4]));
+        assert!((0..5).all(|k| metal(k).waits() && metal(k).lazy_calls() == Some(0)), "none resident yet");
+        let late = victory_gpu::phys_lazy_resident_counts()[1];
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        let maps = || MAPS.with(std::cell::Cell::get);
+        let before = maps();
+        // Pages 1-3: across the first two sections, so two views.
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages[1..4].as_ptr()), a);
+        assert_eq!(maps(), before + 2, "one view a section");
+        assert!((0..4).all(|k| !metal(k).waits()), "the mapped sections resident");
+        assert!(metal(4).waits(), "the section never mapped still waits");
+        // Mapped again elsewhere, and by the GPU's page-mapping copy: no more calls.
+        assert_eq!(XMemMapPhysicalPages(b, 2, pages[0..2].as_ptr()), b);
+        assert!(map_alias(b.wrapping_byte_add(2 * PAGE) as u64, a.wrapping_byte_add(PAGE) as u64, 2 * PAGE as u64));
+        assert!((0..4).all(|k| metal(k).lazy_calls() == Some(1)), "once a section");
+        assert_eq!(metal(4).lazy_calls(), Some(0));
+        // The last one, mapped alone.
+        assert_eq!(XMemMapPhysicalPages(a.wrapping_byte_add(3 * PAGE), 1, pages[4..].as_ptr()), a.wrapping_byte_add(3 * PAGE));
+        assert_eq!(metal(4).lazy_calls(), Some(1));
+        assert_eq!(victory_gpu::phys_lazy_resident_counts()[1], late, "none late: XMem made them resident first");
+        // SAFETY: mapped read-write: the pages are the sections' own.
+        unsafe {
+            a.cast::<u8>().write(9);
+            assert_eq!(b.wrapping_byte_add(PAGE).cast::<u8>().read(), 9, "page 1 at both");
+        }
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
     }
 
     #[test]
