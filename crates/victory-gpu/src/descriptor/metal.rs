@@ -2713,6 +2713,7 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
         storage: 0,
         ..Default::default()
     })?;
+    crate::metal::ledger::texture_kind(t.handle, crate::metal::ledger::TexKind::Null);
     made.insert((kind, format), t.resource_id);
     if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
         cell.store(t.resource_id, Ordering::Release);

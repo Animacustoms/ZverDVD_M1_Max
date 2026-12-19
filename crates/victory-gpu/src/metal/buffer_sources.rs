@@ -76,6 +76,12 @@ pub(crate) fn released(handle: Handle) {
     }
 }
 
+/// mac (`VICTORY_MEMORY_LEDGER`, `super::ledger`): each source's name, live
+/// bytes and live bytes in the pool.
+pub(crate) fn live() -> Vec<(&'static str, u64, u64)> {
+    NAMES.iter().zip(&COUNTS).map(|(&name, c)| (name, c[1].load(Relaxed), c[2].load(Relaxed))).collect()
+}
+
 /// The title asked for `pages` physical pages (`victory_hle`'s `xmem`).
 pub fn physical_allocation(pages: usize) {
     if pages <= 512 {

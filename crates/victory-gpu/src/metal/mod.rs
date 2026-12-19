@@ -13,6 +13,7 @@ pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod frame_thread;
+pub(crate) mod ledger;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
@@ -258,6 +259,7 @@ impl Metal {
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
         buffer_sources::released(handle);
+        ledger::released(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
@@ -504,7 +506,20 @@ impl Metal {
     pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
+        if desc.ok != 0 {
+            ledger::texture_made(desc.handle, desc.size);
+        }
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// The bridge's half of the memory ledger (`VICTORY_MEMORY_LEDGER`,
+    /// [`ledger`]); `census`: with the walk of the address space.
+    pub(crate) fn ledger(&self, census: bool) -> bridge::LedgerArgs {
+        let mut a = bridge::LedgerArgs::default();
+        a.w[bridge::ledger_words::CENSUS] = u64::from(census);
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Ledger, &mut a) };
+        a
     }
 
     /// A view of a texture (another format, type, levels, slices or

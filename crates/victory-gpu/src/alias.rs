@@ -852,6 +852,8 @@ pub struct MetalPhysicalHeap {
     gpu: u64,
     address: usize,
     len: usize,
+    /// mac (`VICTORY_MEMORY_LEDGER`): its pages ever mapped or written.
+    ledger: Option<std::sync::Arc<crate::metal::ledger::Section>>,
 }
 
 impl MetalPhysicalHeap {
@@ -867,7 +869,24 @@ impl MetalPhysicalHeap {
             gpu: buf.gpu,
             address: buf.cpu,
             len,
+            ledger: crate::metal::ledger::section_made(buf.cpu, len),
         })
+    }
+
+    /// mac (`VICTORY_MEMORY_LEDGER`): the title's `XMemAllocatePhysicalPages`
+    /// that asked for it: its flags and pages (all of the call's sections).
+    pub fn ledger_asked(&self, flags: u64, pages: usize, call: u64) {
+        if let Some(l) = &self.ledger {
+            l.asked_by(flags, pages, call);
+        }
+    }
+
+    /// mac (`VICTORY_MEMORY_LEDGER`): pages `[first, first + n)` were written
+    /// by DirectStorage, mapped or not.
+    pub fn ledger_written(&self, first: usize, n: usize) {
+        if let Some(l) = &self.ledger {
+            l.written(first, n);
+        }
     }
 
     /// The CPU view, valid for the lifetime of this heap.
@@ -893,6 +912,9 @@ impl MetalPhysicalHeap {
             || offset.checked_add(len).is_none_or(|end| end > self.len)
         {
             return false;
+        }
+        if let Some(l) = &self.ledger {
+            l.mapped(offset, len);
         }
         // SAFETY: the caller owns the view; the source range is in the live
         // shared Metal buffer and checked above.
@@ -923,6 +945,9 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
+        if let Some(l) = &self.ledger {
+            l.gone();
+        }
         crate::metal::memory::bury(self.handle);
     }
 }

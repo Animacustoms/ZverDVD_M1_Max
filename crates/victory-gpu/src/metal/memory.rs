@@ -1575,6 +1575,7 @@ fn drain_deferred_ids() {
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     super::buffer_sources::maybe_log();
+    super::ledger::tick();
     crate::descriptor::metal::maybe_sweep_shadows(frame);
     if frame.is_multiple_of(15) && frame > 0 {
         super::texture::evict_unused(frame);
@@ -1952,6 +1953,54 @@ pub(crate) fn wrapped_spans_batch(ranges: &[(usize, usize)]) -> Vec<Vec<(usize, 
     }
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     ranges.iter().map(|&(lo, hi)| wrapped_spans_in(&map, lo, hi)).collect()
+}
+
+/// mac (`VICTORY_MEMORY_LEDGER`, `super::ledger`): the line of the wraps this
+/// module owns (made by the bridge, not views of a section's buffer): how
+/// many and their bytes; those the GPU was never handed (`Wrap::touched`)
+/// and no page table named (`super::pages`), "never used"; both by the
+/// title's XMem kind of their memory (`kind`: protection and flags, none
+/// for memory no `XMemVirtualAlloc` gave, ours) and with the protection's
+/// 0x800 bit.
+pub(crate) fn ledger_wraps_line(kind: impl Fn(usize) -> Option<(u32, u64)>) -> String {
+    // (n, bytes, unused n, unused bytes) for: all; XMem CPU (flags & 3 == 1);
+    // graphics (& 3 == 3); another XMem kind; none (ours); protection 0x800.
+    const NAMES: [&str; 6] =
+        ["all", "XMem CPU (flags & 3 = 1)", "XMem graphics (& 3 = 3)", "another XMem kind", "no XMem kind (ours, or past the kinds kept)", "protection with 0x800"];
+    let mut c = [[0u64; 4]; 6];
+    let mut add = |k: usize, len: u64, unused: bool| {
+        c[k][0] += 1;
+        c[k][1] += len;
+        if unused {
+            c[k][2] += 1;
+            c[k][3] += len;
+        }
+    };
+    {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        super::pages::with_exposed(|exposed| {
+            for (&start, w) in map.iter().filter(|(_, w)| w.owned) {
+                let unused = !w.touched.load(Ordering::Relaxed) && !w.id.is_some_and(exposed);
+                let len = w.len as u64;
+                add(0, len, unused);
+                match kind(start) {
+                    Some((protect, flags)) => {
+                        add(match flags & 3 { 1 => 1, 3 => 2, _ => 3 }, len, unused);
+                        if protect & 0x800 != 0 {
+                            add(5, len, unused);
+                        }
+                    }
+                    None => add(4, len, unused),
+                }
+            }
+        });
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut l = String::from("memory ledger, wraps (owned; never used: the GPU never handed it and no page table named it):");
+    for (name, [n, b, un, ub]) in NAMES.iter().zip(c) {
+        l.push_str(&format!(" {name} {n} {:.3} GiB, never used {un} {:.3};", gib(b), gib(ub)));
+    }
+    l
 }
 
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,

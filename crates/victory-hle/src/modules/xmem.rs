@@ -328,7 +328,8 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     // mac: `VICTORY_MEMORY_KINDS` (one load without it).
-    if !at.is_null() && victory_gpu::memory_kinds() {
+    // (And with `VICTORY_MEMORY_LEDGER`, for its wraps line.)
+    if !at.is_null() && (victory_gpu::memory_kinds() || victory_gpu::ledger_on()) {
         victory_gpu::memory_kind_region(at as usize, size, asked, flags);
     }
     at
@@ -911,6 +912,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             flags = format_args!("{flags:#x}"),
             "XMemAllocatePhysicalPages"
         );
+        // mac: `VICTORY_MEMORY_LEDGER`'s sections line (log only).
+        if victory_gpu::ledger_on() {
+            static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            for (_, section) in &sections {
+                if let Some(metal) = &section.metal {
+                    metal.ledger_asked(flags, n, call);
+                }
+            }
+        }
         let mut physical = physical();
         let Some(first) = physical.take(n) else {
             drop(physical);
@@ -1124,6 +1135,11 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             let slice = physical.pages.get(page)?.clone();
             if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
                 wait_serial = wait_serial.max(s);
+            }
+            // mac: `VICTORY_MEMORY_LEDGER`: a page DirectStorage writes (both
+            // callers write).
+            if let Some(metal) = &slice.section.metal {
+                metal.ledger_written(slice.index, 1);
             }
             match runs.last_mut() {
                 Some((first, n))

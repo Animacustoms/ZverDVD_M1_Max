@@ -50,6 +50,7 @@ cat <<'OBJC'
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <libproc.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -79,10 +80,77 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
+
+// VICTORY_MEMORY_LEDGER=1 (off by default; a log line only, nothing behaves otherwise): the device memory the
+// bridge makes outside the title's wraps, sections, textures and heap pools, by kind (`lg_v`), and the memory that
+// only shows as the device's growth while an object is made (pipelines, the upscaler, the pipeline archives); read by
+// the ledger call (26), which VIctory's line adds to what it knows (victory-gpu `metal::ledger`). `lg_seq` moves
+// before and after every allocation or free of a buffer, texture or heap here, so a pipeline's making that saw it
+// move counts as unmeasured, not as a size. The other counts are a few atomic adds where memory is made, always on.
+enum { LG_RING, LG_SCRATCH, LG_HELPERS, LG_UPSCALE, LG_UPSCALE_N, LG_UPSCALE_CLEAN, LG_FG,
+       LG_PIPE_BYTES, LG_PIPE_N, LG_PIPE_SAMPLES, LG_RING_FRAME_MOST, LG_RING_FRAMES, LG_RING_UNITS, LG_N };
+static _Atomic u64 lg_v[LG_N];
+static _Atomic u64 lg_seq;
+static int lg_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_MEMORY_LEDGER"); on = v && v[0] && strcmp(v, "0") != 0; }
+    return on;
+}
+// Before and after an allocation or a free that the device's size shows.
+static inline void lg_mark(void) { if (lg_on()) atomic_fetch_add_explicit(&lg_seq, 1, memory_order_relaxed); }
+static inline void lg_add(int k, id<MTLResource> r) { if (r) atomic_fetch_add_explicit(&lg_v[k], r.allocatedSize, memory_order_relaxed); }
+static inline void lg_sub(int k, id<MTLResource> r) { if (r) atomic_fetch_sub_explicit(&lg_v[k], r.allocatedSize, memory_order_relaxed); }
+// A buffer of the bridge's own, counted under kind `k`.
+static id<MTLBuffer> lg_buffer(int k, NSUInteger len, MTLResourceOptions o)
+{
+    lg_mark();
+    id<MTLBuffer> b = [device newBufferWithLength:len options:o];
+    lg_mark();
+    lg_add(k, b);
+    return b;
+}
+// The process's memory as the kernel counts it (TASK_VM_INFO) and the device's allocated size, at one moment.
+enum { LS_DEVICE, LS_FOOTPRINT, LS_RESIDENT, LS_COMPRESSED, LS_INTERNAL, LS_EXTERNAL, LS_GRAPHICS, LS_GRAPHICS_COMPRESSED,
+       LS_GRAPHICS_NOFOOTPRINT, LS_SWAPINS, LS_DECOMPRESSIONS, LS_FOOTPRINT_PEAK, LS_RESIDENT_PEAK, LS_WHEN_NS, LS_N };
+static u64 now_ns(void);
+static void lg_snap(u64 out[LS_N])
+{
+    memset(out, 0, LS_N * sizeof(u64));
+    out[LS_DEVICE] = device ? device.currentAllocatedSize : 0;
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    memset(&vi, 0, sizeof vi);
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) {
+        out[LS_FOOTPRINT] = vi.phys_footprint;
+        out[LS_RESIDENT] = vi.resident_size;
+        out[LS_COMPRESSED] = vi.compressed;
+        out[LS_INTERNAL] = vi.internal;
+        out[LS_EXTERNAL] = vi.external;
+        // (The ledger fields come with revision 3, swap-ins with 6: zero where the kernel gave fewer words.)
+        if (n >= TASK_VM_INFO_REV3_COUNT) {
+            out[LS_GRAPHICS] = (u64)vi.ledger_tag_graphics_footprint;
+            out[LS_GRAPHICS_COMPRESSED] = (u64)vi.ledger_tag_graphics_footprint_compressed;
+            out[LS_GRAPHICS_NOFOOTPRINT] = (u64)vi.ledger_tag_graphics_nofootprint;
+            out[LS_FOOTPRINT_PEAK] = (u64)vi.ledger_phys_footprint_peak;
+        }
+        if (n >= TASK_VM_INFO_REV5_COUNT) out[LS_DECOMPRESSIONS] = (u64)(uint32_t)vi.decompressions;
+        if (n >= TASK_VM_INFO_REV6_COUNT) out[LS_SWAPINS] = (u64)vi.ledger_swapins;
+        out[LS_RESIDENT_PEAK] = vi.resident_size_peak;
+    }
+    out[LS_WHEN_NS] = now_ns();
+}
+// Moments the ledger call hands on: the device made (before its queue), before the pipeline archives are loaded,
+// after; and how many archive files and bytes were loaded (`init_cache`).
+static u64 lg_at_device[LS_N], lg_before_archives[LS_N], lg_after_archives[LS_N];
+// The upscaler's making (one at a time, on a queue of its own): the sequence and device size before it.
+static u64 lg_up_seq, lg_up_dev;
+// The scratch ring's bytes the GPU took between two presents (defined with the ring).
+static void lg_present_ring(void);
 static id<MTLSharedEvent> event;
 // Every resource is untracked, so Metal orders nothing by itself: every
 // encoder waits for this fence when it starts and updates it when it ends,
@@ -229,6 +297,7 @@ static void init_cache(void)
     // go to new ones (arc_new_segment). One archive saved over and over lost all it held at a failed save
     // ("cannot pack", 15 December) and the next save wrote a small file over the large one.
     NSMutableArray *all = [NSMutableArray new];
+    if (lg_on()) lg_snap(lg_before_archives);
     for (NSString *f in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
         if (![f hasPrefix:@"pipelines"] || ![f hasSuffix:@".metallib"]) continue;
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
@@ -243,6 +312,7 @@ static void init_cache(void)
         arc_loaded += [[[NSFileManager defaultManager] attributesOfItemAtPath:bd.url.path error:nil] fileSize];
     }
     arc_all = all;
+    if (lg_on()) lg_snap(lg_after_archives);
     arc_root = root;
     arc_pending = [NSMutableArray new];
     if (arc_new_segment()) {
@@ -1232,6 +1302,7 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            if (lg_on()) lg_snap(lg_at_device);
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             atomic_store(&queue_raw, (__bridge void *)queue);
             event = [device newSharedEvent];
@@ -1760,7 +1831,13 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
     if (have && have.width == like.width && have.height == like.height && have.pixelFormat == like.pixelFormat) return have;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like.pixelFormat width:like.width height:like.height mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
-    return [device newTextureWithDescriptor:td];
+    // (`have` goes: the caller puts the new one in its place.)
+    lg_sub(LG_FG, have);
+    lg_mark();
+    id<MTLTexture> t = [device newTextureWithDescriptor:td];
+    lg_mark();
+    lg_add(LG_FG, t);
+    return t;
 }
 // With a generator: when each picture reached the display (the drawable's presented time), as how far the title's
 // frame stood from the middle between the generated frames before and after it; 0 is an even rhythm, half the pair's
@@ -2321,14 +2398,18 @@ static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w
     if (have) [fg_retired addObject:have];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     td.usage = u; td.storageMode = MTLStorageModePrivate;
-    return [device newTextureWithDescriptor:td];
+    lg_mark();
+    id<MTLTexture> t = [device newTextureWithDescriptor:td];
+    lg_mark();
+    lg_add(LG_FG, t);
+    return t;
 }
 static id<MTLBuffer> fg_buf(id<MTLBuffer> have, NSUInteger bytes)
 {
     if (have && have.length >= bytes) return have;
     if (!fg_retired) fg_retired = [NSMutableArray new];
     if (have) [fg_retired addObject:have];
-    return [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    return lg_buffer(LG_FG, bytes, MTLResourceStorageModePrivate);
 }
 // The copies an upscaling's depth and motion vectors go into (render size w x h); NO, said once, where there are none.
 static BOOL fg_capture_fit(id<MTLTexture> depth, id<MTLTexture> motion, uint32_t w, uint32_t h, MTLBlitOption *option)
@@ -2753,6 +2834,7 @@ static NTSTATUS present(void *p)
         bpx_have = 0; bpx_have2 = 0; bpx_between = 0; bpx_open = 0; // the pass census: a frame's passes against its own
         atomic_fetch_add(&mq_presents, 1);
         atomic_fetch_add(&pull_presents, 1);
+        lg_present_ring();
         atomic_fetch_add(&pa_presents, 1);
         pad_present();
         present_half();
@@ -2967,10 +3049,12 @@ static NTSTATUS wrap(void *p)
         }
         if (wrap_check_on()) wrap_check(at ? at : a->va, a->len);
         if (split_on) wt1 = now_ns();
+        lg_mark();
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)(at ? at : a->va) length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:at ? ^(void *ptr, NSUInteger n) { mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)ptr, n); } : nil];
         if (split_on) wt2 = now_ns();
+        lg_mark();
         if (!b && at) mach_vm_deallocate(mach_task_self(), at, a->len);
         if (!b) {
             static _Atomic u64 refused;
@@ -3115,6 +3199,7 @@ static NTSTATUS release_now(void *raw)
             os_unfair_lock_unlock(&residency_lock);
         }
         if (!from_heap) {
+            lg_mark();
             if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 u64 n = ((id<MTLBuffer>)object).length;
                 atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
@@ -3123,6 +3208,7 @@ static NTSTATUS release_now(void *raw)
             }
         }
         object = nil;
+        if (!from_heap) lg_mark();
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
             static _Atomic u64 last_prune_ns = 0;
@@ -5169,8 +5255,9 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
     if (bytes <= cap && buf) return buf;
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
-    id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
+    lg_sub(LG_HELPERS, buf);
     buf = next;
     cap = want;
     return buf;
@@ -5183,8 +5270,9 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
     if (bytes <= cap && buf) return buf;
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
-    id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
+    lg_sub(LG_HELPERS, buf);
     buf = next;
     cap = want;
     return buf;
@@ -5719,8 +5807,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 3) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = lg_buffer(LG_HELPERS, (2 * 2304 + 3) * 16, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        ambient_points = lg_buffer(LG_HELPERS, 160 * 90 * 48, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         NSError *e = nil;
@@ -5754,7 +5842,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 ambient_cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
                 if (ambient_cached_gather && ambient_cached_raise &&
                     (!ambient_large_groups || ambient_cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
-                    ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+                    ambient_depth = lg_buffer(LG_HELPERS, 160 * 90 * sizeof(float), MTLResourceStorageModePrivate);
             }
             if (!ambient_depth) fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT: no depth cache, the passes as before\n");
         }
@@ -5969,6 +6057,8 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                 d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
                 d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
             }
+            lg_up_seq = atomic_load(&lg_seq);
+            lg_up_dev = lg_on() ? device.currentAllocatedSize : 0;
             @try {
                 s = [d newTemporalScalerWithDevice:device];
             } @catch (NSException *x) {
@@ -6027,6 +6117,16 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             warm_ms = (double)(mach_absolute_time() - w0) * tb.numer / tb.denom / 1e6;
         }
         int made = s && picture;
+        // VICTORY_MEMORY_LEDGER: the device's growth from the upscaler's making to the end of its first run (its picture,
+        // what MetalFX made for itself, the run's textures gone again), if nothing of ours was made or let go meanwhile;
+        // the picture alone otherwise. Kept: a replaced upscaler stays (`up_retired`).
+        if (lg_on() && s) {
+            const u64 d1 = device.currentAllocatedSize;
+            const int clean = atomic_load(&lg_seq) == lg_up_seq && d1 >= lg_up_dev;
+            atomic_fetch_add(&lg_v[LG_UPSCALE], clean ? d1 - lg_up_dev : (picture ? picture.allocatedSize : 0));
+            atomic_fetch_add(&lg_v[LG_UPSCALE_N], 1);
+            if (clean) atomic_fetch_add(&lg_v[LG_UPSCALE_CLEAN], 1);
+        }
         os_unfair_lock_lock(&up_lock);
         int current = !memcmp(want.v, up_made, sizeof up_made);
         if (current) {
@@ -6426,6 +6526,25 @@ static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull 
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_N00, PH_N00_X,
        PH_WORDS = 16 };
 static id<MTLBuffer> pull_ring_buf, pull_head_buf;
+// VICTORY_METAL_MESH_PULL with VICTORY_MEMORY_LEDGER=1: the ring's bytes the GPU took from one present to the next
+// (the header's unit count as it stands at each, 64 bytes a unit), their sum, and the most of them since the ledger
+// call before (under the submit lock).
+static void lg_present_ring(void)
+{
+    static uint32_t seen;
+    static int started;
+    if (!lg_on() || !pull_head_buf) return;
+    const uint32_t units = ((volatile const uint32_t *)pull_head_buf.contents)[PH_UNITS];
+    if (started) {
+        const u64 b = (u64)(uint32_t)(units - seen) * 64;
+        atomic_fetch_add(&lg_v[LG_RING_UNITS], b);
+        atomic_fetch_add(&lg_v[LG_RING_FRAMES], 1);
+        u64 most = atomic_load(&lg_v[LG_RING_FRAME_MOST]);
+        while (b > most && !atomic_compare_exchange_weak(&lg_v[LG_RING_FRAME_MOST], &most, b)) {}
+    }
+    seen = units;
+    started = 1;
+}
 // VICTORY_METAL_PASS_HOIST: the largest pass of the drive so far, for `ph_group`'s limit: the most `pull_say` took
 // from the GPU's running maximum, or that maximum as it stands since (the header is shared memory; a value a pass
 // old is as good: it only grows within a window).
@@ -6703,8 +6822,8 @@ static id<MTLBuffer> pull_ring(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!pull_prep_pipeline()) return;
-        id<MTLBuffer> ring = [device newBufferWithLength:PULL_RING_BYTES options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-        id<MTLBuffer> head = [device newBufferWithLength:4 * PH_WORDS options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        id<MTLBuffer> ring = lg_buffer(LG_RING, PULL_RING_BYTES, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
+        id<MTLBuffer> head = lg_buffer(LG_RING, 4 * PH_WORDS, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (!ring || !head) {
             fprintf(stderr, "victory_metal: mesh pull: NO %llu MiB SCRATCH RING: pulled draws draw nothing (run without VICTORY_METAL_MESH_PULL)\n", PULL_RING_BYTES >> 20);
             return;
@@ -8196,10 +8315,11 @@ static NTSTATUS submit(void *p)
             }
             if (!scratch) {
                 u64 want = (scratch_bytes + 65535) & ~65535ull;
-                scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                scratch = lg_buffer(LG_SCRATCH, want, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
                 if (scratch) {
                     for (int i = 0; i < 32; i++) {
                         if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
+                            lg_sub(LG_SCRATCH, scratch_buf[i]);
                             scratch_buf[i] = scratch;
                             scratch_slot = i;
                             break;
@@ -8235,10 +8355,11 @@ static NTSTATUS submit(void *p)
             if (!tlab) {
                 u64 want = (tlab_bytes + 262143) & ~262143ull;
                 if (want < 1048576) want = 1048576;
-                tlab = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                tlab = lg_buffer(LG_SCRATCH, want, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
                 if (tlab) {
                     for (int i = 0; i < 32; i++) {
                         if (!tlab_buf[i] || tlab_serial[i] <= done_serial) {
+                            lg_sub(LG_SCRATCH, tlab_buf[i]);
                             tlab_buf[i] = tlab;
                             tlab_slot = i;
                             break;
@@ -9483,7 +9604,7 @@ static NTSTATUS submit(void *p)
                     #define PULL_PIPE(pd_) ((pd_)->run ? (pd_)->pa[11] : (pd_)->pa[6])
                     // VICTORY_METAL_PAD: the buffer of zeros, once.
                     const int pad_on = pad_n() != 0;
-                    if (pad_on && !pad_zero) pad_zero = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+                    if (pad_on && !pad_zero) pad_zero = lg_buffer(LG_HELPERS, 16, MTLResourceStorageModeShared);
                     // (A draw's heap of 0, `pa[2]` or `pa[3]`: the list had none set, so its program reads none, and
                     // the buffer the kernel before left there stays: whichever kernel that is, in either order.)
                     #define PULL_KERNEL(q_) do { \
@@ -10305,7 +10426,9 @@ static NTSTATUS submit(void *p)
         os_unfair_lock_lock(&residency_lock);
         if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
             for (id o in res_pending_remove) [residency removeAllocation:o];
+            lg_mark();
             [res_pending_remove removeAllObjects];
+            lg_mark();
             res_last_flush = now_ns();
             residency_dirty = 1;
         }
@@ -10498,7 +10621,10 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             [residency removeAllocation:eh];
             residency_dirty = 1;
             os_unfair_lock_unlock(&residency_lock);
+            lg_mark();
+            eh = nil;
             [pool removeObjectAtIndex:(NSUInteger)k];
+            lg_mark();
         }
     }
 }
@@ -10578,7 +10704,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        lg_mark();
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        lg_mark();
         if (h) {
             make_resident(h);
             [pool addObject:h];
@@ -10591,7 +10719,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id, size; };
 
 static NTSTATUS make_texture(void *p)
 {
@@ -10616,9 +10744,11 @@ static NTSTATUS make_texture(void *p)
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
-        if (!t) t = [device newTextureWithDescriptor:d];
+        if (!t) { lg_mark(); t = [device newTextureWithDescriptor:d]; lg_mark(); }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
+        // (VICTORY_MEMORY_LEDGER: VIctory's count of its textures by kind.)
+        a->size = t.allocatedSize;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -10849,7 +10979,9 @@ static NTSTATUS make_buffer(void *p)
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     hd.size = BUF_HEAP_BYTES;
+                    lg_mark();
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+                    lg_mark();
                     if (h) {
                         make_resident_now(h);
                         [buf_heaps addObject:h];
@@ -10868,7 +11000,9 @@ static NTSTATUS make_buffer(void *p)
             memset(b.contents, 0, a->len);
             atomic_fetch_add(&sb_made_n, 1); atomic_fetch_add(&sb_made_b, b.length);
         } else {
+            lg_mark();
             b = [device newBufferWithLength:a->len options:opts];
+            lg_mark();
             if (!b) return 0;
             atomic_fetch_add(&sb_solo_n, 1); atomic_fetch_add(&sb_solo_b, a->len);
             atomic_fetch_add(&mem_buf, (long long)a->len);
@@ -10974,10 +11108,132 @@ OBJC
 sh "$here/metal-bridge-mach.sh"
 cat <<'OBJC'
 
+
+// 26 (VICTORY_MEMORY_LEDGER=1): the bridge's half of the memory ledger, read by victory-gpu `metal::ledger` (its
+// `LedgerArgs` names the words). With `census` set, also every region of the process's address space by kind
+// (`lg_census`): a walk of some thousands of regions, made on the ledger's own thread, never a frame's.
+enum { LA_CENSUS, LA_DEVICE, LA_WORKING_SET, LA_RESIDENT_SET, LA_RESIDENT_SET_N, LA_WRAPS, LA_BUFFERS, LA_TEXTURES,
+       LA_TEX_HEAPS, LA_TEX_USED, LA_TEX_N, LA_RT_HEAPS, LA_RT_USED, LA_RT_N, LA_BUF_HEAPS, LA_BUF_USED, LA_BUF_N,
+       LA_LG, LA_RING_PASS_MOST = LA_LG + LG_N, LA_ARCHIVES_N, LA_ARCHIVES_BYTES, LA_IR_CACHE_N, LA_ARCHIVE_SEGMENTS,
+       LA_ARCHIVE_RUN_BYTES, LA_SEQ, LA_NOW, LA_AT_DEVICE = LA_NOW + LS_N, LA_BEFORE_ARCHIVES = LA_AT_DEVICE + LS_N,
+       LA_AFTER_ARCHIVES = LA_BEFORE_ARCHIVES + LS_N, LA_REGIONS = LA_AFTER_ARCHIVES + LS_N, LC_KINDS = 7,
+       LA_REGION_N = LA_REGIONS + 4 * LC_KINDS, LA_REGION_NS, LA_WORDS };
+struct ledger_args { u64 w[LA_WORDS]; };
+// (victory-gpu's `ledger_words` names them: the two change together.)
+_Static_assert(LA_WORDS == 123 && LA_LG + LG_N == 30 && LA_NOW == 37 && LA_REGIONS == 93, "the ledger's words");
+// Each region's resident, dirtied and swapped-out (compressed or on disk) pages, and its size, by kind: the pipeline
+// archives' files (pipelines*.metallib), other mapped files, Metal's own memory (IOAccelerator and IOSurface tags),
+// malloc's, Rosetta's, untagged anonymous memory (Wine's, the title's and ours), any other tag. A page shared by two
+// mappings counts in each (the title's views of physical pages and their Metal buffer, for one).
+static void lg_census(u64 *out, u64 *regions, u64 *ns)
+{
+    const u64 t0 = now_ns();
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+    u64 page = 4096;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn) == KERN_SUCCESS && vi.page_size > 0) page = (u64)vi.page_size;
+    const int pid = getpid();
+    mach_vm_address_t at = 0;
+    u64 n = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) break;
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        n++;
+        const unsigned tag = info.user_tag;
+        int k;
+        if (info.external_pager) {
+            char path[1024];
+            const int len = proc_regionfilename(pid, at, path, sizeof path - 1);
+            if (len > 0) path[len] = 0;
+            k = len > 0 && strstr(path, "/pipelines") && strstr(path, ".metallib") ? 0 : 1;
+        } else if (tag == VM_MEMORY_IOACCELERATOR || tag == VM_MEMORY_IOSURFACE) k = 2;
+        else if (tag >= 1 && tag <= 12) k = 3;
+        else if (tag >= 230 && tag <= 239) k = 4;
+        else if (tag == 0) k = 5;
+        else k = 6;
+        out[4 * k] += (u64)info.pages_resident * page;
+        out[4 * k + 1] += (u64)info.pages_dirtied * page;
+        out[4 * k + 2] += (u64)info.pages_swapped_out * page;
+        out[4 * k + 3] += size;
+        if (at + size < at) break;
+        at += size;
+    }
+    *regions = n;
+    *ns = now_ns() - t0;
+}
+static NTSTATUS ledger(void *p)
+{
+    struct ledger_args *a = p;
+    u64 *w = a->w;
+    const int census = w[LA_CENSUS] != 0;
+    memset(w, 0, sizeof a->w);
+    if (!device) return 0;
+    @autoreleasepool {
+        lg_snap(&w[LA_NOW]);
+        w[LA_DEVICE] = w[LA_NOW + LS_DEVICE];
+        w[LA_WORKING_SET] = device.recommendedMaxWorkingSetSize;
+        os_unfair_lock_lock(&residency_lock);
+        w[LA_RESIDENT_SET] = residency.allocatedSize;
+        w[LA_RESIDENT_SET_N] = residency.allocationCount;
+        os_unfair_lock_unlock(&residency_lock);
+        w[LA_WRAPS] = (u64)atomic_load(&mem_wrap);
+        w[LA_BUFFERS] = (u64)atomic_load(&mem_buf);
+        w[LA_TEXTURES] = (u64)atomic_load(&mem_tex);
+        os_unfair_lock_lock(&tex_heap_lock);
+        for (id<MTLHeap> h in tex_heaps) { w[LA_TEX_HEAPS] += h.size; w[LA_TEX_USED] += h.usedSize; w[LA_TEX_N]++; }
+        for (id<MTLHeap> h in rt_heaps) { w[LA_RT_HEAPS] += h.size; w[LA_RT_USED] += h.usedSize; w[LA_RT_N]++; }
+        os_unfair_lock_unlock(&tex_heap_lock);
+        os_unfair_lock_lock(&buf_heap_lock);
+        for (id<MTLHeap> h in buf_heaps) { w[LA_BUF_HEAPS] += h.size; w[LA_BUF_USED] += h.usedSize; w[LA_BUF_N]++; }
+        os_unfair_lock_unlock(&buf_heap_lock);
+        for (int i = 0; i < LG_N; i++) w[LA_LG + i] = atomic_load(&lg_v[i]);
+        // (The most taken between two presents and the presents counted start again with each call.)
+        w[LA_LG + LG_RING_FRAME_MOST] = atomic_exchange(&lg_v[LG_RING_FRAME_MOST], 0);
+        w[LA_LG + LG_RING_FRAMES] = atomic_exchange(&lg_v[LG_RING_FRAMES], 0);
+        w[LA_LG + LG_RING_UNITS] = atomic_exchange(&lg_v[LG_RING_UNITS], 0);
+        w[LA_RING_PASS_MOST] = pull_ring_buf || pull_head_buf ? ph_largest() : 0;
+        w[LA_ARCHIVES_N] = (u64)arc_loaded_n;
+        w[LA_ARCHIVES_BYTES] = arc_loaded;
+        os_unfair_lock_lock(&ir_cache_lock);
+        w[LA_IR_CACHE_N] = ir_cache.count;
+        os_unfair_lock_unlock(&ir_cache_lock);
+        w[LA_ARCHIVE_SEGMENTS] = (u64)arc_segs;
+        w[LA_ARCHIVE_RUN_BYTES] = arc_run_done + arc_size;
+        w[LA_SEQ] = atomic_load(&lg_seq);
+        memcpy(&w[LA_AT_DEVICE], lg_at_device, sizeof lg_at_device);
+        memcpy(&w[LA_BEFORE_ARCHIVES], lg_before_archives, sizeof lg_before_archives);
+        memcpy(&w[LA_AFTER_ARCHIVES], lg_after_archives, sizeof lg_after_archives);
+        if (census) lg_census(&w[LA_REGIONS], &w[LA_REGION_N], &w[LA_REGION_NS]);
+    }
+    return 0;
+}
+// VICTORY_MEMORY_LEDGER: a pipeline's making (entries 6 and 12, their libraries and archive lookups with them) counts
+// the device's growth across it as its size if no allocation or free of ours, and no other making, came meanwhile.
+static NTSTATUS lg_measured(NTSTATUS (*fn)(void *), void *p)
+{
+    if (!lg_on() || !device) return fn(p);
+    const u64 s0 = atomic_fetch_add(&lg_seq, 1) + 1;
+    const u64 d0 = device.currentAllocatedSize;
+    const NTSTATUS r = fn(p);
+    const u64 d1 = device.currentAllocatedSize;
+    const u64 s1 = atomic_fetch_add(&lg_seq, 1);
+    atomic_fetch_add(&lg_v[LG_PIPE_N], 1);
+    if (s1 == s0 && d1 >= d0) {
+        atomic_fetch_add(&lg_v[LG_PIPE_BYTES], d1 - d0);
+        atomic_fetch_add(&lg_v[LG_PIPE_SAMPLES], 1);
+    }
+    return r;
+}
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { if (!ct_on()) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); ct_note(i, now_ns() - t); return r; }
 CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
 CT(9, make_texture) CT(10, make_sampler) CT(11, texture_region) CT(12, make_graphics) CT(13, make_depth) CT(14, make_view) CT(15, make_buffer_view)
 CT(16, make_buffer) CT(17, promote_texture)
+static NTSTATUS make_pipeline_lg(void *p) { return lg_measured(make_pipeline_ct, p); }
+static NTSTATUS make_graphics_lg(void *p) { return lg_measured(make_graphics_ct, p); }
 
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
@@ -10986,13 +11242,13 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     present_ct,
     wrap_ct,
     release_handle_ct,
-    make_pipeline_ct,
+    make_pipeline_lg,
     submit_ct,
     wait_serial_ct,
     make_texture_ct,
     make_sampler_ct,
     texture_region_ct,
-    make_graphics_ct,
+    make_graphics_lg,
     make_depth_ct,
     make_view_ct,
     make_buffer_view_ct,
@@ -11006,6 +11262,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     pad_count,
     bf_count,
     ph_test,
+    ledger,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

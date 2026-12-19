@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +55,95 @@ pub(crate) enum Call {
     BarrierFreeCount = 24,
     #[cfg(test)]
     PhTest = 25,
+    Ledger = 26,
+}
+
+/// `ledger` (`VICTORY_MEMORY_LEDGER=1`, `super::ledger`): the bridge's half of
+/// the memory ledger, word by word as the library's `LA_*` and `LG_*`, `LS_*`
+/// name them; word 0 in: also walk the address space (`lg_census`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LedgerArgs {
+    pub(crate) w: [u64; ledger_words::WORDS],
+}
+
+impl Default for LedgerArgs {
+    fn default() -> Self {
+        Self { w: [0; ledger_words::WORDS] }
+    }
+}
+
+/// The words of [`LedgerArgs`] (the library's `LA_*`, `LG_*` and `LS_*`).
+pub(crate) mod ledger_words {
+    pub(crate) const CENSUS: usize = 0;
+    pub(crate) const DEVICE: usize = 1;
+    pub(crate) const WORKING_SET: usize = 2;
+    pub(crate) const RESIDENT_SET: usize = 3;
+    pub(crate) const RESIDENT_SET_N: usize = 4;
+    pub(crate) const WRAPS: usize = 5;
+    pub(crate) const BUFFERS: usize = 6;
+    pub(crate) const TEXTURES: usize = 7;
+    pub(crate) const TEX_HEAPS: usize = 8;
+    pub(crate) const TEX_USED: usize = 9;
+    pub(crate) const TEX_N: usize = 10;
+    pub(crate) const RT_HEAPS: usize = 11;
+    pub(crate) const RT_USED: usize = 12;
+    pub(crate) const RT_N: usize = 13;
+    pub(crate) const BUF_HEAPS: usize = 14;
+    pub(crate) const BUF_USED: usize = 15;
+    pub(crate) const BUF_N: usize = 16;
+    /// The `LG_*` counts from here.
+    pub(crate) const LG: usize = 17;
+    pub(crate) const RING: usize = LG;
+    pub(crate) const SCRATCH: usize = LG + 1;
+    pub(crate) const HELPERS: usize = LG + 2;
+    pub(crate) const UPSCALE: usize = LG + 3;
+    pub(crate) const UPSCALE_N: usize = LG + 4;
+    pub(crate) const UPSCALE_CLEAN: usize = LG + 5;
+    pub(crate) const FG: usize = LG + 6;
+    pub(crate) const PIPE_BYTES: usize = LG + 7;
+    pub(crate) const PIPE_N: usize = LG + 8;
+    pub(crate) const PIPE_SAMPLES: usize = LG + 9;
+    pub(crate) const RING_FRAME_MOST: usize = LG + 10;
+    pub(crate) const RING_FRAMES: usize = LG + 11;
+    pub(crate) const RING_TAKEN: usize = LG + 12;
+    const LG_N: usize = 13;
+    pub(crate) const RING_PASS_MOST: usize = LG + LG_N;
+    pub(crate) const ARCHIVES_N: usize = RING_PASS_MOST + 1;
+    pub(crate) const ARCHIVES_BYTES: usize = RING_PASS_MOST + 2;
+    pub(crate) const IR_CACHE_N: usize = RING_PASS_MOST + 3;
+    pub(crate) const ARCHIVE_SEGMENTS: usize = RING_PASS_MOST + 4;
+    pub(crate) const ARCHIVE_RUN_BYTES: usize = RING_PASS_MOST + 5;
+    // (RING_PASS_MOST + 6: the bridge's allocation sequence, not read.)
+    /// Four moments of `LS_N` words each (`lg_snap`): now, the device made,
+    /// before and after the pipeline archives were loaded.
+    pub(crate) const NOW: usize = RING_PASS_MOST + 7;
+    pub(crate) const SNAP: usize = 14;
+    pub(crate) const AT_DEVICE: usize = NOW + SNAP;
+    pub(crate) const BEFORE_ARCHIVES: usize = AT_DEVICE + SNAP;
+    pub(crate) const AFTER_ARCHIVES: usize = BEFORE_ARCHIVES + SNAP;
+    /// Within a moment.
+    pub(crate) const S_DEVICE: usize = 0;
+    pub(crate) const S_FOOTPRINT: usize = 1;
+    pub(crate) const S_RESIDENT: usize = 2;
+    pub(crate) const S_COMPRESSED: usize = 3;
+    pub(crate) const S_INTERNAL: usize = 4;
+    pub(crate) const S_EXTERNAL: usize = 5;
+    pub(crate) const S_GRAPHICS: usize = 6;
+    pub(crate) const S_GRAPHICS_COMPRESSED: usize = 7;
+    pub(crate) const S_GRAPHICS_NOFOOTPRINT: usize = 8;
+    pub(crate) const S_SWAPINS: usize = 9;
+    pub(crate) const S_DECOMPRESSIONS: usize = 10;
+    pub(crate) const S_FOOTPRINT_PEAK: usize = 11;
+    pub(crate) const S_RESIDENT_PEAK: usize = 12;
+    pub(crate) const S_WHEN_NS: usize = 13;
+    /// The census: per kind (`lg_census`, [`REGION_KINDS`] of them) resident,
+    /// dirtied, swapped-out bytes and size.
+    pub(crate) const REGIONS: usize = AFTER_ARCHIVES + SNAP;
+    pub(crate) const REGION_KINDS: usize = 7;
+    pub(crate) const REGION_N: usize = REGIONS + 4 * REGION_KINDS;
+    pub(crate) const REGION_NS: usize = REGION_N + 1;
+    pub(crate) const WORDS: usize = REGION_NS + 1;
 }
 
 /// `ph_test`: the bridge's `ph_group` (`VICTORY_METAL_PASS_HOIST`, not yet
@@ -441,6 +530,8 @@ pub(crate) struct TextureArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// Out: its `allocatedSize` (`VICTORY_MEMORY_LEDGER`, `super::ledger`).
+    pub(crate) size: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,

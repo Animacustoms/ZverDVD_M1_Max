@@ -231,6 +231,18 @@ impl Hosted {
             .as_ref()
     }
 
+    /// mac (`VICTORY_MEMORY_LEDGER`): its Metal texture's handle, if made.
+    pub(crate) fn handle(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.texture.get().and_then(Option::as_ref).map(|t| t.handle)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Whether Metal was asked for it yet (it made one or none).
     #[cfg(windows)]
     pub(crate) fn asked(&self) -> bool {

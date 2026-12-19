@@ -283,6 +283,11 @@ type TextureMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>, crate::fast_keys:
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
 
+/// mac (`VICTORY_MEMORY_LEDGER`, `super::ledger`): the textures in the maps.
+pub(crate) fn map_len() -> usize {
+    TEXTURES.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum()
+}
+
 /// The map of [`TEXTURES`] with the textures of the memory at `memory`.
 #[inline]
 fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureMap>> {
@@ -1940,6 +1945,16 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         storage: 2,
         ..Default::default()
     })?;
+    super::ledger::texture_kind(
+        made.handle,
+        if card.is_some() {
+            super::ledger::TexKind::MipHandle
+        } else if target {
+            super::ledger::TexKind::Target
+        } else {
+            super::ledger::TexKind::Title
+        },
+    );
     if lazy.is_some() {
         let width = (desc.width >> drop).max(1) as u32;
         super::rt_usage::note_lazy(super::rt_usage::bytes_of(width, desc.height.max(1), layers, format));
@@ -2899,6 +2914,7 @@ impl MetalTexture {
                         storage: 2,
                         ..Default::default()
                     })?;
+                    super::ledger::texture_kind(made.handle, super::ledger::TexKind::DepthTwin);
                     planes.push(Arc::new(MetalTexture {
                         handle: made.handle,
                         resource_id: made.resource_id,

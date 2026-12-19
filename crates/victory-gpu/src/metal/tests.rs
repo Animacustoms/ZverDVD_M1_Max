@@ -2441,3 +2441,57 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
     m.release(w.handle);
     m.release(pipeline.handle);
 }
+
+/// `VICTORY_MEMORY_LEDGER`'s half in the bridge (`ledger`, entry 26): the
+/// device's size as its moment read it, the pools' sums, a texture's Metal
+/// size handed back, and the walk of the address space finding the memory
+/// of a wrap of ours resident.
+#[test]
+fn the_ledger_call_reads_the_device_and_the_process() {
+    use bridge::ledger_words as lw;
+    let Some(m) = bridge("the_ledger_call_reads_the_device_and_the_process") else { return };
+    let a = m.ledger(false);
+    assert!(a.w[lw::DEVICE] > 0, "no device size");
+    assert_eq!(a.w[lw::DEVICE], a.w[lw::NOW + lw::S_DEVICE]);
+    assert!(a.w[lw::WORKING_SET] > 0);
+    assert!(a.w[lw::NOW + lw::S_FOOTPRINT] > 0 && a.w[lw::NOW + lw::S_RESIDENT] > 0, "no task figures: {:?}", &a.w[lw::NOW..lw::NOW + lw::SNAP]);
+    assert!(a.w[lw::TEX_USED] <= a.w[lw::TEX_HEAPS] && a.w[lw::RT_USED] <= a.w[lw::RT_HEAPS] && a.w[lw::BUF_USED] <= a.w[lw::BUF_HEAPS]);
+    assert_eq!(a.w[lw::REGION_N], 0, "a walk not asked for");
+    // A private 256x256 RGBA8 texture: its size out, at least its texels.
+    const RGBA8_UNORM: u64 = 70;
+    let mut t = TextureArgs { kind: 2, format: RGBA8_UNORM, width: 256, height: 256, usage: 1, storage: 2, ..Default::default() };
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::Texture, &mut t) };
+    assert_ne!(t.ok, 0, "no texture");
+    assert!(t.size >= 256 * 256 * 4, "size {}", t.size);
+    m.release(t.handle);
+    // 32 MiB of ours, every page written, wrapped: resident in the walk.
+    let memory = Memory::new(32 << 20);
+    memory.bytes().fill(1);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let c = m.ledger(true);
+    assert!(c.w[lw::REGION_N] > 10, "regions {}", c.w[lw::REGION_N]);
+    let (mut resident, mut size) = (0u64, 0u64);
+    for k in 0..lw::REGION_KINDS {
+        let r = lw::REGIONS + 4 * k;
+        assert!(c.w[r] <= c.w[r + 3] && c.w[r + 1] <= c.w[r + 3], "kind {k}: more resident or dirtied than its size");
+        resident += c.w[r];
+        size += c.w[r + 3];
+    }
+    assert!(resident >= 32 << 20 && size >= resident, "resident {resident} of {size}");
+    m.release(wrapped.handle);
+}
+
+/// `VICTORY_MEMORY_LEDGER`'s lines from the bridge as it stands (printed for
+/// a look with --nocapture): a device line, and with the walk the regions.
+#[test]
+fn the_ledger_lines_come_from_the_bridge() {
+    let Some(m) = bridge("the_ledger_lines_come_from_the_bridge") else { return };
+    let w = m.ledger(true).w;
+    let lines = ledger::tests_lines(&w);
+    for l in &lines {
+        println!("{l}");
+    }
+    assert!(lines[0].starts_with("memory ledger (a test, 0 s), device: allocated"), "{}", lines[0]);
+    assert!(lines.iter().any(|l| l.starts_with("memory ledger, regions (")));
+}

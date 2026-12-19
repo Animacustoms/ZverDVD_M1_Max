@@ -110,9 +110,18 @@ fn budget_mib(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(MOST_MIB)
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
+fn shards() -> &'static [Mutex<Shard>; SHARDS] {
     static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+/// mac (`VICTORY_MEMORY_LEDGER`): the bytes kept now, in every shard.
+pub(super) fn held() -> u64 {
+    shards().iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).used as u64).sum()
+}
+
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    let shards = shards();
     let seed = key.offset ^ key.generation.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     &shards[(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize]
 }
