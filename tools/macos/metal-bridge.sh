@@ -3442,8 +3442,8 @@ static void release_held_in_pool(void)
 static void retire(id object)
 {
     if (!object) return;
-    u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
     os_unfair_lock_lock(&held_lock);
+    u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
     if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
     [held_objects addObject:@[object]];
     [held_serials addObject:@(after)];
@@ -3483,9 +3483,10 @@ static NTSTATUS release_handle(void *p)
                 peek = nil;
             }
             id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-            // A command buffer being encoded now commits as last_serial + 1.
-            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
             os_unfair_lock_lock(&held_lock);
+            // A command buffer being encoded now commits as last_serial + 1. (Read under the lock, so the serials of
+            // the list never go down: Timur's review of f9dd9049.)
+            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
             if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
             [held_objects addObject:object];
             [held_serials addObject:@(after)];
