@@ -2843,3 +2843,61 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
     assert_eq!((all[3], all[4]), (120_000, 120_000));
     assert_eq!(own[3], 120_000);
 }
+
+/// mac (WinMac's #414, item 1, as it is with us): the bridge's scratch
+/// buffer for a twin's copy into a depth texture grows when a larger copy
+/// comes, and the one before was let go at once, though the command buffer
+/// being encoded, which keeps no references, still named it for the smaller
+/// copies before. Three copies of growing sizes in one submission (the
+/// scratch grows at each the process has not yet seen) land whole, each read
+/// back through the depth texture, and the GPU reports no error.
+#[test]
+fn a_depth_copys_scratch_that_grows_in_a_submission_keeps_the_copies_before() {
+    use crate::metal::format::mtl::{DEPTH32_FLOAT, R32_UINT};
+    let name = "a_depth_copys_scratch_that_grows_in_a_submission_keeps_the_copies_before";
+    let Some(m) = bridge(name) else { return };
+    let texture = |format: u64, side: u32, usage: u64| {
+        m.texture(TextureArgs { kind: 2, format, width: u64::from(side), height: u64::from(side), usage, storage: 2, ..Default::default() })
+            .expect("a texture")
+    };
+    // The bits of floats in [0.25, 1): a depth texture keeps them as they are.
+    let texel = |side: u32, i: usize| (0.25 + ((i * 7 + side as usize) % 9973) as f32 / 13298.0).to_bits();
+    let sides = [64u32, 1024, 1280];
+    let mut s = Stream::default();
+    let mut backs = Vec::new();
+    for side in sides {
+        let texels = (side * side) as usize;
+        let (row, image) = (u64::from(side) * 4, u64::from(side * side) * 4);
+        let (from, to) = (m.new_buffer(texels * 4).expect("a buffer"), m.new_buffer(texels * 4).expect("a buffer"));
+        // SAFETY: the buffers are ours, `texels` words each, and the GPU has no work with them yet.
+        unsafe {
+            let words = std::slice::from_raw_parts_mut(from.cpu as *mut u32, texels);
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = texel(side, i);
+            }
+            std::ptr::write_bytes(to.cpu as *mut u8, 0, texels * 4);
+        }
+        // The twin (words), the depth texture, and a twin to read the depth texture back through.
+        let (twin, depth, back) = (texture(R32_UINT, side, 1 | 2), texture(DEPTH32_FLOAT, side, 1 | 4), texture(R32_UINT, side, 1 | 2));
+        s.upload(from.handle, 0, row, image, twin.handle, 0, 0, [0; 3], [side, side, 1]);
+        backs.push((side, twin, depth, back, to));
+    }
+    // All the copies into depth first, the smallest first: each larger one takes a larger scratch.
+    for (side, twin, depth, ..) in &backs {
+        s.sync_depth(2, twin.handle, depth.handle, *side, *side);
+    }
+    for (side, _, depth, back, to) in &backs {
+        s.sync_depth(3, depth.handle, back.handle, *side, *side);
+        s.download(back.handle, 0, 0, [0; 3], [*side, *side, 1], to.handle, 0, u64::from(*side) * 4, u64::from(side * side) * 4);
+    }
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    for (side, .., to) in &backs {
+        let texels = (side * side) as usize;
+        // SAFETY: the GPU finished; the buffer holds `texels` words.
+        let words = unsafe { std::slice::from_raw_parts(to.cpu as *const u32, texels) };
+        let wrong = words.iter().enumerate().find(|&(i, &w)| w != texel(*side, i));
+        assert_eq!(wrong, None, "{side}x{side}: the first texel that is not what was copied (its index, what was read)");
+    }
+}

@@ -474,6 +474,10 @@ impl MetalPipeline {
             })
             .flatten();
         note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
+        // (Its variant for rectangles has a handle of its own, which the bridge's lines give when a pass starts with it.)
+        if let Some(variant) = rect_vertex {
+            note_graphics(shaders, variant, "rectangles by a vertex program", merged);
+        }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
