@@ -4738,6 +4738,86 @@ mod tests {
         m.release(w.handle);
     }
 
+    /// mac (`VICTORY_METAL_ALIAS_SHARE=1` in the shell's environment: the
+    /// switch is read once; skipped without it; Timur's review of c83590db,
+    /// Z1, Z2 and Z6). The title gives its pool of render targets back and
+    /// reserves it again: a texture placed for the placement before is found
+    /// by neither path, one asked for again is made in the new layout, one
+    /// never asked for again leaves the table all the same, and the heap of
+    /// the placement before (the new layout did not fit in it) goes back to
+    /// the system with the last texture in it.
+    #[test]
+    fn a_pool_reserved_again_leaves_no_texture_of_the_placement_before() {
+        use super::super::poolheap;
+        let name = "a_pool_reserved_again_leaves_no_texture_of_the_placement_before";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        if !poolheap::share() {
+            println!("SKIPPED {name}: VICTORY_METAL_ALIAS_SHARE=1 is not set");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        const LEN: usize = 64 * PAGE;
+        // SAFETY: a fresh allocation of ours (left to the process: the textures keep its address).
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let (first, second) = (base, base + PAGE);
+        // R8G8B8A8_UNORM render targets: 64x64, and one too large for the first placement's heap.
+        let target = |w: u64, h: u32| {
+            let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(w, h, 28, 0)).expect("desc");
+            desc.flags = RENDER_TARGET;
+            desc
+        };
+        let (small, large) = (target(64, 64), target(4096, 4096));
+        let (heaps_before, _) = poolheap::test_heaps();
+
+        // The first placement: two targets on a page each.
+        poolheap::test_pages(vec![(first, [1, 0]), (second, [2, 0])]);
+        poolheap::test_reservation(base, LEN);
+        poolheap::member(1, first, first + PAGE, small);
+        poolheap::member(2, second, second + PAGE, small);
+        let (a, b) = (texture_of(first, &small).expect("a target"), texture_of(second, &small).expect("a target"));
+        assert!(a.pool.is_some() && b.pool.is_some(), "placed in the pool's heap");
+        assert!(!of_old_pool(&a) && !of_old_pool(&b));
+        assert!(made_of(second, &small).flatten().is_some_and(|t| Arc::ptr_eq(&t, &b)), "the read path finds this placement's");
+        let (heaps, old_bytes) = poolheap::test_heaps();
+        assert_eq!(heaps, heaps_before + 1, "one heap for the layout");
+
+        // The pool given back and reserved again at the same addresses, other pages under them: the second
+        // target is made again, the first's address has another resource now.
+        poolheap::test_pages(vec![(first, [7, 0]), (second, [8, 0])]);
+        poolheap::test_reservation(base, LEN);
+        poolheap::member(3, first, first + PAGE, large);
+        poolheap::member(4, second, second + PAGE, small);
+        assert!(of_old_pool(&a) && of_old_pool(&b), "of the placement before");
+        assert!(made_of(second, &small).is_none(), "the read path found a texture of the placement before (Z1)");
+        let again = texture_of(second, &small).expect("a target");
+        assert!(!Arc::ptr_eq(&again, &b) && again.pool.is_some() && !of_old_pool(&again), "made again in the new layout");
+        assert!(made_of(second, &small).flatten().is_some_and(|t| Arc::ptr_eq(&t, &again)));
+        let (heaps, bytes) = poolheap::test_heaps();
+        assert_eq!(heaps, heaps_before + 2, "the new layout did not fit the heap there was: one beside it");
+        assert!(bytes > old_bytes);
+
+        // Nothing asks for the first target again. While this test holds them, both stay; let go, the pass takes
+        // the unasked one out of the table too (Z2), and the heap of the placement before goes with the last.
+        let frame = crate::frame::current();
+        evict_stale_pool(frame, 0);
+        assert_eq!(poolheap::test_heaps().0, heaps_before + 2, "held: not let go");
+        drop((a, b));
+        evict_stale_pool(frame, 0);
+        let in_table = |memory: usize| {
+            let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
+            map.as_ref().map_or(0, |m| m.values().filter(|t| t.memory == memory).count())
+        };
+        assert_eq!((in_table(first), in_table(second)), (0, 1), "the unasked one left the table; the one made again is there");
+        let (heaps, now_bytes) = poolheap::test_heaps();
+        assert_eq!(heaps, heaps_before + 1, "the heap of the placement before went with its last texture");
+        assert_eq!(now_bytes, bytes - old_bytes);
+        assert_eq!(super::super::metal().expect("the bridge").errors(), 0);
+    }
+
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): title
     /// memory is read in place only where one wrap holds all of the bytes
     /// asked for. A run that leaves its wrap, memory no wrap holds, and a

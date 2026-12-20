@@ -664,6 +664,31 @@ pub(crate) fn frame(frame: u64) {
     );
 }
 
+/// For `super::texture`'s test of a pool reserved again: a reservation with
+/// the pool's arguments at an address the title named.
+#[cfg(test)]
+pub(crate) fn test_reservation(base: usize, len: usize) {
+    reservation(base, len, POOL.0, POOL.1, POOL.2, true);
+}
+
+/// For the same test: the pages `victory_hle` would say are mapped (this
+/// crate's tests have no page table of the title's), and the heaps alive.
+#[cfg(test)]
+pub(crate) fn test_pages(pages: Vec<(usize, [usize; 2])>) {
+    static PAGES: Mutex<Vec<(usize, [usize; 2])>> = Mutex::new(Vec::new());
+    fn said(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+        out.extend(PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| from <= p.0 && p.0 < to));
+        true
+    }
+    *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = pages;
+    mapped_pages_from(said);
+}
+
+#[cfg(test)]
+pub(crate) fn test_heaps() -> (u64, u64) {
+    (HEAPS[0].load(Relaxed), HEAPS[1].load(Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
