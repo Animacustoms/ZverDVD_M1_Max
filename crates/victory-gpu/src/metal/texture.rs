@@ -1655,18 +1655,26 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let (memory, desc, key) = keyed(resource)?;
     let _how = super::mip_keep::making(resource);
-    texture_of(memory as usize, &desc)
+    texture_of_keyed(memory as usize, &desc, key?)
+}
+
+/// The memory, description and key of title texture `resource`, the key as
+/// the resource keeps it (`crate::resource::texture_memory_keyed`); timed
+/// every 64th time, as the key's making was, for the heap sync split's line
+/// (`super::upload_stats`).
+fn keyed(resource: This) -> Option<(*const u8, ResourceDesc, Option<crate::resource::MemoryKey>)> {
+    super::upload_stats::timed_memory_key(|| crate::resource::texture_memory_keyed(resource))
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
-    let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    let (memory, mut desc, key) = keyed(resource)?;
     let _how = super::mip_keep::making(resource);
-    let own = texture_of(memory as usize, &desc)?;
+    let own = texture_of_keyed(memory as usize, &desc, key?)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
     if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
         return Some(own);
@@ -1681,8 +1689,9 @@ pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>>
 /// none), `None` where `texture_as` would make or promote one. Like
 /// `texture_as`'s read path, it marks the texture used this frame.
 pub(crate) fn texture_made(resource: This, dxgi: u32) -> Option<Option<Arc<MetalTexture>>> {
-    let Some((memory, mut desc)) = crate::resource::texture_memory(resource) else { return Some(None) };
-    let Some(own) = made_of(memory as usize, &desc)? else { return Some(None) };
+    let Some((memory, mut desc, key)) = crate::resource::texture_memory_keyed(resource) else { return Some(None) };
+    let Some(key) = key else { return Some(None) };
+    let Some(own) = made_of_keyed(memory as usize, &desc, key)? else { return Some(None) };
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
     if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
         return Some(Some(own));
@@ -1693,11 +1702,17 @@ pub(crate) fn texture_made(resource: This, dxgi: u32) -> Option<Option<Arc<Metal
 
 /// [`texture_of`]'s read path alone: `None` where it would take its write path.
 fn made_of(memory: usize, desc: &ResourceDesc) -> Option<Option<Arc<MetalTexture>>> {
+    let Some(key) = crate::resource::memory_key(memory as u64, desc) else { return Some(None) };
+    made_of_keyed(memory, desc, key)
+}
+
+/// [`made_of`] with the memory's key given (`crate::resource::memory_key`
+/// of `memory` and `desc`).
+fn made_of_keyed(memory: usize, desc: &ResourceDesc, key: crate::resource::MemoryKey) -> Option<Option<Arc<MetalTexture>>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    let Some(key) = crate::resource::memory_key(memory as u64, desc) else { return Some(None) };
     let key = (key, class);
     let needed = usage_for(desc);
     let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
@@ -1725,12 +1740,19 @@ pub(crate) fn would_promote(t: &MetalTexture) -> bool {
 }
 
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    // mac: timed every 64th time, for the heap sync split's line (`super::upload_stats`).
+    let key = super::upload_stats::timed_memory_key(|| crate::resource::memory_key(memory as u64, desc))?;
+    texture_of_keyed(memory, desc, key)
+}
+
+/// [`texture_of`] with the memory's key given (`crate::resource::memory_key`
+/// of `memory` and `desc`).
+fn texture_of_keyed(memory: usize, desc: &ResourceDesc, key: crate::resource::MemoryKey) -> Option<Arc<MetalTexture>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    // mac: timed every 64th time, for the heap sync split's line (`super::upload_stats`).
-    let key = (super::upload_stats::timed_memory_key(|| crate::resource::memory_key(memory as u64, desc))?, class);
+    let key = (key, class);
     let needed = usage_for(desc);
     // What `t` lacks of it: a lazily made texture gets pixel format views
     // only when a view needs them (`MetalTexture::view`).
