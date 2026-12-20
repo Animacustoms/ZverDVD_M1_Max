@@ -443,9 +443,14 @@ pub(crate) fn frame_line(frames: f64) -> String {
 
 thread_local! {
     /// Whether this thread holds the guard lock. A guarded block it faults
-    /// on then is one the lock's own work touched (#50: an allocation made
-    /// under the lock landed in a guarded block of the host heap, which
-    /// title XMem blocks share), and taking the lock again would hang it.
+    /// on then is one the lock's own work touched, and taking the lock again
+    /// would hang it. (#50: an allocation made under the lock landed in a
+    /// guarded block of the host heap, which title XMem blocks share. Since
+    /// then committed private memory, the host heap's, is never guarded
+    /// (the check by `VirtualQuery` below), so that should not come again;
+    /// what is left is a page vetted before the title freed it and the heap
+    /// took its address, which this still covers. Timur's note of 19
+    /// December.)
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1444,6 +1449,8 @@ impl Tracked {
                 .copied()
                 .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
                 .collect();
+            // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it; Eva's review I4).
+            crate::streamed::guarded(&whole);
             asked.push((from, to, pages, whole));
         }
         let mut unmapped: Vec<usize> = Vec::new();
@@ -2428,7 +2435,6 @@ fn install() {
         drop(why);
         if opened {
             fault(0);
-            crate::streamed::faulted(at);
             crate::hot_pages::faulted(at / PAGE);
             // mac: by the kind of memory (`VICTORY_MEMORY_KINDS`; one load without it).
             crate::memory_kinds::faulted(at);
@@ -2442,10 +2448,14 @@ fn install() {
             // mac: who wrote a block of the title's view heap last
             // (`VICTORY_HEAP_REPORTS`; one load without it).
             crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
+            // mac (`VICTORY_STREAMED_FINAL`, log only): with the guard lock let go (Eva's review B1).
+            drop(g);
+            crate::streamed::faulted(at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
             fault(1);
+            drop(g);
             crate::streamed::faulted(at);
             EXCEPTION_CONTINUE_EXECUTION
         } else {

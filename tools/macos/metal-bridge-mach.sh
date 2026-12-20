@@ -317,7 +317,7 @@ static NTSTATUS thread_cpu(void *p)
 // [unverified until the first run]) and the machine's cores of each performance level (hw.perflevel0/1.logicalcpu:
 // 0 the fast ones). How 1, the process's times so far from proc_pid_rusage(RUSAGE_INFO_V6), in the kernel's units
 // as they come (ticks of the native timebase on Apple silicon: the caller scales them by getrusage's, given beside,
-// in ns): runnable (waiting for a core), user and system, user and system on the fast cores; and hw.tbfrequency.
+// in ns): runnable (running or waiting for a core: the caller takes the running time off), user and system, user and system on the fast cores; and hw.tbfrequency.
 struct core_wait_args { u64 how, cpu, fast, slow; u64 runnable, user, system, user_p, system_p, tb, ru_user_ns, ru_system_ns, ok; };
 static NTSTATUS core_wait(void *p)
 {

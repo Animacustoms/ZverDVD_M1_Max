@@ -1291,7 +1291,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         && unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
             .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
-    unmap(&mut physical, base, n * PAGE, !direct_overwrite);
+    unmap_as(&mut physical, base, n * PAGE, !direct_overwrite, true);
     if pages.is_null() {
         if let Some(tally) = tally {
             victory_gpu::physical_pages_changed(tally);
@@ -1432,7 +1432,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
         direct_overwrite = all_valid && all_metal;
     }
-    unmap(&mut physical, to, len, !direct_overwrite);
+    unmap_as(&mut physical, to, len, !direct_overwrite, true);
     if from != 0 {
         let mut off = 0;
         for (run_len, slice) in source_runs {
@@ -1467,7 +1467,7 @@ pub fn window_views(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
     let views: Vec<(usize, usize, usize, usize)> = {
         let physical = physical();
         // Views do not overlap: the one holding `from` and those starting in the range.
-        let before = physical.views.range(..from).next_back().filter(|(&b, (l, _))| b + l > from);
+        let before = physical.views.range(..from).next_back().filter(|(at, (size, _))| **at + *size > from);
         before
             .into_iter()
             .chain(physical.views.range(from..to))
@@ -1825,14 +1825,18 @@ fn refusal_message(
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
+    unmap_as(physical, base, len, detach, false);
+}
+
+/// [`unmap`]; `over`: for a mapping over the range (`VICTORY_STREAMED_FINAL`
+/// counts those apart).
+fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over: bool) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
         return;
     }
-    // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it).
-    victory_gpu::streamed::unmapped(base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -1846,6 +1850,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): only
+    // where views were (Eva's review I7).
+    if !hit.is_empty() {
+        victory_gpu::streamed::unmapped(base, len, over);
+    }
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;

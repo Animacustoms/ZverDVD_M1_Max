@@ -149,12 +149,49 @@ struct Range {
     generation: u64,
 }
 
-/// What copies took of a range in one generation: by copy, the bytes taken
-/// first (`[from, to)`) and, checking, their checksum.
+/// What one copy took of a range in one generation: the bytes, as sorted
+/// runs apart (`[from, to)`), and, checking, the checksum of every whole
+/// 4 KiB unit taken (by its number), so that only bytes taken already count
+/// as taken again and the check compares like with like (Eva's review of
+/// 19 December, B2).
+#[derive(Default)]
+struct ByCopy {
+    copy: usize,
+    runs: BTreeMap<usize, usize>,
+    sums: BTreeMap<usize, u64>,
+}
+
+impl ByCopy {
+    /// `[from, to)` taken: the bytes of it taken already, and the runs merged.
+    fn take(&mut self, from: usize, to: usize) -> usize {
+        let mut again = 0;
+        let (mut lo, mut hi) = (from, to);
+        let meeting: Vec<(usize, usize)> = self
+            .runs
+            .range(..=to)
+            .rev()
+            .take_while(|&(_, &e)| e >= from)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in meeting {
+            again += e.min(to).saturating_sub(s.max(from));
+            lo = lo.min(s);
+            hi = hi.max(e);
+            self.runs.remove(&s);
+        }
+        self.runs.insert(lo, hi);
+        again
+    }
+}
+
+/// The unit the check sums by.
+const UNIT: usize = 4 << 10;
+
+/// What copies took of a range in one generation.
 #[derive(Default)]
 struct Taken {
     generation: u64,
-    by: Vec<(usize, usize, usize, u64)>,
+    by: Vec<ByCopy>,
 }
 
 #[derive(Default)]
@@ -162,6 +199,28 @@ struct Registry {
     ranges: BTreeMap<usize, Range>,
     next: u64,
     taken: HashMap<usize, Taken>,
+}
+
+/// The ranges meeting `[from, to)`, last first (none overlap: by start they
+/// are by end too); no allocation (for the write fault handler).
+fn meeting(ranges: &BTreeMap<usize, Range>, from: usize, to: usize) -> impl Iterator<Item = (usize, Range)> + '_ {
+    ranges.range(..to).rev().take_while(move |(_, r)| r.end > from).map(|(&s, &r)| (s, r))
+}
+
+/// The bytes of `[from, to)` in final ranges; no allocation.
+fn inside(ranges: &BTreeMap<usize, Range>, from: usize, to: usize) -> usize {
+    meeting(ranges, from, to).map(|(s, r)| r.end.min(to) - s.max(from)).sum()
+}
+
+/// Changes of the registry (placements and ends): a copy that sees another
+/// count after its bytes than before them may hold bytes of the generation
+/// before, and is not checked or taken (Eva's review, I5).
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Before a copy's bytes: the registry's changes so far ([`copied`]).
+#[inline]
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 impl Registry {
@@ -182,6 +241,9 @@ impl Registry {
             }
             self.taken.remove(start);
         }
+        if !gone.is_empty() {
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         (gone.len() as u64, bytes)
     }
 
@@ -190,25 +252,13 @@ impl Registry {
         let (replaced, _) = self.end(from, to);
         self.next += 1;
         self.ranges.insert(from, Range { end: to, generation: self.next });
+        CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         replaced
-    }
-
-    /// The ranges meeting `[from, to)`: (start, range).
-    fn meeting(&self, from: usize, to: usize) -> Vec<(usize, Range)> {
-        let mut out: Vec<(usize, Range)> = Vec::new();
-        for (&start, r) in self.ranges.range(..to).rev() {
-            if r.end <= from {
-                break;
-            }
-            out.push((start, *r));
-        }
-        out.reverse();
-        out
     }
 
     /// The bytes of `[from, to)` in final ranges.
     fn inside(&self, from: usize, to: usize) -> usize {
-        self.meeting(from, to).iter().map(|(s, r)| r.end.min(to) - (*s).max(from)).sum()
+        inside(&self.ranges, from, to)
     }
 
     fn live(&self) -> (u64, u64) {
@@ -280,8 +330,16 @@ enum C {
     UnmapsFinal,
     Checked,
     Differed,
+    /// Write faults not looked up: the registry was held (the handler does
+    /// not wait for it, Eva's review B1).
+    FaultsPassed,
+    /// Copies that met a change of the registry while their bytes were
+    /// copied: counted, neither taken nor checked (I5).
+    CopiesRaced,
+    /// Unmappings made by a mapping over (not the title's unmapping).
+    UnmapsOver,
 }
-const COUNTS: usize = 23;
+const COUNTS: usize = 26;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Since the start: write faults in a final range, unmappings meeting one,
 /// checksums that differed.
@@ -345,7 +403,9 @@ pub fn released(windows: Windows, at: usize, len: usize, how: Release) {
 /// Our own writes into title memory, by kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ours {
-    /// A read from the disk or DirectStorage (`watch::writing`).
+    /// Through `watch::writing`: the title's reads from the disk and
+    /// DirectStorage, and copies back of several kinds (texture and buffer
+    /// copies back, Eva's review I6): not told apart.
     Disk,
     /// Shaders' writes marked through the page tables (`watch::notify_written`).
     Shaders,
@@ -400,7 +460,17 @@ pub(crate) fn faulted(at: usize) {
     if !may_touch(page, page + crate::watch::PAGE) {
         return;
     }
-    let guard = registry();
+    // In the write fault handler: no waiting and no allocation (a thread
+    // holding the registry may itself fault, and wait for the guard lock
+    // this thread may hold).
+    let guard = match REGISTRY.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            add(C::FaultsPassed, 1);
+            return;
+        }
+    };
     let Some(reg) = guard.as_ref() else { return };
     let (exact, on_page) = (reg.inside(b, b + 1) != 0, reg.inside(page, page + crate::watch::PAGE) != 0);
     drop(guard);
@@ -439,19 +509,20 @@ pub(crate) fn guarded(pages: &[usize]) {
 /// A checksum of `bytes` (FNV-1a over words, then the tail).
 fn checksum(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut words = bytes.chunks_exact(8);
-    for w in &mut words {
-        h = (h ^ u64::from_le_bytes(w.try_into().unwrap_or([0; 8]))).wrapping_mul(0x0000_0100_0000_01b3);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for &w in words {
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for &b in words.remainder() {
+    for &b in tail {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
 
 /// Copy `copy` (its address, an id) copied title memory `[from, to)` into
-/// `ours` (those bytes, as just copied).
-pub(crate) fn copied(copy: usize, from: usize, to: usize, ours: &[u8]) {
+/// `ours` (those bytes, as just copied); `before` is [`changes`] read before
+/// the bytes were.
+pub(crate) fn copied(copy: usize, from: usize, to: usize, ours: &[u8], before: u64) {
     if !on() || to <= from {
         return;
     }
@@ -461,38 +532,54 @@ pub(crate) fn copied(copy: usize, from: usize, to: usize, ours: &[u8]) {
     if !may_touch(bf, bt) {
         return;
     }
-    let check = checking();
+    // Checking: the sums of the whole units, made before the lock.
+    let sums: Vec<(usize, u64)> = if checking() {
+        (bf.div_ceil(UNIT)..bt / UNIT).map(|u| (u, checksum(&ours[u * UNIT - bf..(u + 1) * UNIT - bf]))).collect()
+    } else {
+        Vec::new()
+    };
     let mut guard = registry();
     let Some(reg) = guard.as_mut() else { return };
+    let raced = changes() != before;
+    let Registry { ranges, taken, .. } = reg;
     let (mut inside, mut again, mut checked, mut differed, mut first) = (0usize, 0usize, 0u64, 0u64, 0usize);
-    for (start, r) in reg.meeting(bf, bt) {
+    for (start, r) in meeting(ranges, bf, bt) {
         let (of, ot) = (start.max(bf), r.end.min(bt));
         inside += ot - of;
-        let sum = if check { checksum(&ours[of - bf..ot - bf]) } else { 0 };
-        let taken = reg.taken.entry(start).or_default();
-        if taken.generation != r.generation {
-            *taken = Taken { generation: r.generation, by: Vec::new() };
+        if raced {
+            continue;
         }
-        match taken.by.iter_mut().find(|t| t.0 == copy) {
-            Some(t) => {
-                again += ot - of;
-                if check && (t.1, t.2) == (of, ot) {
-                    checked += 1;
-                    if t.3 != sum {
-                        // Counted once: the changed bytes are what the next
-                        // take compares with.
-                        t.3 = sum;
-                        differed += 1;
-                        if first == 0 {
-                            first = start;
-                        }
+        let t = taken.entry(start).or_default();
+        if t.generation != r.generation {
+            *t = Taken { generation: r.generation, by: Vec::new() };
+        }
+        let i = match t.by.iter().position(|c| c.copy == copy) {
+            Some(i) => i,
+            None => {
+                t.by.push(ByCopy { copy, ..ByCopy::default() });
+                t.by.len() - 1
+            }
+        };
+        let by = &mut t.by[i];
+        again += by.take(of, ot);
+        // The whole units inside this range.
+        for &(u, sum) in sums.iter().filter(|&&(u, _)| u * UNIT >= of && (u + 1) * UNIT <= ot) {
+            if let Some(was) = by.sums.insert(u, sum) {
+                checked += 1;
+                // Counted once: the changed bytes are what the next take compares with.
+                if was != sum {
+                    differed += 1;
+                    if first == 0 {
+                        first = u * UNIT;
                     }
                 }
             }
-            None => taken.by.push((copy, of, ot, sum)),
         }
     }
     drop(guard);
+    if raced {
+        add(C::CopiesRaced, 1);
+    }
     add(C::CopiedFinal, inside as u64);
     add(C::CopiedAgain, again as u64);
     add(C::Checked, checked);
@@ -501,17 +588,23 @@ pub(crate) fn copied(copy: usize, from: usize, to: usize, ours: &[u8]) {
         EVER[2].fetch_add(differed, Relaxed);
         if FIRST_DIFFERED.compare_exchange(0, first as u64 + 1, Relaxed, Relaxed).is_ok() {
             tracing::warn!(
-                range = format_args!("{first:#x}"),
+                unit = format_args!("{first:#x}"),
                 copied = format_args!("{from:#x}..{to:#x}"),
-                "VICTORY_STREAMED_FINAL=check: a final range's bytes changed within its generation (the first)"
+                "VICTORY_STREAMED_FINAL=check: 4 KiB of a final range changed within its generation (the first)"
             );
         }
     }
 }
 
 /// XMem unmaps `[at, at + len)` of title views.
-pub fn unmapped(at: usize, len: usize) {
+/// Only when views were found there (Eva's review I7); `over`: made by a
+/// mapping over them, counted apart and nothing more.
+pub fn unmapped(at: usize, len: usize, over: bool) {
     if !on() || len == 0 {
+        return;
+    }
+    if over {
+        add(C::UnmapsOver, 1);
         return;
     }
     add(C::Unmaps, 1);
@@ -570,10 +663,12 @@ fn counts_text(per: f64) -> String {
     format!(
         "placements {} ({} chunks, {} replaced a range), releases {} of a chunk and {} of a map ending {} ranges; \
          write faults on our guards {}: in the windows {}, in a final range {} (since the start {}), on a 64 KiB page \
-         with one {}; copies {} MiB, of it in final ranges {}, taken again in the same generation by the same copy {} \
-         (what a later step would leave); pages put under guard {}, wholly in final ranges {}; our writes ending \
-         ranges: reads {}, shaders' marks {}, copies back {}; unmappings {}: in the windows {}, meeting a final range \
-         {} (since the start {}); checked {} (differed {}, since the start {})",
+         with one {}, not looked up (the registry held) {}; copies {} MiB, of it in final ranges {}, taken again in the \
+         same generation by the same copy {} (what a later step would leave), copies that met a change of the registry {}; \
+         pages asked to be guarded {}, wholly in final ranges {}; our writes ending ranges: through writing() (reads and \
+         some copies back) {}, shaders' marks {}, copies back of runs {}; unmappings of views {}: in the windows {}, \
+         meeting a final range {} (since the start {}), by mappings over {}; 4 KiB units checked {} (differed {}, since \
+         the start {})",
         n(C::Placements),
         n(C::Chunks),
         n(C::Replaced),
@@ -585,9 +680,11 @@ fn counts_text(per: f64) -> String {
         n(C::FaultsFinal),
         ever(0),
         n(C::FaultsFinalPage),
+        n(C::FaultsPassed),
         mib(C::Copied),
         mib(C::CopiedFinal),
         mib(C::CopiedAgain),
+        n(C::CopiesRaced),
         n(C::Guarded),
         n(C::GuardedFinal),
         n(C::OursDisk),
@@ -597,6 +694,7 @@ fn counts_text(per: f64) -> String {
         n(C::UnmapsInWindows),
         n(C::UnmapsFinal),
         ever(1),
+        n(C::UnmapsOver),
         n(C::Checked),
         n(C::Differed),
         ever(2),
@@ -772,31 +870,95 @@ mod tests {
     }
 
     /// Copies: bytes in final ranges, those the same copy takes again in
-    /// the same generation; with `check`, a change of them counts once.
+    /// the same generation; with `check`, a change of a 4 KiB unit counts once.
     #[test]
     fn copies_taken_again_count_and_a_change_is_found_once() {
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         reset(Mode::Check);
-        placed(W, &[(0x2000_1000, 0x100)]);
-        let mut bytes = vec![7u8; 0x200];
-        copied(1, 0x2000_0F00, 0x2000_1100, &bytes);
-        assert_eq!((count(C::Copied), count(C::CopiedFinal), count(C::CopiedAgain)), (0x200, 0x100, 0));
-        copied(1, 0x2000_0F00, 0x2000_1100, &bytes);
-        copied(2, 0x2000_0F00, 0x2000_1100, &bytes);
-        assert_eq!(count(C::CopiedAgain), 0x100, "copy 2 took it first");
-        assert_eq!((count(C::Checked), count(C::Differed)), (1, 0));
-        // A write the registry was not told of.
-        bytes[0x150] = 8;
-        copied(1, 0x2000_0F00, 0x2000_1100, &bytes);
-        assert_eq!((count(C::Checked), count(C::Differed)), (2, 1));
+        // A range of two units, copied with a unit on each side.
+        placed(W, &[(0x2000_1000, 0x2000)]);
+        let mut bytes = vec![7u8; 0x4000];
+        let copy = |id: usize, bytes: &[u8]| copied(id, 0x2000_0000, 0x2000_4000, bytes, changes());
+        copy(1, &bytes);
+        assert_eq!((count(C::Copied), count(C::CopiedFinal), count(C::CopiedAgain)), (0x4000, 0x2000, 0));
+        copy(1, &bytes);
+        copy(2, &bytes);
+        assert_eq!(count(C::CopiedAgain), 0x2000, "copy 2 took it first");
+        assert_eq!((count(C::Checked), count(C::Differed)), (2, 0));
+        // A write the registry was not told of, in the range's second unit.
+        bytes[0x2150] = 8;
+        copy(1, &bytes);
+        assert_eq!((count(C::Checked), count(C::Differed)), (4, 1));
         // The same change taken again: counted once.
-        copied(1, 0x2000_0F00, 0x2000_1100, &bytes);
-        assert_eq!((count(C::Checked), count(C::Differed)), (3, 1));
+        copy(1, &bytes);
+        assert_eq!((count(C::Checked), count(C::Differed)), (6, 1));
         // A new generation starts again.
-        placed(W, &[(0x2000_1000, 0x100)]);
-        copied(1, 0x2000_0F00, 0x2000_1100, &bytes);
+        placed(W, &[(0x2000_1000, 0x2000)]);
+        copy(1, &bytes);
         assert_eq!(count(C::Differed), 1);
-        assert_eq!(FIRST_DIFFERED.load(Relaxed), 0x2000_1001);
+        assert_eq!(FIRST_DIFFERED.load(Relaxed), 0x2000_2001);
+    }
+
+    /// A range taken in pieces: only bytes taken already count as taken
+    /// again, and each unit is checked against its own sum (B2).
+    #[test]
+    fn a_range_taken_in_pieces_is_taken_again_only_where_it_was() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        reset(Mode::Check);
+        placed(W, &[(0x2000_0000, 0x4000)]);
+        let bytes = vec![1u8; 0x4000];
+        let copy = |from: usize, to: usize| copied(1, from, to, &bytes[from - 0x2000_0000..to - 0x2000_0000], changes());
+        copy(0x2000_0000, 0x2000_1000);
+        copy(0x2000_1000, 0x2000_2800);
+        copy(0x2000_3000, 0x2000_4000);
+        assert_eq!((count(C::CopiedAgain), count(C::Checked)), (0, 0), "every byte taken once");
+        // Over the first two pieces and the gap: again only where taken.
+        copy(0x2000_0800, 0x2000_3000);
+        assert_eq!(count(C::CopiedAgain), 0x2000);
+        // Units whole in both takes: 0x2000_1000 only (the second piece ends mid-unit).
+        assert_eq!(count(C::Checked), 1);
+        copy(0x2000_0000, 0x2000_4000);
+        assert_eq!(count(C::CopiedAgain), 0x2000 + 0x4000);
+        assert_eq!(count(C::Differed), 0);
+    }
+
+    /// A copy whose bytes met a placement (the change count moved) is
+    /// neither taken nor checked: its bytes may be of the generation before (I5).
+    #[test]
+    fn a_copy_that_met_a_change_is_not_taken_or_checked() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        reset(Mode::Check);
+        placed(W, &[(0x2000_0000, 0x1000)]);
+        let before = changes();
+        // Released and placed again while the copy ran.
+        released(W, 0x2000_0000, 0x1000, Release::Chunk);
+        placed(W, &[(0x2000_0000, 0x1000)]);
+        copied(1, 0x2000_0000, 0x2000_1000, &[9u8; 0x1000], before);
+        assert_eq!((count(C::CopiesRaced), count(C::CopiedFinal), count(C::Checked)), (1, 0x1000, 0));
+        // The next copies start the generation: other bytes, no difference.
+        copied(1, 0x2000_0000, 0x2000_1000, &[3u8; 0x1000], changes());
+        copied(1, 0x2000_0000, 0x2000_1000, &[3u8; 0x1000], changes());
+        assert_eq!((count(C::Checked), count(C::Differed)), (1, 0));
+    }
+
+    /// The write fault handler does not wait for the registry: held by
+    /// another, the fault is counted as not looked up (B1).
+    #[test]
+    fn a_fault_does_not_wait_for_the_registry() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        reset(Mode::Log);
+        placed(W, &[(0x2000_0000, 0x1000)]);
+        let held = registry();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                enter(Mode::Log);
+                faulted(0x2000_0010);
+            });
+        });
+        drop(held);
+        assert_eq!([count(C::Faults), count(C::FaultsPassed), count(C::FaultsFinal)], [1, 1, 0]);
+        faulted(0x2000_0010);
+        assert_eq!([count(C::Faults), count(C::FaultsPassed), count(C::FaultsFinal)], [2, 1, 1]);
     }
 
     /// Faults, guards and unmappings in and beside final ranges.
@@ -815,10 +977,11 @@ mod tests {
         );
         guarded(&[0x2000_0000 / page, 0x2001_0000 / page, 0x3000_0000 / page]);
         assert_eq!((count(C::Guarded), count(C::GuardedFinal)), (3, 1));
-        unmapped(0x1001_1000, 0x10);
-        unmapped(0x1002_0000, page);
-        unmapped(0x3000_0000, page);
-        assert_eq!([count(C::Unmaps), count(C::UnmapsInWindows), count(C::UnmapsFinal)], [3, 2, 1]);
+        unmapped(0x1001_1000, 0x10, false);
+        unmapped(0x1002_0000, page, false);
+        unmapped(0x3000_0000, page, false);
+        unmapped(0x1001_1000, 0x10, true);
+        assert_eq!([count(C::Unmaps), count(C::UnmapsInWindows), count(C::UnmapsFinal), count(C::UnmapsOver)], [3, 2, 1, 1]);
         assert!(line().contains("in a final range 1.0 (since the start 1)"));
     }
 
@@ -847,7 +1010,7 @@ mod tests {
                     let bytes = vec![t as u8; 0x1000];
                     for i in 0..5000usize {
                         let at = 0x2000_0000 + (i % 64) * 0x1000;
-                        copied(t + 1, at, at + 0x1000, &bytes);
+                        copied(t + 1, at, at + 0x1000, &bytes, changes());
                         faulted(at + 0x10);
                         ours_written(at + 0x400, 0x10, Ours::CopyBack);
                     }
@@ -866,7 +1029,7 @@ mod tests {
             for (start, t) in &reg.taken {
                 let r = reg.ranges.get(start).expect("a taken range is live");
                 assert!(t.generation <= r.generation);
-                assert!(t.by.iter().all(|b| b.1 >= *start && b.2 <= r.end));
+                assert!(t.by.iter().all(|c| c.runs.iter().all(|(&s, &e)| s >= *start && e <= r.end)));
             }
         }
         assert_eq!(LIVE.load(Relaxed), got.len());

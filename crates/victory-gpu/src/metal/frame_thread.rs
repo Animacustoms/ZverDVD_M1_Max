@@ -508,10 +508,14 @@ fn process_text(a: &super::bridge::CoreWaitArgs, b: &super::bridge::CoreWaitArgs
     let scale = if ticks > 0.0 { ns / ticks } else { 0.0 };
     let per = |x: f64| x * scale / 1e6 / frames as f64;
     let fast = d(a.user_p + a.system_p, b.user_p + b.system_p);
+    // The runnable time holds the running time too (measured 19 December on
+    // the owner's machine, the test below: 2401.6 ms runnable for 2400.8 ms
+    // run, idle): the wait for a core is what is left.
+    let waited = (d(a.runnable, b.runnable) - ticks).max(0.0);
     format!(
         "core wait ({frames} frames; per frame): the process waited for a core {:.2} ms, ran {:.2} ms, of it on the fast cores {:.0} %; \
          the kernel's unit {:.2} ns by getrusage (timebase {} Hz); cores fast {}, slow {}; the threads' cores at their calls by number: {seen}",
-        per(d(a.runnable, b.runnable)),
+        per(waited),
         per(ticks),
         if ticks > 0.0 { fast * 100.0 / ticks } else { 0.0 },
         scale,
@@ -670,6 +674,38 @@ mod tests {
         assert!(base(-15) < base(-2) && base(-2) < base(-1) && base(1) > base(0) && base(15) > base(2), "in order");
     }
 
+    /// The bridge's `core_wait` on this machine: the cores of both levels,
+    /// the core a busy thread is seen on (printed: under Rosetta its number
+    /// may not be the core's), and the kernel's unit by getrusage over a
+    /// second of work.
+    #[cfg(windows)]
+    #[test]
+    fn the_bridge_says_the_cores_and_the_process_times() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED the_bridge_says_the_cores_and_the_process_times: no Metal bridge");
+            return;
+        }
+        let a = super::super::core_wait(1).expect("the bridge's answer");
+        assert_eq!(a.ok, 1, "proc_pid_rusage");
+        assert!(a.fast + a.slow > 0, "the performance levels: {a:?}");
+        let started = Instant::now();
+        let mut seen = std::collections::BTreeMap::<u64, u32>::new();
+        let mut x = 1u64;
+        while started.elapsed() < Duration::from_secs(1) {
+            for _ in 0..10_000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            *seen.entry(super::super::core_wait(0).expect("the bridge").cpu).or_default() += 1;
+        }
+        let b = super::super::core_wait(1).expect("the bridge's answer");
+        let line = process_text(&a, &b, 1, &format!("{seen:?}"));
+        println!("{line} ({x})");
+        let ticks = (b.user + b.system - a.user - a.system) as f64;
+        let ns = (b.ru_user_ns + b.ru_system_ns - a.ru_user_ns - a.ru_system_ns) as f64;
+        println!("cores fast {} slow {}, timebase {} Hz, ticks {ticks}, getrusage ns {ns}, unit {:.2} ns", a.fast, a.slow, b.tb, ns / ticks);
+        assert!(ticks > 0.0 && ns > 0.5e9, "a second of work counted: {ticks} ticks, {ns} ns");
+    }
+
     /// A thread's window closes at its first call after the lines, with what
     /// it did since the last.
     #[cfg(windows)]
@@ -808,9 +844,9 @@ mod tests {
     fn the_process_line_scales_the_kernels_units() {
         use super::super::bridge::CoreWaitArgs;
         let a = CoreWaitArgs { ok: 1, fast: 6, slow: 4, tb: 24_000_000, ..CoreWaitArgs::default() };
-        // 1.2e6 ticks of 41.67 ns: 50 ms ran, 75 % fast; 0.6e6 ticks waited.
+        // 1.2e6 ticks of 41.67 ns: 50 ms ran, 75 % fast; runnable 1.8e6, of it 0.6e6 waited.
         let b = CoreWaitArgs {
-            runnable: 600_000,
+            runnable: 1_800_000,
             user: 1_000_000,
             system: 200_000,
             user_p: 800_000,

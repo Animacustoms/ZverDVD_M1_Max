@@ -20,9 +20,10 @@
 //! byte patterns of the build are stored here (docs/asset-policy.md).
 //!
 //! A line every 5 s while anything is placed: the windows, the ranges live
-//! (and the counts, unless the delivery log takes them per frame); once a
-//! minute also where the title's views of each window lie by its physical
-//! section (which of its allocations the streaming pool is), timed.
+//! (and the counts, unless the delivery log takes them per frame); at
+//! the first line and when the windows change also where the title's views
+//! of each window lie by its physical section (which of its allocations the
+//! streaming pool is), timed.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,6 +61,7 @@ const RELEASE_MAP: Function =
 const WINDOW_GLOBALS: [u32; 3] = [0x09E1_DAC0, 0x09E1_DAC8, 0x09E1_DAD0];
 
 /// The placement's displacement, as the entry holds it: window A's global.
+#[cfg(test)]
 fn place_reads(rva: u32, entry: &[u8]) -> i64 {
     i64::from(rva) + entry.len() as i64 + i64::from(i32::from_le_bytes([entry[3], entry[4], entry[5], entry[6]]))
 }
@@ -191,18 +193,20 @@ fn maybe_report() {
         }
         *last = Some(Instant::now());
     }
-    // The views once a minute (a walk of every view of both windows), timed.
-    static VIEWS_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    // The views only at the first line and when the windows change (a walk
+    // of every view of both windows, on the title's thread: Eva's review
+    // I2), timed.
+    static VIEWS_FOR: Mutex<Option<Windows>> = Mutex::new(None);
+    let w = streamed::seen_windows();
     {
-        let mut last = VIEWS_LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        let mut seen = VIEWS_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if *seen == Some(w) {
             tracing::info!("streamed final {}", streamed::line());
             return;
         }
-        *last = Some(Instant::now());
+        *seen = Some(w);
     }
     let started = Instant::now();
-    let w = streamed::seen_windows();
     let views = |base: usize| -> String {
         if w.size == 0 {
             return "none".into();
@@ -221,7 +225,7 @@ fn maybe_report() {
     let (a, b) = (views(w.cpu), if w.gpu == w.cpu { "the same".to_owned() } else { views(w.gpu) });
     let took = started.elapsed().as_secs_f64() * 1e3;
     tracing::info!(
-        "streamed final {}; views of window A: {a}; of window B: {b} (looked at in {took:.1} ms, once a minute)",
+        "streamed final {}; views of window A: {a}; of window B: {b} (looked at in {took:.1} ms, at the first line and when the windows change)",
         streamed::line()
     );
 }
@@ -270,7 +274,11 @@ pub fn at_start(switch_value: Option<&str>, build: &str, base: u64, size: u32) -
                     } else {
                         // The ones before stay in place: they call the title's
                         // functions as they were, and count nothing (not activated).
-                        format!("{} at +{:#x} not wrapped: {e}; nothing counted", f.name, f.rva)
+                        format!(
+                            "{} at +{:#x} not wrapped: {e}; nothing counted, but the releases before it stay wrapped \
+                             (they only call the title's functions as they were)",
+                            f.name, f.rva
+                        )
                     }
                 },
             )?;
