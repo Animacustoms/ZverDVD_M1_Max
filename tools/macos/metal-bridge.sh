@@ -1539,12 +1539,44 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 
+// VICTORY_PRESENT_SCALE=screen (off by default): the layer is given the screen's scale (the pixels of the main
+// display's mode over its points: 2 on a Retina panel at its default mode), so the drawable is in the screen's
+// pixels. Without it the layer has the scale winemac gave it, 1: the drawable is the window's size in points
+// (1720x938 for the fitted 1080p window), the picture is scaled down to that by our filter, and the system then
+// doubles it to the panel, so of the 2.07 Mpx the title put out 1.61 reach the screen, enlarged. With it the picture
+// is scaled once, to the panel's own pixels (3440x1876 there). The present pass then fills four times the pixels;
+// its price is not measured. The main display's scale: a window on another display gets that one's.
+static double present_scale(void)
+{
+    static double scale = -1.0;
+    if (scale < 0.0) {
+        const char *v = getenv("VICTORY_PRESENT_SCALE");
+        double s = 0.0;
+        if (v && strcmp(v, "screen") == 0) {
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            const size_t points = mode ? CGDisplayModeGetWidth(mode) : 0, pixels = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
+            if (mode) CGDisplayModeRelease(mode);
+            s = points ? (double)pixels / (double)points : 0.0;
+            if (!(s >= 1.0 && s <= 4.0)) s = 0.0;
+            fprintf(stderr, s > 0.0 ? "victory_metal: VICTORY_PRESENT_SCALE=screen: the layer's scale is the main display's, %.2f (%zu pixels over %zu points); the drawable is in the screen's pixels\n"
+                                    : "victory_metal: VICTORY_PRESENT_SCALE=screen: the main display's mode gives no scale (%.2f, %zu pixels over %zu points); the layer keeps its own\n",
+                    s > 0.0 ? s : (points ? (double)pixels / (double)points : 0.0), pixels, points);
+        } else if (v && *v && strcmp(v, "0") != 0) {
+            fprintf(stderr, "victory_metal: VICTORY_PRESENT_SCALE=%s: expected screen; the layer keeps its own scale\n", v);
+        }
+        scale = s;
+    }
+    return scale;
+}
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
 static CGSize fit_layer(void)
 {
     __block CGSize size;
+    const double asked = present_scale();
     macdrv->on_main_thread(^{
+        // (Set again whenever it is not what was asked: winemac may give the layer its own scale back.)
+        if (asked > 0.0 && fabs(layer.contentsScale - asked) > 0.01) layer.contentsScale = asked;
         CGSize points = layer.bounds.size;
         CGFloat scale = layer.contentsScale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
