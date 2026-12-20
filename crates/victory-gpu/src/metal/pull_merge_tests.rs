@@ -567,7 +567,7 @@ fn a_mesh_record_of_n_0_0_draws_only_with_the_switch() {
 /// `VICTORY_METAL_PULL_CULL`: a compute form that culls
 /// (`Options::mesh_pull_cull`) draws, texel for texel, the picture of the
 /// plain form, whatever face the pass culls, whichever way its front winds,
-/// filled or in lines, in the whole target and in a viewport inside it,
+/// filled or in lines, in the whole target and in viewports inside it (a square one and one that is not),
 /// with triangles outside the clip volume and across its sides. Without
 /// the switch in the shell's environment (the bridge reads that one) its
 /// indices in the ring are the plain form's; with it, where the pass culls
@@ -617,7 +617,10 @@ fn a_form_that_culls_draws_the_plain_forms_picture() {
             .collect()
     };
     let all = (GROUPS * THREADS as u32) as usize;
-    let viewports = [[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0], [8.0, 16.0, 32.0, 32.0, 0.0, 1.0]];
+    // (The third is not square, as the title's are: the form's margin for nearly flat triangles is in pixels of
+    // each axis. Timur's review of b6d0d8a8.)
+    let viewports =
+        [[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0], [8.0, 16.0, 32.0, 32.0, 0.0, 1.0], [0.0, 16.0, SIDE as f32, 32.0, 0.0, 1.0]];
     let mut seen = 0;
     for (cull_mode, winding, fill, viewport) in
         (0..3u64).flat_map(|c| (0..2u64).flat_map(move |w| (0..2u64).flat_map(move |f| viewports.map(move |v| (c, w, f, v)))))
