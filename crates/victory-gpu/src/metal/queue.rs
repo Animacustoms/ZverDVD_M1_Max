@@ -638,7 +638,7 @@ fn pump(s: &mut State) {
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
-    held.pump(&mut World {
+    let pumped = held.pump(&mut World {
         read: &read,
         fence: &fence,
         run: &mut run,
@@ -653,6 +653,11 @@ fn pump(s: &mut State) {
             run: &mut run_joined,
         }),
     });
+    if super::queue_stats::on() {
+        for (queue, _) in pumped.waited {
+            super::queue_stats::segment_waited(crate::queue::kind(queue));
+        }
+    }
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).

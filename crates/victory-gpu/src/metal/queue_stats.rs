@@ -32,8 +32,11 @@ enum C {
     Waits,
     WaitsHeld,
     Pieces,
+    /// Segments the pump found waiting for a value another queue writes
+    /// (`crate::hold`, `Pumped::waited`) before they ran.
+    SegmentsWaited,
 }
-const COUNTS: usize = 12;
+const COUNTS: usize = 13;
 const COUNT_NAMES: [&str; COUNTS] = [
     "lists",
     "segments",
@@ -47,6 +50,7 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "waits",
     "waits_held",
     "pieces",
+    "segments_waited",
 ];
 
 static BY_TYPE: [[AtomicU64; COUNTS]; TYPES] = [const { [const { AtomicU64::new(0) }; COUNTS] }; TYPES];
@@ -59,7 +63,10 @@ static COMMAND_BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_METAL_QUEUE_STATS").is_ok_and(|v| !v.is_empty() && v != "0");
+        // (On with the title's async compute off too, `VICTORY_TITLE_ASYNC_COMPUTE=0`: the line says whether
+        // any compute list is still executed.)
+        let on = std::env::var("VICTORY_METAL_QUEUE_STATS").is_ok_and(|v| !v.is_empty() && v != "0")
+            || std::env::var("VICTORY_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "0");
         if on {
             tracing::info!("VICTORY_METAL_QUEUE_STATS=1: a \"metal queue stats\" line every 5 s, by queue type");
         }
@@ -162,6 +169,12 @@ pub(crate) fn piece(kind: Option<u32>) {
             JOINED.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// A segment of a queue of type `kind` ran after waiting for a value (the
+/// pump's `waited`).
+pub(crate) fn segment_waited(kind: u32) {
+    add(kind, C::SegmentsWaited, 1);
 }
 
 /// A command buffer made from a piece's segments.

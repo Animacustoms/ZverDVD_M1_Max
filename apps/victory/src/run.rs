@@ -224,6 +224,17 @@ pub fn run(
     ) {
         println!("range alloc    {line}");
     }
+    // The title's own async compute switched off (`VICTORY_TITLE_ASYNC_COMPUTE=0`;
+    // on unless asked), the switch's store from the fork of the same base (larp).
+    #[cfg(windows)]
+    if let Some(line) = victory_loader::async_compute::at_start(
+        std::env::var(victory_loader::async_compute::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("async compute  {line}");
+    }
     // mac: `VICTORY_MEMORY_LEDGER` (log only): our CPU caches for its
     // process line.
     // (mimalloc's own committed figure is no measure under Wine: it counts

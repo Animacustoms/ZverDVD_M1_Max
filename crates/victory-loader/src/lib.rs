@@ -22,6 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod amd;
+pub mod async_compute;
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
