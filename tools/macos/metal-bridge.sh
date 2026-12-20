@@ -2171,7 +2171,6 @@ static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[3], fg_pin;
 static int fg_latest_gen;
 static u64 fg_context = ~0ull;
-static NSMutableArray *fg_retired;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
 static const char *MVFG_SOURCE =
@@ -2666,12 +2665,13 @@ static uint32_t fg_switches(void)
     }
     return flags;
 }
-// A texture of ours of this kind; one replaced is kept, since command buffers of the title's work do not retain.
+// A texture of ours of this kind; one replaced is held until the GPU is past the command buffers that may name it
+// (`retire`), since command buffers of the title's work do not retain. (Before, it was kept for good: with every
+// change of the render size the textures of the size before stayed; WinMac's #414, item 2, is of this kind.)
 static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w, NSUInteger h, MTLTextureUsage u)
 {
     if (have && have.width == w && have.height == h && have.pixelFormat == f && (have.usage & u) == u) return have;
-    if (!fg_retired) fg_retired = [NSMutableArray new];
-    if (have) [fg_retired addObject:have];
+    if (have) { lg_sub(LG_FG, have); retire(have); }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     td.usage = u; td.storageMode = MTLStorageModePrivate;
     lg_mark();
@@ -2683,8 +2683,7 @@ static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w
 static id<MTLBuffer> fg_buf(id<MTLBuffer> have, NSUInteger bytes)
 {
     if (have && have.length >= bytes) return have;
-    if (!fg_retired) fg_retired = [NSMutableArray new];
-    if (have) [fg_retired addObject:have];
+    if (have) { lg_sub(LG_FG, have); retire(have); }
     return lg_buffer(LG_FG, bytes, MTLResourceStorageModePrivate);
 }
 // The copies an upscaling's depth and motion vectors go into (render size w x h); NO, said once, where there are none.
@@ -2808,8 +2807,7 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
         u64 want[6] = { pb.width, pb.height, pb.pixelFormat, ib->rsz[0], ib->rsz[1], fg_motion[b].pixelFormat };
         if (!fg_mfx_made[0] || memcmp(want, fg_mfx_made, sizeof want)) {
             memcpy(fg_mfx_made, want, sizeof want);
-            if (!fg_retired) fg_retired = [NSMutableArray new];
-            if (fg_mfx) [fg_retired addObject:fg_mfx];
+            retire(fg_mfx);
             fg_mfx = nil;
             u64 token = ++fg_mfx_token;
             if ([MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
@@ -6184,13 +6182,14 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 // taken through a hue-preserving Reinhard curve for linear HDR, as vodka-macos has it (mathiash98/vodka-macos e64c6ae,
 // crates/larp-gpu/src/sharpen.rs, GPL-3). up_made: what the upscaler was made for (colour size, output size, the four
 // formats, exposure found by itself, input content sizes). Command buffers do not retain what they use, so an
-// upscaler and a picture replaced are kept (up_retired); they are replaced only when a size or format changes.
+// upscaler and a picture replaced are held until the GPU is past them (`retire`; before, they were kept for good, one
+// more with every change of a size or format).
 // Making an upscaler takes seconds (about 4 on an M1 Max under Rosetta), so it is made on another thread (up_state: 0
 // none asked for, 1 being made, 2 made, 3 refused; up_lock guards these); until it is there, and if MetalFX
 // refuses, the title's picture is enlarged by a plain bilinear pass, so the output is always written.
 static id<MTLFXTemporalScaler> up_scaler;
 static id<MTLTexture> up_scratch;
-static NSMutableArray *up_retired;
+static u64 up_ledger; // what the ledger counts for up_scaler and up_scratch (under up_lock)
 static u64 up_made[10], up_context;
 static int up_content, up_state;
 static void *up_last;
@@ -6347,9 +6346,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         return s;
     }
     memcpy(up_made, want.v, sizeof up_made);
-    if (!up_retired) up_retired = [NSMutableArray new];
-    if (up_scaler) [up_retired addObject:up_scaler];
-    if (up_scratch) [up_retired addObject:up_scratch];
+    // (K_UPSCALE asks, while its command buffer is encoded: the one replaced may be in that one or in one in flight.)
+    retire(up_scaler);
+    retire(up_scratch);
+    if (up_ledger) { atomic_fetch_sub(&lg_v[LG_UPSCALE], up_ledger); up_ledger = 0; }
     up_scaler = nil;
     up_scratch = nil;
     up_state = 1;
@@ -6443,11 +6443,13 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         int made = s && picture;
         // VICTORY_MEMORY_LEDGER: the device's growth from the upscaler's making to the end of its first run (its picture,
         // what MetalFX made for itself, the run's textures gone again), if nothing of ours was made or let go meanwhile;
-        // the picture alone otherwise. Kept: a replaced upscaler stays (`up_retired`).
+        // the picture alone otherwise; taken off again when the upscaler is replaced (`up_ledger`).
+        u64 counted = 0;
         if (lg_on() && s) {
             const u64 d1 = device.currentAllocatedSize;
             const int clean = atomic_load(&lg_seq) == lg_up_seq && d1 >= lg_up_dev;
-            atomic_fetch_add(&lg_v[LG_UPSCALE], clean ? d1 - lg_up_dev : (picture ? picture.allocatedSize : 0));
+            counted = clean ? d1 - lg_up_dev : (picture ? picture.allocatedSize : 0);
+            atomic_fetch_add(&lg_v[LG_UPSCALE], counted);
             atomic_fetch_add(&lg_v[LG_UPSCALE_N], 1);
             if (clean) atomic_fetch_add(&lg_v[LG_UPSCALE_CLEAN], 1);
         }
@@ -6457,6 +6459,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             up_scaler = made ? s : nil;
             up_scratch = made ? picture : nil;
             up_state = made ? 2 : 3;
+            up_ledger = counted;
+        } else if (counted) {
+            // Another was asked for meanwhile: this one goes here, never used by the title's work.
+            atomic_fetch_sub(&lg_v[LG_UPSCALE], counted);
         }
         os_unfair_lock_unlock(&up_lock);
         fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s in %.0f ms and first run in %.0f ms%s: colour %llux%llu format %llu, depth format %llu, "
