@@ -191,6 +191,7 @@ static _Atomic u64 res_commits, res_commit_ns;
 static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
 static int detach_on(void);
 static void keep_resident(void);
+static void retire(id object);
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -3386,9 +3387,10 @@ static unsigned long held_count(void)
 static NTSTATUS release_now(void *raw);
 // Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
 static void release_held_in_pool(void);
+static _Atomic int retired_any;
 static void release_held(void)
 {
-    if (!hold_release()) return;
+    if (!hold_release() && !atomic_load(&retired_any)) return;
     // submit runs on a Wine thread with no autorelease pool of its own: without one, the autoreleased
     // subarray below kept every released object alive for ever (device memory 14.5 -> 19.7 GiB).
     // Freed on a queue of its own, not here: letting go of a wrap unmaps its memory and leaves the residency
@@ -3420,6 +3422,32 @@ static void release_held_in_pool(void)
         @autoreleasepool { raw = (__bridge_retained void *)ready.lastObject; [ready removeLastObject]; }
         release_now(raw);
     }
+}
+// An object of the bridge's own that is replaced (a scratch buffer grown, an upscaler or a picture of another size)
+// while a command buffer may still name it: command buffers of the title's work keep no references (whatever
+// VICTORY_METAL_HOLD_RELEASE says), so it is held as a released handle is, until the GPU has finished every command
+// buffer committed up to the one being encoded now, and let go then. Before, a scratch buffer went at once (WinMac's
+// #414, item 1, is of this kind) and an upscaler or a frame generator's texture never (its item 2). Held in an array
+// of its own: release_now takes that for neither a resource nor an allocation and only lets it go, so nothing of the
+// residency set or of the memory lines, which count the title's objects, is touched.
+static void retire(id object)
+{
+    if (!object) return;
+    u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
+    os_unfair_lock_lock(&held_lock);
+    if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
+    [held_objects addObject:@[object]];
+    [held_serials addObject:@(after)];
+    os_unfair_lock_unlock(&held_lock);
+    atomic_store(&retired_any, 1);
+}
+// A scratch buffer grows: said each time (they grow a few times a run), with the command buffer being encoded, to set
+// beside a "command buffer N failed" line.
+static void say_scratch_grown(const char *which, id<MTLBuffer> was, u64 want)
+{
+    fprintf(stderr, "victory_metal: %s scratch buffer grows from %llu to %llu KiB at %.1f s, present %llu, while command buffer %llu is encoded; "
+            "the one before is held until the GPU is past it\n", which, (u64)was.length >> 10, want >> 10, tl_now(),
+            (u64)atomic_load(&present_no), __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1);
 }
 static NTSTATUS release_handle(void *p)
 {
@@ -5550,6 +5578,8 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
     id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
     lg_sub(LG_HELPERS, buf);
+    // The one before may be in the command buffer being encoded (an earlier, smaller use) or in one in flight.
+    if (buf) { say_scratch_grown("the depth sync's", buf, want); retire(buf); }
     buf = next;
     cap = want;
     return buf;
@@ -5565,6 +5595,8 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
     id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
     lg_sub(LG_HELPERS, buf);
+    // The one before may be in the command buffer being encoded (an earlier, smaller use) or in one in flight.
+    if (buf) { say_scratch_grown("the rectangles'", buf, want); retire(buf); }
     buf = next;
     cap = want;
     return buf;
