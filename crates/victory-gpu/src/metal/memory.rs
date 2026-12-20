@@ -641,6 +641,13 @@ static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// resolved addresses or root-view spans could change).
 static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// mac (log only): [`MOVE_EPOCH`] and [`UNMAP_EPOCH`] now, for who counts
+/// their steps a frame (`crate::descriptor::metal`'s line of the heap sync
+/// cache: how often a cache stamped with them would be emptied).
+pub(crate) fn epochs() -> [u64; 2] {
+    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)]
+}
+
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)

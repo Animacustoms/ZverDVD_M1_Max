@@ -115,8 +115,12 @@ struct SlotMeta {
 /// summary, over its `frames` frames, of what the slots written from what
 /// was kept did besides: the wraps they pinned that their segment had not
 /// pinned yet. `None` without the switch.
+///
+/// And how often the places may have moved and a wrap or span went (the
+/// steps of `memory`'s two epochs a frame), and with
+/// `VICTORY_HEAP_SYNC_CACHE_CHECK=1` what the check found.
 pub(crate) fn kept_line(frames: f64) -> Option<String> {
-    made::on().then(|| made::line(frames.max(1.0), made::take_pinned()))
+    made::on().then(|| made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked)))
 }
 
 /// Why a buffer or constant buffer view is not kept by its view record
@@ -528,12 +532,120 @@ mod made {
         PINNED.swap(0, Ordering::Relaxed)
     }
 
-    /// [`super::kept_line`] from its counts.
-    pub(super) fn line(frames: f64, pinned: u64) -> String {
+    /// `memory`'s two epochs at the line before.
+    static EPOCHS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
+
+    /// The steps of `memory`'s two epochs since the last call.
+    pub(super) fn take_epochs() -> [u64; 2] {
+        let now = crate::metal::memory::epochs();
+        std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)))
+    }
+
+    /// [`super::kept_line`] from its counts: the wraps pinned, the epochs'
+    /// steps, and with the check its slots checked, those that differed, and
+    /// those since the start.
+    pub(super) fn line(frames: f64, pinned: u64, epochs: [u64; 2], checked: Option<[u64; 3]>) -> String {
+        let check = checked.map_or_else(String::new, |[checked, differed, in_all]| {
+            format!(
+                "; check (VICTORY_HEAP_SYNC_CACHE_CHECK=1): {:.0} slots a frame found kept and made the usual way, {differed} of them not as kept ({in_all} since the start)",
+                checked as f64 / frames
+            )
+        });
         format!(
-            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned {:.1} wraps a frame that their segment had not pinned",
-            pinned as f64 / frames
+            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned {:.1} wraps a frame that their segment had not pinned; \
+             places may have moved {:.1} times a frame, wraps or spans went {:.1} times a frame{check}",
+            pinned as f64 / frames,
+            epochs[0] as f64 / frames,
+            epochs[1] as f64 / frames,
         )
+    }
+
+    /// Tests turn the check on for the process.
+    #[cfg(test)]
+    pub(super) static TEST_CHECK: AtomicBool = AtomicBool::new(false);
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE_CHECK=1` (off by default; with
+    /// `VICTORY_HEAP_SYNC_CACHE=1`): a slot found kept is not written from
+    /// what was kept but made the usual way, as without the cache, and what
+    /// is made is compared with what was kept (the entry, the address words,
+    /// the stride): the differences are counted for [`super::kept_line`]
+    /// and the first eight said. What a run with the cache would have
+    /// written wrong is seen so, with nothing wrong written. A run with it
+    /// measures the check, not the cache.
+    pub(super) fn checking() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_CHECK.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_HEAP_SYNC_CACHE_CHECK");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE_CHECK=1: slots found kept are made the usual way and compared with what was kept \
+                     (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    thread_local! {
+        /// The check: what this thread found kept for slots it is about to make the usual way.
+        static EXPECTED: std::cell::RefCell<Vec<Made>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The check's counts: slots checked and slots that differed since the
+    /// last [`take_checked`], and those that differed since the start.
+    static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(super) fn take_checked() -> [u64; 3] {
+        [CHECKED[0].swap(0, Ordering::Relaxed), CHECKED[1].swap(0, Ordering::Relaxed), CHECKED[2].load(Ordering::Relaxed)]
+    }
+
+    /// The check: the slot of `kept`'s view record is made the usual way next, on this thread.
+    pub(super) fn expect(kept: Made) {
+        EXPECTED.with_borrow_mut(|e| e.push(kept));
+    }
+
+    fn differed(kept: &Made, made: Option<(&Entry, &[u32; 4], u32)>) {
+        CHECKED[1].fetch_add(1, Ordering::Relaxed);
+        if CHECKED[2].fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                key = format_args!("{:#x}", kept.key),
+                kept = ?(kept.entry, kept.words, kept.stride),
+                made = ?made,
+                wrap_id = kept.wrap_id,
+                named = ?kept.named,
+                "VICTORY_HEAP_SYNC_CACHE_CHECK: a slot made the usual way is not what was kept for its view record"
+            );
+        }
+    }
+
+    /// The check: the slot of view record `key` was just made the usual way
+    /// as `entry`, `words`, `stride`; compared with what was found kept for
+    /// it, if this thread expects it ([`expect`]).
+    pub(super) fn check(key: u64, entry: &Entry, words: &[u32; 4], stride: u32) {
+        if !checking() {
+            return;
+        }
+        let Some(kept) = EXPECTED.with_borrow_mut(|e| e.iter().position(|m| m.key == key).map(|i| e.swap_remove(i))) else { return };
+        CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        if (&kept.entry, &kept.words, kept.stride) != (entry, words, stride) {
+            differed(&kept, Some((entry, words, stride)));
+        }
+    }
+
+    /// The check: the slots this thread expected are all made; one that the
+    /// usual way did not come to make counts as differing.
+    pub(super) fn all_made() {
+        if !checking() {
+            return;
+        }
+        for kept in EXPECTED.with_borrow_mut(std::mem::take) {
+            CHECKED[0].fetch_add(1, Ordering::Relaxed);
+            differed(&kept, None);
+        }
     }
 
     /// Keeps `made` (in the place of whatever record was there).
@@ -1360,7 +1472,7 @@ impl MetalHeap {
                         None
                     };
                     let (d, n) = match kept {
-                        Some(kept) => {
+                        Some(kept) if !made::checking() => {
                             found += 1;
                             let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
                             if let Some(started) = timer {
@@ -1368,9 +1480,16 @@ impl MetalHeap {
                             }
                             written
                         }
-                        None => {
+                        kept => {
+                            // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way and compared.
+                            if let Some(kept) = kept {
+                                found += 1;
+                                made::expect(kept);
+                            }
                             let view = view_at(i, generation);
-                            self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds)
+                            let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
+                            made::all_made();
+                            written
                         }
                     };
                     drop_item = d;
@@ -1436,7 +1555,15 @@ impl MetalHeap {
                             asked += 1;
                             // mac: every 64th asking of a thread is timed (log only).
                             let timer = stats::kind_timer();
-                            if let Some(kept) = made::get(key, &mut stale) {
+                            if let Some(kept) = made::get(key, &mut stale).filter(|kept| {
+                                // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way below and compared.
+                                let check = made::checking();
+                                if check {
+                                    found += 1;
+                                    made::expect(*kept);
+                                }
+                                !check
+                            }) {
                                 found += 1;
                                 let (drop_item, use_item) = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
                                 if let Some(started) = timer {
@@ -1467,6 +1594,7 @@ impl MetalHeap {
                         }
                     }
                 }
+                made::all_made();
                 pos = end_pos;
             }
             #[cfg(test)]
@@ -1705,6 +1833,10 @@ impl MetalHeap {
         };
         let has_view = view.is_some();
         let words_made = timer.map(|_| std::time::Instant::now());
+        if keeping {
+            // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`; one load without it): against what was found kept.
+            made::check(key, &entry, &words, stride);
+        }
         if keeping
             && has_view
             && let Some(named) = meta.named
@@ -5232,6 +5364,33 @@ mod tests {
         forget_made(index, spent);
         assert_eq!(made::get(of_resource, &mut stale), None);
         assert!(made::get(key, &mut stale).is_some());
+
+        // `VICTORY_HEAP_SYNC_CACHE_CHECK=1`: a slot found kept is made the usual way and compared with
+        // what was kept. What is kept right: no difference. What is kept wrong (the mark): the slot is
+        // right all the same, one difference is counted, and the record is kept anew as made.
+        made::TEST_CHECK.store(true, Ordering::Relaxed);
+        let [.., before] = made::take_checked();
+        record(3);
+        sync();
+        assert_eq!(entry_at(3), again);
+        let [.., same] = made::take_checked();
+        assert_eq!(same, before, "what was kept right differed");
+        made::put(made::Made { entry: Entry { metadata: 64, ..kept.entry }, ..kept });
+        record(4);
+        sync();
+        assert_eq!(entry_at(4), again, "written from what was kept, with the check on");
+        let [.., after] = made::take_checked();
+        assert_eq!(after, before + 1, "the wrong record kept was not counted");
+        assert_eq!(made::get(key, &mut stale).expect("kept anew by the usual way").entry, again);
+        made::TEST_CHECK.store(false, Ordering::Relaxed);
+        let line = made::line(10.0, 25, [30, 640], Some([400, 1, 3]));
+        assert_eq!(
+            line,
+            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned 2.5 wraps a frame that their segment had \
+             not pinned; places may have moved 3.0 times a frame, wraps or spans went 64.0 times a frame; check \
+             (VICTORY_HEAP_SYNC_CACHE_CHECK=1): 40 slots a frame found kept and made the usual way, 1 of them not as kept (3 since the start)"
+        );
+        assert!(made::line(10.0, 0, [0, 0], None).ends_with("wraps or spans went 0.0 times a frame"));
 
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
