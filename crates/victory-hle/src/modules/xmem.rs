@@ -912,9 +912,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // mac (`VICTORY_METAL_PHYS_LAZY=map`): a large allocation in sections
         // of `phys_lazy_pages` pages made resident when first mapped.
         let lazy = victory_gpu::phys_lazy_on() && n >= victory_gpu::phys_lazy_least();
-        let Some(sections) = allocate_sections(n, if lazy { victory_gpu::phys_lazy_pages() } else { n }, |pages| {
+        // mac (`VICTORY_METAL_ALIAS_LAZY=1`): the pool of render targets in
+        // sections of 1 MiB resident when the GPU reaches them, whatever
+        // `VICTORY_METAL_PHYS_LAZY` says of the rest.
+        let pool = victory_gpu::alias_lazy_pool(n);
+        let limit = if pool {
+            victory_gpu::alias_lazy_section_pages
+        } else if lazy {
+            victory_gpu::phys_lazy_pages()
+        } else {
+            n
+        };
+        let Some(sections) = allocate_sections(n, limit, |pages| {
             let size = pages * PAGE;
-            let metal_heap = if lazy {
+            let metal_heap = if pool {
+                victory_gpu::MetalPhysicalHeap::new_lazy_pool(size)?
+            } else if lazy {
                 victory_gpu::MetalPhysicalHeap::new_lazy(size)?
             } else {
                 victory_gpu::MetalPhysicalHeap::new(size)?
@@ -1542,7 +1555,7 @@ pub fn window_views(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
 fn waiting_sections<'a>(slices: impl Iterator<Item = &'a Slice>) -> Vec<Arc<Section>> {
     let mut waiting: Vec<Arc<Section>> = Vec::new();
     for slice in slices {
-        if slice.section.metal.as_ref().is_some_and(|m| m.waits())
+        if slice.section.metal.as_ref().is_some_and(|m| m.waits_for_a_view())
             && !waiting.iter().any(|s| Arc::ptr_eq(s, &slice.section))
         {
             waiting.push(slice.section.clone());
@@ -2876,6 +2889,44 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
         }
         assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_METAL_ALIAS_LAZY=1`; run with `_PAGES=40`): the
+    /// allocation of the render targets' pool is made of sections of 16
+    /// pages, and mapping views of them makes none resident: they wait for
+    /// the GPU. Another allocation is as ever.
+    #[test]
+    fn the_pools_sections_are_not_made_resident_by_mapping() {
+        if !victory_gpu::alias_lazy_pool(40) || !victory_gpu::metal_physical_heaps() {
+            println!("SKIPPED the_pools_sections_are_not_made_resident_by_mapping: VICTORY_METAL_ALIAS_LAZY=1, _PAGES=40 and Metal heaps");
+            return;
+        }
+        let pages = allocate(40);
+        let sections: Vec<Arc<Section>> = {
+            let physical = physical();
+            pages.iter().map(|p| physical.pages[p].section.clone()).collect()
+        };
+        let metal = |k: usize| sections[k].metal.as_ref().expect("Metal-backed");
+        assert!(Arc::ptr_eq(&sections[0], &sections[15]) && !Arc::ptr_eq(&sections[15], &sections[16]));
+        assert!(Arc::ptr_eq(&sections[16], &sections[31]) && !Arc::ptr_eq(&sections[31], &sections[32]));
+        assert!(Arc::ptr_eq(&sections[32], &sections[39]), "sections of 16, 16 and 8 pages");
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        // Pages 14-17: across the first two sections.
+        assert_eq!(XMemMapPhysicalPages(at, 4, pages[14..18].as_ptr()), at);
+        assert!([0, 16, 32].into_iter().all(|k| metal(k).waits() && metal(k).lazy_calls() == Some(0)), "none resident");
+        // SAFETY: mapped read-write: the pages are the sections' own.
+        unsafe {
+            at.cast::<u8>().write(7);
+            assert_eq!(at.cast::<u8>().read(), 7);
+        }
+        assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(40, pages.as_ptr()), 1);
+        // Another allocation: one section, resident as made.
+        let other = allocate(8);
+        let section = physical().pages[&other[0]].section.clone();
+        assert!(!section.metal.as_ref().expect("Metal-backed").waits());
+        assert_eq!(XMemFreePhysicalPages(8, other.as_ptr()), 1);
     }
 
     #[test]

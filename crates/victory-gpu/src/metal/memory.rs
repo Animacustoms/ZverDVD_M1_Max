@@ -1135,6 +1135,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // (XMem has made it so already, before its own lock; this counts a way
     // it did not see, and then commits under XMem's lock, which the caller
     // holds: milliseconds, said in the "lazy sections" line as late).
+    // Not a section of the render targets' pool (`VICTORY_METAL_ALIAS_LAZY`):
+    // that one waits for the GPU (`insert_slice`).
     super::lazy_sections::resident_by_handle(handle);
     // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
     // takes no wrap's place enters under the wraps' lock alone.
@@ -1188,7 +1190,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
     let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
         || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
-    let id = super::pages::added(at as u64, len as u64, gpu, None);
+    // mac (`VICTORY_METAL_ALIAS_LAZY`): a view of a section of the render
+    // targets' pool that still waits for the GPU carries it, as a lazy wrap
+    // does its buffer (one load while there are none).
+    let lazy = lazy_sections::waiting_pool(handle);
+    let id = super::pages::added(at as u64, len as u64, gpu, lazy.clone());
     map.insert(
         at,
         Wrap {
@@ -1200,7 +1206,7 @@ fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, bas
             wrap_id: next_wrap_id(),
             owned: false,
             touched: AtomicBool::new(false),
-            lazy: None,
+            lazy,
         },
     );
     WRAPPED.fetch_add(len as u64, Ordering::Relaxed);

@@ -403,6 +403,10 @@ pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 pub use metal::lazy_sections::{
     least as phys_lazy_least, on as phys_lazy_on, pages as phys_lazy_pages, resident_counts as phys_lazy_resident_counts,
 };
+/// mac: `VICTORY_METAL_ALIAS_LAZY=1`: whether a physical allocation of so
+/// many pages is the title's pool of render targets, to be made of small
+/// sections resident when the GPU reaches them, and such a section's pages.
+pub use metal::lazy_sections::{POOL_SECTION_PAGES as alias_lazy_section_pages, pool_allocation as alias_lazy_pool};
 /// mac: `VICTORY_MEMORY_LEDGER` (log only): whether it is on, and a CPU
 /// cache of a crate above this one for its process line.
 pub use metal::ledger::{cpu_part as ledger_cpu_part, on as ledger_on};

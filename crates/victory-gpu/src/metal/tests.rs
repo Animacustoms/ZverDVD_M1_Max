@@ -2649,6 +2649,57 @@ fn a_large_commit_is_wrapped_as_lazy_steps() {
     assert_eq!(m.errors(), 0);
 }
 
+/// `VICTORY_METAL_ALIAS_LAZY` (`lazy_sections`, lever B): a section of the
+/// render targets' pool is not made resident by a view of it entering the
+/// wraps, as another lazy section is, but by a lookup that hands a view to
+/// GPU work, or by a page of a view named in the page tables; once, for
+/// all its views.
+#[test]
+fn a_pool_section_waits_for_the_gpu_not_for_a_view() {
+    let Some(m) = bridge("a_pool_section_waits_for_the_gpu_not_for_a_view") else { return };
+    const PAGE: usize = 1 << 16;
+    let enter = |heap: &crate::alias::MetalPhysicalHeap, at: &Memory, page: usize| {
+        let (handle, offset, gpu) = heap.slice(page * PAGE);
+        memory::wrap_slice(at.at as usize, PAGE, handle, offset, gpu);
+    };
+    // Another lazy section: resident as its view enters (counted late here: XMem did not ask first).
+    let other = crate::alias::MetalPhysicalHeap::new_lazy(4 * PAGE).expect("lazy section");
+    let at_other = Memory::new(PAGE);
+    enter(&other, &at_other, 0);
+    assert!(!other.waits(), "resident with its first view");
+    memory::unwrap_deferred(at_other.at as usize, PAGE);
+    // The pool's: two views enter, and it still waits.
+    let pool = crate::alias::MetalPhysicalHeap::new_lazy_pool(4 * PAGE).expect("pool section");
+    let (a, b) = (Memory::new(PAGE), Memory::new(PAGE));
+    enter(&pool, &a, 0);
+    enter(&pool, &b, 2);
+    assert!(pool.waits() && !pool.waits_for_a_view());
+    assert_eq!(pool.lazy_calls(), Some(0));
+    pool.resident_now();
+    assert_eq!(pool.lazy_calls(), Some(0), "mapping a view is not what it waits for");
+    // A lookup through one view: resident, once, for both.
+    let place = memory::translate(b.at as u64 + 16, 16).expect("a view");
+    assert_eq!(place.handle, pool.slice(0).0);
+    assert!(!pool.waits());
+    assert_eq!(pool.lazy_calls(), Some(1));
+    assert_eq!(m.resident_args(place.handle).was, 1);
+    memory::translate(a.at as u64, 16).expect("a view");
+    assert_eq!(pool.lazy_calls(), Some(1));
+    // By a page named: another section of the pool.
+    let named = crate::alias::MetalPhysicalHeap::new_lazy_pool(2 * PAGE).expect("pool section");
+    let c = Memory::new(PAGE);
+    enter(&named, &c, 1);
+    assert!(named.waits());
+    pages::name_buffer(c.at as u64, PAGE as u64);
+    assert!(!named.waits(), "resident when its view's page was named");
+    assert_eq!(named.lazy_calls(), Some(1));
+    pages::buffer_released(c.at as u64, PAGE as u64);
+    for at in [&a, &b, &c] {
+        memory::unwrap_deferred(at.at as usize, PAGE);
+    }
+    assert_eq!(m.errors(), 0);
+}
+
 /// The present gaps' count (`pg_shown`, the bridge's): a gap counts for the
 /// picture that ends it, for all and for its kind (own; generated and mixed
 /// as made); one never shown counts no gap; p95/p99 from 0.5 ms bins.
