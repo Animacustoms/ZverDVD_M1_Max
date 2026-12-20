@@ -165,6 +165,10 @@ pub(crate) struct MetalTexture {
     /// `VICTORY_MIPS_ON_CARD`: a mip handle's texture ([`for_handle`]), fed by
     /// the handles' uploads alone.
     pub(crate) card: bool,
+    /// mac (`VICTORY_METAL_ALIAS_SHARE`): the heap of the render targets'
+    /// pool it is placed in, which it holds, and which placement of the
+    /// pool that was (`super::poolheap`).
+    pool: Option<(Arc<super::poolheap::PoolHeap>, u64)>,
 }
 
 #[cfg(test)]
@@ -373,6 +377,10 @@ pub(crate) fn evict_unused(frame: u64) {
     if watch {
         super::evict_watch::report();
     }
+    // mac (`VICTORY_METAL_ALIAS_SHARE`; one load each without it): the
+    // textures of a placement of the pool the title gave back, and the line.
+    evict_stale_pool(frame, min_age);
+    super::poolheap::frame(frame);
     // mac: the targets' count and bytes, for the "metal textures held" line.
     let (mut target_n, mut target_b, mut all_n) = (0u64, 0u64, 0u64);
     let (live_b, unused_b, mut cands) = {
@@ -1731,6 +1739,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         let map = shard.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.as_ref().and_then(|m| m.get(&key))
             && missing(t) == 0
+            && !of_old_pool(t)
         {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
@@ -1756,6 +1765,16 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             super::rt_usage::note_need(t.handle, &t.census, need);
         }
         promote_in(map, &t, need);
+    }
+    // mac (`VICTORY_METAL_ALIAS_SHARE`): one placed for a placement of the
+    // render targets' pool the title has given back is not this resource's:
+    // it leaves the table ([`STALE`] keeps it while something holds it) and
+    // one is made below in the heap of the pool as it is now.
+    if map.get(&key).is_some_and(|t| of_old_pool(t))
+        && let Some(old) = map.remove(&key)
+    {
+        super::poolheap::count(super::poolheap::REPLACED, 1);
+        STALE.lock().unwrap_or_else(|e| e.into_inner()).push((old, crate::frame::current()));
     }
     if let Some(t) = map.get(&key) {
         // Resources at the same memory share its texture, but Metal fixes
@@ -1846,6 +1865,112 @@ pub(crate) fn for_handle(desc: &ResourceDesc, first: u32) -> Option<MetalTexture
     make_as(0, desc, 0, None, Some(first))
 }
 
+/// mac (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): what [`make_as`]
+/// asks Metal for, for a title texture of `desc` with `more` usage than it
+/// needs, before `VICTORY_METAL_RT_LAZY_USAGE` takes any of the usage away:
+/// the format the texture is made in, samples, layers, the
+/// `MTLTextureType`, whether the GPU writes it, and its `MTLTextureUsage`.
+/// What the pool's layout sizes a target by. (The same steps as the head
+/// of [`make_as`]: to be kept in step with it.)
+pub(super) struct Described {
+    pub(super) format: u64,
+    pub(super) samples: u32,
+    pub(super) layers: u32,
+    pub(super) kind: u64,
+    pub(super) target: bool,
+    pub(super) usage: u64,
+}
+
+pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
+    let raw_format = pixel(desc);
+    if raw_format == mtl::INVALID {
+        return None;
+    }
+    let samples = desc.sample_count.max(1);
+    let format = if raw_format == mtl::RGB9E5_FLOAT && samples == 1 { mtl::R32_UINT } else { raw_format };
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    let kind = match desc.dimension {
+        TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_1D => kind::TWO,
+        TEXTURE_2D if samples > 1 && layers > 1 => kind::TWO_MULTISAMPLE_ARRAY,
+        TEXTURE_2D if samples > 1 => kind::TWO_MULTISAMPLE,
+        TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_2D => kind::TWO,
+        TEXTURE_3D => kind::THREE,
+        _ => return None,
+    };
+    let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
+    let upfront_write = if samples == 1 && (target || raw_format == mtl::RGB9E5_FLOAT) && format::shader_writable(format) { 2 } else { 0 };
+    let mut usage = usage_for(desc) | more | upfront_write;
+    if !format::shader_writable(format) {
+        usage &= !2;
+    }
+    Some(Described { format, samples, layers, kind, target, usage })
+}
+
+/// mac (`VICTORY_METAL_ALIAS_SHARE`): whether `t` was placed in the heap of
+/// the render targets' pool for a placement of the pool the title has since
+/// given back (`super::poolheap::stale`): not to be found for a resource of
+/// the pool as it is now.
+fn of_old_pool(t: &MetalTexture) -> bool {
+    t.pool.as_ref().is_some_and(|p| super::poolheap::stale(p.1))
+}
+
+/// mac (`VICTORY_METAL_ALIAS_SHARE`): textures placed for an earlier
+/// placement of the pool, out of [`TEXTURES`] and kept here while a heap
+/// slot or anything else still holds them ([`evict_stale_pool`]), each with
+/// the frame it left the table in.
+static STALE: Mutex<Vec<(Arc<MetalTexture>, u64)>> = Mutex::new(Vec::new());
+
+/// Lets go of the textures of an earlier placement of the pool that
+/// nothing holds any more: no heap slot names one (`live_slots`), nothing
+/// else has it (the list's is its only reference), and it left the table
+/// at least as many frames ago as an unused texture is kept
+/// (`super::evict_limits`). Its heap goes back to the system with the last
+/// texture in it. From [`evict_unused`]'s pass.
+fn evict_stale_pool(frame: u64, min_age: u64) {
+    if !super::poolheap::share() {
+        return;
+    }
+    let gone: Vec<Arc<MetalTexture>> = {
+        let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        if stale.is_empty() {
+            return;
+        }
+        let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *stale).into_iter().partition(|(t, since)| {
+            Arc::strong_count(t) == 1 && t.live_slots.load(Ordering::Acquire) == 0 && frame.saturating_sub(*since) >= min_age
+        });
+        *stale = keep;
+        go.into_iter().map(|(t, _)| t).collect()
+    };
+    if !gone.is_empty() {
+        super::poolheap::count(super::poolheap::STALE_GONE, gone.len() as u64);
+        tracing::info!(
+            gone = gone.len(),
+            "metal render targets' pool: textures of a placement the title gave back let go (VICTORY_METAL_ALIAS_SHARE)"
+        );
+    }
+    // (Dropped with no lock held: each buries its handles.)
+    drop(gone);
+}
+
+/// For `super::poolheap`'s line: the targets in the table, those at an
+/// address of `ranges`, those placed in the pool's heap, and the textures
+/// of an earlier placement still held.
+pub(super) fn targets_in(ranges: &[(usize, usize)]) -> (usize, usize, usize, usize) {
+    let (mut targets, mut inside, mut placed) = (0, 0, 0);
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for t in m.values().filter(|t| t.target) {
+            targets += 1;
+            inside += usize::from(ranges.iter().any(|&(s, e)| s <= t.memory && t.memory < e));
+            placed += usize::from(t.pool.is_some());
+        }
+    }
+    (targets, inside, placed, STALE.lock().unwrap_or_else(|e| e.into_inner()).len())
+}
+
 /// [`make`]; `card`: a mip handle's texture from that level ([`for_handle`]).
 fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey, u64)>, card: Option<u32>) -> Option<MetalTexture> {
     let m = super::metal()?;
@@ -1930,7 +2055,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         Some(l) => (memory, l.size as usize),
         None => (memory, 0),
     };
-    let made = m.texture(TextureArgs {
+    let args = TextureArgs {
         kind,
         format,
         width: (desc.width >> drop).max(1),
@@ -1944,7 +2069,28 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
         ..Default::default()
-    })?;
+    };
+    // mac (`VICTORY_METAL_ALIAS_SHARE`, off unless set): a target of the
+    // title's pool of render targets is placed in the pool's heap, over the
+    // targets the title has share its pages (`super::poolheap`). Only one
+    // that goes into the table (`key`): a texture promoted from another
+    // (`promote_in`) takes that one's texels, which a place over it would
+    // not keep.
+    let placed = if target && drop == 0 && card.is_none() && key.is_some() { super::poolheap::place(memory, &args) } else { None };
+    let placed = placed.and_then(|(heap, offset, placement)| match m.placed_texture(heap.handle(), offset, &args) {
+        Some((made, size)) => {
+            super::ledger::texture_made(made.handle, size);
+            Some((made, (heap, placement)))
+        }
+        None => {
+            super::poolheap::refused();
+            None
+        }
+    });
+    let (made, pool) = match placed {
+        Some((made, pool)) => (made, Some(pool)),
+        None => (m.texture(args)?, None),
+    };
     super::ledger::texture_kind(
         made.handle,
         if card.is_some() {
@@ -2009,6 +2155,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         lazy,
         successor: OnceLock::new(),
         card: card.is_some(),
+        pool,
     })
 }
 
@@ -2958,6 +3105,7 @@ impl MetalTexture {
                         lazy: None,
                         successor: OnceLock::new(),
                         card: false,
+                        pool: None,
                     }));
                 }
                 tracing::info!(
@@ -4015,6 +4163,7 @@ mod tests {
             lazy: None,
             successor: OnceLock::new(),
             card: false,
+            pool: None,
         })
     }
 

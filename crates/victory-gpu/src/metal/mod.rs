@@ -16,6 +16,9 @@ pub(crate) mod frame_thread;
 pub(crate) mod lazy_sections;
 pub(crate) mod ledger;
 pub(crate) mod memory;
+/// mac (`VICTORY_METAL_ALIAS_SHARE`): the title's pool of render targets as
+/// one placement heap.
+pub(crate) mod poolheap;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
 pub(crate) mod pages;
@@ -548,6 +551,52 @@ impl Metal {
             ledger::texture_made(desc.handle, desc.size);
         }
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// The size and alignment a private texture of `desc` takes in a heap
+    /// (`poolheap`, `VICTORY_METAL_ALIAS_SHARE`); `None` for one a heap
+    /// cannot hold.
+    pub(crate) fn heap_texture_size(&self, desc: &TextureArgs) -> Option<(u64, u64)> {
+        let mut a = Self::placed_args(0, desc);
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0 && a.align != 0).then_some((a.size, a.align))
+    }
+
+    /// A private placement heap of `size` bytes, resident until released
+    /// (`poolheap`): its handle and the size it was made with.
+    pub(crate) fn placement_heap(&self, size: u64) -> Option<(Handle, u64)> {
+        let mut a = bridge::PlacedArgs { op: 1, size, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0).then_some((a.handle, a.size))
+    }
+
+    /// A texture of `desc` in placement heap `heap` at `offset` (on the
+    /// alignment [`Metal::heap_texture_size`] gives, its size inside the
+    /// heap): it shares memory with every texture of the heap its range
+    /// meets. Its size in the heap is its second.
+    pub(crate) fn placed_texture(&self, heap: Handle, offset: u64, desc: &TextureArgs) -> Option<(Object, u64)> {
+        let mut a = bridge::PlacedArgs { heap, offset, ..Self::placed_args(2, desc) };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Placed, &mut a) };
+        (a.ok != 0).then_some((Object { handle: a.handle, resource_id: a.resource_id }, a.size))
+    }
+
+    fn placed_args(op: u64, d: &TextureArgs) -> bridge::PlacedArgs {
+        bridge::PlacedArgs {
+            op,
+            kind: d.kind,
+            format: d.format,
+            width: d.width,
+            height: d.height,
+            depth: d.depth,
+            layers: d.layers,
+            levels: d.levels,
+            samples: d.samples,
+            usage: d.usage,
+            ..Default::default()
+        }
     }
 
     /// The bridge's half of the memory ledger (`VICTORY_MEMORY_LEDGER`,

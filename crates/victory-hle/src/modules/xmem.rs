@@ -341,6 +341,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && (victory_gpu::memory_kinds() || victory_gpu::ledger_on()) {
         victory_gpu::memory_kind_region(at as usize, size, asked, flags);
     }
+    // mac (`VICTORY_METAL_ALIAS_SHARE`; one load without it): the
+    // reservation of the title's pool of render targets, and what another
+    // reservation takes of its addresses (`victory_gpu`'s `metal::poolheap`).
+    if !at.is_null() {
+        victory_gpu::alias_pool_reservation(at as usize, size, asked_kind, flags, asked, !base.is_null());
+    }
     // mac (log only; spec_memory_levers2.md step 0): each reservation of
     // 64 KiB pages with its arguments as the title gave them, to tell the
     // title's pool of render targets by them (a neighbouring port knows it
@@ -881,12 +887,45 @@ thread_local! {
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
+    // mac (`VICTORY_METAL_ALIAS_SHARE`): the layout of the render targets'
+    // pool asks what pages are mapped where ([`mapped_pages`]).
+    victory_gpu::alias_pool_pages_from(mapped_pages);
     Mutex::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.
         next_page: FIRST_PAGE,
         ..Default::default()
     })
 });
+
+/// mac (`VICTORY_METAL_ALIAS_SHARE`, `victory_gpu`'s `metal::poolheap`):
+/// each 64 KiB page of `[from, to)` a view shows now, as its address and
+/// the physical page it shows, named by its section and its place there.
+/// `false`, with nothing listed, while a mapping call holds the table: the
+/// asker holds locks of `victory_gpu`'s that such a call takes after this
+/// one, and does not wait for it. (After winmac's, GPL-3.0,
+/// crates/winmac-hle/src/modules/xmem.rs.)
+fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let first = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|(base, (len, _))| **base + *len > from)
+        .map_or(from, |(&base, _)| base);
+    for (&base, (len, slice)) in physical.views.range(first..to) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
+        while at < (base + len).min(to) {
+            out.push((at, [section, slice.index + (at - base) / PAGE]));
+            at += PAGE;
+        }
+    }
+    true
+}
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
