@@ -719,6 +719,14 @@ pub(crate) fn unmarked(slots: usize) -> Option<Ours> {
     Some(marks)
 }
 
+/// Whether a buffer or window covers a page `[start, start + len)` touches
+/// (tests: the page state is the process's, and a window stays for the run).
+#[cfg(test)]
+pub(crate) fn tests_covered(start: u64, len: u64) -> bool {
+    let o = owners();
+    pages(start, len).any(|(page, _)| o.covered_at(page << PAGE_SHIFT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

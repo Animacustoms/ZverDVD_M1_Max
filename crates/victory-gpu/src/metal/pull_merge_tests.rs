@@ -116,10 +116,25 @@ struct Draw {
     pipe: usize,
     /// Arguments outside the user data.
     other: u64,
+    /// Not 0: an indirect draw whose record is (`n00`, 0, 0) ([`n00`]).
+    n00: u32,
 }
 
 const fn d(groups: u32) -> Draw {
-    Draw { groups, direct: false, pipe: 0, other: 0 }
+    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0 }
+}
+
+/// Whether the bridge runs an indirect mesh record (n, 0, 0) as (n, 1, 1):
+/// `VICTORY_METAL_MESH_N00=1` in the shell's environment (the bridge reads
+/// that one).
+fn mesh_n00() -> bool {
+    std::env::var("VICTORY_METAL_MESH_N00").is_ok_and(|v| v == "1")
+}
+
+/// An indirect draw whose record is (`n`, 0, 0): `n` groups with
+/// `VICTORY_METAL_MESH_N00=1`, none without.
+fn n00(n: u32) -> Draw {
+    Draw { n00: n, ..d(if mesh_n00() { n } else { 0 }) }
 }
 
 const fn direct(groups: u32) -> Draw {
@@ -247,9 +262,19 @@ impl Bench {
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
             } else {
-                // SAFETY: the GPU is idle; the buffer holds 4096 records. An
-                // empty draw's are (5, 0, 1): no group whatever x says.
-                unsafe { args.add(i).write(if draw.groups == 0 { [5, 0, 1, 0] } else { [draw.groups, 1, 1, 0] }) };
+                // An empty draw's are (5, 0, 1): no group whatever x says;
+                // with `VICTORY_METAL_MESH_N00=1`, where x says, (0, 5, 1).
+                let record = if draw.n00 != 0 {
+                    [draw.n00, 0, 0, 0]
+                } else if draw.groups != 0 {
+                    [draw.groups, 1, 1, 0]
+                } else if mesh_n00() {
+                    [0, 5, 1, 0]
+                } else {
+                    [5, 0, 1, 0]
+                };
+                // SAFETY: the GPU is idle; the buffer holds 4096 records.
+                unsafe { args.add(i).write(record) };
                 s.indirect(Indirect::Mesh { threads: f.threads }, (self.args.handle, 16 * i as u64), 16, 1, None, 1 << 20);
             }
         }
@@ -504,6 +529,33 @@ fn pulled_draws_in_runs_write_what_they_write_one_by_one() {
     let merging = is("VICTORY_METAL_PULL_MERGE", "1") && !is("VICTORY_METAL_AB", "merge");
     println!("pulled draws: runs merged: {merging}");
     cases(merging);
+}
+
+/// `VICTORY_METAL_MESH_N00`: an indirect mesh draw whose record is (2, 0, 0)
+/// draws what one of (2, 1, 1) draws with the switch in the shell's
+/// environment, and nothing without it; between two other draws it leaves
+/// theirs where they were. A record of (0, 5, 1) draws nothing either way
+/// (`d(0)` with the switch). Run it with and without the switch, and each
+/// with and without the mesh pull, which has the kernel of its own for a
+/// record's groups (without it the clamp's kernel works them out).
+#[test]
+fn a_mesh_record_of_n_0_0_draws_only_with_the_switch() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_mesh_record_of_n_0_0_draws_only_with_the_switch: no Metal bridge or converter");
+        return;
+    }
+    let on = mesh_n00();
+    println!("mesh records (n, 0, 0): run as (n, 1, 1): {on}");
+    let mut b = Bench::new(metal().expect("the bridge"));
+    let drawn = |p: &[[f32; 4]]| p.iter().filter(|t| t[0] != 0.0).count();
+    let (whole, empty, record) = (b.picture(&[d(2)], 0), b.picture(&[d(0)], 0), b.picture(&[n00(2)], 0));
+    assert!(drawn(&whole) > 0, "a record of (2, 1, 1) draws");
+    assert_eq!(drawn(&empty), 0, "an empty record draws nothing");
+    assert!(record == if on { whole } else { empty }, "a record of (2, 0, 0) alone: {} texels drawn, switch {on}", drawn(&record));
+    let (with, without, between) =
+        (b.picture(&[d(1), d(2), d(3)], 0), b.picture(&[d(1), d(0), d(3)], 0), b.picture(&[d(1), n00(2), d(3)], 0));
+    assert!(with != without, "the draw in the middle shows");
+    assert!(between == if on { with } else { without }, "a record of (2, 0, 0) between two draws, switch {on}");
 }
 
 /// Copies beside compute work and pulled draws, one after another in one

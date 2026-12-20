@@ -31,6 +31,29 @@ impl Memory {
         Memory { at: at.cast(), len }
     }
 
+    /// As `new`, at the start of a 4 MiB window that is all this test's and
+    /// that the page tables name nothing in: no other test of the process
+    /// has memory there to leave a window over it (`pages::name_holding`'s
+    /// windows stay for the run), so what is wrapped here is named only when
+    /// this test names it.
+    fn apart(len: usize) -> Memory {
+        const WINDOW: usize = 4 << 20;
+        assert!(len <= WINDOW);
+        loop {
+            // SAFETY: a reservation of our own; one found named stays reserved, so the next is elsewhere.
+            let room = unsafe { VirtualAlloc(std::ptr::null(), 2 * WINDOW, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(room, 0);
+            let at = (room + WINDOW - 1) & !(WINDOW - 1);
+            if pages::tests_covered(at as u64, WINDOW as u64) {
+                continue;
+            }
+            // SAFETY: inside the reservation above.
+            let at = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            return Memory { at: at.cast(), len };
+        }
+    }
+
     fn bytes(&self) -> &mut [u8] {
         // SAFETY: our committed pages; tests read them only when the GPU is done.
         unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
@@ -2543,7 +2566,7 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     let lazily = |memory: &Memory| memory::wrap_committed_as(memory.at as usize, memory.len, true, (true, false));
     let state = |memory: &Memory| memory::tests_wrap(memory.at as usize).expect("wrapped").2;
     // Not CPU-only, or the switch off: as ever.
-    let plain = Memory::new(1 << 16);
+    let plain = Memory::apart(1 << 16);
     memory::wrap_committed_as(plain.at as usize, plain.len, false, (true, false));
     assert_eq!(state(&plain), None);
     memory::unwrap(plain.at as usize, 0);
@@ -2551,14 +2574,14 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     assert_eq!(state(&plain), None);
     memory::unwrap(plain.at as usize, 0);
     // The bridge left it out of the set.
-    let out = Memory::new(1 << 16);
+    let out = Memory::apart(1 << 16);
     lazily(&out);
     assert_eq!(state(&out), Some((true, 0)));
     let handle = memory::tests_wrap(out.at as usize).expect("wrapped").1;
     assert_eq!(m.resident_args(handle).was, 0, "out of the residency set until asked");
     memory::unwrap(out.at as usize, 0);
     // A lookup: resident when it returns, once.
-    let looked = Memory::new(1 << 16);
+    let looked = Memory::apart(1 << 16);
     lazily(&looked);
     assert_eq!(state(&looked), Some((true, 0)));
     let place = memory::translate(looked.at as u64 + 256, 16).expect("wrapped");
@@ -2567,7 +2590,7 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     memory::translate(looked.at as u64, 16).expect("wrapped");
     assert_eq!(state(&looked), Some((false, 1)), "asked once");
     // Four threads look at once: one call, and each is back with it resident.
-    let raced = Memory::new(1 << 16);
+    let raced = Memory::apart(1 << 16);
     lazily(&raced);
     let at = raced.at as u64;
     std::thread::scope(|s| {
@@ -2580,11 +2603,11 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     });
     assert_eq!(state(&raced), Some((false, 1)), "one call for four threads");
     // A page of it named in the page tables: after it was wrapped, and before.
-    let named = Memory::new(1 << 16);
+    let named = Memory::apart(1 << 16);
     lazily(&named);
     pages::name_buffer(named.at as u64, named.len as u64);
     assert_eq!(state(&named), Some((false, 1)), "resident when its page was named");
-    let covered = Memory::new(1 << 16);
+    let covered = Memory::apart(1 << 16);
     pages::name_buffer(covered.at as u64, covered.len as u64);
     lazily(&covered);
     assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages");
@@ -2596,7 +2619,7 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     assert_eq!(m.errors(), 0);
     assert!(looked.bytes()[256..256 + 4096].iter().all(|&x| x == 0x5a));
     // One never reached goes without harm.
-    let never = Memory::new(1 << 16);
+    let never = Memory::apart(1 << 16);
     lazily(&never);
     memory::unwrap(never.at as usize, 0);
     assert!(memory::tests_wrap(never.at as usize).is_none());
@@ -2664,13 +2687,13 @@ fn a_pool_section_waits_for_the_gpu_not_for_a_view() {
     };
     // Another lazy section: resident as its view enters (counted late here: XMem did not ask first).
     let other = crate::alias::MetalPhysicalHeap::new_lazy(4 * PAGE).expect("lazy section");
-    let at_other = Memory::new(PAGE);
+    let at_other = Memory::apart(PAGE);
     enter(&other, &at_other, 0);
     assert!(!other.waits(), "resident with its first view");
     memory::unwrap_deferred(at_other.at as usize, PAGE);
     // The pool's: two views enter, and it still waits.
     let pool = crate::alias::MetalPhysicalHeap::new_lazy_pool(4 * PAGE).expect("pool section");
-    let (a, b) = (Memory::new(PAGE), Memory::new(PAGE));
+    let (a, b) = (Memory::apart(PAGE), Memory::apart(PAGE));
     enter(&pool, &a, 0);
     enter(&pool, &b, 2);
     assert!(pool.waits() && !pool.waits_for_a_view());
@@ -2687,7 +2710,7 @@ fn a_pool_section_waits_for_the_gpu_not_for_a_view() {
     assert_eq!(pool.lazy_calls(), Some(1));
     // By a page named: another section of the pool.
     let named = crate::alias::MetalPhysicalHeap::new_lazy_pool(2 * PAGE).expect("pool section");
-    let c = Memory::new(PAGE);
+    let c = Memory::apart(PAGE);
     enter(&named, &c, 1);
     assert!(named.waits());
     pages::name_buffer(c.at as u64, PAGE as u64);
