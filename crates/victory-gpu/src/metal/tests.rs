@@ -2611,6 +2611,16 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     pages::name_buffer(covered.at as u64, covered.len as u64);
     lazily(&covered);
     assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages");
+    // And where the pages were named as a window around an address no buffer
+    // holds (`pages::name_holding`, 4 MiB kept for the run): a wrap made in
+    // the window afterwards is resident as it enters. (What made this test
+    // fail in the whole suite before `Memory::apart`, here on purpose; the
+    // address named is in this test's own reservation, two pages on.)
+    let windowed = Memory::apart(1 << 16);
+    pages::name_holding(windowed.at as u64 + (2 << 16), 1);
+    lazily(&windowed);
+    assert_eq!(state(&windowed), Some((false, 1)), "resident as it entered a window named before");
+    memory::unwrap(windowed.at as usize, 0);
     // The GPU writes one that a lookup made resident.
     let mut s = Stream::default();
     s.fill(place.handle, place.offset, 4096, 0x5a);
