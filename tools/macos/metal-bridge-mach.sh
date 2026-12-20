@@ -299,13 +299,16 @@ static NTSTATUS thread_cpu(void *p)
 {
     struct thread_cpu_args *a = p;
     // (Not clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta it answered in the processor's ticks, 41.67 ns each.)
-    mach_port_t me = mach_thread_self();
+    // The thread's port is kept for it (one right a thread, never given back): with VICTORY_METAL_CORE_WAIT=1 this is
+    // asked at every Reset and Close, some 180 lists a frame, and then a call is one thread_info (Timur's review of
+    // 19 December).
+    static __thread mach_port_t me;
+    if (!me) me = mach_thread_self();
     thread_extended_info_data_t ex; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
     const int known = !thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&ex, &c);
     a->ns = known ? ex.pth_user_time + ex.pth_system_time : 0;
     a->base = known ? (u64)ex.pth_priority + 1 : 0;
     a->current = known ? (u64)ex.pth_curpri + 1 : 0;
-    mach_port_deallocate(mach_task_self(), me);
     return 0;
 }
 
