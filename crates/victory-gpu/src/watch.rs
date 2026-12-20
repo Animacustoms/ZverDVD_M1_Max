@@ -2413,7 +2413,7 @@ fn install() {
                 let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
                 open_under_lock(at / PAGE);
                 fault(0);
-                crate::streamed::faulted(at);
+                // (Not `streamed::faulted`: a write of ours under the lock, not the title's.)
                 crate::memory_kinds::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

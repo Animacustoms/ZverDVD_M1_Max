@@ -19,9 +19,10 @@
 //! where the placement is replaced; here it runs). Only offsets and short
 //! byte patterns of the build are stored here (docs/asset-policy.md).
 //!
-//! A line every 5 s while anything is placed: the counts, and where the
-//! title's views of each window lie by its physical section (which of its
-//! allocations the streaming pool is).
+//! A line every 5 s while anything is placed: the windows, the ranges live
+//! (and the counts, unless the delivery log takes them per frame); once a
+//! minute also where the title's views of each window lie by its physical
+//! section (which of its allocations the streaming pool is), timed.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -190,6 +191,17 @@ fn maybe_report() {
         }
         *last = Some(Instant::now());
     }
+    // The views once a minute (a walk of every view of both windows), timed.
+    static VIEWS_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = VIEWS_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            tracing::info!("streamed final {}", streamed::line());
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let started = Instant::now();
     let w = streamed::seen_windows();
     let views = |base: usize| -> String {
         if w.size == 0 {
@@ -207,7 +219,11 @@ fn maybe_report() {
             .join(", ")
     };
     let (a, b) = (views(w.cpu), if w.gpu == w.cpu { "the same".to_owned() } else { views(w.gpu) });
-    tracing::info!("streamed final {}; views of window A: {a}; of window B: {b}", streamed::line());
+    let took = started.elapsed().as_secs_f64() * 1e3;
+    tracing::info!(
+        "streamed final {}; views of window A: {a}; of window B: {b} (looked at in {took:.1} ms, once a minute)",
+        streamed::line()
+    );
 }
 
 /// The start-up line's text, after the `streamed` label.

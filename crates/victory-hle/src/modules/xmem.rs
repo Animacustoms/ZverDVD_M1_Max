@@ -1459,27 +1459,38 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// `[from, to)` by the physical section they show, the largest first: the
 /// section's bytes, the pages shown there (with repeats) and the distinct
 /// pages of the section shown. For telling which of the title's physical
-/// allocations its streaming pool's window is.
+/// allocations its streaming pool's window is. Under the lock only the
+/// views are copied (other threads' maps and unmaps wait for it); they are
+/// summed after.
 pub fn window_views(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
-    let physical = physical();
-    let mut by: Vec<(*const Section, usize, u64, std::collections::BTreeSet<usize>)> = Vec::new();
-    // Views do not overlap: the one holding `from` and those starting in the range.
-    let before = physical.views.range(..from).next_back().filter(|(&b, (l, _))| b + l > from);
-    for (&base, (len, slice)) in before.into_iter().chain(physical.views.range(from..to)) {
-        let key = Arc::as_ptr(&slice.section);
+    // (section, its bytes, the view's first page in it, pages in the range)
+    let views: Vec<(usize, usize, usize, usize)> = {
+        let physical = physical();
+        // Views do not overlap: the one holding `from` and those starting in the range.
+        let before = physical.views.range(..from).next_back().filter(|(&b, (l, _))| b + l > from);
+        before
+            .into_iter()
+            .chain(physical.views.range(from..to))
+            .map(|(&base, (len, slice))| {
+                // Only the part inside the range.
+                let first = (base.max(from) - base) / PAGE;
+                let last = (base + len).min(to).saturating_sub(base).div_ceil(PAGE);
+                (Arc::as_ptr(&slice.section) as usize, slice.section.size, slice.index + first, last - first)
+            })
+            .collect()
+    };
+    let mut by: Vec<(usize, usize, u64, std::collections::BTreeSet<usize>)> = Vec::new();
+    for (key, size, first, pages) in views {
         let i = match by.iter().position(|b| b.0 == key) {
             Some(i) => i,
             None => {
-                by.push((key, slice.section.size, 0, std::collections::BTreeSet::new()));
+                by.push((key, size, 0, std::collections::BTreeSet::new()));
                 by.len() - 1
             }
         };
-        // Only the part inside the range.
-        let (first, last) = ((base.max(from) - base) / PAGE, (base + len).min(to).saturating_sub(base).div_ceil(PAGE));
-        by[i].2 += (last - first) as u64;
-        by[i].3.extend(slice.index + first..slice.index + last);
+        by[i].2 += pages as u64;
+        by[i].3.extend(first..first + pages);
     }
-    drop(physical);
     let mut out: Vec<(usize, u64, u64)> = by.into_iter().map(|b| (b.1, b.2, b.3.len() as u64)).collect();
     out.sort_by(|a, b| b.0.cmp(&a.0));
     out
