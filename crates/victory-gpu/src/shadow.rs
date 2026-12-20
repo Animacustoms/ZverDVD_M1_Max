@@ -2664,6 +2664,32 @@ pub(crate) fn lookup_epoch() -> u64 {
     LOOKUP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// mac (`VICTORY_METAL_ROOT_KEEP=2`): counts the title buffers that came
+/// and went ([`register`], [`unregister`], under `BUFFERS`' write lock):
+/// all that changes [`buffer_holding`]'s answer, which reads the keys and
+/// ends of `BUFFERS` and `BIG_BUFFERS` and nothing of the copies, of
+/// `ALIASED` or of `LOOSE`, each of which steps [`LOOKUP_EPOCH`] too.
+///
+/// It steps after [`LOOKUP_EPOCH`] has, both under the lock
+/// ([`bounds_changed`]): [`buffer_holding`] answers from its thread's cache
+/// without the lock while `LOOKUP_EPOCH` is the cache's. Stepped first, a
+/// thread could read this epoch as new, be answered the old bounds from
+/// that cache (`LOOKUP_EPOCH` not stepped yet), and keep a place found by
+/// them under the new stamp for the rest of the frame. Stepped after, who
+/// reads it as new reads `LOOKUP_EPOCH` as new after that, finds the cache
+/// another epoch's, and reads the table, which waits for this lock.
+static BOUNDS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn bounds_epoch() -> u64 {
+    BOUNDS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A title buffer came or went: after `lookup_changed` or `changed`, never
+/// before ([`BOUNDS_EPOCH`]), and with `BUFFERS`' write lock still held.
+fn bounds_changed() {
+    BOUNDS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 fn lookup_changed() {
     LOOKUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
@@ -2704,6 +2730,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             .insert((start, resource), end);
     }
     lookup_changed();
+    bounds_changed();
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -2725,6 +2752,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         } else {
             lookup_changed();
         }
+        bounds_changed();
     }
 }
 
