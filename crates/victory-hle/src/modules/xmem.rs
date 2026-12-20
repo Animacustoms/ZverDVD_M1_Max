@@ -1455,6 +1455,36 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     true
 }
 
+/// mac (`VICTORY_STREAMED_FINAL`, log only): the title views in
+/// `[from, to)` by the physical section they show, the largest first: the
+/// section's bytes, the pages shown there (with repeats) and the distinct
+/// pages of the section shown. For telling which of the title's physical
+/// allocations its streaming pool's window is.
+pub fn window_views(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
+    let physical = physical();
+    let mut by: Vec<(*const Section, usize, u64, std::collections::BTreeSet<usize>)> = Vec::new();
+    // Views do not overlap: the one holding `from` and those starting in the range.
+    let before = physical.views.range(..from).next_back().filter(|(&b, (l, _))| b + l > from);
+    for (&base, (len, slice)) in before.into_iter().chain(physical.views.range(from..to)) {
+        let key = Arc::as_ptr(&slice.section);
+        let i = match by.iter().position(|b| b.0 == key) {
+            Some(i) => i,
+            None => {
+                by.push((key, slice.section.size, 0, std::collections::BTreeSet::new()));
+                by.len() - 1
+            }
+        };
+        // Only the part inside the range.
+        let (first, last) = ((base.max(from) - base) / PAGE, (base + len).min(to).saturating_sub(base).div_ceil(PAGE));
+        by[i].2 += (last - first) as u64;
+        by[i].3.extend(slice.index + first..slice.index + last);
+    }
+    drop(physical);
+    let mut out: Vec<(usize, u64, u64)> = by.into_iter().map(|b| (b.1, b.2, b.3.len() as u64)).collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
 /// mac (`VICTORY_METAL_PHYS_LAZY=map`): of `slices`, the sections made
 /// without residency and not resident yet, once each (read under the
 /// physical lock, made resident after it by [`resident_now`]).
@@ -1790,6 +1820,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
     if len == 0 {
         return;
     }
+    // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it).
+    victory_gpu::streamed::unmapped(base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).

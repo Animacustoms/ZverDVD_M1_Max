@@ -334,6 +334,11 @@ pub(crate) fn log(frames: f64) {
         REMAPS_EMPTY.swap(0, Relaxed),
         faults.join("; ")
     );
+    // mac (`VICTORY_STREAMED_FINAL=log|check`; L7-0): the final chunks' counts.
+    #[cfg(windows)]
+    if let Some(line) = crate::streamed::frame_line(frames) {
+        tracing::info!("metal delivery split: streamed final: {line}");
+    }
 }
 
 /// The whole of a texture's second phase, timed while this lives.

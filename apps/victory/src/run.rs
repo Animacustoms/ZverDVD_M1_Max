@@ -235,6 +235,18 @@ pub fn run(
     ) {
         println!("async compute  {line}");
     }
+    // mac: the title's final streamed chunks counted
+    // (`VICTORY_STREAMED_FINAL=log|check`; L7-0, log only), the pager's
+    // functions from the fork of the same base (larp).
+    #[cfg(windows)]
+    if let Some(line) = victory_hle::modules::streamed_final::at_start(
+        std::env::var(victory_hle::modules::streamed_final::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("streamed       {line}");
+    }
     // mac: `VICTORY_MEMORY_LEDGER` (log only): our CPU caches for its
     // process line.
     // (mimalloc's own committed figure is no measure under Wine: it counts

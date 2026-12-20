@@ -58,7 +58,7 @@ mod tls;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
-mod detour;
+pub mod detour;
 #[cfg(windows)]
 pub use detour::{DetourError, replace};
 #[cfg(windows)]

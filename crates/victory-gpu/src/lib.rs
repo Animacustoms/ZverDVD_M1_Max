@@ -254,6 +254,10 @@ mod one_range;
 mod alias_verify;
 #[cfg(windows)]
 mod watch;
+/// mac: `VICTORY_STREAMED_FINAL=log|check` (L7-0, log only): the title's
+/// streamed chunks its pager calls final, counted.
+#[cfg(windows)]
+pub mod streamed;
 #[cfg(windows)]
 mod widened;
 // Whether the host opens heaps over process memory (ignored by default).

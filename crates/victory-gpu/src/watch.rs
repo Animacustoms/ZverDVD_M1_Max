@@ -1329,6 +1329,9 @@ impl Tracked {
         if self.changed.3 && crate::nmt_pages::copies() {
             self.keep_zero_copy_open(&mut whole);
         }
+        // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): the
+        // pages this take guards, whichever way it goes.
+        crate::streamed::guarded(&whole);
         // From notmytempo (`VICTORY_NMT_COPIES=locks`): taken with the guard
         // lock shared if nothing is to be guarded, else what Windows says of
         // the pages to guard, asked before the lock is taken for writing.
@@ -2123,6 +2126,8 @@ impl Drop for Writing {
 /// `kernel_will_write`) around the title's kernel reads into its own
 /// memory and DirectStorage's writes to addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges it meets end first.
+    crate::streamed::ours_written(at, len, crate::streamed::Ours::Disk);
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let bytes = (at, at.saturating_add(len));
@@ -2214,6 +2219,8 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges it meets end.
+    crate::streamed::ours_written(at, len, crate::streamed::Ours::Shaders);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // From notmytempo (`VICTORY_NMT_COPIES=locks`): nothing held there is
     // found with the lock shared; held is marked with it held for writing.
@@ -2393,6 +2400,7 @@ fn install() {
             });
             if again <= 3 {
                 fault(4);
+                crate::streamed::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
@@ -2405,6 +2413,7 @@ fn install() {
                 let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
                 open_under_lock(at / PAGE);
                 fault(0);
+                crate::streamed::faulted(at);
                 crate::memory_kinds::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -2419,6 +2428,7 @@ fn install() {
         drop(why);
         if opened {
             fault(0);
+            crate::streamed::faulted(at);
             crate::hot_pages::faulted(at / PAGE);
             // mac: by the kind of memory (`VICTORY_MEMORY_KINDS`; one load without it).
             crate::memory_kinds::faulted(at);
@@ -2436,6 +2446,7 @@ fn install() {
         }
         if writable(at) {
             fault(1);
+            crate::streamed::faulted(at);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             fault(2);
@@ -2604,6 +2615,12 @@ pub(crate) struct WritingRuns {
 pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
     if runs.is_empty() {
         return WritingRuns { runs: Vec::new() };
+    }
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges they meet end first.
+    if crate::streamed::on() {
+        for &(first, last) in runs {
+            crate::streamed::ours_written(first * PAGE, (last - first) * PAGE, crate::streamed::Ours::CopyBack);
+        }
     }
     let mut g = guards();
     for &(first, last) in runs {

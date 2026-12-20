@@ -1906,6 +1906,12 @@ impl Shadow {
             // SAFETY: `to - from` bytes inside the mapping, just copied.
             t.refreshed(from, unsafe { std::slice::from_raw_parts(at, to - from) });
         }
+        // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): every
+        // copy of title memory, whichever way the update came.
+        if crate::streamed::on() {
+            // SAFETY: as above.
+            crate::streamed::copied(self as *const Self as usize, from, to, unsafe { std::slice::from_raw_parts(at, to - from) });
+        }
         to - from
     }
 }

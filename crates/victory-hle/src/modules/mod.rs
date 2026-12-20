@@ -39,6 +39,8 @@ pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
+pub mod streamed_final;
+#[cfg(windows)]
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
