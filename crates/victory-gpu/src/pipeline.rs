@@ -1009,6 +1009,41 @@ pub(crate) fn pull_more() -> (bool, bool) {
     })
 }
 
+/// `VICTORY_METAL_PULL_CULL=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
+/// default until measured; N-066): a pull variant's compute form leaves out
+/// the triangles wholly outside the clip volume and those facing away where
+/// the draw culls that face (`victory_shader::emit::Options::mesh_pull_cull`).
+/// The bridge reads the same switch and says in each draw's record how it
+/// culls; with `VICTORY_METAL_AB=cull` it says "nothing" in half A, so both
+/// halves run one set of programs. `count`: the forms also count what they
+/// leave out (programs of their own; a measure). The forms for runs
+/// ([`pull_merge`]) are as without it. 0 off, 1 on, 2 on and counted.
+#[cfg(windows)]
+pub(crate) fn pull_cull() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let level = pull_cull_rule(std::env::var("VICTORY_METAL_PULL_CULL").ok().as_deref());
+        let on = if mesh_pull() { level } else { 0 };
+        if on != 0 {
+            tracing::info!(counted = on == 2, "VICTORY_METAL_PULL_CULL: pull variants' compute forms leave out the triangles outside the clip volume and those facing away");
+        } else if level != 0 {
+            tracing::warn!("VICTORY_METAL_PULL_CULL changes nothing without VICTORY_METAL_MESH_PULL=1");
+        }
+        on
+    })
+}
+
+/// [`pull_cull`]'s rule: `1` on, `count` on and counted, anything else off
+/// (as the bridge reads it).
+#[cfg(windows)]
+fn pull_cull_rule(value: Option<&str>) -> u8 {
+    match value {
+        Some("1") => 1,
+        Some("count") => 2,
+        _ => 0,
+    }
+}
+
 /// `VICTORY_METAL_PULL_MERGE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
 /// default until measured): each pull variant also gets its compute form for
 /// a run of draws (`victory_shader::emit::Options::mesh_pull_merged`), and
@@ -1106,17 +1141,30 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
         options.pull_keep = keep;
+        options.mesh_pull_cull = if merged { 0 } else { pull_cull() };
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None
         } else {
-            let (host, from_cache) = crate::shader_cache::host_shader_with(&container, options);
-            let made = host.and_then(|mut host| {
-                let (stride, vertex, compute) =
-                    victory_shader::emit::pull_parts(&host.dxil).ok_or_else(|| "no vertex program in the compute form".to_string())?;
-                host.dxil = compute;
-                Ok((with_resources(&container, host)?, vertex, stride))
-            });
+            let form = |options: victory_shader::emit::Options| {
+                let (host, from_cache) = crate::shader_cache::host_shader_with(&container, options);
+                let made = host.and_then(|mut host| {
+                    let (stride, vertex, compute) =
+                        victory_shader::emit::pull_parts(&host.dxil).ok_or_else(|| "no vertex program in the compute form".to_string())?;
+                    host.dxil = compute;
+                    Ok((with_resources(&container, host)?, vertex, stride))
+                });
+                (made, from_cache)
+            };
+            let (mut made, mut from_cache) = form(options);
+            if options.mesh_pull_cull != 0 && made.is_err() {
+                // (`VICTORY_METAL_PULL_CULL`: a program it does not
+                // translate keeps the form it has without it.)
+                let why = made.as_ref().err().cloned().unwrap_or_default();
+                tracing::info!(mesh = %ms.hash, error = %why, "mesh pull: no compute form that culls; the plain one");
+                options.mesh_pull_cull = 0;
+                (made, from_cache) = form(options);
+            }
             match made {
                 Ok((t, vertex, stride)) => {
                     tracing::debug!(mesh = %ms.hash, from_cache, stride, "mesh pull: compute form translated");

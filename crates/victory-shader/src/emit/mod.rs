@@ -1097,6 +1097,24 @@ pub struct Options {
     /// Cull distances and the other system values are refused as before.
     /// The shader cache keys on it.
     pub mesh_pull_clip: bool,
+    /// Mac (`VICTORY_METAL_PULL_CULL`), with `mesh_pull` and not with
+    /// `mesh_pull_merged`; 0 off, 1 on, 2 on and counted. The compute form
+    /// leaves out the triangles that cannot show. Each thread also puts its
+    /// vertex's position and its primitive's indices in the group's shared
+    /// memory; every way out of the program goes through one end, where,
+    /// behind a group barrier, the thread reads its primitive's three
+    /// positions and writes the indices to the ring: the group's first
+    /// vertex thrice (no area, as for a primitive the title culled) for a
+    /// triangle wholly outside one of the four sides of the clip volume, or
+    /// facing away where the draw culls that face. How the draw culls is in
+    /// dword 3 of its record, written by the host (the bridge's
+    /// `pull_cull_mode`; 0: nothing is left out, the indices are the
+    /// title's). A triangle with a vertex no thread wrote, an index outside
+    /// the group, or an area within what the rasteriser's snapping may turn
+    /// is kept. With 2 the triangles looked at and those left out for either
+    /// reason are counted in three cells of the ring, at the byte in dword
+    /// 14 of the record. The shader cache keys on it.
+    pub mesh_pull_cull: u8,
     /// Mac (`VICTORY_METAL_PULL_MERGE=1`), with `mesh_pull`: the compute form
     /// runs once for a run of 2 to 128 draws whose root arguments differ in
     /// their user data alone; each draw's place in the ring, and so what is
@@ -2012,6 +2030,7 @@ fn emit_form_with(
             mesh_pull: options.mesh_pull,
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
+            mesh_pull_cull: if options.mesh_pull && !options.mesh_pull_merged { options.mesh_pull_cull } else { 0 },
             pull_keep: options.pull_keep.filter(|_| options.mesh_pull && !options.mesh_pull_merged),
             store_guard: options.store_guard,
             store_guard_all: options.store_guard && options.store_guard_all,
@@ -2949,6 +2968,40 @@ mod tests {
             let off = Options { mesh_pull_merged: true, ..Default::default() };
             assert_eq!(make(off).unwrap().dxil, make(Options::default()).unwrap().dxil);
         }
+    }
+
+    /// `Options::mesh_pull_cull`: a compute form that culls, counted or
+    /// not, binds what the plain one does, has the same vertex program and
+    /// is another program; a culled primitive and one with edge flags
+    /// translate; a run's form is as without it, and without `mesh_pull`
+    /// the option does nothing.
+    #[test]
+    fn a_pulled_program_that_culls_binds_as_the_plain_one() {
+        let plain = Options { mesh_pull: true, ..Default::default() };
+        let mut forms = Vec::new();
+        for level in [1, 2] {
+            let cull = Options { mesh_pull_cull: level, ..plain };
+            for make in [
+                (|o| triangle_mesh_with(TRIANGLE, 128, o)) as fn(Options) -> Result<HostShader, ShaderError>,
+                half_output_mesh_with,
+            ] {
+                let (a, b) = (make(plain).unwrap(), make(cull).unwrap());
+                assert_eq!(a.user_data, b.user_data);
+                assert_eq!((&a.root_srvs, &a.root_uavs, &a.root_cbvs), (&b.root_srvs, &b.root_uavs, &b.root_cbvs));
+                let ((s, v, c), (cs, cv, cc)) = (pull_parts(&a.dxil).unwrap(), pull_parts(&b.dxil).unwrap());
+                assert_eq!((s, v), (cs, cv), "one vertex program reads both");
+                assert_ne!(c, cc);
+                forms.push(cc);
+                let off = Options { mesh_pull_cull: level, ..Default::default() };
+                assert_eq!(make(off).unwrap().dxil, make(Options::default()).unwrap().dxil);
+                let run = Options { mesh_pull_merged: true, ..plain };
+                assert_eq!(make(Options { mesh_pull_cull: level, ..run }).unwrap().dxil, make(run).unwrap().dxil);
+            }
+            for prim in [CULL, TRIANGLE | EDGE_FLAGS] {
+                triangle_mesh_with(prim, 32, cull).unwrap();
+            }
+        }
+        assert_ne!(forms[0], forms[2], "the counted form is another program");
     }
 
     /// The scratch ring's vertex: the elements with a register one after
