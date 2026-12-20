@@ -7209,8 +7209,10 @@ static float as_float(u64 bits)
 // clip volume's four sides are left out (whatever the state: they reach no pixel of the viewport). Bits 1 and 2:
 // so are those whose determinant of (x, y, w) is above 0, or below it: only for filled triangles with a face
 // culled and one viewport of a size known here, whose half width and height in 8 pixels are bits 3-12 and 13-22
-// (rounded down, which only widens the form's margin for what the rasteriser's snapping may turn). A determinant
-// above 0 is a triangle clockwise on the screen, the front where the winding is clockwise (MTLWindingClockwise 0);
+// (rounded down, which only widens the form's margin for what the rasteriser's snapping may turn). The form works
+// the determinant out with y up, as clip space has it, and the screen shows that plane unturned: one above 0 is a
+// triangle counter-clockwise on the screen, the front where the winding is counter-clockwise
+// (MTLWindingCounterClockwise 1; the GPU test's picture says so: with the other sign the faces drawn were left out).
 // MTLCullModeFront 1, MTLCullModeBack 2.
 static uint32_t pull_cull_mode(const u64 *raster, const u64 *viewports)
 {
@@ -7219,7 +7221,7 @@ static uint32_t pull_cull_mode(const u64 *raster, const u64 *viewports)
     if (raster[0] != MTLCullModeFront && raster[0] != MTLCullModeBack) return m;
     const float w = as_float(viewports[2]), h = as_float(viewports[2] >> 32);
     if (!(w >= 16.0f && h >= 16.0f && w < 16384.0f && h < 16384.0f)) return m;
-    const int front_above = raster[1] == MTLWindingClockwise, cull_front = raster[0] == MTLCullModeFront;
+    const int front_above = raster[1] == MTLWindingCounterClockwise, cull_front = raster[0] == MTLCullModeFront;
     m |= front_above == cull_front ? 2u : 4u;
     m |= ((uint32_t)w / 16u) << 3 | ((uint32_t)h / 16u) << 13;
     return m;
