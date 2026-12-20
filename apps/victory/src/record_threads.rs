@@ -70,6 +70,29 @@ fn moved(table: &RecordThreads) -> Vec<Moved> {
         .collect()
 }
 
+/// The bytes the block of ours would take for the arrays with every thread
+/// that can be added (the fork's `room` and `move_data`'s span: each array
+/// keeps its address modulo 64, its last row as long as the highest index
+/// byte needs).
+fn block_bytes(table: &RecordThreads) -> usize {
+    use victory_game::record_threads::By;
+    const BUILT: usize = 5;
+    let highest = table.added.iter().copied().max().unwrap_or(0) as usize;
+    table
+        .tables
+        .iter()
+        .map(|t| {
+            let (built, all) = match t.by {
+                By::Slot => (BUILT + 1, highest + 2),
+                By::Worker => (BUILT, highest + 1),
+                By::Thread | By::Rank => (BUILT, 16),
+            };
+            let room = t.len - built * t.stride + all * t.stride;
+            ((t.rva & 63) + room.max(t.len)).next_multiple_of(64)
+        })
+        .sum()
+}
+
 /// Every place of title code the table names with its bytes: (what, offset
 /// in the image, the bytes).
 fn named(table: &'static RecordThreads) -> Vec<(String, u32, &'static [u8])> {
@@ -167,9 +190,10 @@ pub fn at_load(value: Option<&str>, build: &str, base: usize, size: usize) -> (V
             let named_by_table: usize = table.tables.iter().map(|t| t.extra.len() + t.fields.len()).sum();
             if differed.is_empty() {
                 lines.push(format!(
-                    "check, at the load: {arrays} arrays, {} instructions address them as the table says ({wanted}), and {named_by_table} more the table names; no pointer and no image-relative operand reaches one ({:.0} ms)",
+                    "check, at the load: {arrays} arrays, {} instructions address them as the table says ({wanted}), and {named_by_table} more the table names; no pointer and no image-relative operand reaches one ({:.0} ms); moved with room for every thread that can be added they would take a block of {} bytes near the image",
                     found - named_by_table,
-                    started.elapsed().as_secs_f64() * 1e3
+                    started.elapsed().as_secs_f64() * 1e3,
+                    block_bytes(table)
                 ));
             } else {
                 let list: Vec<String> =
@@ -360,6 +384,9 @@ mod tests {
         let places = named(table);
         assert_eq!(places.len(), 3 + 3 + 2 + 6 + 2 + 2 + 8 + 2 + 2 + table.built.len());
         assert!(places.iter().all(|(_, rva, old)| *rva != 0 && !old.is_empty()));
+        // The block: more than the arrays' own bytes, and within what a block near the image holds.
+        let own: usize = table.tables.iter().map(|t| t.len).sum();
+        assert!(block_bytes(table) > own && block_bytes(table) < 16 << 20, "{}", block_bytes(table));
         // The arrays do not overlap.
         let mut spans: Vec<(usize, usize)> = table.tables.iter().map(|t| (t.rva, t.rva + t.len)).collect();
         spans.sort_unstable();
