@@ -148,6 +148,24 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    // mac (`VICTORY_RECORD_THREADS=6|7|8`, off unless set; spec_l6.md step 2):
+    // more recording threads than the title's five, placed here, before any
+    // other patch of the image. A refusal before the first write is said and
+    // the title keeps its five; once the image may be changed, a failure
+    // stops the start.
+    #[cfg(windows)]
+    let record_threads_added = match crate::record_threads::threads_at_load(
+        std::env::var(crate::record_threads::SWITCH).ok().as_deref(),
+        &hash,
+        image.base(),
+    ) {
+        None => false,
+        Some(Ok((line, added))) => {
+            println!("record threads {line}");
+            added
+        }
+        Some(Err(e)) => anyhow::bail!("{e}"),
+    };
     // mac (`VICTORY_RECORD_THREADS=check`, log only; off unless set): whether
     // the fork's table for more recording threads fits this image, looked at
     // here, before any patch, and again before the title starts.
@@ -242,8 +260,12 @@ pub fn run(
     }
     // The title's own async compute switched off (`VICTORY_TITLE_ASYNC_COMPUTE=0`;
     // on unless asked), the switch's store from the fork of the same base (larp).
+    // (With `VICTORY_RECORD_THREADS=6|7|8` placed it is off already, by the
+    // same store: not asked again, its bytes are no longer the expected ones.)
     #[cfg(windows)]
-    if let Some(line) = victory_loader::async_compute::at_start(
+    if record_threads_added {
+        println!("async compute  off: {} placed more recording threads, which need it off", crate::record_threads::SWITCH);
+    } else if let Some(line) = victory_loader::async_compute::at_start(
         std::env::var(victory_loader::async_compute::SWITCH).ok().as_deref(),
         &hash,
         image.base() as u64,
@@ -306,6 +328,13 @@ pub fn run(
         let n =
             victory_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
         println!("masked stores  {n} patched to plain stores");
+        // mac (`VICTORY_RECORD_THREADS=6..8`): stores an earlier patch aimed elsewhere, taken as the image has them.
+        let (from_image, left) = victory_loader::masked::changed_in_image();
+        if from_image != 0 || left != 0 {
+            println!(
+                "masked stores  {from_image} of them changed in the image since the file by their displacement alone: patched as the image has them; {left} changed otherwise: left as they are"
+            );
+        }
     }
     // Every other 256-bit store of the title split into 128-bit halves, from
     // a list made offline (`cargo xtask wide-stores`): Rosetta cannot resume

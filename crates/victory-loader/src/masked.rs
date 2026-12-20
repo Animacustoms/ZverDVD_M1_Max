@@ -563,11 +563,65 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
     Some((code, (rva - s.rva) as usize))
 }
 
+/// mac (`VICTORY_RECORD_THREADS=6..8`; Timur's review of aeeb6157, Z1): the
+/// store that `decode` reads at `at` of the file's `code`, as the image has
+/// it now (`live`: the image's bytes from the store on). The stores are
+/// found in the file, but a patch placed before this one may have changed
+/// one in the image: the move of the title's per-thread arrays aims the
+/// displacement of every instruction that addresses one at the array's new
+/// place. A trampoline made from the file's bytes would then store to where
+/// the array was, with no fault. So: the file's store where the image has
+/// the same bytes; else the image's, if it is the same store but for its
+/// displacement (`true`: taken from the image); else none, and the store is
+/// left as the image has it.
+pub(crate) fn store_now(code: &[u8], at: usize, live: &[u8], decode: fn(&[u8], usize) -> Option<Store>) -> Option<(Store, bool)> {
+    let s = decode(code, at)?;
+    if live.get(..s.len)? == code.get(at..at + s.len)? {
+        return Some((s, false));
+    }
+    let now = decode(live, 0)?;
+    (Store { disp: s.disp, ..now } == s).then_some((now, true))
+}
+
+/// Since the start: stores whose displacement the image has changed since
+/// the file ([`store_now`]: the trampoline is made from the image's), and
+/// stores the image has changed otherwise (left as they are).
+static FROM_IMAGE: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// What [`patch`] found changed in the image since the file: stores taken
+/// with the image's displacement, and stores left alone.
+pub fn changed_in_image() -> (usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (FROM_IMAGE[0].load(Relaxed), FROM_IMAGE[1].load(Relaxed))
+}
+
 /// Patches the stores of the image mapped at `base` that `wanted` picks
 /// to jump to trampolines of plain stores, and returns how many it
 /// patched. Before any title thread runs.
 #[cfg(windows)]
 pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
+    // The image's bytes from `rva` on: as many as an instruction can have, or what the image has left.
+    let live = |rva: u32| -> &'static [u8] {
+        let left = (info.size_of_image as usize).saturating_sub(rva as usize).min(16);
+        // SAFETY: inside the mapped image, which stays mapped; read before any title thread runs.
+        unsafe { std::slice::from_raw_parts((base + u64::from(rva)) as *const u8, left) }
+    };
+    let now = |rva: u32, decode: fn(&[u8], usize) -> Option<Store>| -> Option<Store> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (code, at) = code_at(info, file, rva)?;
+        decode(code, at)?;
+        match store_now(code, at, live(rva), decode) {
+            Some((store, from_image)) => {
+                FROM_IMAGE[0].fetch_add(usize::from(from_image), Relaxed);
+                Some(store)
+            }
+            None => {
+                FROM_IMAGE[1].fetch_add(1, Relaxed);
+                tracing::warn!(rva = format_args!("{rva:#x}"), "a store the image has changed since the file, and not by its displacement alone; left as it is");
+                None
+            }
+        }
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
@@ -577,18 +631,18 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
     let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
         .into_iter()
         .filter(|m| wanted.picks(m.rva))
-        .filter_map(|m| {
-            let (code, at) = code_at(info, file, m.rva)?;
-            Some((m.rva, decode_store(code, at)?))
-        })
+        .filter_map(|m| Some((m.rva, now(m.rva, decode_store)?)))
         .collect();
     // Named RVAs the scan did not find: plain 256-bit stores (#144).
     for &rva in &wanted.rvas {
         if stores.iter().any(|(r, _)| *r == rva) {
             continue;
         }
-        match code_at(info, file, rva).and_then(|(code, at)| decode_wide_move(code, at)) {
+        // (One that is such a store in the file and changed in the image otherwise was said by `now`.)
+        let in_file = code_at(info, file, rva).is_some_and(|(code, at)| decode_wide_move(code, at).is_some());
+        match now(rva, decode_wide_move) {
             Some(store) => stores.push((rva, store)),
+            None if in_file => {}
             None => tracing::warn!(
                 rva = format_args!("{rva:#x}"),
                 "not a masked store or a plain 256-bit store; left as it is"
@@ -729,6 +783,46 @@ mod patch_tests {
             (s.len, s.disp, s.rip_relative(), s.lanes()),
             (9, 0x100, true, 2)
         );
+    }
+
+    /// A store the image has with another displacement than the file (the
+    /// move of the title's arrays aimed it elsewhere) is taken as the image
+    /// has it, and its trampoline stores where the image's would; one the
+    /// image has unchanged is the file's; one that is another instruction
+    /// in the image is left.
+    #[test]
+    fn a_store_aimed_elsewhere_in_the_image_is_taken_from_the_image() {
+        // vmaskmovpd [rip+0x100], xmm1, xmm2 in the file, after two bytes of other code.
+        let file = [0x90, 0x90, 0xc4, 0xe2, 0x71, 0x2f, 0x15, 0x00, 0x01, 0x00, 0x00, 0xc3];
+        let same = &file[2..];
+        assert_eq!(store_now(&file, 2, same, decode_store), Some((decode_store(&file, 2).unwrap(), false)));
+        // The image: the same store, its displacement aimed 0x12345 further.
+        let mut live = file[2..].to_vec();
+        live[5..9].copy_from_slice(&(0x100i32 + 0x12345).to_le_bytes());
+        let (store, from_image) = store_now(&file, 2, &live, decode_store).expect("the same store, moved");
+        assert!(from_image);
+        assert_eq!((store.disp, store.len, store.rip_relative()), (0x100 + 0x12345, 9, true));
+        // The trampoline's `lea rax, [rip + d]` (after push rax, push rcx, pushfq) aims at what the image's store aims at.
+        let (site, at) = (0x1_4000_1000u64, 0x1_3ff0_0000u64);
+        let code = trampoline(&store, site, at).expect("in reach");
+        assert_eq!(&code[..6], &[0x50, 0x51, 0x9c, 0x48, 0x8d, 0x05]);
+        let d = i32::from_le_bytes([code[6], code[7], code[8], code[9]]);
+        assert_eq!((at + 10).wrapping_add_signed(i64::from(d)), site + 9 + 0x100 + 0x12345);
+        // From the file's bytes it would have aimed at the old place.
+        let old = trampoline(&decode_store(&file, 2).unwrap(), site, at).unwrap();
+        let d = i32::from_le_bytes([old[6], old[7], old[8], old[9]]);
+        assert_eq!((at + 10).wrapping_add_signed(i64::from(d)), site + 9 + 0x100);
+        // A displacement from a register, aimed elsewhere: vpmaskmovd [rax+0x100], ymm7, ymm6.
+        let file = [0xc4, 0xe2, 0x45, 0x8e, 0xb0, 0x00, 0x01, 0x00, 0x00];
+        let mut live = file;
+        live[5..9].copy_from_slice(&0x4_0000i32.to_le_bytes());
+        assert_eq!(store_now(&file, 0, &live, decode_store).map(|(s, from)| (s.disp, from)), Some((0x4_0000, true)));
+        // Another register in the image, another instruction, too few bytes: left.
+        let mut other = file;
+        other[4] = 0xb1;
+        assert_eq!(store_now(&file, 0, &other, decode_store), None);
+        assert_eq!(store_now(&file, 0, &[0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90], decode_store), None);
+        assert_eq!(store_now(&file, 0, &file[..4], decode_store), None);
     }
 
     #[test]

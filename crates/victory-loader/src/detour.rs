@@ -263,6 +263,122 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     Ok(())
 }
 
+// mac (`VICTORY_RECORD_THREADS=6..8`, spec_l6.md step 2): `call_site`,
+// `patch` and `call_stub` of the fork of the same base (larp 317dda4c,
+// GPL-3.0-or-later, crates/larp-loader/src/detour.rs), as they are there but
+// for the page's allocator (`crate::tls::near_image`) and the slot's name.
+
+/// `call rel32`.
+const CALL_REL32: u8 = 0xE8;
+
+/// Makes the call at `target` (the five bytes `old`: `E8` and a 32-bit
+/// displacement) call `hook` in place of the function it named; the
+/// arguments and the return are the instruction's own, so `hook` has the
+/// signature of the function it stands in for at this one site. On an error
+/// the code is as it was.
+///
+/// # Safety
+/// `target` is a direct call in mapped code whose bytes are `old`; `hook`
+/// may be called there and lives as long as the process; no thread is
+/// executing those bytes (they go in before the title runs).
+pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if old[0] != CALL_REL32 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = [CALL_REL32; 5];
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
+/// Writes `new` over the bytes `old` of title code at `target` (whole
+/// instructions of the same length). On an error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions, and
+/// `new` is code that may stand there; no thread is executing those bytes
+/// (patches go in before the title runs).
+pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    let len = old.len();
+    if len == 0 || new.len() != len {
+        return Err(DetourError::Length(new.len()));
+    }
+    // SAFETY: mapped code, by contract; made writable for the write and
+    // given its protection back.
+    unsafe {
+        if std::slice::from_raw_parts(target as *const u8, len) != old {
+            return Err(DetourError::OtherCode(target));
+        }
+        let mut before = 0u32;
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
+        VirtualProtect(target as *const _, len, before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+    }
+    Ok(())
+}
+
+/// Puts `stub` (position-independent code that ends in `ret` and leaves
+/// every register the title's code at `target` still needs) in a page of
+/// ours near `target` and writes a call to it over the instructions `old`
+/// there (whole instructions, five bytes or more; what is left of them
+/// becomes no-ops). The stub does what `old` did, and more. On an error the
+/// code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no
+/// branch enters but at their first; `stub` may run in their place; no
+/// thread is executing those bytes (stubs go in before the title runs).
+pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if !(5..=MAX_ENTRY).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > DETOUR_SLOT {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + DETOUR_SLOT <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near_image(target, 0, PAGE).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
+        }
+    };
+    let (page, used) = pages[index];
+    let at = page + used;
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = CALL_REL32;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: our page, executable whenever code in it can run.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, stub.len());
+    }
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    pages[index].1 = used + DETOUR_SLOT;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +486,27 @@ mod tests {
         let short = unsafe { replace(target, &[0xB8, 7, 0, 0], nine as *const () as usize) };
         assert!(matches!(short, Err(DetourError::Length(4))));
         assert_eq!(call(target), 7);
+    }
+
+    /// A stub called in place of the instructions it covers, and a patch of
+    /// whole instructions; other code, an empty stub and another length are
+    /// refused and the code is as it was.
+    #[test]
+    fn a_stub_and_a_patch_stand_in_place_of_the_bytes_named() {
+        let target = function(5);
+        // SAFETY: the five bytes are the whole `mov`; the stub (`mov eax, 77; ret`) returns to the function's `ret`.
+        unsafe { call_stub(target, &[0xB8, 5, 0, 0, 0], &[0xB8, 77, 0, 0, 0, 0xC3]) }.unwrap();
+        assert_eq!(call(target), 77);
+        let left = function(3);
+        // SAFETY: mapped code of ours; each of the first three is refused before anything is written.
+        unsafe {
+            assert!(matches!(call_stub(left, &[0xB8, 4, 0, 0, 0], &[0xC3]), Err(DetourError::OtherCode(_))));
+            assert!(matches!(call_stub(left, &[0xB8, 3, 0, 0, 0], &[]), Err(DetourError::Length(0))));
+            assert!(matches!(patch(left, &[0xB8, 3, 0, 0, 0], &[0xB8, 6, 0, 0]), Err(DetourError::Length(4))));
+            assert!(matches!(patch(left, &[0xB8, 4, 0, 0, 0], &[0xB8, 6, 0, 0, 0]), Err(DetourError::OtherCode(_))));
+            assert_eq!(call(left), 3);
+            patch(left, &[0xB8, 3, 0, 0, 0], &[0xB8, 6, 0, 0, 0]).unwrap();
+        }
+        assert_eq!(call(left), 6);
     }
 }
