@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 33
+#define ABI 34
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1997,11 +1997,21 @@ static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
 static u64 fg_last;
 static double fg_dt = 0.1, fg_fps = -1.0;
+// VICTORY_FRAMEGEN_PACE: the title's frame time for the hold alone, which one long frame does not move: each time
+// between presents counts as the middle one of itself and the two before it (the same weights as fg_dt after that).
+static double fg_dt_pace = 0.1, fg_dt_was[2];
+static double fg_mid3(double a, double b, double c) { return a > b ? (b > c ? b : a > c ? c : a) : (a > c ? a : b > c ? c : b); }
 static double fg_real_fps(void) { return fg_fps; }
 static void fg_tick(void)
 {
     u64 now = now_ns();
-    if (fg_last) { double dt = (double)(now - fg_last) * 1e-9; if (dt > 0.5) dt = 0.5; fg_dt = fg_fps < 0 ? dt : fg_dt * 0.85 + dt * 0.15; fg_fps = 1.0 / fg_dt; }
+    if (fg_last) {
+        double dt = (double)(now - fg_last) * 1e-9; if (dt > 0.5) dt = 0.5;
+        double mid = fg_dt_was[0] > 0.0 && fg_dt_was[1] > 0.0 ? fg_mid3(fg_dt_was[0], fg_dt_was[1], dt) : dt;
+        fg_dt_pace = fg_fps < 0 ? mid : fg_dt_pace * 0.85 + mid * 0.15;
+        fg_dt_was[0] = fg_dt_was[1]; fg_dt_was[1] = dt;
+        fg_dt = fg_fps < 0 ? dt : fg_dt * 0.85 + dt * 0.15; fg_fps = 1.0 / fg_dt;
+    }
     fg_last = now;
 }
 static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
@@ -2148,14 +2158,58 @@ static void fg_presented(int generated, double at)
     }
     os_unfair_lock_unlock(&fg_pace_lock);
 }
-// VICTORY_FRAMEGEN_PACE=<0.1-1>: with a generator each picture is given to the display to hold for at least that
-// share of half the title's frame time before the next takes its place (presentDrawable:afterMinimumDuration:), so
-// two pictures the GPU finished together are not shown one right after the other. Off without it.
+// VICTORY_FRAMEGEN_PACE=<0.1-1>, with a generator. Off without it.
+// - The generated picture of a pair is given to the display to hold before the title's frame takes its place
+//   (presentDrawable:afterMinimumDuration:), so the two are not shown one right after the other: for a whole number of
+//   the display's refreshes, the most that fit in that share of half the title's frame time (fg_hold; the time is
+//   fg_dt_pace). The generated picture itself is held back by nothing. (Until 20 December every picture asked for the
+//   share of half the frame as it was; the display rounds that up to its refresh, 27.5 ms to 33.3 at 120 Hz, a pair
+//   took longer than the title's frame, the pictures queued and four title's frames of five were shown late.)
+// - When the title's next frame came before a pair was shown, the frame is shown at once as before, and the picture
+//   generated to that next frame is not shown: its frame is, at once, and the pairs go on from the one after
+//   (counted, "generated ones not shown" on the "framegen: shown" line).
 static double fg_pace(void)
 {
     static double share = -1.0;
     if (share < 0.0) { const char *v = getenv("VICTORY_FRAMEGEN_PACE"); double x = v ? atof(v) : 0.0; share = x >= 0.1 && x <= 1.0 ? x : 0.0; }
     return share;
+}
+// The display's refresh (s): the main display's mode; 1/60 where it names none.
+static double fg_refresh(void)
+{
+    static double step = 0.0;
+    if (step <= 0.0) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
+        if (mode) CGDisplayModeRelease(mode);
+        step = hz >= 24.0 && hz <= 480.0 ? 1.0 / hz : 1.0 / 60.0;
+    }
+    return step;
+}
+// The refreshes a generated picture is held for: the most whose time is no more than `share` of half of `dt`, the
+// title's frame time, on a display refreshed every `step` seconds (none where not one fits).
+static u64 fg_hold_steps(double dt, double step, double share)
+{
+    if (!(dt > 0.0) || !(step > 0.0) || !(share > 0.0)) return 0;
+    double n = floor(dt * 0.5 * share / step + 1e-6);
+    return n < 1.0 ? 0 : n > 64.0 ? 64 : (u64)n;
+}
+// That as the least time (s) asked of the display: half a refresh short of it, since the display takes the picture
+// away at the first refresh after the time asked.
+static double fg_hold(double dt, double step, double share)
+{
+    u64 n = fg_hold_steps(dt, step, share);
+    return n ? ((double)n - 0.5) * step : 0.0;
+}
+// Tests: fg_hold_steps and fg_hold of `dt`, `step`, `share`; the middle one of `d`.
+struct fg_pace_test_args { double dt, step, share, hold; u64 steps; double d[3], mid; };
+static NTSTATUS fg_pace_test(void *p)
+{
+    struct fg_pace_test_args *a = p;
+    a->steps = fg_hold_steps(a->dt, a->step, a->share);
+    a->hold = fg_hold(a->dt, a->step, a->share);
+    a->mid = fg_mid3(a->d[0], a->d[1], a->d[2]);
+    return 0;
 }
 // VICTORY_FRAMEGEN=mvfg. The generator is vodka-macos's (mathiash98/vodka-macos e64c6ae, GPL-3.0-or-later,
 // crates/larp-gpu/src/mvfg.hlsl and mvfg.rs; there "adapted from larp-macos c97f36cc", a port of the frame generator
@@ -2182,7 +2236,7 @@ static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[3], fg_pin;
 static int fg_latest_gen;
 static u64 fg_context = ~0ull;
-static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
+static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_n_dropped, fg_gpu_ns, fg_gpu_n;
 
 static const char *MVFG_SOURCE =
     "#include <metal_stdlib>\n"
@@ -2895,11 +2949,16 @@ static void fg_report(void)
     fg_off_sum = fg_off_worst = fg_pair_sum = 0.0; fg_off_n = 0;
     os_unfair_lock_unlock(&fg_pace_lock);
     fprintf(stderr, "victory_metal: framegen: shown (since the line before): %llu pairs of %.1f ms; the title's frame off the middle of its pair by %.1f ms "
-            "on average, %.1f at worst (VICTORY_FRAMEGEN_PACE %.2f)\n", pairs, pair * 1e3, off * 1e3, worst * 1e3, fg_pace());
+            "on average, %.1f at worst (VICTORY_FRAMEGEN_PACE %.2f)", pairs, pair * 1e3, off * 1e3, worst * 1e3, fg_pace());
+    if (fg_pace() > 0.0)
+        fprintf(stderr, "; a generated picture held %llu refreshes of %.2f ms (the title's frame taken as %.1f ms), %llu generated ones not shown "
+                "since the start (the title's next frame was there first)", fg_hold_steps(fg_dt_pace, fg_refresh(), fg_pace()), fg_refresh() * 1e3,
+                fg_dt_pace * 1e3, atomic_load(&fg_n_dropped));
+    fprintf(stderr, "\n");
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
-// `l`, the UI and the pill over it.
-static void fg_show(int p, int l)
+// `l`, the UI and the pill over it. `hold` (s, VICTORY_FRAMEGEN_PACE): the least time the picture before it stays.
+static void fg_show(int p, int l, double hold)
 {
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -2938,7 +2997,7 @@ static void fg_show(int p, int l)
             int generated = p == -2;
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) { fg_presented(generated, shown.presentedTime); }];
         }
-        if (fg_mvfg() && fg_pace() > 0.0) [commands presentDrawable:drawable afterMinimumDuration:fg_dt * 0.5 * fg_pace()];
+        if (hold > 0.0) [commands presentDrawable:drawable afterMinimumDuration:hold];
         else [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
@@ -2948,14 +3007,19 @@ static void *fg_thread(void *unused)
 {
     (void)unused;
     u64 seen = 0;
+    int behind = 0; // VICTORY_FRAMEGEN_PACE: the frame before was shown late, the next one having come first
     for (;;) {
         pthread_mutex_lock(&fg_mu);
         while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
-        seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_dt;
+        seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_dt, dt_pace = fg_dt_pace;
         pthread_mutex_unlock(&fg_mu);
+        const double pace = fg_mvfg() ? fg_pace() : 0.0;
+        // VICTORY_FRAMEGEN_PACE: the picture generated to a frame that came before the pair before it was shown is
+        // not shown; the frame is, at once.
+        if (behind) { behind = 0; if (g) { atomic_fetch_add(&fg_n_dropped, 1); fg_show(-1, l, 0.0); continue; } }
         // Above about 25 frames a second a mix adds judder, not smoothness. (mvfg: fg_submit decided, and generated.)
         if (fg_mvfg() ? g : (p >= 0 && dt > 0.04)) {
-            fg_show(fg_mvfg() ? -2 : p, l);
+            fg_show(fg_mvfg() ? -2 : p, l, 0.0);
             // Half a frame on screen, unless the next frame is already here.
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
             u64 ns = (u64)until.tv_nsec + (u64)(dt * 0.5e9);
@@ -2966,9 +3030,12 @@ static void *fg_thread(void *unused)
             pthread_mutex_unlock(&fg_mu);
             // The next frame came first. With a generator the title's frame is still shown, at once and late (its
             // slot is not written before the frame after the next), and only then the frame generated to the next.
-            if (newer) { if (fg_mvfg()) { atomic_fetch_add(&fg_n_skipped, 1); fg_show(-1, l); } continue; }
+            if (newer) { if (fg_mvfg()) { atomic_fetch_add(&fg_n_skipped, 1); fg_show(-1, l, 0.0); behind = pace > 0.0; } continue; }
+            // VICTORY_FRAMEGEN_PACE: the generated picture stays its refreshes before the frame takes its place.
+            fg_show(-1, l, pace > 0.0 ? fg_hold(dt_pace, fg_refresh(), pace) : 0.0);
+            continue;
         }
-        fg_show(-1, l);
+        fg_show(-1, l, 0.0);
     }
     return NULL;
 }
@@ -11795,6 +11862,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     pg_test,
     core_wait,
     placed,
+    fg_pace_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

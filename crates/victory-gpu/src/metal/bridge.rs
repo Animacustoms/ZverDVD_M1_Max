@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 33;
+pub(crate) const ABI: u64 = 34;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +61,8 @@ pub(crate) enum Call {
     PgTest = 28,
     CoreWait = 29,
     Placed = 30,
+    #[cfg(test)]
+    FgPaceTest = 31,
 }
 
 /// `placed` (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): by `op`, 0 the
@@ -124,6 +126,24 @@ pub(crate) struct PgTestArgs {
     pub(crate) kind: [u64; 16],
     pub(crate) at: [f64; 16],
     pub(crate) out: [[u64; 6]; 3],
+}
+
+/// `fg_pace_test` (tests; `VICTORY_FRAMEGEN_PACE`): out, the refreshes
+/// (`steps`) a generated picture is held for and the least time asked of the
+/// display for it (`hold`, s), for a title's frame time `dt`, a display
+/// refreshed every `step` seconds and the switch's `share`; and the middle
+/// one (`mid`) of the three times `d`.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgPaceTestArgs {
+    pub(crate) dt: f64,
+    pub(crate) step: f64,
+    pub(crate) share: f64,
+    pub(crate) hold: f64,
+    pub(crate) steps: u64,
+    pub(crate) d: [f64; 3],
+    pub(crate) mid: f64,
 }
 
 /// `resident` (`VICTORY_METAL_PHYS_LAZY`): a buffer made without residency
