@@ -328,6 +328,13 @@ pub fn run(
         let n =
             victory_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
         println!("masked stores  {n} patched to plain stores");
+        // mac (`VICTORY_RECORD_THREADS=6..8`): stores an earlier patch aimed elsewhere, taken as the image has them.
+        let (from_image, left) = victory_loader::masked::changed_in_image();
+        if from_image != 0 || left != 0 {
+            println!(
+                "masked stores  {from_image} of them changed in the image since the file by their displacement alone: patched as the image has them; {left} changed otherwise: left as they are"
+            );
+        }
     }
     // Every other 256-bit store of the title split into 128-bit halves, from
     // a list made offline (`cargo xtask wide-stores`): Rosetta cannot resume
