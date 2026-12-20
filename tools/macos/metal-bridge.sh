@@ -188,6 +188,17 @@ static int residency_unrequested;
 static NSMutableArray *res_pending_remove;
 static u64 res_last_flush;
 static _Atomic u64 res_commits, res_commit_ns;
+// Views and textures over a buffer let go, which were never in the set: not asked to leave it (the periodic line).
+static _Atomic u64 res_views_out;
+// VICTORY_METAL_RESIDENCY_REMOVE_MAX=<n> (with VICTORY_METAL_RESIDENCY_BATCH=1): a batch takes at most n allocations
+// out of the set and lets them go, under the residency lock inside a submission, and the rest wait for the next
+// submission (WinMac's #414, item 5, takes 256). Unset or 0: the whole batch at once, as before.
+static NSUInteger res_remove_max(void)
+{
+    static long n = -1;
+    if (n < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_REMOVE_MAX"); n = v ? atol(v) : 0; if (n < 0) n = 0; }
+    return (NSUInteger)n;
+}
 static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
 static int detach_on(void);
 static void keep_resident(void);
@@ -3501,7 +3512,13 @@ static NTSTATUS release_now(void *raw)
             atomic_fetch_add(&sb_gone_n, 1);
             atomic_fetch_add(&sb_gone_b, ((id<MTLBuffer>)object).length);
         }
-        if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        // A view of a texture and a texture over a buffer are allocations by their protocol but were never added to the
+        // set (only make_texture's own textures, buffers and heaps are): taking one out did nothing to the set, yet
+        // marked it changed, and the whole set was committed again (WinMac's #429).
+        int view = [object conformsToProtocol:@protocol(MTLTexture)] &&
+                   (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
+        if (view) atomic_fetch_add(&res_views_out, 1);
+        if (!from_heap && !view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             os_unfair_lock_lock(&residency_lock);
             if (res_batch()) {
                 if (!res_pending_remove) res_pending_remove = [NSMutableArray new];
@@ -10851,11 +10868,15 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_lock(&residency_lock);
         if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
-            for (id o in res_pending_remove) [residency removeAllocation:o];
+            // (VICTORY_METAL_RESIDENCY_REMOVE_MAX: the oldest n; with more left the time of the flush stays, so the next
+            // submission goes on with them.)
+            const NSUInteger all = res_pending_remove.count, most = res_remove_max();
+            const NSUInteger take = most && most < all ? most : all;
+            for (NSUInteger i = 0; i < take; i++) [residency removeAllocation:res_pending_remove[i]];
             lg_mark();
-            [res_pending_remove removeAllObjects];
+            [res_pending_remove removeObjectsInRange:NSMakeRange(0, take)];
             lg_mark();
-            res_last_flush = now_ns();
+            if (take == all) res_last_flush = now_ns();
             residency_dirty = 1;
         }
         if (residency_dirty) {
@@ -11595,8 +11616,8 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, idle_ns / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
-    n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms)",
-                  atomic_exchange(&res_commits, 0), commit_ns / 1000000);
+    n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms), views let go without one %llu",
+                  atomic_exchange(&res_commits, 0), commit_ns / 1000000, atomic_exchange(&res_views_out, 0));
     // Per presented frame, to set beside the frame summary's frame_ms and gpu_ms (whose gpu_ms leaves out the present):
     // frame_ms ~ gpu_ms + present gpu + gpu idle; submit is encoding and committing (with the wait for submit_lock).
     if (presents)
