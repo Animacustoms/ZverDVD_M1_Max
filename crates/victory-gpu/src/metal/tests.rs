@@ -2844,6 +2844,46 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
     assert_eq!(own[3], 120_000);
 }
 
+/// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
+/// picture is held for whole refreshes of the display, the most that fit in
+/// the switch's share of half the title's frame time, and the display is
+/// asked for half a refresh less (it rounds up; asking for the share of
+/// half the frame as it is made 27.5 ms into 33.3 at 120 Hz, and a pair
+/// longer than the frame: the owner's session 5). The frame time taken is
+/// the middle one of three, which one long frame does not move.
+#[test]
+fn a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame() {
+    let Some(m) = bridge("a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame") else { return };
+    let ask = |dt: f64, hz: f64, share: f64| {
+        let mut a = bridge::FgPaceTestArgs { dt, step: if hz > 0.0 { 1.0 / hz } else { 0.0 }, share, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+        (a.steps, (a.hold * 1e6).round() as u64)
+    };
+    // 55 ms a frame at 120 Hz: 27.5 ms holds 3 refreshes (25 ms), asked as 2.5 (20.833 ms); two pictures fit the frame.
+    assert_eq!(ask(0.055, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.0588, 120.0, 1.0), (3, 20_833), "29.4 ms is not yet 4");
+    assert_eq!(ask(0.050, 120.0, 1.0), (3, 20_833), "25 ms is 3 whole ones");
+    assert_eq!(ask(0.067, 120.0, 1.0), (4, 29_167));
+    assert_eq!(ask(0.055, 120.0, 0.5), (1, 4_167), "half the share: 13.75 ms");
+    assert_eq!(ask(0.055, 60.0, 1.0), (1, 8_333), "at 60 Hz one refresh fits in 27.5 ms");
+    assert_eq!(ask(0.030, 60.0, 1.0), (0, 0), "not one fits: no hold");
+    assert_eq!(ask(0.055, 120.0, 0.0), (0, 0), "off");
+    assert_eq!(ask(0.055, 0.0, 1.0), (0, 0), "no refresh known");
+    assert_eq!(ask(0.0, 120.0, 1.0), (0, 0));
+    let mid = |d: [f64; 3]| {
+        let mut a = bridge::FgPaceTestArgs { d, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+        a.mid
+    };
+    assert_eq!(mid([0.055, 0.056, 0.180]), 0.056, "one long frame");
+    assert_eq!(mid([0.055, 0.180, 0.056]), 0.056, "the one after it");
+    assert_eq!(mid([0.180, 0.056, 0.055]), 0.056);
+    assert_eq!(mid([0.055, 0.070, 0.071]), 0.070, "a change that stays is taken with its second frame");
+    assert_eq!(mid([0.05, 0.05, 0.05]), 0.05);
+}
+
 /// mac (WinMac's #414, item 1, as it is with us): the bridge's scratch
 /// buffer for a twin's copy into a depth texture grows when a larger copy
 /// comes, and the one before was let go at once, though the command buffer
