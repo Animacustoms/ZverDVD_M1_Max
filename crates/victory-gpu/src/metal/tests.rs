@@ -2383,7 +2383,10 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
     const COLOURS: [[f32; 4]; 3] = [[0.125, 0.0, 0.0, 0.25], [0.0, 0.25, 0.0, 0.25], [0.0, 0.0, 0.5, 0.25]];
     let want = [32u8, 64, 128, 191];
     println!("{name}: VICTORY_METAL_PASS_HOIST {level}, acting {acts}");
-    for barrier in [false, true] {
+    // A barrier before the third pass; or (`closed`) a clear of a buffer at the second pass's end, which opens a
+    // compute encoder and so closes the render encoder inside the group (Timur's review): the third pass makes its
+    // prep again, counted, and draws the same.
+    for (barrier, closed) in [(false, false), (true, false), (false, true)] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -2402,27 +2405,155 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
             s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
             const TRIANGLE: u64 = 3;
             s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 16 * i as u64), 16, 1, None, 1 << 20);
+            if closed && i == 1 {
+                // 16 words at 32 KiB, away from the records.
+                s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+            }
             s.end_pass();
         }
         let before = m.bridge.ph_counts();
+        let broken = m.bridge.ph_broken();
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         let after = m.bridge.ph_counts();
         let counts: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        let broken = m.bridge.ph_broken() - broken;
         let mut pixels = vec![0u8; 64 * 64 * 4];
         m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-        println!("{name}: barrier {barrier}: groups, passes after the first, with prep, taken into the encoder {counts:?}; first pixel {:?}", &pixels[..4]);
-        assert_eq!(wrong, 0, "barrier {barrier}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
-        let expect: [u64; 4] = match (acts, barrier, level) {
-            (false, _, _) => [0; 4],
-            (true, true, 1) => [1, 1, 1, 1],
-            (true, _, _) => [1, 2, 2, 2],
+        println!(
+            "{name}: barrier {barrier}, closed {closed}: groups, passes after the first, with prep, taken into the encoder {counts:?}, \
+             found closed {broken}; first pixel {:?}",
+            &pixels[..4]
+        );
+        assert_eq!(wrong, 0, "barrier {barrier}, closed {closed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        let expect: [u64; 4] = match (acts, barrier, closed, level) {
+            (false, ..) => [0; 4],
+            (true, true, _, 1) => [1, 1, 1, 1],
+            (true, _, true, _) => [1, 2, 2, 1],
+            (true, ..) => [1, 2, 2, 2],
         };
-        assert_eq!(counts, expect, "barrier {barrier}: the group's counts");
+        assert_eq!(counts, expect, "barrier {barrier}, closed {closed}: the group's counts");
+        assert_eq!(broken, u64::from(acts && closed), "barrier {barrier}, closed {closed}: passes found with the encoder closed");
         m.release(target.handle);
     }
     m.release(w.handle);
     m.release(pipeline.handle);
+}
+
+/// `VICTORY_MEMORY_LEDGER`'s half in the bridge (`ledger`, entry 26): the
+/// device's size as its moment read it, the pools' sums, a texture's Metal
+/// size handed back, and the walk of the address space finding the memory
+/// of a wrap of ours resident.
+#[test]
+fn the_ledger_call_reads_the_device_and_the_process() {
+    use bridge::ledger_words as lw;
+    let Some(m) = bridge("the_ledger_call_reads_the_device_and_the_process") else { return };
+    let light = m.ledger(lw::LIGHT);
+    assert!(light.w[lw::DEVICE] > 0 && light.w[lw::WORKING_SET] == 0, "the light call: the device alone");
+    let a = m.ledger(lw::FULL);
+    assert!(a.w[lw::DEVICE] > 0, "no device size");
+    assert_eq!(a.w[lw::DEVICE], a.w[lw::NOW + lw::S_DEVICE]);
+    assert!(a.w[lw::WORKING_SET] > 0);
+    assert!(a.w[lw::NOW + lw::S_FOOTPRINT] > 0 && a.w[lw::NOW + lw::S_RESIDENT] > 0, "no task figures: {:?}", &a.w[lw::NOW..lw::NOW + lw::SNAP]);
+    assert!(a.w[lw::TEX_USED] <= a.w[lw::TEX_HEAPS] && a.w[lw::RT_USED] <= a.w[lw::RT_HEAPS] && a.w[lw::BUF_USED] <= a.w[lw::BUF_HEAPS]);
+    assert_eq!(a.w[lw::REGION_N], 0, "a walk not asked for");
+    // A private 256x256 RGBA8 texture: its size out, at least its texels.
+    const RGBA8_UNORM: u64 = 70;
+    let mut t = TextureArgs { kind: 2, format: RGBA8_UNORM, width: 256, height: 256, usage: 1, storage: 2, ..Default::default() };
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::Texture, &mut t) };
+    assert_ne!(t.ok, 0, "no texture");
+    assert!(t.size >= 256 * 256 * 4, "size {}", t.size);
+    m.release(t.handle);
+    // 32 MiB of ours, every page written, wrapped: resident in the walk.
+    let memory = Memory::new(32 << 20);
+    memory.bytes().fill(1);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let c = m.ledger(lw::WALK);
+    assert!(c.w[lw::REGION_N] > 10, "regions {}", c.w[lw::REGION_N]);
+    let (mut resident, mut size) = (0u64, 0u64);
+    for k in 0..lw::REGION_KINDS {
+        let r = lw::REGIONS + 4 * k;
+        assert!(c.w[r] <= c.w[r + 3] && c.w[r + 1] <= c.w[r + 3], "kind {k}: more resident or dirtied than its size");
+        resident += c.w[r];
+        size += c.w[r + 3];
+    }
+    assert!(resident >= 32 << 20 && size >= resident, "resident {resident} of {size}");
+    m.release(wrapped.handle);
+}
+
+/// `VICTORY_MEMORY_LEDGER`'s lines from the bridge as it stands (printed for
+/// a look with --nocapture): a device line, and with the walk the regions.
+#[test]
+fn the_ledger_lines_come_from_the_bridge() {
+    let Some(m) = bridge("the_ledger_lines_come_from_the_bridge") else { return };
+    let w = m.ledger(bridge::ledger_words::WALK).w;
+    let lines = ledger::tests_lines(&w);
+    for l in &lines {
+        println!("{l}");
+    }
+    assert!(lines[0].starts_with("memory ledger (a test, 0 s), device: allocated"), "{}", lines[0]);
+    assert!(lines.iter().any(|l| l.starts_with("memory ledger, regions (")));
+}
+
+/// `VICTORY_METAL_PHYS_LAZY`'s half in the bridge: a buffer made without
+/// residency is its own (in no heap, even at 32 MiB, which a resident one
+/// would be) and out of the set until `resident` (entry 27), in it after;
+/// one made resident is in it already. A lazy section's buffer goes in once
+/// however many threads ask, and its pages read as zero.
+#[test]
+fn a_buffer_made_without_residency_joins_the_set_when_asked() {
+    let Some(m) = bridge("a_buffer_made_without_residency_joins_the_set_when_asked") else { return };
+    let lazy = m.new_buffer_deferred(32 << 20, buffer_sources::Source::Other).expect("deferred buffer");
+    let first = m.resident_args(lazy.handle);
+    assert_eq!((first.was, first.in_heap), (0, 0), "out of the set and of the heaps until asked");
+    assert_eq!(m.resident_args(lazy.handle).was, 1, "in the set once asked");
+    let resident = m.new_buffer(64 << 20).expect("buffer");
+    assert_eq!(m.resident_args(resident.handle).was, 1, "a buffer made resident is in the set");
+    m.release(lazy.handle);
+    m.release(resident.handle);
+    // A section: four threads ask, one call.
+    let heap = crate::alias::MetalPhysicalHeap::new_lazy(8 << 20).expect("lazy section");
+    assert!(heap.waits());
+    // SAFETY: the section's 8 MiB, live while `heap` is.
+    let bytes = unsafe { std::slice::from_raw_parts(heap.cpu_address() as *const u8, 8 << 20) };
+    assert!(bytes.iter().step_by(4096).all(|&b| b == 0), "zero as Metal makes it");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| heap.resident_now());
+        }
+    });
+    assert!(!heap.waits());
+    assert_eq!(heap.lazy_calls(), Some(1), "one call for four threads");
+    heap.resident_now();
+    assert_eq!(heap.lazy_calls(), Some(1));
+}
+
+/// The present gaps' count (`pg_shown`, the bridge's): a gap counts for the
+/// picture that ends it, for all and for its kind (own; generated and mixed
+/// as made); one never shown counts no gap; p95/p99 from 0.5 ms bins.
+#[test]
+fn present_gaps_count_for_the_picture_that_ends_them() {
+    let Some(m) = bridge("present_gaps_count_for_the_picture_that_ends_them") else { return };
+    // Own at 0, 16 and 33 ms; generated at 41; mixed at 49; never shown; own
+    // at 169 (a gap of 120 ms); generated at 229 (60 ms).
+    let shown = [(0, 1.000), (0, 1.016), (0, 1.033), (1, 1.041), (2, 1.049), (1, 0.0), (0, 1.169), (1, 1.229)];
+    let mut a = bridge::PgTestArgs { n: shown.len() as u64, ..Default::default() };
+    for (i, (kind, at)) in shown.into_iter().enumerate() {
+        a.kind[i] = kind;
+        a.at[i] = at;
+    }
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::PgTest, &mut a) };
+    let [own, made, all] = a.out;
+    assert_eq!(all[..3], [6, 2, 1], "6 gaps, 2 over 50 ms, 1 over 100");
+    assert_eq!(own[..3], [3, 1, 1], "16, 17 and 120 ms end with the title's own");
+    assert_eq!(made[..3], [3, 1, 0], "8, 8 and 60 ms with made ones");
+    assert_eq!(all[5], 120_000, "the longest");
+    assert_eq!(made[5], 60_000);
+    // Of 6 gaps p95 and p99 are the longest; of the own 3, p95 too.
+    assert_eq!((all[3], all[4]), (120_000, 120_000));
+    assert_eq!(own[3], 120_000);
 }

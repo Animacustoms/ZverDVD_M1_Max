@@ -383,6 +383,15 @@ pub use alias_physical::{
 pub use physical_runs::gpu_mode as physical_gpu_mode;
 // mac: `VICTORY_MEMORY_KINDS`.
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
+/// mac: `VICTORY_METAL_PHYS_LAZY=map`: whether the title's large physical
+/// allocations are made of sections made resident when first mapped, their
+/// pages, and the fewest pages an allocation is made so from.
+pub use metal::lazy_sections::{
+    least as phys_lazy_least, on as phys_lazy_on, pages as phys_lazy_pages, resident_counts as phys_lazy_resident_counts,
+};
+/// mac: `VICTORY_MEMORY_LEDGER` (log only): whether it is on, and a CPU
+/// cache of a crate above this one for its process line.
+pub use metal::ledger::{cpu_part as ledger_cpu_part, on as ledger_on};
 #[cfg(windows)]
 pub use native_metal::{
     on as native_metal_on, private_committed as native_private_committed, private_released as native_private_released,

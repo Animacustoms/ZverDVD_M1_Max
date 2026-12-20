@@ -442,6 +442,13 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     Some(id)
 }
 
+/// mac (`VICTORY_MEMORY_LEDGER`, `super::ledger`): `f` asked, under one
+/// lock, whether a page of wrap `id` was ever named in a page table.
+pub(crate) fn with_exposed<R>(f: impl FnOnce(&dyn Fn(u32) -> bool) -> R) -> R {
+    let o = owners();
+    f(&|id| o.ids.get(id as usize).copied().flatten().is_some_and(|n| n.exposed))
+}
+
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
 /// wraps left: its id and the bytes of the page it holds), else to none,

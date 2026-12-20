@@ -1987,6 +1987,35 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+/// mac (`VICTORY_MEMORY_LEDGER`, `crate::metal::ledger`): the store's kept
+/// textures (count, bytes as the ceiling counts them, Metal's size of them by
+/// `size`), its shown ones (count, Metal's size), and the read buffers
+/// (count, bytes). The sizes are looked up after the handles' lock is let go.
+pub(crate) fn ledger_figures(size: &dyn Fn(u64) -> Option<u64>) -> [u64; 7] {
+    let (kept, shown, buffers, buffer_bytes): (Vec<(u64, Option<u64>)>, Vec<Option<u64>>, u64, u64) = with_mips(|m| {
+        let mut kept = Vec::new();
+        let mut shown = Vec::new();
+        for s in m.store.by_name.values() {
+            if s.users == 0 {
+                kept.push((s.bytes, s.hosted.handle()));
+            } else {
+                shown.push(s.hosted.handle());
+            }
+        }
+        (kept, shown, m.buffers.len() as u64, m.buffers.values().map(|b| b.memory.len as u64).sum())
+    });
+    let of = |h: Option<u64>| h.and_then(size).unwrap_or(0);
+    [
+        kept.len() as u64,
+        kept.iter().map(|k| k.0).sum(),
+        kept.iter().map(|k| of(k.1)).sum(),
+        shown.len() as u64,
+        shown.iter().map(|&h| of(h)).sum(),
+        buffers,
+        buffer_bytes,
+    ]
+}
+
 /// The periodic line (`crate::metal::mipcard::drain`, every so many frames,
 /// `frames` since the last): the handles' counts since the last line, what
 /// stands now, the kept textures; and the premises found wrong since the

@@ -13,6 +13,8 @@ pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod frame_thread;
+pub(crate) mod lazy_sections;
+pub(crate) mod ledger;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
@@ -242,7 +244,32 @@ impl Metal {
 
     /// [`Self::new_buffer`] for `source` (mac: the "buffer sources" line).
     pub(crate) fn new_buffer_from(&self, len: usize, source: buffer_sources::Source) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ..Default::default() };
+        self.new_buffer_made(len, source, false)
+    }
+
+    /// [`Self::new_buffer_from`] left out of the residency set, and out of
+    /// the buffer heaps, until [`Self::resident`] (`VICTORY_METAL_PHYS_LAZY`).
+    pub(crate) fn new_buffer_deferred(&self, len: usize, source: buffer_sources::Source) -> Option<SharedBuffer> {
+        self.new_buffer_made(len, source, true)
+    }
+
+    /// A buffer made without residency ([`Self::new_buffer_deferred`]) is
+    /// resident on return: the set committed and asked for on this thread.
+    /// What it took, in ns.
+    pub(crate) fn resident(&self, handle: Handle) -> u64 {
+        self.resident_args(handle).ns
+    }
+
+    /// [`Self::resident`]'s whole answer.
+    pub(crate) fn resident_args(&self, handle: Handle) -> bridge::ResidentArgs {
+        let mut a = bridge::ResidentArgs { handle, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Resident, &mut a) };
+        a
+    }
+
+    fn new_buffer_made(&self, len: usize, source: buffer_sources::Source, deferred: bool) -> Option<SharedBuffer> {
+        let mut a = NewBufferArgs { len: len as u64, ok: if deferred { 2 } else { 0 }, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
         if a.ok != 0 && a.cpu != 0 {
@@ -258,6 +285,7 @@ impl Metal {
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
         buffer_sources::released(handle);
+        ledger::released(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
@@ -504,7 +532,21 @@ impl Metal {
     pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
+        if desc.ok != 0 {
+            ledger::texture_made(desc.handle, desc.size);
+        }
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// The bridge's half of the memory ledger (`VICTORY_MEMORY_LEDGER`,
+    /// [`ledger`]); `census`: with the walk of the address space.
+    /// `how`: `ledger_words::LIGHT`, `FULL` or `WALK`.
+    pub(crate) fn ledger(&self, how: u64) -> bridge::LedgerArgs {
+        let mut a = bridge::LedgerArgs::default();
+        a.w[bridge::ledger_words::CENSUS] = how;
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Ledger, &mut a) };
+        a
     }
 
     /// A view of a texture (another format, type, levels, slices or

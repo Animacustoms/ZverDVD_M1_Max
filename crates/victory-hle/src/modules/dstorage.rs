@@ -38,6 +38,11 @@ mod stats;
 mod store;
 mod unpack;
 
+/// mac: `VICTORY_MEMORY_LEDGER`'s process line: this module's CPU caches.
+pub fn ledger_parts() {
+    victory_gpu::ledger_cpu_part("inflate cache", inflate_cache::held);
+}
+
 /// The factory interface Grand Theft Auto VI asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,

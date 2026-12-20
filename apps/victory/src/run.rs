@@ -224,6 +224,13 @@ pub fn run(
     ) {
         println!("range alloc    {line}");
     }
+    // mac: `VICTORY_MEMORY_LEDGER` (log only): our CPU caches for its
+    // process line.
+    // (mimalloc's own committed figure is no measure under Wine: it counts
+    // its arenas' reservations, 44 GB in a test of 64 MiB held, its peak 0.)
+    if victory_gpu::ledger_on() {
+        victory_hle::modules::dstorage::ledger_parts();
+    }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
     // `VICTORY_UI_SIZE`; each off without it), ported from

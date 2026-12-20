@@ -165,14 +165,25 @@ fn regions() -> &'static RwLock<Regions> {
 
 /// An `XMemVirtualAlloc` that gave `len` bytes at `at`, with the title's
 /// own protection and flags.
+///
+/// mac: kept with `VICTORY_MEMORY_LEDGER` too, for its wraps line
+/// ([`kind_of`]); the counts stay off without this module's switch.
 pub fn region(at: usize, len: usize, protect: u32, flags: u64) {
-    if !on() || at == 0 || len == 0 {
+    if !(on() || crate::metal::ledger::on()) || at == 0 || len == 0 {
         return;
     }
     regions()
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .add(at, len, Kind { protect, flags });
+}
+
+/// mac (`VICTORY_MEMORY_LEDGER`): the title's protection and XMem flags of
+/// the `XMemVirtualAlloc` region that holds `at`; none outside every one.
+pub(crate) fn kind_of(at: usize) -> Option<(u32, u64)> {
+    let r = regions().read().unwrap_or_else(|e| e.into_inner());
+    let k = r.kind_at(at);
+    (k != OTHER).then(|| r.kinds.get(k).map(|(kind, _)| (kind.protect, kind.flags))).flatten()
 }
 
 fn add(at: usize, what: Count, n: u64) {
