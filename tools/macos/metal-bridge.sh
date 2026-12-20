@@ -936,8 +936,8 @@ struct merge_job {
 // (n, 0, 0), which the clamp of the other two counts to at most 1 leaves at no group at all (in the WinMac port the
 // sand next to the camera drew black). (0, y, z) stays empty. In the three kernels that work out a record's groups:
 // the clamp (CLAMP_SOURCE), the draw merge's sums (MERGE_SOURCE) and the mesh pull's prep (PULL_SOURCE), by the
-// macro MESH_N00; a direct draw's groups are the stream's as before. With it VICTORY_METAL_N00_COUNT counts nothing
-// (the draws it counts have groups).
+// macro MESH_N00; a direct draw's groups are the stream's as before. With it VICTORY_METAL_N00_COUNT counts the same
+// records of the mesh pull as without it (x above 0 and y or z 0), which now have groups: the records it gave life.
 static int mesh_n00(void)
 {
     static int on = -1;
@@ -7014,7 +7014,12 @@ static const char *PULL_SOURCE =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (!has) continue;\n"
     "        bool placed = groups != 0u && end <= run[2];\n"
+    // (With VICTORY_METAL_MESH_N00 such a record has groups: counted all the same, the records the switch gave life.)
+    "#ifdef MESH_N00\n"
+    "        if (p.n00 != 0u && j.args_gpu != 0ul) {\n"
+    "#else\n"
     "        if (groups == 0u && p.n00 != 0u && j.args_gpu != 0ul) {\n"
+    "#endif\n"
     "            device const uint *a = (device const uint *)j.args_gpu;\n"
     "            if (a[0] != 0u && (a[1] == 0u || a[2] == 0u)) {\n"
     "                atomic_fetch_add_explicit(&head.n00, 1u, memory_order_relaxed);\n"
