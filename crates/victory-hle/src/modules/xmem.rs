@@ -165,6 +165,8 @@ pub extern "system" fn XMemVirtualAlloc(
     let (lowest, highest) = address_range(flags);
     // mac: the protection as the title asked, before the console bits go.
     let asked = protect;
+    // mac: and the kind (for the reservations' log line below).
+    let asked_kind = kind;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -331,6 +333,22 @@ pub extern "system" fn XMemVirtualAlloc(
     // (And with `VICTORY_MEMORY_LEDGER`, for its wraps line.)
     if !at.is_null() && (victory_gpu::memory_kinds() || victory_gpu::ledger_on()) {
         victory_gpu::memory_kind_region(at as usize, size, asked, flags);
+    }
+    // mac (log only; spec_memory_levers2.md step 0): each reservation of
+    // 64 KiB pages with its arguments as the title gave them, to tell the
+    // title's pool of render targets by them (a neighbouring port knows it
+    // by kind 0x20402000, flags 0x23, protection 0x2404). A handful a run;
+    // the first 64 are said.
+    if placeholder {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(
+                "XMem reservation of 64 KiB pages: {} pages ({} MiB), kind {asked_kind:#x}, flags {flags:#x}, protection {asked:#x}, {} at {at:p}",
+                size / PAGE,
+                size >> 20,
+                if base.is_null() { "placed by us" } else { "at the title's address" },
+            );
+        }
     }
     at
 }
@@ -919,6 +937,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             flags = format_args!("{flags:#x}"),
             "XMemAllocatePhysicalPages"
         );
+        // mac (log only; spec_memory_levers2.md step 0): the title's large
+        // physical allocations (a handful a run), to tell its render
+        // targets' pool by its pages.
+        if n >= 256 {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                tracing::info!("XMem physical allocation: {n} pages ({n:#x}, {} MiB), flags {flags:#x}", (n * PAGE) >> 20);
+            }
+        }
         // mac: `VICTORY_MEMORY_LEDGER`'s sections line (log only).
         if victory_gpu::ledger_on() {
             static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
