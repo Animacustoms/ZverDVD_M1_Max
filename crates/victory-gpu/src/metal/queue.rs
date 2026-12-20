@@ -328,6 +328,30 @@ static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: V
 /// Wakes the completion thread when something is owed.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// mac: submissions of the texture uploads' stream that failed (the stream
+/// did not decode: nothing of it reached the GPU, and the textures it
+/// carried keep what they had), since the start. They went by unsaid.
+static UPLOAD_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// A submission of the uploads' stream failed at `word`: counted, and said
+/// for the first and then every 64th, with the count.
+fn upload_failed(word: u64) {
+    let n = UPLOAD_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+    if upload_failure_said(n) {
+        tracing::error!(word, failed = n, "metal: a stream of texture uploads did not decode; its textures are not updated");
+    }
+}
+
+/// Whether failure `n` (from 1) of the uploads' submissions gets a line.
+fn upload_failure_said(n: u64) -> bool {
+    n == 1 || n.is_multiple_of(64)
+}
+
+/// The uploads' submissions that failed since the start
+/// (`super::Metal`'s frame summary says them when there are any).
+pub(crate) fn upload_errors() -> u64 {
+    UPLOAD_ERRORS.load(Ordering::Relaxed)
+}
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -1070,7 +1094,10 @@ fn workers() {
                                     OWING.notify_one();
                                     serial
                                 }
-                                Err(_) => c.last,
+                                Err(word) => {
+                                    upload_failed(word);
+                                    c.last
+                                }
                             }
                         };
                         record_committed_token(seq, s);
@@ -1180,6 +1207,14 @@ fn can_pay_immediately(c: &CompletionState, completed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed submission of the uploads' stream is said the first time
+    /// and every 64th after it.
+    #[test]
+    fn a_failed_submission_of_uploads_is_said_first_and_every_64th() {
+        let said: Vec<u64> = (1..=200).filter(|&n| upload_failure_said(n)).collect();
+        assert_eq!(said, [1, 64, 128, 192]);
+    }
 
     #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {

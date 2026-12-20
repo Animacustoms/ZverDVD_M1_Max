@@ -862,6 +862,12 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac: submissions of texture uploads that failed, in a line of their own (the summary's
+            // fields stay as the tools that read them know them); none, no line.
+            let failed = queue::upload_errors();
+            if failed > 0 {
+                tracing::warn!(failed, "metal: submissions of texture uploads failed since the start (their textures were not updated)");
+            }
             if crate::pipeline::mesh_pull() {
                 // (made, compute pipeline refused, render pipeline refused), and the
                 // mesh pipelines without a variant by reason.
