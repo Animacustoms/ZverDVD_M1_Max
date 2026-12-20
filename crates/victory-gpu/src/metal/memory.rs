@@ -359,6 +359,78 @@ impl WrapsTable {
 
 /// Wraps by their start.
 static WRAPS: RwLock<WrapsTable> = RwLock::new(WrapsTable::new());
+
+/// mac (`VICTORY_METAL_CORE_WAIT=1`, log only; asked for before deciding on
+/// WinMac's #394, which lets go of [`WRAPS`] while a span is wrapped): what
+/// is timed about [`WRAPS`].
+#[derive(Clone, Copy)]
+enum WrapsWait {
+    /// A writer's wait for the lock.
+    Write,
+    /// The wait for the read lock of the two lookups that may wrap a span
+    /// under it ([`translate_root_view`] and [`checked_place`]).
+    Read,
+    /// The time such a lookup looked for or wrapped a span with the read
+    /// lock held: what a writer, and a reader behind it, may wait for.
+    SpanUnderRead,
+}
+
+/// By [`WrapsWait`]: ns in all, how many, the longest (ns); since the line
+/// before.
+static WRAPS_WAITS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// The clock now if the waits are counted.
+fn wraps_counting() -> Option<std::time::Instant> {
+    super::frame_thread::core_wait().then(std::time::Instant::now)
+}
+
+fn wraps_waited(what: WrapsWait, since: Option<std::time::Instant>) {
+    let Some(since) = since else { return };
+    let ns = since.elapsed().as_nanos() as u64;
+    let of = &WRAPS_WAITS[what as usize];
+    of[0].fetch_add(ns, Ordering::Relaxed);
+    of[1].fetch_add(1, Ordering::Relaxed);
+    of[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// [`WRAPS`] to write, the wait counted.
+fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
+    let since = wraps_counting();
+    let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    wraps_waited(WrapsWait::Write, since);
+    map
+}
+
+/// [`WRAPS`] to read, the wait counted.
+fn wraps_read_counted() -> std::sync::RwLockReadGuard<'static, WrapsTable> {
+    let since = wraps_counting();
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    wraps_waited(WrapsWait::Read, since);
+    map
+}
+
+/// With `VICTORY_METAL_CORE_WAIT=1`: the line of the waits for [`WRAPS`]
+/// since the line before, over `frames` frames (`super::frame_thread`, every
+/// 5 s).
+pub(crate) fn wraps_wait_line(frames: u64) -> String {
+    wraps_wait_text(frames, std::array::from_fn(|what| std::array::from_fn(|i| WRAPS_WAITS[what][i].swap(0, Ordering::Relaxed))))
+}
+
+/// The line from the counts, by [`WrapsWait`]: ns in all, how many, the
+/// longest (ns).
+fn wraps_wait_text(frames: u64, counts: [[u64; 3]; 3]) -> String {
+    let frames = frames.max(1) as f64;
+    let part = |what: WrapsWait| {
+        let [ns, n, longest] = counts[what as usize];
+        format!("{:.3} ms a frame in {n} (longest {:.2} ms)", ns as f64 / 1e6 / frames, longest as f64 / 1e6)
+    };
+    format!(
+        "wraps lock ({frames:.0} frames): writers waited {}; the span lookups waited to read {}, and looked for or wrapped a span with the read lock held {}",
+        part(WrapsWait::Write),
+        part(WrapsWait::Read),
+        part(WrapsWait::SpanUnderRead),
+    )
+}
 /// mac (`VICTORY_METAL_WRAP_CACHE=1`): counts the calls that released a wrap
 /// or a span ([`remove_in`], under `BUILDING`'s write lock), so that a
 /// thread's kept cache of wraps knows that none went since it was filled.
@@ -502,7 +574,7 @@ fn root_view_place(va: u64) -> Option<Place> {
         }
     };
     let va_u = va as usize;
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = wraps_read_counted();
     let Some(Held { start: first, len: first_len, .. }) = map.holding(va_u, false) else {
         MISSES.fetch_add(1, Ordering::Relaxed);
         super::streaming::tick(super::streaming::C::WrapMiss);
@@ -552,7 +624,10 @@ fn root_view_place(va: u64) -> Option<Place> {
                 let Some(next_len) = map.starts(run_end) else { break };
                 run_end += next_len;
             }
-            span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| find(&map, va_u))
+            let building = wraps_counting();
+            let made = span_for_root_view(&map, va_u, first, run_end, lo_limit);
+            wraps_waited(WrapsWait::SpanUnderRead, building);
+            made.or_else(|| find(&map, va_u))
         }
     };
     if let Some(p) = found {
@@ -938,11 +1013,16 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let map = wraps_read_counted();
     let place = find(&map, va as usize);
     let mut is_single = true;
     let found = match place {
-        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
+        Some(p) if (p.left as u64) < len => match {
+            let building = wraps_counting();
+            let made = span(&map, va as usize, len as usize);
+            wraps_waited(WrapsWait::SpanUnderRead, building);
+            made
+        } {
             Some(span) => {
                 is_single = false;
                 Some(span)
@@ -1146,7 +1226,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
     // takes no wrap's place enters under the wraps' lock alone.
     if view_nolock() {
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = wraps_write();
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1167,7 +1247,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     loop {
         // mac: its wait and its hold counted by reason (`crate::mirror_cover`, log only), here and below.
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::WrapSlice);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = wraps_write();
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1384,7 +1464,7 @@ pub(crate) fn wrap_committed_as(at: usize, len: usize, cpu_only: bool, (cpu, lar
 fn wrap_range(m: &super::Metal, at: usize, len: usize, lazy: Option<lazy_sections::Kind>) {
     loop {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Wrap);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = wraps_write();
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
         }
@@ -1910,7 +1990,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     }
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = wraps_write();
         // mac (`VICTORY_METAL_LAZY_WRAPS`): a commit wrapped as steps goes whole.
         let wrapped = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)) } else { Some(len) };
         let len = wrapped.unwrap_or(1);
@@ -1942,7 +2022,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = wraps_write();
         let len = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)).unwrap_or(1) } else { len };
         split_gone(at, len);
         // mac (`VICTORY_PAID_BEFORE_UNMAP`): as in `unwrap`.
@@ -2175,6 +2255,22 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_METAL_CORE_WAIT=1`): the wraps lock's line gives each
+    /// wait per frame, its count and its longest, in the order writers, the
+    /// span lookups' reads, the span under the read lock.
+    #[test]
+    fn the_wraps_lock_line_gives_each_wait_a_frame_with_its_count_and_longest() {
+        let line = wraps_wait_text(10, [[30_000_000, 4, 20_000_000], [1_000_000, 200, 500_000], [0, 0, 0]]);
+        assert_eq!(
+            line,
+            "wraps lock (10 frames): writers waited 3.000 ms a frame in 4 (longest 20.00 ms); the span lookups waited to read \
+             0.100 ms a frame in 200 (longest 0.50 ms), and looked for or wrapped a span with the read lock held 0.000 ms a frame in 0 \
+             (longest 0.00 ms)"
+        );
+        // No frame counted yet: as one.
+        assert!(wraps_wait_text(0, [[2_000_000, 1, 2_000_000], [0; 3], [0; 3]]).contains("(1 frames): writers waited 2.000 ms a frame in 1"));
+    }
 
     #[test]
     fn the_views_enter_without_the_lock_in_half_the_frames_only_when_asked() {
