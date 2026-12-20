@@ -4955,7 +4955,17 @@ mod tests {
         // The first pool is a reservation, and one wrap holds it (a mapped view's).
         crate::watch::metal_physical_reserved(pool_a, pool_len);
         super::super::memory::wrap(pool_a, pool_len);
-        assert_eq!(super::super::memory::wrapped_spans_batch(&[(pool_a, pool_a + size)]), [vec![(pool_a, pool_a + size)]], "not wrapped");
+        // (Said with what the lookup gave and what is wrapped a megabyte to either side: it failed once in
+        // seven runs of the suite, 21 December, with nothing wrapped there, and tests that run beside this one
+        // are given addresses let go a moment before.)
+        let got = super::super::memory::wrapped_spans_batch(&[(pool_a, pool_a + size)]);
+        assert_eq!(
+            got,
+            [vec![(pool_a, pool_a + size)]],
+            "not wrapped: wrapped_spans_batch gave {got:x?} for {pool_a:#x}..{:#x}; around it {:x?}",
+            pool_a + size,
+            super::super::memory::wrapped_spans_batch(&[(pool_a.saturating_sub(1 << 20), pool_a + size + (1 << 20))])
+        );
         // A look at both in frame `frame`: the first through `detile_bucket` with the switch
         // on, the second with it off; their uploads (level, slice, origin, size, row, bytes).
         type Uploads = Vec<(u32, u32, [u32; 3], [u32; 3], u64, u64)>;
