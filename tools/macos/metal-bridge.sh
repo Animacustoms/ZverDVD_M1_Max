@@ -1443,7 +1443,8 @@ static NTSTATUS resident(void *p)
         os_unfair_lock_unlock(&residency_lock);
         make_resident_now(b);
         a->ns = now_ns() - t;
-        a->in_heap = [(id<MTLResource>)b heap] != nil;
+        // (A heap itself may be asked about, by tests: it lies in none and has no such method.)
+        a->in_heap = [(id)b respondsToSelector:@selector(heap)] && [(id<MTLResource>)b heap] != nil;
     }
     return 0;
 }
