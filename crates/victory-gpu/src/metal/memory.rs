@@ -1091,7 +1091,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // mac (`VICTORY_METAL_PHYS_LAZY=map`): a section made without residency
     // is resident before either way in below names it in the page tables
     // (XMem has made it so already, before its own lock; this counts a way
-    // it did not see). No lock of ours is held here.
+    // it did not see, and then commits under XMem's lock, which the caller
+    // holds: milliseconds, said in the "lazy sections" line as late).
     super::lazy_sections::resident_by_handle(handle);
     // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
     // takes no wrap's place enters under the wraps' lock alone.

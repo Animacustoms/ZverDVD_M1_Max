@@ -207,10 +207,13 @@ impl Section {
         self.call.store(call, Relaxed);
     }
 
-    /// The section's buffer goes: its memory is not read again.
+    /// The section's buffer goes: its memory is not read again, and its
+    /// record leaves the list (a reader holding it sees `alive` false; kept,
+    /// the list grew by one for every allocation the title ever freed).
     pub(crate) fn gone(&self) {
-        let _sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
         self.alive.store(false, Relaxed);
+        sections.retain(|s| !std::ptr::eq(Arc::as_ptr(s), self));
     }
 
     /// (pages, mapped, written, mapped or written, the highest page mapped or written + 1).
