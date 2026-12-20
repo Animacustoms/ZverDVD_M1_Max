@@ -254,6 +254,10 @@ mod one_range;
 mod alias_verify;
 #[cfg(windows)]
 mod watch;
+/// mac: `VICTORY_STREAMED_FINAL=log|check` (L7-0, log only): the title's
+/// streamed chunks its pager calls final, counted.
+#[cfg(windows)]
+pub mod streamed;
 #[cfg(windows)]
 mod widened;
 // Whether the host opens heaps over process memory (ignored by default).
@@ -305,8 +309,18 @@ pub use physical_runs::{
 /// Wraps committed title memory `[at, at + len)` for Metal (`VICTORY_GPU=metal`).
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
+    title_memory_committed_with(at, len, false);
+}
+
+/// mac: [`title_memory_committed`] for a commit of the title's; `cpu_only`:
+/// it asked for memory the GPU does not use (XMem flags & 3 = 1, or the
+/// protection's 0x800). With `VICTORY_METAL_LAZY_WRAPS` such a commit, or
+/// a large one, is wrapped without residency until the GPU can reach it
+/// (`metal::lazy_sections`); without the switch nothing differs.
+#[cfg(windows)]
+pub fn title_memory_committed_with(at: usize, len: usize, cpu_only: bool) {
     if metal::on() && at != 0 {
-        metal::memory::wrap(at, len);
+        metal::memory::wrap_committed(at, len, cpu_only);
     }
 }
 
@@ -389,6 +403,10 @@ pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 pub use metal::lazy_sections::{
     least as phys_lazy_least, on as phys_lazy_on, pages as phys_lazy_pages, resident_counts as phys_lazy_resident_counts,
 };
+/// mac: `VICTORY_METAL_ALIAS_LAZY=1`: whether a physical allocation of so
+/// many pages is the title's pool of render targets, to be made of small
+/// sections resident when the GPU reaches them, and such a section's pages.
+pub use metal::lazy_sections::{POOL_SECTION_PAGES as alias_lazy_section_pages, pool_allocation as alias_lazy_pool};
 /// mac: `VICTORY_MEMORY_LEDGER` (log only): whether it is on, and a CPU
 /// cache of a crate above this one for its process line.
 pub use metal::ledger::{cpu_part as ledger_cpu_part, on as ledger_on};

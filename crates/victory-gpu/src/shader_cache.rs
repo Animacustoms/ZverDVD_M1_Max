@@ -814,6 +814,17 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         None => key,
     };
+    // And a pulled mesh program that leaves out the triangles that cannot
+    // show (`VICTORY_METAL_PULL_CULL`), counted or not; off, nothing.
+    let key = if options.mesh_pull && !options.mesh_pull_merged && options.mesh_pull_cull != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull cull");
+        h.update(&[options.mesh_pull_cull]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And stores kept inside their buffer views (`VICTORY_METAL_NOBOUNDS`,
     // the programs it lists); off, nothing.
     let key = if options.store_guard {
@@ -958,6 +969,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         mesh_pull: false,
         mesh_pull_clip: false,
         mesh_pull_merged: false,
+        // Only for a pull variant's compute form, which asks for it
+        // (`VICTORY_METAL_PULL_CULL`).
+        mesh_pull_cull: 0,
         // Only for a pull variant's lean form, which asks for it
         // (`VICTORY_METAL_PULL_LEAN=reads`).
         pull_keep: None,

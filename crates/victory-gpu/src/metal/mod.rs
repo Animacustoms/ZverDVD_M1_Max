@@ -80,6 +80,12 @@ pub fn thread_cpu_ns() -> Option<u64> {
     metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
 }
 
+/// mac (`VICTORY_METAL_CORE_WAIT=1`): the bridge's `core_wait` with `how`
+/// (`super::frame_thread`); `None` without the bridge.
+pub(crate) fn core_wait(how: u64) -> Option<bridge::CoreWaitArgs> {
+    Some(metal()?.bridge.core_wait(how))
+}
+
 /// The calling thread's priority as macOS has it, base and current (Wine's
 /// server makes the base one of the Windows priority; the current one is
 /// what the scheduler runs it at); `None` without the Metal bridge.
@@ -228,7 +234,13 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
-        let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
+        self.wrap_made(va, len, false)
+    }
+
+    /// [`Self::wrap`]; `deferred`: left out of the residency set until
+    /// [`Self::resident`] (`VICTORY_METAL_LAZY_WRAPS`, `lazy_sections`).
+    pub(crate) fn wrap_made(&self, va: *const u8, len: usize, deferred: bool) -> Option<Wrapped> {
+        let mut a = WrapArgs { va: va as u64, len: len as u64, ok: if deferred { 2 } else { 0 }, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })

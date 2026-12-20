@@ -1895,6 +1895,8 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         // mac: timed by the kind of memory (`VICTORY_MEMORY_KINDS`).
         let timed = crate::memory_kinds::on().then(std::time::Instant::now);
+        // mac (`VICTORY_STREAMED_FINAL`): the registry's changes before the bytes (Eva's review I5).
+        let changes = crate::streamed::on().then(crate::streamed::changes);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         if let Some(t) = timed {
             crate::memory_kinds::copied(from, to - from, t.elapsed().as_micros() as u64);
@@ -1905,6 +1907,12 @@ impl Shadow {
         if let Some(t) = &self.tracked {
             // SAFETY: `to - from` bytes inside the mapping, just copied.
             t.refreshed(from, unsafe { std::slice::from_raw_parts(at, to - from) });
+        }
+        // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): every
+        // copy of title memory, whichever way the update came.
+        if let Some(changes) = changes {
+            // SAFETY: as above.
+            crate::streamed::copied(self as *const Self as usize, from, to, unsafe { std::slice::from_raw_parts(at, to - from) }, changes);
         }
         to - from
     }

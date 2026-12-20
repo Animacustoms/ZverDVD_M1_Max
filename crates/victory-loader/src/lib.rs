@@ -22,6 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod amd;
+pub mod async_compute;
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
@@ -35,6 +36,9 @@ pub mod ps5_rumble;
 pub mod srl_slice;
 pub mod time_step;
 pub mod range_allocator;
+/// mac (`VICTORY_RECORD_THREADS`): static data of the title's moved out of
+/// its image, and the search for what addresses it.
+pub mod relocate;
 pub mod turn_limit;
 pub mod wide;
 #[cfg(windows)]
@@ -57,7 +61,7 @@ mod tls;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
-mod detour;
+pub mod detour;
 #[cfg(windows)]
 pub use detour::{DetourError, replace};
 #[cfg(windows)]

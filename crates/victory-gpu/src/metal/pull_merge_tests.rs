@@ -116,10 +116,25 @@ struct Draw {
     pipe: usize,
     /// Arguments outside the user data.
     other: u64,
+    /// Not 0: an indirect draw whose record is (`n00`, 0, 0) ([`n00`]).
+    n00: u32,
 }
 
 const fn d(groups: u32) -> Draw {
-    Draw { groups, direct: false, pipe: 0, other: 0 }
+    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0 }
+}
+
+/// Whether the bridge runs an indirect mesh record (n, 0, 0) as (n, 1, 1):
+/// `VICTORY_METAL_MESH_N00=1` in the shell's environment (the bridge reads
+/// that one).
+fn mesh_n00() -> bool {
+    std::env::var("VICTORY_METAL_MESH_N00").is_ok_and(|v| v == "1")
+}
+
+/// An indirect draw whose record is (`n`, 0, 0): `n` groups with
+/// `VICTORY_METAL_MESH_N00=1`, none without.
+fn n00(n: u32) -> Draw {
+    Draw { n00: n, ..d(if mesh_n00() { n } else { 0 }) }
 }
 
 const fn direct(groups: u32) -> Draw {
@@ -147,6 +162,10 @@ struct Bench {
     args: SharedBuffer,
     target: Object,
     texels: SharedBuffer,
+    /// The raster state (cull, winding, fill) and the viewport of
+    /// [`Bench::run_form_with`]'s pass: none culled and the whole target,
+    /// unless a test says otherwise.
+    state: ([u64; 3], [f32; 6]),
     /// Where the ring is taken next.
     cursor: std::sync::MutexGuard<'static, u64>,
 }
@@ -209,6 +228,7 @@ impl Bench {
             args: m.new_buffer(1 << 16).expect("arguments"),
             target,
             texels: m.new_buffer(1 << 16).expect("texels"),
+            state: ([0; 3], [0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]),
             cursor: ring_cursor(),
         }
     }
@@ -247,9 +267,19 @@ impl Bench {
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
             } else {
-                // SAFETY: the GPU is idle; the buffer holds 4096 records. An
-                // empty draw's are (5, 0, 1): no group whatever x says.
-                unsafe { args.add(i).write(if draw.groups == 0 { [5, 0, 1, 0] } else { [draw.groups, 1, 1, 0] }) };
+                // An empty draw's are (5, 0, 1): no group whatever x says;
+                // with `VICTORY_METAL_MESH_N00=1`, where x says, (0, 5, 1).
+                let record = if draw.n00 != 0 {
+                    [draw.n00, 0, 0, 0]
+                } else if draw.groups != 0 {
+                    [draw.groups, 1, 1, 0]
+                } else if mesh_n00() {
+                    [0, 5, 1, 0]
+                } else {
+                    [5, 0, 1, 0]
+                };
+                // SAFETY: the GPU is idle; the buffer holds 4096 records.
+                unsafe { args.add(i).write(record) };
                 s.indirect(Indirect::Mesh { threads: f.threads }, (self.args.handle, 16 * i as u64), 16, 1, None, 1 << 20);
             }
         }
@@ -280,8 +310,9 @@ impl Bench {
         let mut s = Stream::default();
         s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
         s.render_pipeline(render, 0);
-        s.raster(0, 0, 0, [0.0; 3], 0);
-        s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+        let ([cull, winding, fill], viewport) = self.state;
+        s.raster(cull, winding, fill, [0.0; 3], 0);
+        s.viewports(&[viewport]);
         s.scissors(&[[0, 0, SIDE, SIDE]]);
         for i in 0..draws {
             let mut bytes = vec![0u8; f.bytes + 16];
@@ -504,6 +535,124 @@ fn pulled_draws_in_runs_write_what_they_write_one_by_one() {
     let merging = is("VICTORY_METAL_PULL_MERGE", "1") && !is("VICTORY_METAL_AB", "merge");
     println!("pulled draws: runs merged: {merging}");
     cases(merging);
+}
+
+/// `VICTORY_METAL_MESH_N00`: an indirect mesh draw whose record is (2, 0, 0)
+/// draws what one of (2, 1, 1) draws with the switch in the shell's
+/// environment, and nothing without it; between two other draws it leaves
+/// theirs where they were. A record of (0, 5, 1) draws nothing either way
+/// (`d(0)` with the switch). Run it with and without the switch, and each
+/// with and without the mesh pull, which has the kernel of its own for a
+/// record's groups (without it the clamp's kernel works them out).
+#[test]
+fn a_mesh_record_of_n_0_0_draws_only_with_the_switch() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_mesh_record_of_n_0_0_draws_only_with_the_switch: no Metal bridge or converter");
+        return;
+    }
+    let on = mesh_n00();
+    println!("mesh records (n, 0, 0): run as (n, 1, 1): {on}");
+    let mut b = Bench::new(metal().expect("the bridge"));
+    let drawn = |p: &[[f32; 4]]| p.iter().filter(|t| t[0] != 0.0).count();
+    let (whole, empty, record) = (b.picture(&[d(2)], 0), b.picture(&[d(0)], 0), b.picture(&[n00(2)], 0));
+    assert!(drawn(&whole) > 0, "a record of (2, 1, 1) draws");
+    assert_eq!(drawn(&empty), 0, "an empty record draws nothing");
+    assert!(record == if on { whole } else { empty }, "a record of (2, 0, 0) alone: {} texels drawn, switch {on}", drawn(&record));
+    let (with, without, between) =
+        (b.picture(&[d(1), d(2), d(3)], 0), b.picture(&[d(1), d(0), d(3)], 0), b.picture(&[d(1), n00(2), d(3)], 0));
+    assert!(with != without, "the draw in the middle shows");
+    assert!(between == if on { with } else { without }, "a record of (2, 0, 0) between two draws, switch {on}");
+}
+
+/// `VICTORY_METAL_PULL_CULL`: a compute form that culls
+/// (`Options::mesh_pull_cull`) draws, texel for texel, the picture of the
+/// plain form, whatever face the pass culls, whichever way its front winds,
+/// filled or in lines, in the whole target and in a viewport inside it,
+/// with triangles outside the clip volume and across its sides. Without
+/// the switch in the shell's environment (the bridge reads that one) its
+/// indices in the ring are the plain form's; with it, where the pass culls
+/// a face, the eight triangles of a group that face away are the group's
+/// first vertex thrice (of a group's 32 the test program's wind eight one
+/// way, eight the other, and sixteen have no area, which are kept), and so
+/// is every triangle of a draw outside the clip volume. Run it with and
+/// without the switch.
+#[test]
+fn a_form_that_culls_draws_the_plain_forms_picture() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_form_that_culls_draws_the_plain_forms_picture: no Metal bridge or converter");
+        return;
+    }
+    let on = std::env::var("VICTORY_METAL_PULL_CULL").is_ok_and(|v| v == "1" || v == "count");
+    println!("pull cull: the bridge says how a draw culls: {on}");
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let (cull, stride) = form_with(m, test_programs::mesh, PLAIN_Z, Options { mesh_pull: true, mesh_pull_cull: 1, ..Options::default() });
+    let (plain, _) = form_with(m, test_programs::mesh, PLAIN_Z, Options { mesh_pull: true, ..Options::default() });
+    assert_eq!(stride, STRIDE);
+    assert_eq!(
+        (cull.bytes, cull.user_at, cull.record_at, cull.ring_at, cull.threads, &cull.vertex),
+        (plain.bytes, plain.user_at, plain.record_at, plain.ring_at, plain.threads, &plain.vertex),
+        "the plain form's arguments and vertex program fit it"
+    );
+    assert_ne!(cull.pipeline, plain.pipeline);
+    let render = b.render;
+    const GROUPS: u32 = 2;
+    const DRAWS: usize = 8;
+    // A draw in four: outside on the left, across the left side, inside,
+    // outside on the right (a group is 0.25 wide and 0.5 high from x, y).
+    fn sides(i: usize) -> [f32; 4] {
+        [0.25, [-1.75, -1.125, 0.0, 1.25][i % 4], (i % 5) as f32 * 0.25 - 1.0, i as f32 + 1.0]
+    }
+    // The triangles of each draw whose indices are not one vertex thrice.
+    let whole = |b: &Bench, from: u64| -> Vec<usize> {
+        let slots = u64::from(GROUPS) * THREADS;
+        (0..DRAWS as u64)
+            .map(|i| {
+                let first = (from + i * need(u64::from(GROUPS))).div_ceil(STRIDE);
+                let at = b.ring.cpu + ((first + slots) * STRIDE) as usize;
+                // SAFETY: the GPU finished; the range is the draw's indices in the buffer.
+                let indices = unsafe { std::slice::from_raw_parts(at as *const [u32; 3], slots as usize) };
+                indices.iter().filter(|t| t[0] != t[1] || t[1] != t[2]).count()
+            })
+            .collect()
+    };
+    let all = (GROUPS * THREADS as u32) as usize;
+    let viewports = [[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0], [8.0, 16.0, 32.0, 32.0, 0.0, 1.0]];
+    let mut seen = 0;
+    for (cull_mode, winding, fill, viewport) in
+        (0..3u64).flat_map(|c| (0..2u64).flat_map(move |w| (0..2u64).flat_map(move |f| viewports.map(move |v| (c, w, f, v)))))
+    {
+        let name = format!("cull {cull_mode}, winding {winding}, fill {fill}, viewport {viewport:?}");
+        b.state = ([cull_mode, winding, fill], viewport);
+        for (what, data) in [("inside", user as fn(usize) -> [f32; 4]), ("the sides", sides)] {
+            // 1. The pictures, from the bridge's ring.
+            b.run_form_with(data, DRAWS, GROUPS, &plain, STRIDE, render, true);
+            let want = b.texels();
+            b.run_form_with(data, DRAWS, GROUPS, &cull, STRIDE, render, true);
+            let got = b.texels();
+            let drawn = want.iter().filter(|t| t[0] != 0).count();
+            seen += drawn;
+            if let Some(k) = (0..want.len()).find(|&k| want[k] != got[k]) {
+                panic!("{name}, {what}: texel {k} of {} drawn is {:x?}, not {:x?}", drawn, got[k], want[k]);
+            }
+            // 2. The indices, in a ring of ours.
+            let from = b.run_form_with(data, DRAWS, GROUPS, &plain, STRIDE, render, false);
+            assert_eq!(whole(&b, from), vec![all; DRAWS], "{name}, {what}: the plain form's triangles");
+            let from = b.run_form_with(data, DRAWS, GROUPS, &cull, STRIDE, render, false);
+            // A face is culled by the form only for filled triangles.
+            let faces = on && cull_mode != 0 && fill == 0;
+            let left: Vec<usize> = (0..DRAWS)
+                .map(|i| match (on, what, i % 4) {
+                    (true, "the sides", 0 | 3) => 0,
+                    _ if faces => all - 8 * GROUPS as usize,
+                    _ => all,
+                })
+                .collect();
+            assert_eq!(whole(&b, from), left, "{name}, {what}: the triangles the form that culls leaves (switch {on})");
+        }
+    }
+    assert!(seen > 1000, "{seen} texels drawn in all");
+    b.state = ([0; 3], viewports[0]);
 }
 
 /// Copies beside compute work and pulled draws, one after another in one

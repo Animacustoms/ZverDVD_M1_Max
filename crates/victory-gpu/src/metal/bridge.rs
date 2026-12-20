@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 30;
+pub(crate) const ABI: u64 = 32;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,31 @@ pub(crate) enum Call {
     Resident = 27,
     #[cfg(test)]
     PgTest = 28,
+    CoreWait = 29,
+}
+
+/// `core_wait` (`VICTORY_METAL_CORE_WAIT=1`, `super::frame_thread`): `how` 0,
+/// the calling thread's core now (`cpu`, plus 1; 0 not known) and the cores of
+/// each performance level (`fast`, `slow`); `how` 1 also the process's times
+/// from `proc_pid_rusage` in the kernel's units (`runnable` waiting for a
+/// core; `user`, `system`; `user_p`, `system_p` on the fast cores), the
+/// timebase's frequency `tb` and getrusage's user and system time in ns.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct CoreWaitArgs {
+    pub(crate) how: u64,
+    pub(crate) cpu: u64,
+    pub(crate) fast: u64,
+    pub(crate) slow: u64,
+    pub(crate) runnable: u64,
+    pub(crate) user: u64,
+    pub(crate) system: u64,
+    pub(crate) user_p: u64,
+    pub(crate) system_p: u64,
+    pub(crate) tb: u64,
+    pub(crate) ru_user_ns: u64,
+    pub(crate) ru_system_ns: u64,
+    pub(crate) ok: u64,
 }
 
 /// `pg_test` (tests): pictures of kinds `kind` (0 own, 1 generated, 2 a mix)
@@ -713,6 +738,14 @@ impl Bridge {
     /// the calling thread, and 0 for another.)
     pub(crate) fn thread_cpu_ns(&self) -> u64 {
         self.thread_cpu()[0]
+    }
+
+    /// [`CoreWaitArgs`] with `how` (0: the core only; 1: the process's times too).
+    pub(crate) fn core_wait(&self, how: u64) -> CoreWaitArgs {
+        let mut a = CoreWaitArgs { how, ..CoreWaitArgs::default() };
+        // SAFETY: the entry's struct, which it fills.
+        unsafe { self.call(Call::CoreWait, &mut a) };
+        a
     }
 
     /// That, and the calling thread's priority as macOS has it: the base one

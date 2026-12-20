@@ -299,13 +299,59 @@ static NTSTATUS thread_cpu(void *p)
 {
     struct thread_cpu_args *a = p;
     // (Not clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta it answered in the processor's ticks, 41.67 ns each.)
-    mach_port_t me = mach_thread_self();
+    // The thread's port is kept for it (one right a thread, never given back): with VICTORY_METAL_CORE_WAIT=1 this is
+    // asked at every Reset and Close, some 180 lists a frame, and then a call is one thread_info (Timur's review of
+    // 19 December).
+    static __thread mach_port_t me;
+    if (!me) me = mach_thread_self();
     thread_extended_info_data_t ex; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
     const int known = !thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&ex, &c);
     a->ns = known ? ex.pth_user_time + ex.pth_system_time : 0;
     a->base = known ? (u64)ex.pth_priority + 1 : 0;
     a->current = known ? (u64)ex.pth_curpri + 1 : 0;
-    mach_port_deallocate(mach_task_self(), me);
+    return 0;
+}
+
+// mac (VICTORY_METAL_CORE_WAIT=1, log only; Lada's ask of 19 December, report_lada_qos.md section 4): how 0, the core
+// the calling thread is on now (pthread_cpu_number_np, plus 1; 0 not known: under Rosetta it may not be the core's
+// [unverified until the first run]) and the machine's cores of each performance level (hw.perflevel0/1.logicalcpu:
+// 0 the fast ones). How 1, the process's times so far from proc_pid_rusage(RUSAGE_INFO_V6), in the kernel's units
+// as they come (ticks of the native timebase on Apple silicon: the caller scales them by getrusage's, given beside,
+// in ns): runnable (running or waiting for a core: the caller takes the running time off), user and system, user and system on the fast cores; and hw.tbfrequency.
+struct core_wait_args { u64 how, cpu, fast, slow; u64 runnable, user, system, user_p, system_p, tb, ru_user_ns, ru_system_ns, ok; };
+static NTSTATUS core_wait(void *p)
+{
+    struct core_wait_args *a = p;
+    static _Atomic int64_t fast = -1, slow = -1;
+    if (atomic_load_explicit(&fast, memory_order_relaxed) < 0) {
+        int n = 0; size_t len = sizeof n;
+        atomic_store_explicit(&fast, sysctlbyname("hw.perflevel0.logicalcpu", &n, &len, NULL, 0) ? 0 : n, memory_order_relaxed);
+        n = 0; len = sizeof n;
+        atomic_store_explicit(&slow, sysctlbyname("hw.perflevel1.logicalcpu", &n, &len, NULL, 0) ? 0 : n, memory_order_relaxed);
+    }
+    a->fast = (u64)atomic_load_explicit(&fast, memory_order_relaxed);
+    a->slow = (u64)atomic_load_explicit(&slow, memory_order_relaxed);
+    if (a->how == 0) {
+        size_t cpu = 0;
+        a->cpu = pthread_cpu_number_np(&cpu) ? 0 : (u64)cpu + 1;
+        return 0;
+    }
+    struct rusage_info_v6 ri;
+    a->ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&ri);
+    if (a->ok) {
+        a->runnable = ri.ri_runnable_time;
+        a->user = ri.ri_user_time;
+        a->system = ri.ri_system_time;
+        a->user_p = ri.ri_user_ptime;
+        a->system_p = ri.ri_system_ptime;
+    }
+    u64 tb = 0; size_t len = sizeof tb;
+    a->tb = sysctlbyname("hw.tbfrequency", &tb, &len, NULL, 0) ? 0 : tb;
+    struct rusage ru;
+    if (!getrusage(RUSAGE_SELF, &ru)) {
+        a->ru_user_ns = (u64)ru.ru_utime.tv_sec * 1000000000ull + (u64)ru.ru_utime.tv_usec * 1000ull;
+        a->ru_system_ns = (u64)ru.ru_stime.tv_sec * 1000000000ull + (u64)ru.ru_stime.tv_usec * 1000ull;
+    }
     return 0;
 }
 OBJC

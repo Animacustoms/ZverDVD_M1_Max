@@ -7,6 +7,9 @@ pub mod cityhash;
 pub mod hooks;
 pub mod mips;
 pub mod pipelines;
+/// mac (`VICTORY_RECORD_THREADS`): the table of what more recording threads
+/// than the build's five change in the title.
+pub mod record_threads;
 pub mod sgd5;
 pub mod shaderpack;
 

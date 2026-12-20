@@ -165,6 +165,8 @@ pub extern "system" fn XMemVirtualAlloc(
     let (lowest, highest) = address_range(flags);
     // mac: the protection as the title asked, before the console bits go.
     let asked = protect;
+    // mac: and the kind (for the reservations' log line below).
+    let asked_kind = kind;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -284,7 +286,14 @@ pub extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, (at as usize).saturating_add(size));
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-        victory_gpu::title_memory_committed(at as usize, size);
+        // mac (`VICTORY_METAL_LAZY_WRAPS=cpu`; nothing differs without it):
+        // whether the title asked for CPU-only memory, as florida's
+        // `FDS_METAL_LAZY_CPU_WRAPS` tells it (GPL-3.0,
+        // crates/fds-hle/src/modules/xmem.rs): XMem flags bits 0-1 of 1
+        // (3 is graphics), or the console protection's 0x800 alone of its
+        // bits 11-18 (no access for graphics).
+        let cpu_only = cpu_only_commit(flags, asked);
+        victory_gpu::title_memory_committed_with(at as usize, size, cpu_only);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -332,7 +341,29 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && (victory_gpu::memory_kinds() || victory_gpu::ledger_on()) {
         victory_gpu::memory_kind_region(at as usize, size, asked, flags);
     }
+    // mac (log only; spec_memory_levers2.md step 0): each reservation of
+    // 64 KiB pages with its arguments as the title gave them, to tell the
+    // title's pool of render targets by them (a neighbouring port knows it
+    // by kind 0x20402000, flags 0x23, protection 0x2404). A handful a run;
+    // the first 64 are said.
+    if placeholder {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(
+                "XMem reservation of 64 KiB pages: {} pages ({} MiB), kind {asked_kind:#x}, flags {flags:#x}, protection {asked:#x}, {} at {at:p}",
+                size / PAGE,
+                size >> 20,
+                if base.is_null() { "placed by us" } else { "at the title's address" },
+            );
+        }
+    }
     at
+}
+
+/// mac (`VICTORY_METAL_LAZY_WRAPS=cpu`): whether a commit with XMem `flags`
+/// and the title's `protect` asks for memory the GPU does not use.
+fn cpu_only_commit(flags: u64, protect: u32) -> bool {
+    flags & 3 == 1 || protect & 0x7_F800 == 0x0800
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -881,9 +912,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // mac (`VICTORY_METAL_PHYS_LAZY=map`): a large allocation in sections
         // of `phys_lazy_pages` pages made resident when first mapped.
         let lazy = victory_gpu::phys_lazy_on() && n >= victory_gpu::phys_lazy_least();
-        let Some(sections) = allocate_sections(n, if lazy { victory_gpu::phys_lazy_pages() } else { n }, |pages| {
+        // mac (`VICTORY_METAL_ALIAS_LAZY=1`): the pool of render targets in
+        // sections of 1 MiB resident when the GPU reaches them, whatever
+        // `VICTORY_METAL_PHYS_LAZY` says of the rest.
+        let pool = victory_gpu::alias_lazy_pool(n);
+        let limit = if pool {
+            victory_gpu::alias_lazy_section_pages
+        } else if lazy {
+            victory_gpu::phys_lazy_pages()
+        } else {
+            n
+        };
+        let Some(sections) = allocate_sections(n, limit, |pages| {
             let size = pages * PAGE;
-            let metal_heap = if lazy {
+            let metal_heap = if pool {
+                victory_gpu::MetalPhysicalHeap::new_lazy_pool(size)?
+            } else if lazy {
                 victory_gpu::MetalPhysicalHeap::new_lazy(size)?
             } else {
                 victory_gpu::MetalPhysicalHeap::new(size)?
@@ -919,6 +963,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             flags = format_args!("{flags:#x}"),
             "XMemAllocatePhysicalPages"
         );
+        // mac (log only; spec_memory_levers2.md step 0): the title's large
+        // physical allocations (a handful a run), to tell its render
+        // targets' pool by its pages.
+        if n >= 256 {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                tracing::info!("XMem physical allocation: {n} pages ({n:#x}, {} MiB), flags {flags:#x}", (n * PAGE) >> 20);
+            }
+        }
         // mac: `VICTORY_MEMORY_LEDGER`'s sections line (log only).
         if victory_gpu::ledger_on() {
             static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1291,7 +1344,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         && unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
             .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
-    unmap(&mut physical, base, n * PAGE, !direct_overwrite);
+    unmap_as(&mut physical, base, n * PAGE, !direct_overwrite, true);
     if pages.is_null() {
         if let Some(tally) = tally {
             victory_gpu::physical_pages_changed(tally);
@@ -1432,7 +1485,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
         direct_overwrite = all_valid && all_metal;
     }
-    unmap(&mut physical, to, len, !direct_overwrite);
+    unmap_as(&mut physical, to, len, !direct_overwrite, true);
     if from != 0 {
         let mut off = 0;
         for (run_len, slice) in source_runs {
@@ -1455,13 +1508,54 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     true
 }
 
+/// mac (`VICTORY_STREAMED_FINAL`, log only): the title views in
+/// `[from, to)` by the physical section they show, the largest first: the
+/// section's bytes, the pages shown there (with repeats) and the distinct
+/// pages of the section shown. For telling which of the title's physical
+/// allocations its streaming pool's window is. Under the lock only the
+/// views are copied (other threads' maps and unmaps wait for it); they are
+/// summed after.
+pub fn window_views(from: usize, to: usize) -> Vec<(usize, u64, u64)> {
+    // (section, its bytes, the view's first page in it, pages in the range)
+    let views: Vec<(usize, usize, usize, usize)> = {
+        let physical = physical();
+        // Views do not overlap: the one holding `from` and those starting in the range.
+        let before = physical.views.range(..from).next_back().filter(|(at, (size, _))| **at + *size > from);
+        before
+            .into_iter()
+            .chain(physical.views.range(from..to))
+            .map(|(&base, (len, slice))| {
+                // Only the part inside the range.
+                let first = (base.max(from) - base) / PAGE;
+                let last = (base + len).min(to).saturating_sub(base).div_ceil(PAGE);
+                (Arc::as_ptr(&slice.section) as usize, slice.section.size, slice.index + first, last - first)
+            })
+            .collect()
+    };
+    let mut by: Vec<(usize, usize, u64, std::collections::BTreeSet<usize>)> = Vec::new();
+    for (key, size, first, pages) in views {
+        let i = match by.iter().position(|b| b.0 == key) {
+            Some(i) => i,
+            None => {
+                by.push((key, size, 0, std::collections::BTreeSet::new()));
+                by.len() - 1
+            }
+        };
+        by[i].2 += pages as u64;
+        by[i].3.extend(first..first + pages);
+    }
+    let mut out: Vec<(usize, u64, u64)> = by.into_iter().map(|b| (b.1, b.2, b.3.len() as u64)).collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
 /// mac (`VICTORY_METAL_PHYS_LAZY=map`): of `slices`, the sections made
 /// without residency and not resident yet, once each (read under the
 /// physical lock, made resident after it by [`resident_now`]).
 fn waiting_sections<'a>(slices: impl Iterator<Item = &'a Slice>) -> Vec<Arc<Section>> {
     let mut waiting: Vec<Arc<Section>> = Vec::new();
     for slice in slices {
-        if slice.section.metal.as_ref().is_some_and(|m| m.waits())
+        if slice.section.metal.as_ref().is_some_and(|m| m.waits_for_a_view())
             && !waiting.iter().any(|s| Arc::ptr_eq(s, &slice.section))
         {
             waiting.push(slice.section.clone());
@@ -1784,6 +1878,12 @@ fn refusal_message(
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
+    unmap_as(physical, base, len, detach, false);
+}
+
+/// [`unmap`]; `over`: for a mapping over the range (`VICTORY_STREAMED_FINAL`
+/// counts those apart).
+fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over: bool) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1803,6 +1903,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): only
+    // where views were (Eva's review I7).
+    if !hit.is_empty() {
+        victory_gpu::streamed::unmapped(base, len, over);
+    }
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
@@ -2784,6 +2889,44 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
         }
         assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_METAL_ALIAS_LAZY=1`; run with `_PAGES=40`): the
+    /// allocation of the render targets' pool is made of sections of 16
+    /// pages, and mapping views of them makes none resident: they wait for
+    /// the GPU. Another allocation is as ever.
+    #[test]
+    fn the_pools_sections_are_not_made_resident_by_mapping() {
+        if !victory_gpu::alias_lazy_pool(40) || !victory_gpu::metal_physical_heaps() {
+            println!("SKIPPED the_pools_sections_are_not_made_resident_by_mapping: VICTORY_METAL_ALIAS_LAZY=1, _PAGES=40 and Metal heaps");
+            return;
+        }
+        let pages = allocate(40);
+        let sections: Vec<Arc<Section>> = {
+            let physical = physical();
+            pages.iter().map(|p| physical.pages[p].section.clone()).collect()
+        };
+        let metal = |k: usize| sections[k].metal.as_ref().expect("Metal-backed");
+        assert!(Arc::ptr_eq(&sections[0], &sections[15]) && !Arc::ptr_eq(&sections[15], &sections[16]));
+        assert!(Arc::ptr_eq(&sections[16], &sections[31]) && !Arc::ptr_eq(&sections[31], &sections[32]));
+        assert!(Arc::ptr_eq(&sections[32], &sections[39]), "sections of 16, 16 and 8 pages");
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        // Pages 14-17: across the first two sections.
+        assert_eq!(XMemMapPhysicalPages(at, 4, pages[14..18].as_ptr()), at);
+        assert!([0, 16, 32].into_iter().all(|k| metal(k).waits() && metal(k).lazy_calls() == Some(0)), "none resident");
+        // SAFETY: mapped read-write: the pages are the sections' own.
+        unsafe {
+            at.cast::<u8>().write(7);
+            assert_eq!(at.cast::<u8>().read(), 7);
+        }
+        assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(40, pages.as_ptr()), 1);
+        // Another allocation: one section, resident as made.
+        let other = allocate(8);
+        let section = physical().pages[&other[0]].section.clone();
+        assert!(!section.metal.as_ref().expect("Metal-backed").waits());
+        assert_eq!(XMemFreePhysicalPages(8, other.as_ptr()), 1);
     }
 
     #[test]

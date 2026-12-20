@@ -443,9 +443,14 @@ pub(crate) fn frame_line(frames: f64) -> String {
 
 thread_local! {
     /// Whether this thread holds the guard lock. A guarded block it faults
-    /// on then is one the lock's own work touched (#50: an allocation made
-    /// under the lock landed in a guarded block of the host heap, which
-    /// title XMem blocks share), and taking the lock again would hang it.
+    /// on then is one the lock's own work touched, and taking the lock again
+    /// would hang it. (#50: an allocation made under the lock landed in a
+    /// guarded block of the host heap, which title XMem blocks share. Since
+    /// then committed private memory, the host heap's, is never guarded
+    /// (the check by `VirtualQuery` below), so that should not come again;
+    /// what is left is a page vetted before the title freed it and the heap
+    /// took its address, which this still covers. Timur's note of 19
+    /// December.)
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1329,6 +1334,9 @@ impl Tracked {
         if self.changed.3 && crate::nmt_pages::copies() {
             self.keep_zero_copy_open(&mut whole);
         }
+        // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): the
+        // pages this take guards, whichever way it goes.
+        crate::streamed::guarded(&whole);
         // From notmytempo (`VICTORY_NMT_COPIES=locks`): taken with the guard
         // lock shared if nothing is to be guarded, else what Windows says of
         // the pages to guard, asked before the lock is taken for writing.
@@ -1441,6 +1449,8 @@ impl Tracked {
                 .copied()
                 .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
                 .collect();
+            // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it; Eva's review I4).
+            crate::streamed::guarded(&whole);
             asked.push((from, to, pages, whole));
         }
         let mut unmapped: Vec<usize> = Vec::new();
@@ -2123,6 +2133,8 @@ impl Drop for Writing {
 /// `kernel_will_write`) around the title's kernel reads into its own
 /// memory and DirectStorage's writes to addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges it meets end first.
+    crate::streamed::ours_written(at, len, crate::streamed::Ours::Disk);
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let bytes = (at, at.saturating_add(len));
@@ -2214,6 +2226,8 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges it meets end.
+    crate::streamed::ours_written(at, len, crate::streamed::Ours::Shaders);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // From notmytempo (`VICTORY_NMT_COPIES=locks`): nothing held there is
     // found with the lock shared; held is marked with it held for writing.
@@ -2393,6 +2407,7 @@ fn install() {
             });
             if again <= 3 {
                 fault(4);
+                crate::streamed::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
@@ -2405,6 +2420,7 @@ fn install() {
                 let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
                 open_under_lock(at / PAGE);
                 fault(0);
+                // (Not `streamed::faulted`: a write of ours under the lock, not the title's.)
                 crate::memory_kinds::faulted(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -2432,10 +2448,15 @@ fn install() {
             // mac: who wrote a block of the title's view heap last
             // (`VICTORY_HEAP_REPORTS`; one load without it).
             crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
+            // mac (`VICTORY_STREAMED_FINAL`, log only): with the guard lock let go (Eva's review B1).
+            drop(g);
+            crate::streamed::faulted(at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
             fault(1);
+            drop(g);
+            crate::streamed::faulted(at);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             fault(2);
@@ -2604,6 +2625,12 @@ pub(crate) struct WritingRuns {
 pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
     if runs.is_empty() {
         return WritingRuns { runs: Vec::new() };
+    }
+    // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges they meet end first.
+    if crate::streamed::on() {
+        for &(first, last) in runs {
+            crate::streamed::ours_written(first * PAGE, (last - first) * PAGE, crate::streamed::Ours::CopyBack);
+        }
     }
     let mut g = guards();
     for &(first, last) in runs {

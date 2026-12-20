@@ -881,18 +881,43 @@ impl MetalPhysicalHeap {
     /// `VICTORY_METAL_PHYS_LAZY=map`, `crate::metal::lazy_sections`). Its
     /// own buffer, never in the buffer heaps; zero as Metal makes it.
     pub fn new_lazy(len: usize) -> Option<Self> {
+        Self::new_lazy_as(len, false)
+    }
+
+    /// [`Self::new_lazy`] for a section of the title's pool of render
+    /// targets (`VICTORY_METAL_ALIAS_LAZY`): left out of the residency set
+    /// until the GPU can reach a view of it (a lookup hands one to GPU
+    /// work, or a page of one is named in the page tables), not until one
+    /// is mapped.
+    pub fn new_lazy_pool(len: usize) -> Option<Self> {
+        Self::new_lazy_as(len, true)
+    }
+
+    fn new_lazy_as(len: usize, pool: bool) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
         let buf = crate::metal::metal()?.new_buffer_deferred(len, crate::metal::buffer_sources::Source::Section)?;
+        let lazy = if pool {
+            crate::metal::lazy_sections::made_pool(buf.handle, len)
+        } else {
+            crate::metal::lazy_sections::made(buf.handle, len)
+        };
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
             address: buf.cpu,
             len,
             ledger: crate::metal::ledger::section_made(buf.cpu, len),
-            lazy: Some(crate::metal::lazy_sections::made(buf.handle, len)),
+            lazy: Some(lazy),
         })
+    }
+
+    /// Whether it is to be made resident before a view of it is mapped
+    /// ([`Self::new_lazy`]) and is not yet; never for the pool's
+    /// ([`Self::new_lazy_pool`]), which wait for the GPU.
+    pub fn waits_for_a_view(&self) -> bool {
+        self.lazy.as_ref().is_some_and(|l| l.waits_for_a_view())
     }
 
     /// Made without residency ([`Self::new_lazy`]): its calls into the
@@ -910,7 +935,9 @@ impl MetalPhysicalHeap {
     /// first caller commits, a second waits for it). To be called holding
     /// no lock, before a view of it is mapped. Nothing for one made resident.
     pub fn resident_now(&self) {
-        if let Some(l) = &self.lazy {
+        if let Some(l) = &self.lazy
+            && l.waits_for_a_view()
+        {
             l.resident_now(crate::metal::lazy_sections::Why::Mapped);
         }
     }

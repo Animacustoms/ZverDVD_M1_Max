@@ -1,6 +1,6 @@
 //! Mesh shader output signatures, counts and lane indices.
 
-use super::{Attr, Bin, HashMap, Lower, SigElement, V, Val, Why, pred};
+use super::{Attr, Bin, Cast, HashMap, Lower, SigElement, V, Val, Why, pred};
 use crate::emit::mesh_size;
 use crate::emit::bitcode::Term;
 use crate::emit::shader::{Mesh, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RECORD_BYTES, PULL_RING, Shader};
@@ -815,6 +815,12 @@ impl Lower<'_> {
             if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims, self.x.mac.mesh_pull_clip) {
                 return Err(why);
             }
+            if self.x.mac.mesh_pull_cull != 0 {
+                // Mac (`Mac::mesh_pull_cull`): the primitive starts culled
+                // in the group's memory; the program's end writes the ring.
+                self.pull_cull_begin();
+                return Ok(());
+            }
             let first = self.pull_base().3;
             self.pull_indices([first; 3]);
             return Ok(());
@@ -892,6 +898,236 @@ impl Lower<'_> {
     pub(super) fn pull_indices(&mut self, indices: [V; 3]) {
         let (ring, _, at, _) = self.pull_base();
         self.pull_store(ring, at, &indices);
+    }
+
+    /// Mac (`Mac::mesh_pull_cull`): the group's shared memory, five dwords a
+    /// thread: the four of each thread's position, then each thread's
+    /// primitive as the title exports it (three 9-bit indices ten bits
+    /// apart; bit 31: culled). In the current block (the program's first)
+    /// this thread's position becomes NaNs, which no test of the end holds
+    /// for, and its primitive a culled one.
+    pub(super) fn pull_cull_begin(&mut self) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let arr = self.s.m.array(5 * threads, self.s.t.i32);
+        let g = self.s.m.global("pull_cull", arr, 3);
+        self.pull_cull = Some(g);
+        // (In the entry block, for the end.)
+        self.pull_base();
+        let thread = self.mesh_thread();
+        let c = self.cur;
+        let (four, nan) = (self.s.m.i32(4), self.s.m.i32(0x7FC0_0000));
+        let base = self.s.m.bin(c, Bin::Mul, thread, four);
+        for k in 0..4 {
+            let k = self.s.m.i32(k);
+            let at = self.s.m.bin(c, Bin::Add, base, k);
+            let p = self.s.m.element(c, g, at);
+            self.s.m.store(c, p, nan);
+        }
+        let p = self.pull_cull_primitive(c);
+        let culled = self.s.m.i32(0x8000_0000);
+        self.s.m.store(c, p, culled);
+    }
+
+    /// Mac (`Mac::mesh_pull_cull`): where this thread's primitive is in the
+    /// group's memory, in block `c`.
+    pub(super) fn pull_cull_primitive(&mut self, c: usize) -> V {
+        let g = self.pull_cull.expect("the group's memory");
+        let thread = self.mesh_thread();
+        let after = self.s.m.i32(4 * self.s.threads.expect("mesh")[0]);
+        let at = self.s.m.bin(c, Bin::Add, thread, after);
+        self.s.m.element(c, g, at)
+    }
+
+    /// Mac (`Mac::mesh_pull_cull`): of the stores of one export (output
+    /// element, channel, the bits), the position's channels also to the
+    /// group's memory, in the current block. Not a position the ring holds
+    /// as 16-bit values (`PullKeep::half`): it stays NaNs, and its
+    /// triangles are kept.
+    pub(super) fn pull_cull_position(&mut self, stores: &[(usize, u8, V)]) {
+        let Some(g) = self.pull_cull else { return };
+        let places = pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref()).0;
+        for &(id, col, x) in stores {
+            if self.s.outputs[id].kind != 3 || col > 3 || places[id].is_some_and(|p| p.packed) {
+                continue;
+            }
+            let thread = self.mesh_thread();
+            let c = self.cur;
+            let (four, col) = (self.s.m.i32(4), self.s.m.i32(u32::from(col)));
+            let base = self.s.m.bin(c, Bin::Mul, thread, four);
+            let at = self.s.m.bin(c, Bin::Add, base, col);
+            let p = self.s.m.element(c, g, at);
+            self.s.m.store(c, p, x);
+        }
+    }
+
+    /// Mac (`Mac::mesh_pull_cull`): the block every way out of the program
+    /// goes to, made once. Behind a group barrier (every thread comes here
+    /// once, whatever its way) the thread reads its primitive and the x, y
+    /// and w of its three vertices, and writes the primitive's indices to
+    /// the ring: the group's first vertex thrice for one the title culled,
+    /// and for one the draw's cull word (dword 3 of its record; the bridge's
+    /// `pull_cull_mode`) lets it leave out. Bit 0 of the word: a triangle
+    /// whose three vertices are beyond one side of the clip volume in x or
+    /// y (x < -w, x > w, y < -w, y > w: it reaches no pixel of the
+    /// viewport). Bits 1 and 2: a triangle of three w above 0 whose area on
+    /// the screen (in pixels, y up; the viewport's half width and height in
+    /// 8 pixels are bits 3-12 and 13-22) is above 0, or below it, by more
+    /// than a 32nd of the sum of its edges' lengths in x and y: the
+    /// rasteriser's snapping to 1/256 pixel and the rounding here move the
+    /// area by less, up to 16384 pixels from the centre, beyond which a
+    /// triangle is kept. Every test fails for a NaN, so a vertex no thread
+    /// wrote keeps its triangles; an index outside the group does too.
+    pub(super) fn pull_cull_end(&mut self) -> usize {
+        if let Some(b) = self.pull_cull_end {
+            return b;
+        }
+        let g = self.pull_cull.expect("the group's memory");
+        let b = self.s.m.new_block();
+        self.pull_cull_end = Some(b);
+        let saved = self.cur;
+        self.cur = b;
+        let threads = self.s.threads.expect("mesh")[0];
+        let (ring, _, _, first) = self.pull_base();
+        let record = self.s.root_srv_handle(PULL_RECORD);
+        self.tgsm_barrier(b);
+        let twelve = self.s.m.i32(12);
+        let mode = self.raw_dword(record, twelve);
+        let p = self.pull_cull_primitive(b);
+        let word = self.s.m.load(b, p);
+        let (zero, f32t) = (self.s.m.i32(0), self.s.t.f32);
+        let (fzero, minus_zero) = (self.s.m.f32(0), self.s.m.f32(0x8000_0000));
+        let title_culled = self.s.m.cmp(b, pred::SLT, word, zero);
+        let live = self.s.m.cmp(b, pred::SGE, word, zero);
+        let n = self.s.m.i32(threads);
+        // The primitive's indices, and x, y and w of each.
+        let mut local = [zero; 3];
+        let mut known = self.s.m.bool(true);
+        let mut pos = [[fzero; 3]; 3];
+        for k in 0..3 {
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
+            let i = self.s.m.bin(b, Bin::LShr, word, shift);
+            let i = self.s.m.bin(b, Bin::And, i, mask);
+            local[k] = i;
+            let inside = self.s.m.cmp(b, pred::IULT, i, n);
+            known = self.s.m.bin(b, Bin::And, known, inside);
+            let i = self.s.m.select(b, inside, i, zero);
+            let four = self.s.m.i32(4);
+            let base = self.s.m.bin(b, Bin::Mul, i, four);
+            for (j, col) in [0u32, 1, 3].into_iter().enumerate() {
+                let col = self.s.m.i32(col);
+                let at = self.s.m.bin(b, Bin::Add, base, col);
+                let p = self.s.m.element(b, g, at);
+                let bits = self.s.m.load(b, p);
+                pos[k][j] = self.as_float(bits);
+            }
+        }
+        // Beyond one side of the clip volume, all three.
+        let mut outside = self.s.m.bool(false);
+        for axis in 0..2 {
+            let (mut below, mut above) = (self.s.m.bool(true), self.s.m.bool(true));
+            for vertex in &pos {
+                let (v, w) = (vertex[axis], vertex[2]);
+                let minus_w = self.s.m.bin(b, Bin::Sub, minus_zero, w);
+                let lo = self.s.m.cmp(b, pred::OLT, v, minus_w);
+                let hi = self.s.m.cmp(b, pred::OGT, v, w);
+                below = self.s.m.bin(b, Bin::And, below, lo);
+                above = self.s.m.bin(b, Bin::And, above, hi);
+            }
+            outside = self.s.m.bin(b, Bin::Or, outside, below);
+            outside = self.s.m.bin(b, Bin::Or, outside, above);
+        }
+        // On the screen, in pixels from the viewport's centre.
+        let mut half = [fzero; 2];
+        for (axis, slot) in half.iter_mut().enumerate() {
+            let (shift, mask, eight) = (self.s.m.i32(3 + 10 * axis as u32), self.s.m.i32(0x3FF), self.s.m.f32(8f32.to_bits()));
+            let s = self.s.m.bin(b, Bin::LShr, mode, shift);
+            let s = self.s.m.bin(b, Bin::And, s, mask);
+            let s = self.s.m.cast(b, Cast::UiToFp, s, f32t);
+            *slot = self.s.m.bin(b, Bin::Mul, s, eight);
+        }
+        let far = self.s.m.f32(16384f32.to_bits());
+        let mut near = self.s.m.bool(true);
+        let mut screen = [[fzero; 2]; 3];
+        for (vertex, at) in pos.iter().zip(screen.iter_mut()) {
+            let w = vertex[2];
+            let before = self.s.m.cmp(b, pred::OGT, w, fzero);
+            near = self.s.m.bin(b, Bin::And, near, before);
+            for (axis, slot) in at.iter_mut().enumerate() {
+                let q = self.s.m.bin(b, Bin::SDiv, vertex[axis], w);
+                let q = self.s.m.bin(b, Bin::Mul, q, half[axis]);
+                let size = self.unary(6, q);
+                let close = self.s.m.cmp(b, pred::OLT, size, far);
+                near = self.s.m.bin(b, Bin::And, near, close);
+                *slot = q;
+            }
+        }
+        let mut edges = [[fzero; 2]; 3];
+        for axis in 0..2 {
+            edges[0][axis] = self.s.m.bin(b, Bin::Sub, screen[1][axis], screen[0][axis]);
+            edges[1][axis] = self.s.m.bin(b, Bin::Sub, screen[2][axis], screen[0][axis]);
+            edges[2][axis] = self.s.m.bin(b, Bin::Sub, edges[0][axis], edges[1][axis]);
+        }
+        let ab = self.s.m.bin(b, Bin::Mul, edges[0][0], edges[1][1]);
+        let ba = self.s.m.bin(b, Bin::Mul, edges[1][0], edges[0][1]);
+        let area = self.s.m.bin(b, Bin::Sub, ab, ba);
+        let minus_area = self.s.m.bin(b, Bin::Sub, minus_zero, area);
+        let mut around = fzero;
+        for edge in &edges {
+            for &e in edge {
+                let size = self.unary(6, e);
+                around = self.s.m.bin(b, Bin::Add, around, size);
+            }
+        }
+        let part = self.s.m.f32((1.0f32 / 32.0).to_bits());
+        let margin = self.s.m.bin(b, Bin::Mul, around, part);
+        let bit = |l: &mut Self, n: u32| {
+            let n = l.s.m.i32(n);
+            let x = l.s.m.bin(b, Bin::And, mode, n);
+            l.s.m.cmp(b, pred::NE, x, zero)
+        };
+        let (on, culls_above, culls_below) = (bit(self, 1), bit(self, 2), bit(self, 4));
+        let above = self.s.m.cmp(b, pred::OGT, area, margin);
+        let below = self.s.m.cmp(b, pred::OGT, minus_area, margin);
+        let above = self.s.m.bin(b, Bin::And, culls_above, above);
+        let below = self.s.m.bin(b, Bin::And, culls_below, below);
+        let away = self.s.m.bin(b, Bin::Or, above, below);
+        let away = self.s.m.bin(b, Bin::And, away, near);
+        // Looked at: the switch is on for the draw, the title kept it, its
+        // vertices are the group's.
+        let seen = self.s.m.bin(b, Bin::And, on, live);
+        let seen = self.s.m.bin(b, Bin::And, seen, known);
+        let out = self.s.m.bin(b, Bin::And, seen, outside);
+        let back = self.s.m.bin(b, Bin::And, seen, away);
+        let left_out = self.s.m.bin(b, Bin::Or, out, back);
+        let drop = self.s.m.bin(b, Bin::Or, title_culled, left_out);
+        let mut indices = [first; 3];
+        for (slot, &i) in indices.iter_mut().zip(&local) {
+            let i = self.s.m.select(b, drop, zero, i);
+            *slot = self.s.m.bin(b, Bin::Add, first, i);
+        }
+        self.pull_indices(indices);
+        if self.x.mac.mesh_pull_cull == 2 {
+            // The cells past the ring's end (dword 14 of the record has
+            // their byte): looked at, left out as outside, as facing away
+            // (and not outside).
+            let at = self.s.m.i32(56);
+            let cells = self.raw_dword(record, at);
+            let t = self.s.m.bool(true);
+            let inside = self.s.m.bin(b, Bin::Xor, outside, t);
+            let back = self.s.m.bin(b, Bin::And, back, inside);
+            for (k, counted) in [seen, out, back].into_iter().enumerate() {
+                let guarded = self.begin_guarded(Some(counted));
+                let c = self.cur;
+                let (off, add, one) = (self.s.m.i32(4 * k as u32), self.s.m.i32(0), self.s.m.i32(1));
+                let undef = self.s.m.undef(self.s.t.i32);
+                let cell = self.s.m.bin(c, Bin::Add, cells, off);
+                self.atomic_bin_op(c, &[ring, add, cell, undef, undef, one]);
+                self.end_guarded(guarded, &[]);
+            }
+        }
+        self.s.m.terminate(self.cur, Term::Ret);
+        self.cur = saved;
+        b
     }
 
     /// Mac (`Mac::mesh_pull`): channels of this thread's vertex (output

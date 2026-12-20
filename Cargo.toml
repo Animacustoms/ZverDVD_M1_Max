@@ -39,6 +39,10 @@ windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 miniz_oxide = "0.9.1"
+# An x86-64 decoder (MIT), for finding the instructions that address a table
+# of the title's (victory-loader's `relocate`, from the larp fork, which has
+# this version and these features): the decoder and operand information only.
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # Whole-buffer DEFLATE/zlib (the C library is MIT, the bindings Apache-2.0):
 # the optional inflater of hardware decompression (victory-formats' `zlib`).
 libdeflate-sys = "1.27.1"

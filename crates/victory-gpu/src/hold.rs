@@ -314,6 +314,12 @@ impl<S> Held<S> {
             .collect()
     }
 
+    /// The queues still holding work: (queue, items, how long the head
+    /// waited), with no reads (for counts).
+    pub(crate) fn holding(&self) -> impl Iterator<Item = (usize, usize, Duration)> + '_ {
+        self.queues.iter().filter_map(|(q, items)| items.front().map(|(_, since, _)| (*q, items.len(), since.elapsed())))
+    }
+
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()

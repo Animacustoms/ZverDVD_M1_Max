@@ -168,7 +168,11 @@ pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut 
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
+            // (Below the image by the bytes asked for, on the granule, as the
+            // fork's `near_block`: a block of more than one granule hinted one
+            // granule below would lie over the image. For one granule or less
+            // the hints are as they were.)
+            base.checked_sub(bytes.max(1).next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };

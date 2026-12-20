@@ -28,6 +28,16 @@
 //! slot's making does) and making slots put off at Close; and the draws and
 //! dispatches it recorded.
 //!
+//! With `VICTORY_METAL_CORE_WAIT=1` (log only; Lada's ask of 19 December,
+//! report_lada_qos.md section 4; it turns these lines on too): a thread's
+//! processor time inside its lists (asked of macOS at every Reset and Close),
+//! so that the clock less it is what it waited inside its recording; the core
+//! a thread is on, read at its Close, its execute and present and every 16th
+//! batch of slots, counted as fast or slow by the machine's performance
+//! levels; and every 5 s the process's time waiting for a core and its share
+//! on the fast cores (`proc_pid_rusage`). Under Rosetta the core's number may
+//! not be the core's: the line gives the numbers seen, to tell.
+//!
 //! Reading it: the processor time is what the thread computed; in the rest of
 //! the frame it waited, or got no core (8.5 of 10 were busy), which the line
 //! cannot tell apart. Waits through events (`SetEventOnCompletion`) and fences
@@ -40,11 +50,25 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether the switch is on (read and said once).
+/// Whether `VICTORY_METAL_CORE_WAIT=1` is on (read and said once).
+pub(crate) fn core_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_CORE_WAIT");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_CORE_WAIT=1: the threads' processor time inside their lists, the cores they are on and the process's waits for a core (log only; with the frame threads' lines)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the switch is on (read and said once); `VICTORY_METAL_CORE_WAIT=1` turns it on too.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_METAL_FRAME_THREAD");
+        let on = crate::switch::on("VICTORY_METAL_FRAME_THREAD") || core_wait();
         if on {
             tracing::info!("VICTORY_METAL_FRAME_THREAD=1: the submitting, presenting and closing threads' time a frame, a line each every 5 s (log only)");
         }
@@ -66,8 +90,11 @@ pub(crate) enum Part {
     Slots = 6,
     /// The slots put off made at a list's Close.
     CloseSlots = 7,
+    /// The thread's processor time inside its lists, Reset to Close
+    /// (`VICTORY_METAL_CORE_WAIT=1`).
+    RecordingCpu = 8,
 }
-const PARTS: usize = 8;
+const PARTS: usize = 9;
 
 /// A batch of slots in this many is timed, on each thread ([`slots_timer`]).
 const SLOTS_TIMED_EVERY: u32 = 16;
@@ -108,6 +135,9 @@ struct Open {
     /// Lada's ask) a lift shows as the clock less the processor, the waits
     /// for a core.
     recording_by_half: [u64; 2],
+    /// The cores it was seen on at its calls (`VICTORY_METAL_CORE_WAIT=1`):
+    /// fast, slow, not known.
+    cores: [u64; 3],
 }
 
 /// Counts the times the lines were said: a thread whose window is of an
@@ -169,6 +199,7 @@ impl Open {
             half_frame: frame,
             by_half: [(0, 0); 2],
             recording_by_half: [0; 2],
+            cores: [0; 3],
         }
     }
 
@@ -207,6 +238,7 @@ impl Open {
             processor: next.processor.saturating_sub(self.processor) as f64 / 1e4,
             parts: self.ns.map(|ns| ns as f64 / 1e6),
             recording_by_half: self.recording_by_half.map(|ns| ns as f64 / 1e6),
+            cores: self.cores,
             calls: self.calls,
             waits: next.waits.saturating_sub(self.waits) as f64 / 1e6,
         }
@@ -260,7 +292,11 @@ impl Drop for Inside {
         let Some((call, started)) = self.0 else { return };
         let part = if matches!(call, Call::Present) { Part::Present } else { Part::Execute };
         add(part, started.elapsed());
-        mine(true, |w| w.calls[call as usize] += 1);
+        let core = core_now();
+        mine(true, |w| {
+            w.calls[call as usize] += 1;
+            seen_on(w, core);
+        });
         if matches!(call, Call::Present) {
             report();
         }
@@ -270,10 +306,65 @@ impl Drop for Inside {
 /// The calling thread closed a list.
 pub(crate) fn closed() {
     if on() {
+        let core = core_now();
         mine(true, |w| {
             w.calls[Call::Close as usize] += 1;
             w.half_turned();
+            seen_on(w, core);
         });
+    }
+}
+
+/// The cores of each performance level (fast, slow), once known.
+static LEVELS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The times a thread was seen on each core, by its number plus 1 (0: not
+/// known; the last: numbers past the rest).
+const CORE_SLOTS: usize = 34;
+static SEEN_ON: [AtomicU64; CORE_SLOTS] = [const { AtomicU64::new(0) }; CORE_SLOTS];
+
+/// The calling thread's core now, plus 1 (0: not known; none without
+/// `VICTORY_METAL_CORE_WAIT=1`).
+fn core_now() -> Option<u64> {
+    if !core_wait() {
+        return None;
+    }
+    let a = super::core_wait(0)?;
+    LEVELS[0].store(a.fast, Relaxed);
+    LEVELS[1].store(a.slow, Relaxed);
+    SEEN_ON[(a.cpu as usize).min(CORE_SLOTS - 1)].fetch_add(1, Relaxed);
+    Some(a.cpu)
+}
+
+/// Which of [`Open::cores`] core `cpu` (plus 1) counts to: the slow cores are
+/// taken to be the first numbers (`slow` of them) [unverified: the line
+/// gives the numbers seen].
+fn core_kind(cpu: u64, slow: u64) -> usize {
+    match cpu {
+        0 => 2,
+        _ if slow == 0 => 2,
+        n if n - 1 < slow => 1,
+        _ => 0,
+    }
+}
+
+fn seen_on(w: &mut Open, core: Option<u64>) {
+    if let Some(cpu) = core {
+        w.cores[core_kind(cpu, LEVELS[1].load(Relaxed))] += 1;
+    }
+}
+
+/// At a list's Reset: the thread's processor time (ns), with
+/// `VICTORY_METAL_CORE_WAIT=1` only.
+pub(crate) fn recording_processor() -> Option<u64> {
+    if core_wait() { super::thread_cpu_ns() } else { None }
+}
+
+/// At its Close: its processor time inside the list, from `at_reset` (ns).
+pub(crate) fn recorded_processor(at_reset: u64) {
+    if let Some(now) = super::thread_cpu_ns() {
+        let ns = now.saturating_sub(at_reset);
+        mine(false, |w| w.ns[Part::RecordingCpu as usize] += ns);
     }
 }
 
@@ -305,6 +396,10 @@ pub(crate) fn slots_timer() -> Option<Instant> {
         w.batches = w.batches.wrapping_add(1);
         timed = w.batches.is_multiple_of(SLOTS_TIMED_EVERY);
     });
+    if timed && core_wait() {
+        let core = core_now();
+        mine(false, |w| seen_on(w, core));
+    }
     timed.then(Instant::now)
 }
 
@@ -331,6 +426,8 @@ struct Window {
     by_half: [(f64, u64); 2],
     /// Its lists by the clock (ms) in half A and in half B.
     recording_by_half: [f64; 2],
+    /// The cores it was seen on: fast, slow, not known.
+    cores: [u64; 3],
 }
 
 impl Window {
@@ -350,8 +447,82 @@ impl Window {
             per(self.parts[Part::Slots as usize]),
             per(self.parts[Part::CloseSlots as usize]),
             per(self.commands as f64),
+        ) + &self.core_wait()
+    }
+
+    /// With `VICTORY_METAL_CORE_WAIT=1`: its processor time inside its lists
+    /// and the clock's rest, and the cores it was seen on.
+    fn core_wait(&self) -> String {
+        let cpu = self.parts[Part::RecordingCpu as usize];
+        if cpu == 0.0 && self.cores == [0; 3] {
+            return String::new();
+        }
+        let per = |ms: f64| ms / self.frames as f64;
+        let clock = self.parts[Part::Recording as usize];
+        let [fast, slow, unknown] = self.cores;
+        format!(
+            ", processor inside the lists {:.2} ms (the clock's rest {:.2} ms: waits inside the recording), seen on fast cores {fast}, slow {slow}, not known {unknown}",
+            per(cpu),
+            per((clock - cpu).max(0.0)),
         )
     }
+}
+
+/// The process's times at the last line (the kernel's units) and getrusage's
+/// (ns), and the frame then.
+static PROCESS_LAST: Mutex<Option<(super::bridge::CoreWaitArgs, u64)>> = Mutex::new(None);
+
+/// With `VICTORY_METAL_CORE_WAIT=1`: the process's line, for the time since
+/// the last one.
+fn process_line() -> Option<String> {
+    if !core_wait() {
+        return None;
+    }
+    let now = super::core_wait(1)?;
+    let frame = crate::frame::current();
+    let last = PROCESS_LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, frame));
+    let seen: Vec<String> = SEEN_ON
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let n = n.swap(0, Relaxed);
+            (n > 0).then(|| match i {
+                0 => format!("not known {n}"),
+                _ if i == CORE_SLOTS - 1 => format!("past {} {n}", CORE_SLOTS - 2),
+                _ => format!("{} {n}", i - 1),
+            })
+        })
+        .collect();
+    let (before, before_frame) = last?;
+    Some(process_text(&before, &now, frame.saturating_sub(before_frame).max(1), &seen.join(", ")))
+}
+
+/// The process's line from two readings `frames` frames apart.
+fn process_text(a: &super::bridge::CoreWaitArgs, b: &super::bridge::CoreWaitArgs, frames: u64, seen: &str) -> String {
+    let d = |x: u64, y: u64| y.saturating_sub(x) as f64;
+    if a.ok == 0 || b.ok == 0 {
+        return format!("core wait: proc_pid_rusage refused; cores of the threads seen at their calls by number: {seen}");
+    }
+    let (ticks, ns) = (d(a.user + a.system, b.user + b.system), d(a.ru_user_ns + a.ru_system_ns, b.ru_user_ns + b.ru_system_ns));
+    // The kernel's units in ns, by getrusage's time over the same span.
+    let scale = if ticks > 0.0 { ns / ticks } else { 0.0 };
+    let per = |x: f64| x * scale / 1e6 / frames as f64;
+    let fast = d(a.user_p + a.system_p, b.user_p + b.system_p);
+    // The runnable time holds the running time too (measured 19 December on
+    // the owner's machine, the test below: 2401.6 ms runnable for 2400.8 ms
+    // run, idle): the wait for a core is what is left.
+    let waited = (d(a.runnable, b.runnable) - ticks).max(0.0);
+    format!(
+        "core wait ({frames} frames; per frame): the process waited for a core {:.2} ms, ran {:.2} ms, of it on the fast cores {:.0} %; \
+         the kernel's unit {:.2} ns by getrusage (timebase {} Hz); cores fast {}, slow {}; the threads' cores at their calls by number: {seen}",
+        per(waited),
+        per(ticks),
+        if ticks > 0.0 { fast * 100.0 / ticks } else { 0.0 },
+        scale,
+        b.tb,
+        b.fast,
+        b.slow,
+    )
 }
 
 /// The lines every 5 s, from the presenting thread: the windows closed since
@@ -368,6 +539,9 @@ fn report() {
     let windows = std::mem::take(&mut *CLOSED.lock().unwrap_or_else(|e| e.into_inner()));
     EPOCH.fetch_add(1, Relaxed);
     for line in lines(windows) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = process_line() {
         tracing::info!("{line}");
     }
 }
@@ -500,6 +674,38 @@ mod tests {
         assert!(base(-15) < base(-2) && base(-2) < base(-1) && base(1) > base(0) && base(15) > base(2), "in order");
     }
 
+    /// The bridge's `core_wait` on this machine: the cores of both levels,
+    /// the core a busy thread is seen on (printed: under Rosetta its number
+    /// may not be the core's), and the kernel's unit by getrusage over a
+    /// second of work.
+    #[cfg(windows)]
+    #[test]
+    fn the_bridge_says_the_cores_and_the_process_times() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED the_bridge_says_the_cores_and_the_process_times: no Metal bridge");
+            return;
+        }
+        let a = super::super::core_wait(1).expect("the bridge's answer");
+        assert_eq!(a.ok, 1, "proc_pid_rusage");
+        assert!(a.fast + a.slow > 0, "the performance levels: {a:?}");
+        let started = Instant::now();
+        let mut seen = std::collections::BTreeMap::<u64, u32>::new();
+        let mut x = 1u64;
+        while started.elapsed() < Duration::from_secs(1) {
+            for _ in 0..10_000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            *seen.entry(super::super::core_wait(0).expect("the bridge").cpu).or_default() += 1;
+        }
+        let b = super::super::core_wait(1).expect("the bridge's answer");
+        let line = process_text(&a, &b, 1, &format!("{seen:?}"));
+        println!("{line} ({x})");
+        let ticks = (b.user + b.system - a.user - a.system) as f64;
+        let ns = (b.ru_user_ns + b.ru_system_ns - a.ru_user_ns - a.ru_system_ns) as f64;
+        println!("cores fast {} slow {}, timebase {} Hz, ticks {ticks}, getrusage ns {ns}, unit {:.2} ns", a.fast, a.slow, b.tb, ns / ticks);
+        assert!(ticks > 0.0 && ns > 0.5e9, "a second of work counted: {ticks} ticks, {ns} ns");
+    }
+
     /// A thread's window closes at its first call after the lines, with what
     /// it did since the last.
     #[cfg(windows)]
@@ -583,11 +789,12 @@ mod tests {
             by_half: [(processor - b.0, 100 - b.1), b],
             // The lists' clock: 2/3 of it in half A.
             recording_by_half: [parts[Part::Recording as usize] * 2.0 / 3.0, parts[Part::Recording as usize] / 3.0],
+            cores: [0; 3],
         };
         let out = lines(vec![
             w(3, 900.0, [0, 0, 400], [0.0; PARTS], 0, (0.0, 0)),
-            w(1, 2500.0, [300, 100, 100], [800.0, 300.0, 100.0, 200.0, 50.0, 1200.0, 150.0, 20.0], 30_000, (900.0, 40)),
-            w(4, 1200.0, [0, 0, 200], [0.0, 0.0, 0.0, 0.0, 0.0, 3100.0, 390.0, 70.0], 183_000, (400.0, 40)),
+            w(1, 2500.0, [300, 100, 100], [800.0, 300.0, 100.0, 200.0, 50.0, 1200.0, 150.0, 20.0, 0.0], 30_000, (900.0, 40)),
+            w(4, 1200.0, [0, 0, 200], [0.0, 0.0, 0.0, 0.0, 0.0, 3100.0, 390.0, 70.0, 0.0], 183_000, (400.0, 40)),
         ]);
         assert_eq!(out, [
             "frame thread 1 submits and presents and closes 1.0 lists (5.0 s, 100 frames of 50.0 ms; per frame): processor 25.00 ms; \
@@ -599,5 +806,58 @@ mod tests {
              3 processor 9.00 ms (A 9.00, B -), recording 0.00 ms by the clock (A 0.00, B -), slots while recording ~0.00 ms, at Close 0.00 ms, \
              0 commands, 4.0 lists, GPU waits 5.00 ms",
         ]);
+    }
+
+    /// With `VICTORY_METAL_CORE_WAIT=1` a closing thread's line gains its
+    /// processor time inside its lists and its cores; the slow cores are the
+    /// first numbers.
+    #[test]
+    fn the_core_wait_parts_are_said_with_the_switch() {
+        assert_eq!([core_kind(0, 4), core_kind(1, 4), core_kind(4, 4), core_kind(5, 4), core_kind(3, 0)], [2, 1, 1, 0, 2]);
+        let mut parts = [0.0; PARTS];
+        parts[Part::Recording as usize] = 3000.0;
+        parts[Part::RecordingCpu as usize] = 1800.0;
+        let w = Window {
+            id: 7,
+            ms: 5000.0,
+            frames: 100,
+            processor: 2000.0,
+            parts,
+            calls: [0, 0, 100],
+            waits: 0.0,
+            commands: 0,
+            by_half: [(2000.0, 100), (0.0, 0)],
+            recording_by_half: [3000.0, 0.0],
+            cores: [90, 10, 0],
+        };
+        assert!(
+            w.recording().ends_with(
+                ", processor inside the lists 18.00 ms (the clock's rest 12.00 ms: waits inside the recording), seen on fast cores 90, slow 10, not known 0"
+            ),
+            "{}",
+            w.recording()
+        );
+    }
+
+    /// The process's line scales the kernel's units by getrusage's ns.
+    #[test]
+    fn the_process_line_scales_the_kernels_units() {
+        use super::super::bridge::CoreWaitArgs;
+        let a = CoreWaitArgs { ok: 1, fast: 6, slow: 4, tb: 24_000_000, ..CoreWaitArgs::default() };
+        // 1.2e6 ticks of 41.67 ns: 50 ms ran, 75 % fast; runnable 1.8e6, of it 0.6e6 waited.
+        let b = CoreWaitArgs {
+            runnable: 1_800_000,
+            user: 1_000_000,
+            system: 200_000,
+            user_p: 800_000,
+            system_p: 100_000,
+            ru_user_ns: 41_666_667,
+            ru_system_ns: 8_333_333,
+            ..a
+        };
+        let line = process_text(&a, &b, 10, "4 3");
+        assert!(line.starts_with("core wait (10 frames; per frame): the process waited for a core 2.50 ms, ran 5.00 ms, of it on the fast cores 75 %"), "{line}");
+        assert!(line.contains("unit 41.67 ns") && line.ends_with("by number: 4 3"), "{line}");
+        assert!(process_text(&CoreWaitArgs::default(), &b, 10, "").contains("refused"));
     }
 }

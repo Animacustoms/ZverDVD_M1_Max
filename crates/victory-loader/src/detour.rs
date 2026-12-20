@@ -334,6 +334,32 @@ mod tests {
         assert_eq!((call(left), unused.load(Ordering::Relaxed)), (3, 0));
     }
 
+    /// A detour over a RIP-relative load (`mov eax, [rip + d]; ret`, the
+    /// cell in the same page): the original, run from the moved copy, still
+    /// reads the same cell (for `VICTORY_STREAMED_FINAL`'s placement, whose
+    /// entry is such a load).
+    #[test]
+    fn a_moved_rip_relative_load_reads_the_same_cell() {
+        static MOVED: AtomicUsize = AtomicUsize::new(0);
+        let page = crate::tls::near_image(function as *const () as usize, 0, PAGE).unwrap();
+        // The cell at +0x100: the displacement counts from the load's end (+6).
+        let code = [0x8B, 0x05, 0xFA, 0x00, 0x00, 0x00, 0xC3];
+        // SAFETY: a page of ours, written and then made executable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            page.add(0x100).cast::<u32>().write(0x1234_5678);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), page as *const _, code.len());
+        }
+        let target = page as usize;
+        assert_eq!(call(target), 0x1234_5678);
+        // SAFETY: the six bytes are the whole load, no branch targets them, nothing runs them now.
+        unsafe { detour(target, &code[..6], &[2], nine as *const () as usize, &MOVED) }.unwrap();
+        assert_eq!(call(target), 9);
+        assert_eq!(call(MOVED.load(Ordering::Acquire)), 0x1234_5678);
+    }
+
     #[test]
     fn other_code_is_refused_and_left_as_it_was() {
         let target = function(7);

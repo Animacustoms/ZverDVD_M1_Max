@@ -414,6 +414,9 @@ pub(crate) struct Recording {
     /// mac (`crate::slow_frame`, with `VICTORY_METAL_FRAME_THREAD=1`): when
     /// the list was Reset, for its time by the clock at its Close.
     reset_at: Option<std::time::Instant>,
+    /// mac (`VICTORY_METAL_CORE_WAIT=1`): the thread's processor time (ns)
+    /// at the Reset, for its processor time inside the list at its Close.
+    reset_cpu: Option<u64>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -2664,11 +2667,17 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     let mut put_off = false;
     let mut reset_at = None;
+    let mut reset_cpu = None;
     with_state(this, |r| {
         put_off = std::mem::take(&mut r.put_off_any);
         reset_at = r.reset_at.take();
+        reset_cpu = r.reset_cpu.take();
         r.close_with(uploads);
     });
+    // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time inside the list.
+    if let Some(at_reset) = reset_cpu {
+        crate::metal::frame_thread::recorded_processor(at_reset);
+    }
     // mac: a slow frame's parts (log only): the list's time by the clock, on this thread.
     if let Some(reset_at) = reset_at {
         // SAFETY: a plain query.
@@ -2700,12 +2709,14 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
+    let reset_cpu = crate::metal::frame_thread::recording_processor();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
         // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
         let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, ..Recording::new_list() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
