@@ -530,13 +530,15 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
     let held = std::array::from_fn(|i| WRAPS_HELD[i].swap(0, Ordering::Relaxed));
     let now = [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)];
     let epochs = std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)));
-    let kept = (root_keep() != RootKeep::Off).then(|| {
+    let keep = root_keep();
+    let kept = (keep != RootKeep::Off).then(|| {
         let buffers = [crate::shadow::lookup_epoch(), crate::shadow::bounds_epoch()];
         std::array::from_fn(|i| match i.checked_sub(4) {
             Some(b) => buffers[b].saturating_sub(BUFFERS_SAID[b].swap(buffers[b], Ordering::Relaxed)),
             None => ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed),
         })
     });
+    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts));
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
 
@@ -548,7 +550,8 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
 /// [`MOVE_EPOCH`] and of [`UNMAP_EPOCH`]), which is how often a cache of
 /// places kept between lists would have been emptied; with
 /// `VICTORY_METAL_ROOT_KEEP=1` what became of the root views a list being
-/// recorded asked for (`kept`, by [`kept_said`], and then the steps of the
+/// recorded asked for (`kept`: the switch's value, the counts by
+/// [`kept_said`], and then the steps of the
 /// title's buffers' two epochs).
 fn wraps_reads_text(
     frames: u64,
@@ -556,7 +559,7 @@ fn wraps_reads_text(
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<[u64; 6]>,
+    kept: Option<(u8, [u64; 6])>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -568,9 +571,9 @@ fn wraps_reads_text(
         .zip(&reads)
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
-    let kept = kept.map_or_else(String::new, |k| {
+    let kept = kept.map_or_else(String::new, |(value, k)| {
         format!(
-            "; root views kept between lists (VICTORY_METAL_ROOT_KEEP=1): found {:.0} a frame, looked up {:.0} a frame, \
+            "; root views kept between lists (VICTORY_METAL_ROOT_KEEP={value}): found {:.0} a frame, looked up {:.0} a frame, \
              found and looked up after all (the places moved meanwhile) {} in all, the kept ones let go {:.1} times a frame \
              (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame)",
             k[kept_said::FOUND] as f64 / frames,
@@ -2670,10 +2673,10 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some([30_000, 3000, 7, 125, 40, 15]));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15])));
         assert!(
             line.ends_with(
-                "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=1): found 3000 a \
+                "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
                  frame, looked up 300 a frame, found and looked up after all (the places moved meanwhile) 7 in all, the kept ones let \
                  go 12.5 times a frame (the title's buffers changed 4.0 times a frame, of them \
                  one came or went 1.5 times a frame)"
