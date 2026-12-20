@@ -130,7 +130,7 @@ pub(crate) struct Hosted {
 /// the time they waited for it (ns) and the longest such wait, since the
 /// line (`crate::mips::line`). With `VICTORY_MIPS_TEXTURE_EARLY=1` the
 /// maker may be a storage worker and the one that waits the drain on the
-/// submitting thread, which is on the frame's path (Timur's review of 18
+/// submitting thread, which is on the frame's path (the review of 18
 /// December): this is where it shows.
 static MET_MAKING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 

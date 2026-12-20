@@ -281,7 +281,7 @@ impl WrapsTable {
                                 // (Not for a wrap still to be made resident: its mark is set at
                                 // once and its buffer is resident only when the lookup that set
                                 // it is over, so the next lookup through this page must ask it
-                                // too, as in `holding`. Timur's review of 20 December.)
+                                // too, as in `holding`. the review of 20 December.)
                                 let waits = w.lazy.as_ref().is_some_and(|l| !l.resident());
                                 let touched = AtomicBool::new(w.touched.load(Ordering::Acquire) && !waits);
                                 *slot = DirSlot { wraps: DirWraps::One, touched, held: Held::of(s, w) };

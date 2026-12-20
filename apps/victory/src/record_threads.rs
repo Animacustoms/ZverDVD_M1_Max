@@ -1,4 +1,4 @@
-//! mac (`VICTORY_RECORD_THREADS=check`, off unless set; spec_l6.md step 1):
+//! mac (`VICTORY_RECORD_THREADS=check`, off unless set; the plan's step 1):
 //! whether the fork's table for more recording threads than the title's
 //! five (`victory_game::record_threads`, from larp) fits this image as this
 //! tree leaves it, said in the start-up lines. Nothing is written to the

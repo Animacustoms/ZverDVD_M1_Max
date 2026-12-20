@@ -47,7 +47,7 @@
 //!   It is loaded only `SECOND_AFTER` after our XInput first answered: its
 //!   first call starts its read thread, whose look for HID devices through
 //!   setupapi at the same moment as ours crashed Wine's setupapi twice in
-//!   609 runs (19 December, report_timur_s9prep.md section 3).
+//!   609 runs (19 December, the notes before series 9 section 3).
 //! - A pad off rest with the same packet number for `REARM_STILL`, or behind
 //!   the second module, gets its read re-armed: `XInputEnable(FALSE)` then
 //!   `TRUE`, which cancels each pad's read and issues a new one and keeps the

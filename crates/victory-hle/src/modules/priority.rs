@@ -15,7 +15,7 @@
 //!   the same base, ~/larp-ref-1219 79a3a467, `LARP_OPT_RECORD_PRIORITY`'s
 //!   `ab`; GPL-3.0-or-later, no code of theirs) only in every other 64
 //!   frames, turned as `idle`'s are below; a lift the macbox port kept on
-//!   ended in a lower frame rate (N-253), so it is measured by halves.
+//!   ended in a lower frame rate, so it is measured by halves.
 //! - `title_ds`: that, and the DirectStorage workers run above normal too
 //!   (31 -> 36), level with those threads, so the lift takes no core from
 //!   streaming.
@@ -37,7 +37,7 @@
 //!   the base one and the one it runs at ("mac 27/27"): what Wine's server
 //!   made of the Windows one is then read, not taken from the formula above.
 //!
-//! - mac: `idle` (series 5; report_lada_directions2.md, section 1): a thread
+//! - mac: `idle` (series 5; the directions report, section 1): a thread
 //!   the title sets to -15 (idle: 0 on macOS, the last to get a core) runs
 //!   at -2 (lowest: 22 on macOS, still under the title's recording threads
 //!   at 27 and ours at 31); `GetThreadPriority` still answers -15 for it.
@@ -272,7 +272,7 @@ mod host {
         /// the priority through it, never by the thread's number: while a
         /// handle is open the number is not given to another thread, so a
         /// thread that ended is never mistaken for one made after it
-        /// (Timur's review of 18 December).
+        /// (the review of 18 December).
         handle: usize,
     }
 

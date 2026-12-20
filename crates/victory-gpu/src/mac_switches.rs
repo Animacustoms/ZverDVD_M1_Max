@@ -1084,7 +1084,7 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
 }
 
 /// mac: `VICTORY_METAL_NOBOUNDS_PS=<hash,hash,...>` (unset: none; series 3's
-/// C2, spec_series3_timur.md): the title's pixel programs, by hash, whose
+/// C2, the plan of series 3): the title's pixel programs, by hash, whose
 /// render pipelines have a second one with the pixel program built without
 /// the converter's bounds checks, which the bridge sets in place of the
 /// first: always, or with `VICTORY_METAL_AB=bounds_ps` in every other 64
@@ -1122,7 +1122,7 @@ pub(crate) fn nobounds_ps(hash: &str) -> bool {
 }
 
 /// mac: `VICTORY_RECORDING_CHEAP=<list>` (unset: none; series 5, the plan of
-/// 18 December for the threads that record lists, report_eva_cpu2.md P2 to
+/// 18 December for the threads that record lists, the CPU report P2 to
 /// P4): writes to memory every recording thread shares, left out where
 /// nothing is lost by it. Six threads record at once, and a write to a word
 /// they all write moves its cache line from core to core.

@@ -1010,7 +1010,7 @@ pub(crate) fn pull_more() -> (bool, bool) {
 }
 
 /// `VICTORY_METAL_PULL_CULL=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
-/// default until measured; N-066): a pull variant's compute form leaves out
+/// default until measured): a pull variant's compute form leaves out
 /// the triangles wholly outside the clip volume and those facing away where
 /// the draw culls that face (`victory_shader::emit::Options::mesh_pull_cull`).
 /// The bridge reads the same switch and says in each draw's record how it

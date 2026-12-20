@@ -95,7 +95,7 @@ fn close_leaves_set() -> CloseLeaves {
 }
 
 /// mac: `VICTORY_PUT_OFF_CLOSE_LEAVES=1` (off by default; series 5,
-/// report_eva_cpu2.md P1), with `VICTORY_MIRROR_PUT_OFF=1`: at a list's
+/// the CPU report P1), with `VICTORY_MIRROR_PUT_OFF=1`: at a list's
 /// Close the recording thread makes none of the slots put off
 /// (`descriptor::sync_put_off_at_close`): they are left to the heap sync
 /// before the submission, which makes every slot Close left as it is

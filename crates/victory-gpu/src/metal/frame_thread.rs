@@ -18,7 +18,7 @@
 //! processor time and how many each closed.
 //!
 //! Of a thread that closes lists the lines also say (series 5,
-//! report_eva_cpu2.md "the instrument"): its processor time in the frames of
+//! the CPU report "the instrument"): its processor time in the frames of
 //! half A and of half B apart (read at the thread's first Close after the
 //! halves turn, so a line's 5 s do not mix the two); its lists' time by the
 //! clock from Reset to Close, which less the processor time is what the
@@ -28,8 +28,8 @@
 //! slot's making does) and making slots put off at Close; and the draws and
 //! dispatches it recorded.
 //!
-//! With `VICTORY_METAL_CORE_WAIT=1` (log only; Lada's ask of 19 December,
-//! report_lada_qos.md section 4; it turns these lines on too): a thread's
+//! With `VICTORY_METAL_CORE_WAIT=1` (log only; an ask of 19 December,
+//! the QoS report section 4; it turns these lines on too): a thread's
 //! processor time inside its lists (asked of macOS at every Reset and Close),
 //! so that the clock less it is what it waited inside its recording; the core
 //! a thread is on, read at its Close, its execute and present and every 16th
@@ -132,7 +132,7 @@ struct Open {
     by_half: [(u64, u64); 2],
     /// Its lists' time by the clock ([`Part::Recording`], ns) by the half of
     /// the frame each Close came in: with `VICTORY_METAL_AB=title` (series 6,
-    /// Lada's ask) a lift shows as the clock less the processor, the waits
+    /// an ask) a lift shows as the clock less the processor, the waits
     /// for a core.
     recording_by_half: [u64; 2],
     /// The cores it was seen on at its calls (`VICTORY_METAL_CORE_WAIT=1`):
@@ -371,7 +371,7 @@ pub(crate) fn recorded_processor(at_reset: u64) {
 thread_local! {
     /// The draws and dispatches the thread recorded since its window last
     /// took them: a plain count beside the window, as there are thousands a
-    /// frame (Timur's review of 18 December).
+    /// frame (the review of 18 December).
     static COMMANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

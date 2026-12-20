@@ -347,7 +347,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         victory_gpu::alias_pool_reservation(at as usize, size, asked_kind, flags, asked, !base.is_null());
     }
-    // mac (log only; spec_memory_levers2.md step 0): each reservation of
+    // mac (log only; the memory levers' plan step 0): each reservation of
     // 64 KiB pages with its arguments as the title gave them, to tell the
     // title's pool of render targets by them (a neighbouring port knows it
     // by kind 0x20402000, flags 0x23, protection 0x2404). A handful a run;
@@ -1002,7 +1002,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             flags = format_args!("{flags:#x}"),
             "XMemAllocatePhysicalPages"
         );
-        // mac (log only; spec_memory_levers2.md step 0): the title's large
+        // mac (log only; the memory levers' plan step 0): the title's large
         // physical allocations (a handful a run), to tell its render
         // targets' pool by its pages.
         if n >= 256 {
@@ -1943,7 +1943,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
     // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it): only
-    // where views were (Eva's review I7).
+    // where views were (the review I7).
     if !hit.is_empty() {
         victory_gpu::streamed::unmapped(base, len, over);
     }

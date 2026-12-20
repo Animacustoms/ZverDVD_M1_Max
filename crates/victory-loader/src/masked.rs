@@ -563,7 +563,7 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
     Some((code, (rva - s.rva) as usize))
 }
 
-/// mac (`VICTORY_RECORD_THREADS=6..8`; Timur's review of aeeb6157, Z1): the
+/// mac (`VICTORY_RECORD_THREADS=6..8`; the review of aeeb6157, Z1): the
 /// store that `decode` reads at `at` of the file's `code`, as the image has
 /// it now (`live`: the image's bytes from the store on). The stores are
 /// found in the file, but a patch placed before this one may have changed

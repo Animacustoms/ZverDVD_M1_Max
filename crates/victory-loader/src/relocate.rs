@@ -1,6 +1,6 @@
 //! Static data of the title's moved out of its image, with room behind it.
 //!
-//! mac (`VICTORY_RECORD_THREADS`, spec_l6.md step 1): from the fork of the
+//! mac (`VICTORY_RECORD_THREADS`, the plan's step 1): from the fork of the
 //! same base, larp (GPL-3.0-or-later, crates/larp-loader/src/relocate.rs at
 //! 317dda4c), as it is but for: the block's allocator is this tree's
 //! (`crate::tls::near_image`), and a found reference also says where its

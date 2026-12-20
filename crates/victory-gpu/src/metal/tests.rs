@@ -2407,7 +2407,7 @@ fn passes_whose_prep_their_groups_first_pass_made_draw_as_without_it() {
     let want = [32u8, 64, 128, 191];
     println!("{name}: VICTORY_METAL_PASS_HOIST {level}, acting {acts}");
     // A barrier before the third pass; or (`closed`) a clear of a buffer at the second pass's end, which opens a
-    // compute encoder and so closes the render encoder inside the group (Timur's review): the third pass makes its
+    // compute encoder and so closes the render encoder inside the group (the review): the third pass makes its
     // prep again, counted, and draws the same.
     for (barrier, closed) in [(false, false), (true, false), (false, true)] {
         let target = m
@@ -2849,7 +2849,7 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
 /// the switch's share of half the title's frame time, and the display is
 /// asked for half a refresh less (it rounds up; asking for the share of
 /// half the frame as it is made 27.5 ms into 33.3 at 120 Hz, and a pair
-/// longer than the frame: the owner's session 5). The frame time taken is
+/// longer than the frame, as seen in play). The frame time taken is
 /// the middle one of three, which one long frame does not move.
 #[test]
 fn a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame() {

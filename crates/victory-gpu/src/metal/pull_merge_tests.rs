@@ -618,7 +618,7 @@ fn a_form_that_culls_draws_the_plain_forms_picture() {
     };
     let all = (GROUPS * THREADS as u32) as usize;
     // (The third is not square, as the title's are: the form's margin for nearly flat triangles is in pixels of
-    // each axis. Timur's review of b6d0d8a8.)
+    // each axis. the review of b6d0d8a8.)
     let viewports =
         [[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0], [8.0, 16.0, 32.0, 32.0, 0.0, 1.0], [0.0, 16.0, SIDE as f32, 32.0, 0.0, 1.0]];
     let mut seen = 0;
@@ -1032,7 +1032,7 @@ fn widened_exactly(h: u32) -> Option<u32> {
     })
 }
 
-/// `VICTORY_METAL_PULL_LEAN=f16` (MM2; Eva's review of 18 December, test 5):
+/// `VICTORY_METAL_PULL_LEAN=f16` (MM2; the review of 18 December, test 5):
 /// a 16-bit value the console exports is widened to f32 by the vertex
 /// program of a form with `half` to the bits the compute form gave it
 /// before, for each of the 65,536 values. The compute form's: the plain form

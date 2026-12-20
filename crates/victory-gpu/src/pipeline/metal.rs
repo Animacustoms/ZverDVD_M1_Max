@@ -1079,7 +1079,7 @@ fn pixel_without_bounds(
         return;
     }
     let Some(t) = ps.translated() else { return };
-    // As the translation's own early depth test asks (Timur's review of 18 December): no unordered
+    // As the translation's own early depth test asks (the review of 18 December): no unordered
     // access view from anywhere, no root view written, no title memory.
     let h = &t.host;
     if h.heap_writes || h.uav_writes || !h.root_uavs.is_empty() || h.memory_writes {

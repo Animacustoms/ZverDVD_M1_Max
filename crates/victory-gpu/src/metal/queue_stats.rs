@@ -179,7 +179,7 @@ pub(crate) fn segment_waited(kind: u32) {
 
 /// By queue type: the items the pump holds now and how long the oldest head
 /// has waited (µs), after its last round; and the most of each since the
-/// last line (Eva's review of 19 December: a queue stuck for good shows as
+/// last line (the review of 19 December: a queue stuck for good shows as
 /// an age that grows, which `segments_waited` cannot show).
 static HELD_NOW: [[AtomicU64; 2]; TYPES] = [const { [const { AtomicU64::new(0) }; 2] }; TYPES];
 static HELD_MOST: [[AtomicU64; 2]; TYPES] = [const { [const { AtomicU64::new(0) }; 2] }; TYPES];

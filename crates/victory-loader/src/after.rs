@@ -1,4 +1,4 @@
-//! mac (`VICTORY_RECORD_THREADS=6..8`, off unless set; spec_l6.md step 2):
+//! mac (`VICTORY_RECORD_THREADS=6..8`, off unless set; the plan's step 2):
 //! from the fork of the same base (larp 317dda4c, GPL-3.0-or-later,
 //! crates/larp-loader/src/after.rs), as it is there but for the thunk's
 //! name.

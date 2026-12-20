@@ -17,7 +17,7 @@
 //! read it. It goes with the section (`XMemFreePhysicalPages`).
 //!
 //! **`VICTORY_METAL_LAZY_WRAPS=cpu|large|cpu,large`** (off by default;
-//! spec_memory_levers2.md, lever A): the same for the title's commits. A
+//! the memory levers' plan, lever A): the same for the title's commits. A
 //! commit is wrapped at once, as ever, so the page tables know it, but its
 //! buffer is left out of the residency set until the GPU can reach it: a
 //! lookup hands it to GPU work (`memory::Wrap::used`) or a page of it is
@@ -311,7 +311,7 @@ static GONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// threads that waited for another's. For sections, and for wraps.
 static CALLS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 /// The longest `resident` call (ns) since the start, by [`Why`]: one at a
-/// page's naming is made under the page tables' lock (Timur's review, R3).
+/// page's naming is made under the page tables' lock (the review, R3).
 static LONGEST: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 
 /// The buffer `handle` of `len` bytes was made without residency.

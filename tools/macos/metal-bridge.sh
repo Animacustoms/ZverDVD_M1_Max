@@ -825,7 +825,7 @@ static int mesh_count_on(void)
     if (on < 0) on = getenv("VICTORY_METAL_GPU_TIMES") != NULL;
     return on;
 }
-// The GPU's time in a slow frame (spec_series4_lada.md 2, part B; log only, with VICTORY_METAL_GPU_TIMES): a ring of
+// The GPU's time in a slow frame (the plan of series 4 2, part B; log only, with VICTORY_METAL_GPU_TIMES): a ring of
 // 64 frames by the number of presents before them; a command buffer's GPU time is added, when it is done, to the
 // frame it was submitted in, and three presents after a frame that took 100 ms or more from the present before, the
 // line "slow present N" says the frame's time and what the GPU ran of it. (The number is the present's, counted
@@ -3552,7 +3552,7 @@ static NTSTATUS release_handle(void *p)
             id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
             os_unfair_lock_lock(&held_lock);
             // A command buffer being encoded now commits as last_serial + 1. (Read under the lock, so the serials of
-            // the list never go down: Timur's review of f9dd9049.)
+            // the list never go down: the review of f9dd9049.)
             u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
             if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
             [held_objects addObject:object];
@@ -4147,7 +4147,7 @@ static int split_pipe(u64 handle)
     return found;
 }
 static void nb_drop(u64 handle);
-// VICTORY_METAL_BARRIER_RUNS=1 (off by default; log only; spec_concurrent_timur.md 1a): how the title's compute
+// VICTORY_METAL_BARRIER_RUNS=1 (off by default; log only; the plan for concurrent passes 1a): how the title's compute
 // dispatches lie between the barriers of their compute encoders. A concurrent encoder may run the dispatches
 // between two barriers at once; a barrier after each makes them take turns. Every 5 s: the runs of dispatches
 // between two barriers (any: the title's, the group clamp's, other ones of ours; an encoder's start and end close a
@@ -4173,7 +4173,7 @@ static u64 br_runs[BR_BUCKETS], br_run_dispatches[BR_BUCKETS], br_bars[3], br_sa
 // The title's barriers sent, by the class of the call they are of (victory-gpu `barrier_classes`, in the barrier's
 // word, bits 40 to 42: 0 of no call with groups, 1 empty, 2 reader to writer, 3 writer to reader, 4 both unordered,
 // 5 general), and the runs as they would be were the empty ones not sent: all the title's groups allow to be
-// dropped without knowing the programs (spec_concurrent_timur.md, 7). Counted only: every barrier is sent as before.
+// dropped without knowing the programs (the plan for concurrent passes, 7). Counted only: every barrier is sent as before.
 // (Those runs are the least such a switch would give: the group clamp would no longer stop at an empty barrier
 // either, as with VICTORY_METAL_BARRIER_FREE, which this count does not follow.)
 enum { BR_CLASSES = 6 };
@@ -4187,7 +4187,7 @@ static u64 br_encoders, br_after_compute;
 static _Atomic u64 br_presents;
 static struct { u64 handle, title, encoders, direct, indirect, game, clamp, longest_sum, longest_most, by_class[BR_CLASSES], longest2_sum, longest2_most; } br_of[BR_OF_MAX];
 static int br_of_n;
-// The runs of one dispatch (series 5; Timur's spec of 18 December): which programs run alone between two of the
+// The runs of one dispatch (series 5; the plan of 18 December): which programs run alone between two of the
 // points that end a run, and what those are on each side: a barrier of the title's (by the class of its call), one
 // of the group clamp's, another of ours, the encoder's edge. By the first pipeline's handle (the stream's; a
 // program's second pipelines run in its place), 256 of them, the rest counted together; under br_lock, emptied by
@@ -4453,7 +4453,7 @@ static void skip_drop(u64 handle)
     atomic_store(&skip_n, n);
     os_unfair_lock_unlock(&skip_lock);
 }
-// VICTORY_METAL_BARRIER_FREE=<groups> (none by default; spec_concurrent_timur.md 2; the owner lifted the ban on the
+// VICTORY_METAL_BARRIER_FREE=<groups> (none by default; the plan for concurrent passes 2; the owner lifted the ban on the
 // group clamp and the barriers for this test on 18 December): the compute pipelines of programs the list declares
 // independent of one another, a group at a time (victory-gpu tells each when it is made: `make_pipeline`, kind 0x800,
 // `threads_x` the group's number from 1). Out of the game any barrier makes two kernels that could run at once take
@@ -5355,7 +5355,7 @@ static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_
     }
     return 1;
 }
-// VICTORY_METAL_PASS_HOIST (series 3's C3; spec_series3_timur.md, the rules agreed on 17 December): written
+// VICTORY_METAL_PASS_HOIST (series 3's C3; the plan of series 3, the rules agreed on 17 December): written
 // 18 December as `ph_group` and its test entry alone, which the encoding does not call yet (it is to be put into
 // K_PASS step by step, each step built and tested). A pass that continues the open one but for the work of ours it
 // needs before it (indirect draws' clamps, pulled mesh draws' prep and kernels) ends the encoder today; done for a
@@ -5489,7 +5489,7 @@ static int pass_hoist_level(void)
 // barrier, a pass of rectangle expansions); the overflows of the windows with groups (`ph_overflowed`).
 static _Atomic u64 ph_groups, ph_passes, ph_hoisted, ph_ended[PH_WHYS], ph_none[PH_WHYS], ph_overflowed, ph_window_groups;
 // Passes of a group found with the encoder closed before them (a command inside the group that opens a compute or blit
-// encoder, Timur's review of C3): they and the group's passes after them make their prep again.
+// encoder, the review of C3): they and the group's passes after them make their prep again.
 static _Atomic u64 ph_broken;
 static _Atomic u64 ph_pass_max;
 static _Atomic int ph_off;
@@ -6657,7 +6657,7 @@ static int n00_count(void)
     }
     return on;
 }
-// VICTORY_METAL_PULL_CULL=1 (off by default until measured; N-066; with VICTORY_METAL_MESH_PULL=1): a pull variant's
+// VICTORY_METAL_PULL_CULL=1 (off by default until measured; with VICTORY_METAL_MESH_PULL=1): a pull variant's
 // compute form leaves out the triangles that cannot show (victory-shader `Options::mesh_pull_cull`, made with the
 // same switch by victory-gpu `pipeline::pull_cull`): at its end each thread reads its primitive's three positions
 // from the group's shared memory and writes the indices of a triangle wholly outside one side of the clip volume, or

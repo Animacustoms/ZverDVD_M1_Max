@@ -2171,7 +2171,7 @@ pub fn not_applied() -> (u32, u32) {
 }
 
 /// mac: `VICTORY_MIPS_BUFFER_NOWATCH=1` (off by default; series 5,
-/// report_eva_delivery.md D2), with `VICTORY_MIPS_ON_CARD`: a storage read
+/// the delivery report D2), with `VICTORY_MIPS_ON_CARD`: a storage read
 /// into a mip handle's transient buffer does not tell the guards of its
 /// write (`victory_hle` dstorage `into_destination`, `kernel_will_write`).
 /// The buffer is memory of our own heap ([`Memory::zeroed`]): no title
@@ -2195,7 +2195,7 @@ pub fn buffer_unwatched() -> bool {
 }
 
 /// mac: `VICTORY_MIPS_TEXTURE_EARLY=1` (off by default; series 5,
-/// report_eva_delivery.md D4), with `VICTORY_MIPS_ON_CARD`: the Metal
+/// the delivery report D4), with `VICTORY_MIPS_ON_CARD`: the Metal
 /// texture a read's upload goes into is made by the storage worker that
 /// detiled the read ([`landed`]), outside the handles' lock, where it was
 /// made by the drain on the submitting thread
@@ -2220,7 +2220,7 @@ fn texture_early() -> bool {
 }
 
 /// mac: `VICTORY_MIPS_OUTSIDE_LOCK=1` (off by default; series 5,
-/// report_eva_delivery.md D7), with `VICTORY_MIPS_ON_CARD`: two things done
+/// the delivery report D7), with `VICTORY_MIPS_ON_CARD`: two things done
 /// under the handles' lock are done outside it. A read's buffer is asked
 /// for and zeroed before the lock is taken ([`read_into`]; megabytes at
 /// times), and the layout of a shifted description is worked out after the

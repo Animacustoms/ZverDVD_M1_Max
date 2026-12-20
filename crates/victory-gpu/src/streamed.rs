@@ -152,7 +152,7 @@ struct Range {
 /// What one copy took of a range in one generation: the bytes, as sorted
 /// runs apart (`[from, to)`), and, checking, the checksum of every whole
 /// 4 KiB unit taken (by its number), so that only bytes taken already count
-/// as taken again and the check compares like with like (Eva's review of
+/// as taken again and the check compares like with like (the review of
 /// 19 December, B2).
 #[derive(Default)]
 struct ByCopy {
@@ -214,7 +214,7 @@ fn inside(ranges: &BTreeMap<usize, Range>, from: usize, to: usize) -> usize {
 
 /// Changes of the registry (placements and ends): a copy that sees another
 /// count after its bytes than before them may hold bytes of the generation
-/// before, and is not checked or taken (Eva's review, I5).
+/// before, and is not checked or taken (the review, I5).
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// Before a copy's bytes: the registry's changes so far ([`copied`]).
@@ -331,7 +331,7 @@ enum C {
     Checked,
     Differed,
     /// Write faults not looked up: the registry was held (the handler does
-    /// not wait for it, Eva's review B1).
+    /// not wait for it, the review B1).
     FaultsPassed,
     /// Copies that met a change of the registry while their bytes were
     /// copied: counted, neither taken nor checked (I5).
@@ -405,7 +405,7 @@ pub fn released(windows: Windows, at: usize, len: usize, how: Release) {
 pub enum Ours {
     /// Through `watch::writing`: the title's reads from the disk and
     /// DirectStorage, and copies back of several kinds (texture and buffer
-    /// copies back, Eva's review I6): not told apart.
+    /// copies back, the review I6): not told apart.
     Disk,
     /// Shaders' writes marked through the page tables (`watch::notify_written`).
     Shaders,
@@ -597,7 +597,7 @@ pub(crate) fn copied(copy: usize, from: usize, to: usize, ours: &[u8], before: u
 }
 
 /// XMem unmaps `[at, at + len)` of title views.
-/// Only when views were found there (Eva's review I7); `over`: made by a
+/// Only when views were found there (the review I7); `over`: made by a
 /// mapping over them, counted apart and nothing more.
 pub fn unmapped(at: usize, len: usize, over: bool) {
     if !on() || len == 0 {
