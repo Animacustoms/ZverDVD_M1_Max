@@ -4505,21 +4505,23 @@ static int skip_listed(u64 handle)
 static void skip_add(u64 handle)
 {
     os_unfair_lock_lock(&skip_lock);
-    int n = atomic_load(&skip_n);
+    int n = atomic_load(&skip_n), table_full = 0;
     if (n < SKIP_MAX) {
         int free_at = -1;
         // (In the table once, however many times in the list. A new slot only while three quarters of them are
         // not used up, so that a walk always ends at a 0.)
         if (handle > SKIP_GONE && skip_find(handle, &free_at) < 0) {
             const int fresh = free_at >= 0 && atomic_load_explicit(&skip_table[free_at], memory_order_relaxed) == 0;
-            if (free_at < 0 || (fresh && skip_used >= SKIP_SLOTS / 4 * 3)) n = SKIP_MAX;
+            if (free_at < 0 || (fresh && skip_used >= SKIP_SLOTS / 4 * 3)) { n = SKIP_MAX; table_full = 1; }
             else { skip_used += fresh; atomic_store_explicit(&skip_table[free_at], handle, memory_order_release); }
         }
         if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
     }
     os_unfair_lock_unlock(&skip_lock);
     if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
-    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+    // (Two limits: the pipelines listed at once, and the table's slots ever taken, those of pipelines that went among them.)
+    if (n == SKIP_MAX && !table_full) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines listed at once; the rest run\n", SKIP_MAX);
+    if (table_full) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: %d slots of its table taken by pipelines listed since the start; the rest run\n", SKIP_SLOTS / 4 * 3);
 }
 static int skip_has(u64 handle)
 {
