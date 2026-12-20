@@ -120,7 +120,10 @@ struct SlotMeta {
 /// steps of `memory`'s two epochs a frame), and with
 /// `VICTORY_HEAP_SYNC_CACHE_CHECK=1` what the check found.
 pub(crate) fn kept_line(frames: f64) -> Option<String> {
-    made::on().then(|| made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked)))
+    made::on().then(|| {
+        let line = made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked));
+        if made::by_thread() { line + &made::thread_line(frames.max(1.0), made::take_thread()) } else { line }
+    })
 }
 
 /// Why a buffer or constant buffer view is not kept by its view record
@@ -506,6 +509,18 @@ mod made {
     /// What the view record `key` was made, if it is kept and still good;
     /// one no longer good is taken out (`stale` then counts it).
     pub(super) fn get(key: u64, stale: &mut u64) -> Option<Made> {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the thread's own.
+        if by_thread() {
+            let stamp = stamp();
+            let (found, emptied) = THREAD.with_borrow_mut(|t| t.get(key, stamp));
+            if let Some(why) = emptied {
+                THREAD_SAID[1 + why].fetch_add(1, Ordering::Relaxed);
+            }
+            if found.is_some() {
+                THREAD_SAID[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return found;
+        }
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         let made = kept.as_mut().filter(|m| m.key == key)?;
         if made.seq != released() {
@@ -557,6 +572,20 @@ mod made {
             pinned as f64 / frames,
             epochs[0] as f64 / frames,
             epochs[1] as f64 / frames,
+        )
+    }
+
+    /// What [`super::kept_line`] ends with for the threads' tables.
+    pub(super) fn thread_line(frames: f64, [found, moved, went, spent, replaced]: [u64; 5]) -> String {
+        let a = |n: u64| n as f64 / frames;
+        format!(
+            "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread): {:.0} records a frame found; a thread's records let go {:.1} times a frame for \
+             places moved, {:.1} for a wrap or span gone, {:.1} for a view's resource released; {:.0} records a frame took another's place",
+            a(found),
+            a(moved),
+            a(went),
+            a(spent),
+            a(replaced)
         )
     }
 
@@ -650,11 +679,143 @@ mod made {
 
     /// Keeps `made` (in the place of whatever record was there).
     pub(super) fn put(made: Made) {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): in the thread's own.
+        if by_thread() {
+            let stamp = stamp();
+            let (emptied, replaced) = THREAD.with_borrow_mut(|t| t.put(made, stamp));
+            if let Some(why) = emptied {
+                THREAD_SAID[1 + why].fetch_add(1, Ordering::Relaxed);
+            }
+            if replaced {
+                THREAD_SAID[4].fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         *place(made.key).lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    }
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE=thread` (off by default; `=1` is the
+    /// one table as before): each thread keeps what the view records it met
+    /// were made in a table of its own ([`ThreadMade`]), read and written
+    /// with no lock; the shared table is not used. Finding a record in the
+    /// shared table cost about what making its slot does (a lock for every
+    /// place of 131,072, and the ring of wraps released), which is why the
+    /// switch gained nothing in its one run. WinMac came to the same and
+    /// keeps its buffer entries by thread (875d165, GPL-3.0).
+    ///
+    /// What a thread keeps counts while three counts are what they were
+    /// when it was kept ([`stamp`]): the places of wraps (`MOVE_EPOCH`), the
+    /// wraps and spans released (`UNMAP_EPOCH`), and the view records spent
+    /// ([`FORGOTTEN`]: a record's resource released, which `forget` took out
+    /// of the shared table by its key and cannot reach in a thread's). They
+    /// are read at every finding and keeping; at another stamp all the
+    /// thread keeps goes. A wrap is released under `BUILDING`'s write lock
+    /// and a slot is written under its read lock, so between a finding and
+    /// the slot's writing no wrap goes.
+    pub(super) fn by_thread() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_THREAD.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_HEAP_SYNC_CACHE").is_ok_and(|v| v.trim() == "thread");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE=thread: what view records were made is kept by each thread, good while no wrap \
+                     moved or went and no view's resource was released (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    /// Tests turn the threads' tables on for the process.
+    #[cfg(test)]
+    pub(super) static TEST_THREAD: AtomicBool = AtomicBool::new(false);
+
+    /// View records spent so far ([`forget`]).
+    static FORGOTTEN: AtomicU64 = AtomicU64::new(1);
+
+    /// What a thread's kept records count under: `MOVE_EPOCH`, `UNMAP_EPOCH`, [`FORGOTTEN`].
+    fn stamp() -> [u64; 3] {
+        let [moved, went] = crate::metal::memory::epochs();
+        [moved, went, FORGOTTEN.load(Ordering::Acquire)]
+    }
+
+    /// Places in a thread's table: a record's place is its key's, and a
+    /// record that comes to a place taken takes it.
+    const THREAD_SLOTS: usize = 4096;
+
+    /// A thread's kept records ([`by_thread`]). A place counts while its
+    /// turn is the table's, which moves on when the stamp is another.
+    pub(super) struct ThreadMade {
+        stamp: [u64; 3],
+        turn: u64,
+        places: Vec<(u64, Made)>,
+    }
+
+    impl ThreadMade {
+        pub(super) const fn new() -> Self {
+            Self { stamp: [0; 3], turn: 0, places: Vec::new() }
+        }
+
+        fn place(key: u64) -> usize {
+            (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (THREAD_SLOTS - 1)
+        }
+
+        /// At `stamp`: all that was kept under another goes; which count
+        /// differed (0 the places, 1 a wrap gone, 2 a record spent), if any
+        /// did and something was kept.
+        fn at(&mut self, stamp: [u64; 3]) -> Option<usize> {
+            if self.turn != 0 && self.stamp == stamp {
+                return None;
+            }
+            let why = (self.turn != 0).then(|| (0..3).find(|&i| self.stamp[i] != stamp[i]).unwrap_or(0));
+            self.stamp = stamp;
+            self.turn += 1;
+            why
+        }
+
+        /// What record `key` was made, if this thread kept it under
+        /// `stamp`; and why all it kept went just now, if it did.
+        pub(super) fn get(&mut self, key: u64, stamp: [u64; 3]) -> (Option<Made>, Option<usize>) {
+            let emptied = self.at(stamp);
+            let found = self.places.get(Self::place(key)).filter(|(turn, m)| *turn == self.turn && m.key == key).map(|(_, m)| *m);
+            (found, emptied)
+        }
+
+        /// Keeps `made` under `stamp`; why all that was kept went just now,
+        /// if it did, and whether another record's place was taken.
+        pub(super) fn put(&mut self, made: Made, stamp: [u64; 3]) -> (Option<usize>, bool) {
+            let emptied = self.at(stamp);
+            if self.places.is_empty() {
+                self.places = vec![(0, made); THREAD_SLOTS];
+            }
+            let at = &mut self.places[Self::place(made.key)];
+            let replaced = at.0 == self.turn && at.1.key != made.key;
+            *at = (self.turn, made);
+            (emptied, replaced)
+        }
+    }
+
+    thread_local! {
+        static THREAD: std::cell::RefCell<ThreadMade> = const { std::cell::RefCell::new(ThreadMade::new()) };
+    }
+
+    /// The threads' tables, all threads, since the last [`take_thread`]:
+    /// records found; times a thread's records went for the places moved,
+    /// for a wrap gone, for a record spent; records that took another's place.
+    static THREAD_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub(super) fn take_thread() -> [u64; 5] {
+        std::array::from_fn(|i| THREAD_SAID[i].swap(0, Ordering::Relaxed))
     }
 
     /// The view record `key` is spent (its resource released): not kept.
     pub(super) fn forget(key: u64) {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the threads' tables see the step.
+        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_some_and(|m| m.key == key) {
             *kept = None;
@@ -687,6 +848,54 @@ mod made {
                 named: (0x1000, 64),
                 kind: crate::metal::upload_stats::kind::BUFFER,
             }
+        }
+
+        /// `VICTORY_HEAP_SYNC_CACHE=thread`: a record a thread kept is found
+        /// under the stamp it was kept under and under no other, whichever
+        /// of the three counts stepped (after WinMac's
+        /// `buffer_entries_are_kept_only_within_their_move_epoch`); a record
+        /// that comes to a place taken takes it; and the line says them.
+        #[test]
+        fn a_threads_records_are_found_only_under_the_stamp_they_were_kept_under() {
+            let mut t = ThreadMade::new();
+            let (a, b) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_0022u64);
+            let stamp = [5, 9, 3];
+            assert_eq!(t.get(a, stamp), (None, None), "nothing kept, nothing let go");
+            assert_eq!(t.put(made(a, 0xa0), stamp), (None, false));
+            assert_eq!(t.put(made(b, 0xb0), stamp), (None, false));
+            assert_eq!(t.get(a, stamp).0.map(|m| (m.key, m.wrap_id)), Some((a, 0xa0)));
+            assert_eq!(t.get(b, stamp).0.map(|m| m.key), Some(b));
+            for (step, why) in [([6, 9, 3], 0), ([6, 10, 3], 1), ([6, 10, 4], 2)] {
+                assert_eq!(t.put(made(a, 0xa0), stamp_before(step, why)), (None, false));
+                assert!(t.get(a, stamp_before(step, why)).0.is_some());
+                assert_eq!(t.get(a, step), (None, Some(why)), "found past a step of count {why}");
+                assert_eq!(t.get(a, step), (None, None), "let go once");
+                assert_eq!(t.get(b, step).0, None);
+            }
+            // Kept at the stamp's step: what was kept before goes with it.
+            let now = [6, 10, 4];
+            assert_eq!(t.put(made(a, 0xa1), now), (None, false));
+            assert_eq!(t.put(made(b, 0xb1), [6, 11, 4]), (Some(1), false));
+            assert_eq!(t.get(a, [6, 11, 4]).0, None);
+            assert_eq!(t.get(b, [6, 11, 4]).0.map(|m| m.wrap_id), Some(0xb1));
+            // Two records of one place: the one that came later has it.
+            let now = [6, 11, 4];
+            let other = (1u64..).map(|i| 0xfff2_0000_0000_0100 + i).find(|&k| ThreadMade::place(k) == ThreadMade::place(b)).unwrap();
+            assert_eq!(t.put(made(other, 0xc0), now), (None, true));
+            assert_eq!(t.get(b, now).0, None);
+            assert_eq!(t.get(other, now).0.map(|m| m.key), Some(other));
+            assert_eq!(t.put(made(other, 0xc1), now), (None, false), "the same record again takes no other's place");
+            assert_eq!(
+                thread_line(10.0, [400_000, 30, 640, 15, 20]),
+                "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread): 40000 records a frame found; a thread's records let go 3.0 times a frame \
+                 for places moved, 64.0 for a wrap or span gone, 1.5 for a view's resource released; 2 records a frame took another's place"
+            );
+        }
+
+        /// The stamp one step of count `why` before `step`.
+        fn stamp_before(mut step: [u64; 3], why: usize) -> [u64; 3] {
+            step[why] -= 1;
+            step
         }
 
         #[test]
@@ -5397,6 +5606,29 @@ mod tests {
              (VICTORY_HEAP_SYNC_CACHE_CHECK=1): 40 slots a frame found kept and made the usual way, 1 of them not as kept (3 since the start)"
         );
         assert!(made::line(10.0, 0, [0, 0], None).ends_with("wraps or spans went 0.0 times a frame"));
+
+        // `VICTORY_HEAP_SYNC_CACHE=thread`: the record is kept by this thread when its slot is made, a
+        // slot that names it again is written from that (the mark), and once a wrap has gone nothing
+        // the thread kept is written: the slot is made from the wrap that came.
+        made::TEST_THREAD.store(true, Ordering::Relaxed);
+        record(5);
+        sync();
+        assert_eq!(entry_at(5), again);
+        let by_thread = made::get(key, &mut stale).expect("kept by the thread that made the slot");
+        // (The wrap that came after the first was released.)
+        let wrap_now = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
+        assert_eq!((by_thread.entry, by_thread.wrap_handle), (again, wrap_now));
+        let marked = Entry { metadata: 32, ..again };
+        made::put(made::Made { entry: marked, ..by_thread });
+        record(6);
+        sync();
+        assert_eq!(entry_at(6), marked, "not written from what the thread kept");
+        crate::metal::memory::unwrap(data as usize, 0);
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        record(7);
+        sync();
+        assert_eq!((entry_at(7).gpu, entry_at(7).metadata), (gpu_now(), 256), "written from what the thread kept of a wrap released");
+        made::TEST_THREAD.store(false, Ordering::Relaxed);
 
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
