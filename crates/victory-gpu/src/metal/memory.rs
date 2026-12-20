@@ -445,8 +445,54 @@ static WRAPS_READS: [[[AtomicU64; 4]; 2]; reads_from::COUNT] =
 /// The writers' long waits: how many, ns.
 static WRAPS_WRITES_LONG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// [`WRAPS`] to write, the wait counted.
-fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
+/// The writers' holds of [`WRAPS`]: how many, ns, the long ones
+/// ([`WRAPS_LONG_NS`]) and their ns; since the line before.
+static WRAPS_HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [`MOVE_EPOCH`] and [`UNMAP_EPOCH`] at the line before.
+static EPOCHS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
+
+/// [`WRAPS`] held to write; with `VICTORY_METAL_CORE_WAIT=1` the time it
+/// is held is counted when it is let go (log only).
+struct WrapsWriting {
+    map: std::sync::RwLockWriteGuard<'static, WrapsTable>,
+    /// When it was taken, if the holds are counted.
+    since: Option<std::time::Instant>,
+}
+
+impl std::ops::Deref for WrapsWriting {
+    type Target = WrapsTable;
+    fn deref(&self) -> &WrapsTable {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for WrapsWriting {
+    fn deref_mut(&mut self) -> &mut WrapsTable {
+        &mut self.map
+    }
+}
+
+impl Drop for WrapsWriting {
+    fn drop(&mut self) {
+        // (Counted with the lock still held: the fields go after this.)
+        if let Some(since) = self.since {
+            wraps_held(since.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
+/// A writer held [`WRAPS`] for `ns`.
+fn wraps_held(ns: u64) {
+    WRAPS_HELD[0].fetch_add(1, Ordering::Relaxed);
+    WRAPS_HELD[1].fetch_add(ns, Ordering::Relaxed);
+    if ns >= WRAPS_LONG_NS {
+        WRAPS_HELD[2].fetch_add(1, Ordering::Relaxed);
+        WRAPS_HELD[3].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// [`WRAPS`] to write, the wait counted, and then the hold.
+fn wraps_write() -> WrapsWriting {
     let since = wraps_counting();
     let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
     let ns = wraps_waited(WrapsWait::Write, since);
@@ -454,7 +500,7 @@ fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
         WRAPS_WRITES_LONG[0].fetch_add(1, Ordering::Relaxed);
         WRAPS_WRITES_LONG[1].fetch_add(ns, Ordering::Relaxed);
     }
-    map
+    WrapsWriting { map, since: wraps_counting() }
 }
 
 /// [`WRAPS`] to read, the wait counted: for a root view's lookup (`root`)
@@ -481,13 +527,26 @@ fn wraps_read_counted(root: bool) -> std::sync::RwLockReadGuard<'static, WrapsTa
 pub(crate) fn wraps_reads_line(frames: u64) -> String {
     let reads = std::array::from_fn(|s| std::array::from_fn(|r| std::array::from_fn(|i| WRAPS_READS[s][r][i].swap(0, Ordering::Relaxed))));
     let writes = std::array::from_fn(|i| WRAPS_WRITES_LONG[i].swap(0, Ordering::Relaxed));
-    wraps_reads_text(frames, reads, writes)
+    let held = std::array::from_fn(|i| WRAPS_HELD[i].swap(0, Ordering::Relaxed));
+    let now = [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)];
+    let epochs = std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)));
+    wraps_reads_text(frames, reads, writes, held, epochs)
 }
 
 /// The second line from the counts: by source and by lookup (a range, a
 /// root view) how many, ns waited, the long ones and their ns; the
-/// writers' long waits and their ns.
-fn wraps_reads_text(frames: u64, reads: [[[u64; 4]; 2]; reads_from::COUNT], writes: [u64; 2]) -> String {
+/// writers' long waits and their ns; the writers' holds (`held`: how many,
+/// ns, the long ones, their ns); how many times the places of what lists
+/// name may have changed and a wrap or span went (`epochs`: the steps of
+/// [`MOVE_EPOCH`] and of [`UNMAP_EPOCH`]), which is how often a cache of
+/// places kept between lists would have been emptied.
+fn wraps_reads_text(
+    frames: u64,
+    reads: [[[u64; 4]; 2]; reads_from::COUNT],
+    writes: [u64; 2],
+    held: [u64; 4],
+    epochs: [u64; 2],
+) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let part = |[n, ns, long, long_ns]: [u64; 4]| {
@@ -499,11 +558,20 @@ fn wraps_reads_text(frames: u64, reads: [[[u64; 4]; 2]; reads_from::COUNT], writ
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
     format!(
-        "wraps lock reads by source ({frames:.0} frames; ms a frame, summed over the threads): {}; writers' waits from {} us on {} in all, {:.3} ms",
+        "wraps lock reads by source ({frames:.0} frames; ms a frame, summed over the threads): {}; writers' waits from {} us on {} in all, {:.3} ms; \
+         writers held it {:.1} times a frame, {:.3} ms, of them from {} us on {} in all, {:.3} ms; \
+         places may have moved {:.1} times a frame, wraps or spans went {:.1} times a frame",
         sources.join("; "),
         WRAPS_LONG_NS / 1000,
         writes[0],
         ms(writes[1]),
+        held[0] as f64 / frames,
+        ms(held[1]),
+        WRAPS_LONG_NS / 1000,
+        held[2],
+        ms(held[3]),
+        epochs[0] as f64 / frames,
+        epochs[1] as f64 / frames,
     )
 }
 
@@ -2378,14 +2446,16 @@ mod tests {
         let mut reads = [[[0u64; 4]; 2]; reads_from::COUNT];
         reads[usize::from(reads_from::SUBMISSION)][0] = [1000, 5_000_000, 3, 2_000_000];
         reads[usize::from(reads_from::HEAPS)][1] = [20, 10_000, 0, 0];
-        let line = wraps_reads_text(10, reads, [2, 4_000_000]);
+        let line = wraps_reads_text(10, reads, [2, 4_000_000], [1410, 26_000_000, 5, 9_000_000], [125, 640]);
         assert_eq!(
             line,
             "wraps lock reads by source (10 frames; ms a frame, summed over the threads): recording: ranges 0 a frame, 0.000 ms, of \
              them from 50 us on 0 in all, 0.000 ms; root views 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
              submission: ranges 100 a frame, 0.500 ms, of them from 50 us on 3 in all, 0.200 ms; root views 0 a frame, 0.000 ms, of \
              them from 50 us on 0 in all, 0.000 ms; heap sync: ranges 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
-             root views 2 a frame, 0.001 ms, of them from 50 us on 0 in all, 0.000 ms; writers' waits from 50 us on 2 in all, 0.400 ms"
+             root views 2 a frame, 0.001 ms, of them from 50 us on 0 in all, 0.000 ms; writers' waits from 50 us on 2 in all, 0.400 ms; \
+             writers held it 141.0 times a frame, 2.600 ms, of them from 50 us on 5 in all, 0.900 ms; places may have moved 12.5 times \
+             a frame, wraps or spans went 64.0 times a frame"
         );
     }
 
