@@ -188,9 +188,21 @@ static int residency_unrequested;
 static NSMutableArray *res_pending_remove;
 static u64 res_last_flush;
 static _Atomic u64 res_commits, res_commit_ns;
+// Views and textures over a buffer let go, which were never in the set: not asked to leave it (the periodic line).
+static _Atomic u64 res_views_out;
+// VICTORY_METAL_RESIDENCY_REMOVE_MAX=<n> (with VICTORY_METAL_RESIDENCY_BATCH=1): a batch takes at most n allocations
+// out of the set and lets them go, under the residency lock inside a submission, and the rest wait for the next
+// submission (WinMac's #414, item 5, takes 256). Unset or 0: the whole batch at once, as before.
+static NSUInteger res_remove_max(void)
+{
+    static long n = -1;
+    if (n < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_REMOVE_MAX"); n = v ? atol(v) : 0; if (n < 0) n = 0; }
+    return (NSUInteger)n;
+}
 static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
 static int detach_on(void);
 static void keep_resident(void);
+static void retire(id object);
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -2170,7 +2182,6 @@ static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[3], fg_pin;
 static int fg_latest_gen;
 static u64 fg_context = ~0ull;
-static NSMutableArray *fg_retired;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
 static const char *MVFG_SOURCE =
@@ -2665,12 +2676,13 @@ static uint32_t fg_switches(void)
     }
     return flags;
 }
-// A texture of ours of this kind; one replaced is kept, since command buffers of the title's work do not retain.
+// A texture of ours of this kind; one replaced is held until the GPU is past the command buffers that may name it
+// (`retire`), since command buffers of the title's work do not retain. (Before, it was kept for good: with every
+// change of the render size the textures of the size before stayed; WinMac's #414, item 2, is of this kind.)
 static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w, NSUInteger h, MTLTextureUsage u)
 {
     if (have && have.width == w && have.height == h && have.pixelFormat == f && (have.usage & u) == u) return have;
-    if (!fg_retired) fg_retired = [NSMutableArray new];
-    if (have) [fg_retired addObject:have];
+    if (have) { lg_sub(LG_FG, have); retire(have); }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     td.usage = u; td.storageMode = MTLStorageModePrivate;
     lg_mark();
@@ -2682,8 +2694,7 @@ static id<MTLTexture> fg_tex(id<MTLTexture> have, MTLPixelFormat f, NSUInteger w
 static id<MTLBuffer> fg_buf(id<MTLBuffer> have, NSUInteger bytes)
 {
     if (have && have.length >= bytes) return have;
-    if (!fg_retired) fg_retired = [NSMutableArray new];
-    if (have) [fg_retired addObject:have];
+    if (have) { lg_sub(LG_FG, have); retire(have); }
     return lg_buffer(LG_FG, bytes, MTLResourceStorageModePrivate);
 }
 // The copies an upscaling's depth and motion vectors go into (render size w x h); NO, said once, where there are none.
@@ -2807,8 +2818,7 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
         u64 want[6] = { pb.width, pb.height, pb.pixelFormat, ib->rsz[0], ib->rsz[1], fg_motion[b].pixelFormat };
         if (!fg_mfx_made[0] || memcmp(want, fg_mfx_made, sizeof want)) {
             memcpy(fg_mfx_made, want, sizeof want);
-            if (!fg_retired) fg_retired = [NSMutableArray new];
-            if (fg_mfx) [fg_retired addObject:fg_mfx];
+            retire(fg_mfx);
             fg_mfx = nil;
             u64 token = ++fg_mfx_token;
             if ([MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
@@ -3386,9 +3396,10 @@ static unsigned long held_count(void)
 static NTSTATUS release_now(void *raw);
 // Lets go of held objects the GPU is past; called at submit, outside the submit lock's encoding.
 static void release_held_in_pool(void);
+static _Atomic int retired_any;
 static void release_held(void)
 {
-    if (!hold_release()) return;
+    if (!hold_release() && !atomic_load(&retired_any)) return;
     // submit runs on a Wine thread with no autorelease pool of its own: without one, the autoreleased
     // subarray below kept every released object alive for ever (device memory 14.5 -> 19.7 GiB).
     // Freed on a queue of its own, not here: letting go of a wrap unmaps its memory and leaves the residency
@@ -3421,6 +3432,32 @@ static void release_held_in_pool(void)
         release_now(raw);
     }
 }
+// An object of the bridge's own that is replaced (a scratch buffer grown, an upscaler or a picture of another size)
+// while a command buffer may still name it: command buffers of the title's work keep no references (whatever
+// VICTORY_METAL_HOLD_RELEASE says), so it is held as a released handle is, until the GPU has finished every command
+// buffer committed up to the one being encoded now, and let go then. Before, a scratch buffer went at once (WinMac's
+// #414, item 1, is of this kind) and an upscaler or a frame generator's texture never (its item 2). Held in an array
+// of its own: release_now takes that for neither a resource nor an allocation and only lets it go, so nothing of the
+// residency set or of the memory lines, which count the title's objects, is touched.
+static void retire(id object)
+{
+    if (!object) return;
+    os_unfair_lock_lock(&held_lock);
+    u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
+    if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
+    [held_objects addObject:@[object]];
+    [held_serials addObject:@(after)];
+    os_unfair_lock_unlock(&held_lock);
+    atomic_store(&retired_any, 1);
+}
+// A scratch buffer grows: said each time (they grow a few times a run), with the command buffer being encoded, to set
+// beside a "command buffer N failed" line.
+static void say_scratch_grown(const char *which, id<MTLBuffer> was, u64 want)
+{
+    fprintf(stderr, "victory_metal: %s scratch buffer grows from %llu to %llu KiB at %.1f s, present %llu, while command buffer %llu is encoded; "
+            "the one before is held until the GPU is past it\n", which, (u64)was.length >> 10, want >> 10, tl_now(),
+            (u64)atomic_load(&present_no), __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1);
+}
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
@@ -3446,9 +3483,10 @@ static NTSTATUS release_handle(void *p)
                 peek = nil;
             }
             id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-            // A command buffer being encoded now commits as last_serial + 1.
-            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
             os_unfair_lock_lock(&held_lock);
+            // A command buffer being encoded now commits as last_serial + 1. (Read under the lock, so the serials of
+            // the list never go down: Timur's review of f9dd9049.)
+            u64 after = __atomic_load_n(&last_serial, __ATOMIC_ACQUIRE) + 1;
             if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
             [held_objects addObject:object];
             [held_serials addObject:@(after)];
@@ -3475,7 +3513,13 @@ static NTSTATUS release_now(void *raw)
             atomic_fetch_add(&sb_gone_n, 1);
             atomic_fetch_add(&sb_gone_b, ((id<MTLBuffer>)object).length);
         }
-        if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        // A view of a texture and a texture over a buffer are allocations by their protocol but were never added to the
+        // set (only make_texture's own textures, buffers and heaps are): taking one out did nothing to the set, yet
+        // marked it changed, and the whole set was committed again (WinMac's #429).
+        int view = [object conformsToProtocol:@protocol(MTLTexture)] &&
+                   (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
+        if (view) atomic_fetch_add(&res_views_out, 1);
+        if (!from_heap && !view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             os_unfair_lock_lock(&residency_lock);
             if (res_batch()) {
                 if (!res_pending_remove) res_pending_remove = [NSMutableArray new];
@@ -5550,6 +5594,8 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes)
     id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
     lg_sub(LG_HELPERS, buf);
+    // The one before may be in the command buffer being encoded (an earlier, smaller use) or in one in flight.
+    if (buf) { say_scratch_grown("the depth sync's", buf, want); retire(buf); }
     buf = next;
     cap = want;
     return buf;
@@ -5565,6 +5611,8 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
     id<MTLBuffer> next = lg_buffer(LG_HELPERS, want, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
     if (!next) return nil;
     lg_sub(LG_HELPERS, buf);
+    // The one before may be in the command buffer being encoded (an earlier, smaller use) or in one in flight.
+    if (buf) { say_scratch_grown("the rectangles'", buf, want); retire(buf); }
     buf = next;
     cap = want;
     return buf;
@@ -6152,13 +6200,14 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 // taken through a hue-preserving Reinhard curve for linear HDR, as vodka-macos has it (mathiash98/vodka-macos e64c6ae,
 // crates/larp-gpu/src/sharpen.rs, GPL-3). up_made: what the upscaler was made for (colour size, output size, the four
 // formats, exposure found by itself, input content sizes). Command buffers do not retain what they use, so an
-// upscaler and a picture replaced are kept (up_retired); they are replaced only when a size or format changes.
+// upscaler and a picture replaced are held until the GPU is past them (`retire`; before, they were kept for good, one
+// more with every change of a size or format).
 // Making an upscaler takes seconds (about 4 on an M1 Max under Rosetta), so it is made on another thread (up_state: 0
 // none asked for, 1 being made, 2 made, 3 refused; up_lock guards these); until it is there, and if MetalFX
 // refuses, the title's picture is enlarged by a plain bilinear pass, so the output is always written.
 static id<MTLFXTemporalScaler> up_scaler;
 static id<MTLTexture> up_scratch;
-static NSMutableArray *up_retired;
+static u64 up_ledger; // what the ledger counts for up_scaler and up_scratch (under up_lock)
 static u64 up_made[10], up_context;
 static int up_content, up_state;
 static void *up_last;
@@ -6315,9 +6364,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         return s;
     }
     memcpy(up_made, want.v, sizeof up_made);
-    if (!up_retired) up_retired = [NSMutableArray new];
-    if (up_scaler) [up_retired addObject:up_scaler];
-    if (up_scratch) [up_retired addObject:up_scratch];
+    // (K_UPSCALE asks, while its command buffer is encoded: the one replaced may be in that one or in one in flight.)
+    retire(up_scaler);
+    retire(up_scratch);
+    if (up_ledger) { atomic_fetch_sub(&lg_v[LG_UPSCALE], up_ledger); up_ledger = 0; }
     up_scaler = nil;
     up_scratch = nil;
     up_state = 1;
@@ -6411,11 +6461,13 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         int made = s && picture;
         // VICTORY_MEMORY_LEDGER: the device's growth from the upscaler's making to the end of its first run (its picture,
         // what MetalFX made for itself, the run's textures gone again), if nothing of ours was made or let go meanwhile;
-        // the picture alone otherwise. Kept: a replaced upscaler stays (`up_retired`).
+        // the picture alone otherwise; taken off again when the upscaler is replaced (`up_ledger`).
+        u64 counted = 0;
         if (lg_on() && s) {
             const u64 d1 = device.currentAllocatedSize;
             const int clean = atomic_load(&lg_seq) == lg_up_seq && d1 >= lg_up_dev;
-            atomic_fetch_add(&lg_v[LG_UPSCALE], clean ? d1 - lg_up_dev : (picture ? picture.allocatedSize : 0));
+            counted = clean ? d1 - lg_up_dev : (picture ? picture.allocatedSize : 0);
+            atomic_fetch_add(&lg_v[LG_UPSCALE], counted);
             atomic_fetch_add(&lg_v[LG_UPSCALE_N], 1);
             if (clean) atomic_fetch_add(&lg_v[LG_UPSCALE_CLEAN], 1);
         }
@@ -6425,6 +6477,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             up_scaler = made ? s : nil;
             up_scratch = made ? picture : nil;
             up_state = made ? 2 : 3;
+            up_ledger = counted;
+        } else if (counted) {
+            // Another was asked for meanwhile: this one goes here, never used by the title's work.
+            atomic_fetch_sub(&lg_v[LG_UPSCALE], counted);
         }
         os_unfair_lock_unlock(&up_lock);
         fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s in %.0f ms and first run in %.0f ms%s: colour %llux%llu format %llu, depth format %llu, "
@@ -10813,11 +10869,15 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_lock(&residency_lock);
         if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
-            for (id o in res_pending_remove) [residency removeAllocation:o];
+            // (VICTORY_METAL_RESIDENCY_REMOVE_MAX: the oldest n; with more left the time of the flush stays, so the next
+            // submission goes on with them.)
+            const NSUInteger all = res_pending_remove.count, most = res_remove_max();
+            const NSUInteger take = most && most < all ? most : all;
+            for (NSUInteger i = 0; i < take; i++) [residency removeAllocation:res_pending_remove[i]];
             lg_mark();
-            [res_pending_remove removeAllObjects];
+            [res_pending_remove removeObjectsInRange:NSMakeRange(0, take)];
             lg_mark();
-            res_last_flush = now_ns();
+            if (take == all) res_last_flush = now_ns();
             residency_dirty = 1;
         }
         if (residency_dirty) {
@@ -11557,8 +11617,8 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, idle_ns / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
-    n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms)",
-                  atomic_exchange(&res_commits, 0), commit_ns / 1000000);
+    n += snprintf(line + n, sizeof line - n, " | residency commits %llu (%llu ms), views let go without one %llu",
+                  atomic_exchange(&res_commits, 0), commit_ns / 1000000, atomic_exchange(&res_views_out, 0));
     // Per presented frame, to set beside the frame summary's frame_ms and gpu_ms (whose gpu_ms leaves out the present):
     // frame_ms ~ gpu_ms + present gpu + gpu idle; submit is encoding and committing (with the wait for submit_lock).
     if (presents)
