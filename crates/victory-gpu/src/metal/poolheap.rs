@@ -119,11 +119,16 @@ pub fn reservation(base: usize, len: usize, kind: u32, flags: u64, protect: u32,
     }
     let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
     if is_pool {
-        PLACEMENTS.fetch_add(1, Relaxed);
         // The members of the pool before this one are not this one's, at whatever addresses it is reserved (the
-        // title may get the same ones back): the title makes this pool's objects from here on.
-        if let Some(s) = state().as_mut() {
-            s.known.clear();
+        // title may get the same ones back): the title makes this pool's objects from here on. The count and the
+        // members change under the state's lock, where `place` reads both: no layout of this placement is made
+        // from the members of the one before.
+        {
+            let mut g = state();
+            PLACEMENTS.fetch_add(1, Relaxed);
+            if let Some(s) = g.as_mut() {
+                s.known.clear();
+            }
         }
         if !ranges.iter().any(|&(s, e)| s <= base && end <= e) {
             // One pool at a time: the title releases the whole pool before it reserves the next.
@@ -286,6 +291,18 @@ struct Layout {
     placement: u64,
     heap: Arc<PoolHeap>,
     places: HashMap<usize, Place>,
+    /// What the pages under the reservation were when it was laid out
+    /// ([`pages_mark`]): the layout is made once, and holds only while the
+    /// title leaves the same physical pages at the same addresses.
+    pages: u64,
+}
+
+/// A number for which physical page lies at which address of a reservation.
+fn pages_mark(pages: &[(usize, [usize; 2])]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pages.hash(&mut h);
+    h.finish()
 }
 
 // Since the start.
@@ -383,8 +400,9 @@ pub(crate) fn place(memory: usize, args: &TextureArgs) -> Option<(Arc<PoolHeap>,
         return None;
     }
     let m = super::metal()?;
-    let placement = placements();
     let mut g = state();
+    // (Under the lock: `reservation` counts a placement and clears the members under it.)
+    let placement = placements();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go: their heaps stay with what is still placed in them.
@@ -509,7 +527,7 @@ fn lay_out(
         .enumerate()
         .map(|(k, &i)| (spans[i].0, Place { offset: offsets[k], size: ones[k].0, shape: shapes[i] }))
         .collect();
-    Ok(Layout { range, placement, heap, places })
+    Ok(Layout { range, placement, heap, places, pages: pages_mark(&pages) })
 }
 
 /// Whether a texture placed for the pool's `placement`th placement is of an
@@ -576,9 +594,47 @@ fn sharing(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])]) -> (Vec<Vec<
 /// once in 1,500 frames with the switch on and the pool reserved.
 pub(crate) fn frame(frame: u64) {
     const EVERY: u64 = 1500;
-    if !share() || !frame.is_multiple_of(EVERY) || placements() == 0 {
+    if !share() || !frame.is_multiple_of(EVERY) {
         return;
     }
+    if placements() == 0 {
+        // (The switch then does nothing at all: said, a few times.)
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if frame != 0 && SAID.fetch_add(1, Relaxed) < 3 {
+            tracing::warn!(
+                "metal render targets' pool (VICTORY_METAL_ALIAS_SHARE): frame {frame} and no reservation with the pool's \
+                 arguments (kind {:#x}, flags {:#x}, protect {:#x}) was seen: nothing is shared; the \"XMem reservation\" \
+                 lines say what this executable reserves",
+                POOL.0,
+                POOL.1,
+                POOL.2
+            );
+        }
+        return;
+    }
+    // Whether the pages under each layout of this placement are still those it was laid out by (the title mapping
+    // other pages there with no new reservation would leave targets overlapping that share no page any more).
+    let (layouts, changed, unread) = {
+        let g = state();
+        let now = placements();
+        let mut out = (0u32, 0u32, 0u32);
+        for l in g.iter().flat_map(|s| s.layouts.iter()).filter(|l| l.placement == now) {
+            out.0 += 1;
+            match pool_pages(l.range.0, l.range.1) {
+                Some(pages) if pages_mark(&pages) != l.pages => out.1 += 1,
+                Some(_) => {}
+                None => out.2 += 1,
+            }
+        }
+        out
+    };
+    let pages = if changed != 0 {
+        format!("THE PAGES UNDER {changed} OF {layouts} LAYOUTS CHANGED SINCE THEY WERE LAID OUT")
+    } else if unread != 0 {
+        format!("the pages under {unread} of {layouts} layouts not read (the page table busy)")
+    } else {
+        format!("the pages under {layouts} layouts as when laid out")
+    };
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner()).clone();
     let (targets, in_pool, placed_now, stale_now) = super::texture::targets_in(&ranges);
@@ -587,7 +643,7 @@ pub(crate) fn frame(frame: u64) {
          the last of {} targets, {} MiB as a texture each, {} MiB packed; pool heaps alive {} of {} MiB, given back {}; \
          textures placed since the start {}, made on their own: {} not in the layout, {} of another description than laid \
          out, {} refused by Metal, {} with the page table busy, {} heaps refused; of an earlier placement: {} made again, \
-         {} let go, {stale_now} waiting; targets now {targets}, at pool addresses {in_pool}, placed {placed_now}",
+         {} let go, {stale_now} waiting; targets now {targets}, at pool addresses {in_pool}, placed {placed_now}; {pages}",
         skip_bits(),
         placements(),
         c[LAID_OUT],

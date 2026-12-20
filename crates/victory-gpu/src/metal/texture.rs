@@ -1702,7 +1702,10 @@ fn made_of(memory: usize, desc: &ResourceDesc) -> Option<Option<Arc<MetalTexture
     let needed = usage_for(desc);
     let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
     let t = map.as_ref()?.get(&key)?;
-    if needed & !t.usage & if t.lazy.is_some() { !0x10 } else { !0 } != 0 {
+    // mac (`VICTORY_METAL_ALIAS_SHARE`): one placed for a placement of the
+    // pool the title gave back is not this resource's ([`texture_of`]'s
+    // write path takes it out and makes this placement's).
+    if needed & !t.usage & if t.lazy.is_some() { !0x10 } else { !0 } != 0 || of_old_pool(t) {
         return None;
     }
     if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
@@ -1757,6 +1760,18 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(TextureMap::default);
     let mut more = 0;
+    // mac (`VICTORY_METAL_ALIAS_SHARE`): one placed for a placement of the
+    // render targets' pool the title has given back is not this resource's:
+    // it leaves the table ([`STALE`] keeps it while something holds it) and
+    // one is made below in the heap of the pool as it is now. (Before the
+    // promotion below: a stale one promoted would copy texels of the old
+    // placement into a texture made outside the pool.)
+    if map.get(&key).is_some_and(|t| of_old_pool(t))
+        && let Some(old) = map.remove(&key)
+    {
+        super::poolheap::count(super::poolheap::REPLACED, 1);
+        STALE.lock().unwrap_or_else(|e| e.into_inner()).push((old, crate::frame::current()));
+    }
     // mac: a lazily made texture a resource needs more of is promoted, its
     // texels kept (it would have had that usage from the start).
     if let Some(t) = map.get(&key).filter(|t| t.lazy.is_some() && missing(t) != 0).cloned() {
@@ -1765,16 +1780,6 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             super::rt_usage::note_need(t.handle, &t.census, need);
         }
         promote_in(map, &t, need);
-    }
-    // mac (`VICTORY_METAL_ALIAS_SHARE`): one placed for a placement of the
-    // render targets' pool the title has given back is not this resource's:
-    // it leaves the table ([`STALE`] keeps it while something holds it) and
-    // one is made below in the heap of the pool as it is now.
-    if map.get(&key).is_some_and(|t| of_old_pool(t))
-        && let Some(old) = map.remove(&key)
-    {
-        super::poolheap::count(super::poolheap::REPLACED, 1);
-        STALE.lock().unwrap_or_else(|e| e.into_inner()).push((old, crate::frame::current()));
     }
     if let Some(t) = map.get(&key) {
         // Resources at the same memory share its texture, but Metal fixes
@@ -1922,32 +1927,83 @@ fn of_old_pool(t: &MetalTexture) -> bool {
 /// the frame it left the table in.
 static STALE: Mutex<Vec<(Arc<MetalTexture>, u64)>> = Mutex::new(Vec::new());
 
-/// Lets go of the textures of an earlier placement of the pool that
+/// Takes the textures of an earlier placement of the pool out of the table
+/// (one asked for again is made at its place in the new layout by
+/// [`texture_of`]; one not asked for is of no use to any resource of the
+/// pool as it is now, and held the old heap for good: neither [`forget_at`]
+/// nor [`evict_unused`] lets a target go), and lets go of those that
 /// nothing holds any more: no heap slot names one (`live_slots`), nothing
 /// else has it (the list's is its only reference), and it left the table
 /// at least as many frames ago as an unused texture is kept
-/// (`super::evict_limits`). Its heap goes back to the system with the last
-/// texture in it. From [`evict_unused`]'s pass.
+/// (`super::evict_limits`). The same for one of them replaced earlier by a
+/// texture with more usage ([`REMADE`]). A heap goes back to the system
+/// with the last texture in it. From [`evict_unused`]'s pass; the table is
+/// walked for the passes after the pool was reserved again (winmac walks it
+/// at every pass; here a texture of an earlier placement enters the table
+/// only by a `make` that began before the reservation).
 fn evict_stale_pool(frame: u64, min_age: u64) {
     if !super::poolheap::share() {
         return;
     }
-    let gone: Vec<Arc<MetalTexture>> = {
-        let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        if stale.is_empty() {
-            return;
+    // (placement walked for, passes of it still to walk)
+    static WALK: Mutex<(u64, u32)> = Mutex::new((0, 0));
+    const PASSES: u32 = 4;
+    let walk = {
+        let mut w = WALK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::poolheap::placements();
+        if w.0 != now {
+            *w = (now, PASSES);
         }
+        let walk = w.1 != 0;
+        w.1 = w.1.saturating_sub(1);
+        walk
+    };
+    // Shard by shard, with no other lock held: [`STALE`] is taken after.
+    let mut newly = Vec::new();
+    if walk {
+        for shard in &TEXTURES {
+            let old: Vec<(MemoryKey, u64)> = {
+                let map = shard.read().unwrap_or_else(|e| e.into_inner());
+                map.as_ref().map(|m| m.iter().filter(|(_, t)| of_old_pool(t)).map(|(&k, _)| k).collect()).unwrap_or_default()
+            };
+            if old.is_empty() {
+                continue;
+            }
+            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_mut() else { continue };
+            for k in old {
+                if m.get(&k).is_some_and(|t| of_old_pool(t))
+                    && let Some(t) = m.remove(&k)
+                {
+                    newly.push((t, frame));
+                }
+            }
+        }
+    }
+    let unasked = newly.len();
+    let mut gone: Vec<Arc<MetalTexture>> = {
+        let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+        stale.extend(newly);
         let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *stale).into_iter().partition(|(t, since)| {
             Arc::strong_count(t) == 1 && t.live_slots.load(Ordering::Acquire) == 0 && frame.saturating_sub(*since) >= min_age
         });
         *stale = keep;
         go.into_iter().map(|(t, _)| t).collect()
     };
-    if !gone.is_empty() {
+    if walk || !gone.is_empty() {
+        let mut remade = REMADE.lock().unwrap_or_else(|e| e.into_inner());
+        let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *remade)
+            .into_iter()
+            .partition(|t| of_old_pool(t) && Arc::strong_count(t) == 1 && t.live_slots.load(Ordering::Acquire) == 0);
+        *remade = keep;
+        gone.extend(go);
+    }
+    if unasked != 0 || !gone.is_empty() {
         super::poolheap::count(super::poolheap::STALE_GONE, gone.len() as u64);
         tracing::info!(
+            unasked,
             gone = gone.len(),
-            "metal render targets' pool: textures of a placement the title gave back let go (VICTORY_METAL_ALIAS_SHARE)"
+            "metal render targets' pool: textures of a placement the title gave back: taken out of the table unasked, let go (VICTORY_METAL_ALIAS_SHARE)"
         );
     }
     // (Dropped with no lock held: each buries its handles.)
