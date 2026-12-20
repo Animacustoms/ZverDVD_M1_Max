@@ -2845,29 +2845,37 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
 }
 
 /// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
-/// picture is held for whole refreshes of the display, the most that fit in
-/// the switch's share of half the title's frame time, and the display is
+/// picture is held for whole refreshes of the display, the number nearest to
+/// the switch's share of half the title's frame time (not the most that fit
+/// in it: the owner's session 6), and the display is
 /// asked for half a refresh less (it rounds up; asking for the share of
 /// half the frame as it is made 27.5 ms into 33.3 at 120 Hz, and a pair
 /// longer than the frame: the owner's session 5). The frame time taken is
 /// the middle one of three, which one long frame does not move.
 #[test]
-fn a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame() {
-    let Some(m) = bridge("a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame") else { return };
+fn a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame() {
+    let Some(m) = bridge("a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame") else { return };
     let ask = |dt: f64, hz: f64, share: f64| {
         let mut a = bridge::FgPaceTestArgs { dt, step: if hz > 0.0 { 1.0 / hz } else { 0.0 }, share, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
         (a.steps, (a.hold * 1e6).round() as u64)
     };
-    // 55 ms a frame at 120 Hz: 27.5 ms holds 3 refreshes (25 ms), asked as 2.5 (20.833 ms); two pictures fit the frame.
+    // 55 ms a frame at 120 Hz: 27.5 ms is nearest to 3 refreshes (25 ms), asked as 2.5 (20.833 ms).
     assert_eq!(ask(0.055, 120.0, 1.0), (3, 20_833));
-    assert_eq!(ask(0.0588, 120.0, 1.0), (3, 20_833), "29.4 ms is not yet 4");
-    assert_eq!(ask(0.050, 120.0, 1.0), (3, 20_833), "25 ms is 3 whole ones");
+    // The frames of the owner's session 6, 48 to 54 ms: three throughout (rounded down, two below 50 ms).
+    assert_eq!(ask(0.048, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.050, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.054, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.0588, 120.0, 1.0), (4, 29_167), "29.4 ms is nearer to 33.3 than to 25");
+    assert_eq!(ask(0.058, 120.0, 1.0), (3, 20_833), "29 ms is not");
+    assert_eq!(ask(0.041, 120.0, 1.0), (2, 12_500), "20.5 ms is nearer to 16.7");
     assert_eq!(ask(0.067, 120.0, 1.0), (4, 29_167));
-    assert_eq!(ask(0.055, 120.0, 0.5), (1, 4_167), "half the share: 13.75 ms");
-    assert_eq!(ask(0.055, 60.0, 1.0), (1, 8_333), "at 60 Hz one refresh fits in 27.5 ms");
-    assert_eq!(ask(0.030, 60.0, 1.0), (0, 0), "not one fits: no hold");
+    assert_eq!(ask(0.055, 120.0, 0.5), (2, 12_500), "half the share: 13.75 ms");
+    assert_eq!(ask(0.055, 60.0, 1.0), (2, 25_000), "at 60 Hz 27.5 ms is nearer to two refreshes");
+    assert_eq!(ask(0.045, 60.0, 1.0), (1, 8_333));
+    assert_eq!(ask(0.030, 60.0, 1.0), (1, 8_333), "15 ms is nearer to one than to none");
+    assert_eq!(ask(0.016, 60.0, 1.0), (0, 0), "less than half a refresh: no hold");
     assert_eq!(ask(0.055, 120.0, 0.0), (0, 0), "off");
     assert_eq!(ask(0.055, 0.0, 1.0), (0, 0), "no refresh known");
     assert_eq!(ask(0.0, 120.0, 1.0), (0, 0));

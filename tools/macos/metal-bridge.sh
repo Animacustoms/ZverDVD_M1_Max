@@ -2161,8 +2161,10 @@ static void fg_presented(int generated, double at)
 // VICTORY_FRAMEGEN_PACE=<0.1-1>, with a generator. Off without it.
 // - The generated picture of a pair is given to the display to hold before the title's frame takes its place
 //   (presentDrawable:afterMinimumDuration:), so the two are not shown one right after the other: for a whole number of
-//   the display's refreshes, the most that fit in that share of half the title's frame time (fg_hold; the time is
-//   fg_dt_pace). The generated picture itself is held back by nothing. (Until 20 December every picture asked for the
+//   the display's refreshes, the number nearest to that share of half the title's frame time (fg_hold; the time is
+//   fg_dt_pace). (Before the owner's session 6 the most that fit in it: three of 8.33 ms only from a frame of 50.0 ms on, and
+//   the title's frames of 48 to 52 ms held two and three by turns, the title's frame 8 ms before the middle of its
+//   pair with two: the owner's session 6, run gmp.) The generated picture itself is held back by nothing. (Until 20 December every picture asked for the
 //   share of half the frame as it was; the display rounds that up to its refresh, 27.5 ms to 33.3 at 120 Hz, a pair
 //   took longer than the title's frame, the pictures queued and four title's frames of five were shown late.)
 // - When the title's next frame came before a pair was shown, the frame is shown at once as before, and the picture
@@ -2186,12 +2188,15 @@ static double fg_refresh(void)
     }
     return step;
 }
-// The refreshes a generated picture is held for: the most whose time is no more than `share` of half of `dt`, the
-// title's frame time, on a display refreshed every `step` seconds (none where not one fits).
+// The refreshes a generated picture is held for: the number whose time is nearest to `share` of half of `dt`, the
+// title's frame time, on a display refreshed every `step` seconds (none where that is less than half a refresh).
+// So the title's frame comes no more than half a refresh off the place asked, before it or after; rounded down it
+// came up to a whole one before, and a frame time at a multiple of two refreshes changed the count with every
+// small step of it.
 static u64 fg_hold_steps(double dt, double step, double share)
 {
     if (!(dt > 0.0) || !(step > 0.0) || !(share > 0.0)) return 0;
-    double n = floor(dt * 0.5 * share / step + 1e-6);
+    double n = floor(dt * 0.5 * share / step + 0.5 + 1e-6);
     return n < 1.0 ? 0 : n > 64.0 ? 64 : (u64)n;
 }
 // That as the least time (s) asked of the display: half a refresh short of it, since the display takes the picture
