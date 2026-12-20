@@ -68,7 +68,7 @@ pub(crate) fn on() -> bool {
         let on = std::env::var("VICTORY_METAL_QUEUE_STATS").is_ok_and(|v| !v.is_empty() && v != "0")
             || std::env::var("VICTORY_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "0");
         if on {
-            tracing::info!("VICTORY_METAL_QUEUE_STATS=1: a \"metal queue stats\" line every 5 s, by queue type");
+            tracing::info!("a \"metal queue stats\" line every 5 s, by queue type (VICTORY_METAL_QUEUE_STATS=1, or VICTORY_TITLE_ASYNC_COMPUTE=0)");
         }
         on
     })
@@ -177,6 +177,29 @@ pub(crate) fn segment_waited(kind: u32) {
     add(kind, C::SegmentsWaited, 1);
 }
 
+/// By queue type: the items the pump holds now and how long the oldest head
+/// has waited (µs), after its last round; and the most of each since the
+/// last line (Eva's review of 19 December: a queue stuck for good shows as
+/// an age that grows, which `segments_waited` cannot show).
+static HELD_NOW: [[AtomicU64; 2]; TYPES] = [const { [const { AtomicU64::new(0) }; 2] }; TYPES];
+static HELD_MOST: [[AtomicU64; 2]; TYPES] = [const { [const { AtomicU64::new(0) }; 2] }; TYPES];
+
+/// After a round of the pump: what it holds, (queue type, items, the head's wait) by queue.
+pub(crate) fn holding(held: impl Iterator<Item = (u32, usize, Duration)>) {
+    let mut now = [[0u64; 2]; TYPES];
+    for (kind, items, waited) in held {
+        let r = &mut now[row(kind)];
+        r[0] += items as u64;
+        r[1] = r[1].max(waited.as_micros() as u64);
+    }
+    for (t, r) in now.iter().enumerate() {
+        for (k, &v) in r.iter().enumerate() {
+            HELD_NOW[t][k].store(v, Ordering::Relaxed);
+            HELD_MOST[t][k].fetch_max(v, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A command buffer made from a piece's segments.
 pub(crate) fn command_buffer() {
     COMMAND_BUFFERS.fetch_add(1, Ordering::Relaxed);
@@ -215,6 +238,25 @@ fn line(frames: u64) -> String {
         JOINED.swap(0, Ordering::Relaxed),
         COMMAND_BUFFERS.swap(0, Ordering::Relaxed)
     ));
+    out.push_str(&held_text());
+    out
+}
+
+/// "; held now: gfx 0 items (the oldest 0.0 ms; at most 3, 12.0 ms) ...", taking the most.
+fn held_text() -> String {
+    let mut out = String::from("; held now:");
+    for (t, name) in TYPE_NAMES.iter().enumerate() {
+        let (n, age) = (HELD_NOW[t][0].load(Ordering::Relaxed), HELD_NOW[t][1].load(Ordering::Relaxed));
+        let (most_n, most_age) = (HELD_MOST[t][0].swap(0, Ordering::Relaxed), HELD_MOST[t][1].swap(0, Ordering::Relaxed));
+        out.push_str(&format!(
+            " {name} {n} items (the oldest {:.1} ms; since the line before at most {most_n}, {:.1} ms)",
+            age as f64 / 1e3,
+            most_age as f64 / 1e3
+        ));
+        if t + 1 < TYPES {
+            out.push(',');
+        }
+    }
     out
 }
 
@@ -230,5 +272,18 @@ mod tests {
         words.extend([h(Kind::Indirect, 3), 3, 0]);
         words.extend([h(Kind::Pass, 1), h(Kind::Draw, 2), 0, h(Kind::DrawMesh, 1)]);
         assert_eq!(tally(&words), [1, 1, 2, 1, 1, 1]);
+    }
+
+    /// What the pump holds is said by type: now, and the most since the last line.
+    #[test]
+    fn what_the_pump_holds_is_said_by_type() {
+        holding([(0, 2, Duration::from_millis(3)), (2, 1, Duration::from_millis(40)), (0, 1, Duration::from_millis(5))].into_iter());
+        holding([(2, 1, Duration::from_millis(12))].into_iter());
+        assert_eq!(
+            held_text(),
+            "; held now: gfx 0 items (the oldest 0.0 ms; since the line before at most 3, 5.0 ms), \
+             compute 1 items (the oldest 12.0 ms; since the line before at most 1, 40.0 ms), \
+             other 0 items (the oldest 0.0 ms; since the line before at most 0, 0.0 ms)"
+        );
     }
 }

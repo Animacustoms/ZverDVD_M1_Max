@@ -657,6 +657,7 @@ fn pump(s: &mut State) {
         for (queue, _) in pumped.waited {
             super::queue_stats::segment_waited(crate::queue::kind(queue));
         }
+        super::queue_stats::holding(held.holding().map(|(queue, items, waited)| (crate::queue::kind(queue), items, waited)));
     }
 }
 
