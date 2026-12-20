@@ -384,29 +384,127 @@ fn wraps_counting() -> Option<std::time::Instant> {
     super::frame_thread::core_wait().then(std::time::Instant::now)
 }
 
-fn wraps_waited(what: WrapsWait, since: Option<std::time::Instant>) {
-    let Some(since) = since else { return };
+fn wraps_waited(what: WrapsWait, since: Option<std::time::Instant>) -> u64 {
+    let Some(since) = since else { return 0 };
     let ns = since.elapsed().as_nanos() as u64;
     let of = &WRAPS_WAITS[what as usize];
     of[0].fetch_add(ns, Ordering::Relaxed);
     of[1].fetch_add(1, Ordering::Relaxed);
     of[2].fetch_max(ns, Ordering::Relaxed);
+    ns
 }
+
+/// mac (`VICTORY_METAL_CORE_WAIT=1`, log only): a wait for [`WRAPS`] from
+/// this many ns on is counted as a long one, apart: the mean of the waits
+/// does not tell many short ones from a few behind a writer.
+const WRAPS_LONG_NS: u64 = 50_000;
+
+/// Who takes [`WRAPS`] to read, for the second line: a list being recorded
+/// (and whatever else names no other), a submission resolving a segment's
+/// addresses again ([`ReadsFrom::submission`]), the descriptor heaps' sync
+/// (inside a [`WrapCacheGuard`]).
+pub(crate) mod reads_from {
+    pub(crate) const RECORDING: u8 = 0;
+    pub(crate) const SUBMISSION: u8 = 1;
+    pub(crate) const HEAPS: u8 = 2;
+    pub(super) const COUNT: usize = 3;
+    pub(super) const NAMES: [&str; COUNT] = ["recording", "submission", "heap sync"];
+}
+
+thread_local! {
+    /// One of [`reads_from`]: what this thread is doing now.
+    static READS_FROM: std::cell::Cell<u8> = const { std::cell::Cell::new(reads_from::RECORDING) };
+}
+
+/// While it lives, this thread's reads of [`WRAPS`] are counted as its
+/// source's; what they were counted as before comes back with its end.
+pub(crate) struct ReadsFrom(u8);
+
+impl ReadsFrom {
+    fn of(source: u8) -> Self {
+        Self(READS_FROM.with(|c| c.replace(source)))
+    }
+
+    /// A submission's second resolution of a segment's addresses.
+    pub(crate) fn submission() -> Self {
+        Self::of(reads_from::SUBMISSION)
+    }
+}
+
+impl Drop for ReadsFrom {
+    fn drop(&mut self) {
+        READS_FROM.with(|c| c.set(self.0));
+    }
+}
+
+/// The reads of [`WRAPS`] by source and by lookup (a range, a root view):
+/// how many, ns waited, the long ones ([`WRAPS_LONG_NS`]) and their ns;
+/// since the line before.
+static WRAPS_READS: [[[AtomicU64; 4]; 2]; reads_from::COUNT] =
+    [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; reads_from::COUNT];
+/// The writers' long waits: how many, ns.
+static WRAPS_WRITES_LONG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [`WRAPS`] to write, the wait counted.
 fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
     let since = wraps_counting();
     let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    wraps_waited(WrapsWait::Write, since);
+    let ns = wraps_waited(WrapsWait::Write, since);
+    if ns >= WRAPS_LONG_NS {
+        WRAPS_WRITES_LONG[0].fetch_add(1, Ordering::Relaxed);
+        WRAPS_WRITES_LONG[1].fetch_add(ns, Ordering::Relaxed);
+    }
     map
 }
 
-/// [`WRAPS`] to read, the wait counted.
-fn wraps_read_counted() -> std::sync::RwLockReadGuard<'static, WrapsTable> {
+/// [`WRAPS`] to read, the wait counted: for a root view's lookup (`root`)
+/// or a range's.
+fn wraps_read_counted(root: bool) -> std::sync::RwLockReadGuard<'static, WrapsTable> {
     let since = wraps_counting();
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    wraps_waited(WrapsWait::Read, since);
+    if since.is_some() {
+        let ns = wraps_waited(WrapsWait::Read, since);
+        let source = usize::from(READS_FROM.with(std::cell::Cell::get)).min(reads_from::COUNT - 1);
+        let of = &WRAPS_READS[source][usize::from(root)];
+        of[0].fetch_add(1, Ordering::Relaxed);
+        of[1].fetch_add(ns, Ordering::Relaxed);
+        if ns >= WRAPS_LONG_NS {
+            of[2].fetch_add(1, Ordering::Relaxed);
+            of[3].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
     map
+}
+
+/// With `VICTORY_METAL_CORE_WAIT=1`: the second line about [`WRAPS`], the
+/// reads since the line before by who made them, over `frames` frames.
+pub(crate) fn wraps_reads_line(frames: u64) -> String {
+    let reads = std::array::from_fn(|s| std::array::from_fn(|r| std::array::from_fn(|i| WRAPS_READS[s][r][i].swap(0, Ordering::Relaxed))));
+    let writes = std::array::from_fn(|i| WRAPS_WRITES_LONG[i].swap(0, Ordering::Relaxed));
+    wraps_reads_text(frames, reads, writes)
+}
+
+/// The second line from the counts: by source and by lookup (a range, a
+/// root view) how many, ns waited, the long ones and their ns; the
+/// writers' long waits and their ns.
+fn wraps_reads_text(frames: u64, reads: [[[u64; 4]; 2]; reads_from::COUNT], writes: [u64; 2]) -> String {
+    let frames = frames.max(1) as f64;
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let part = |[n, ns, long, long_ns]: [u64; 4]| {
+        format!("{:.0} a frame, {:.3} ms, of them from {} us on {long} in all, {:.3} ms", n as f64 / frames, ms(ns), WRAPS_LONG_NS / 1000, ms(long_ns))
+    };
+    let sources: Vec<String> = reads_from::NAMES
+        .iter()
+        .zip(&reads)
+        .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
+        .collect();
+    format!(
+        "wraps lock reads by source ({frames:.0} frames; ms a frame, summed over the threads): {}; writers' waits from {} us on {} in all, {:.3} ms",
+        sources.join("; "),
+        WRAPS_LONG_NS / 1000,
+        writes[0],
+        ms(writes[1]),
+    )
 }
 
 /// With `VICTORY_METAL_CORE_WAIT=1`: the line of the waits for [`WRAPS`]
@@ -574,7 +672,7 @@ fn root_view_place(va: u64) -> Option<Place> {
         }
     };
     let va_u = va as usize;
-    let map = wraps_read_counted();
+    let map = wraps_read_counted(true);
     let Some(Held { start: first, len: first_len, .. }) = map.holding(va_u, false) else {
         MISSES.fetch_add(1, Ordering::Relaxed);
         super::streaming::tick(super::streaming::C::WrapMiss);
@@ -926,7 +1024,10 @@ thread_local! {
 /// Scoped guard activating the thread-local 8-entry wrap translation cache.
 /// Caller MUST hold `BUILDING.read()` for the entire lifetime of this guard
 /// (drop this guard before dropping `BUILDING.read()`).
-pub(crate) struct WrapCacheGuard;
+pub(crate) struct WrapCacheGuard {
+    /// mac (log only): the reads of `WRAPS` under it are the heaps' sync's.
+    _from: ReadsFrom,
+}
 
 impl WrapCacheGuard {
     pub(crate) fn enter() -> Self {
@@ -950,7 +1051,7 @@ impl WrapCacheGuard {
             }
             c.active += 1;
         });
-        Self
+        Self { _from: ReadsFrom::of(reads_from::HEAPS) }
     }
 }
 
@@ -1013,7 +1114,7 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
-    let map = wraps_read_counted();
+    let map = wraps_read_counted(false);
     let place = find(&map, va as usize);
     let mut is_single = true;
     let found = match place {
@@ -2270,6 +2371,38 @@ mod tests {
         );
         // No frame counted yet: as one.
         assert!(wraps_wait_text(0, [[2_000_000, 1, 2_000_000], [0; 3], [0; 3]]).contains("(1 frames): writers waited 2.000 ms a frame in 1"));
+    }
+
+    #[test]
+    fn the_wraps_lock_reads_line_names_each_source_and_the_long_waits() {
+        let mut reads = [[[0u64; 4]; 2]; reads_from::COUNT];
+        reads[usize::from(reads_from::SUBMISSION)][0] = [1000, 5_000_000, 3, 2_000_000];
+        reads[usize::from(reads_from::HEAPS)][1] = [20, 10_000, 0, 0];
+        let line = wraps_reads_text(10, reads, [2, 4_000_000]);
+        assert_eq!(
+            line,
+            "wraps lock reads by source (10 frames; ms a frame, summed over the threads): recording: ranges 0 a frame, 0.000 ms, of \
+             them from 50 us on 0 in all, 0.000 ms; root views 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
+             submission: ranges 100 a frame, 0.500 ms, of them from 50 us on 3 in all, 0.200 ms; root views 0 a frame, 0.000 ms, of \
+             them from 50 us on 0 in all, 0.000 ms; heap sync: ranges 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
+             root views 2 a frame, 0.001 ms, of them from 50 us on 0 in all, 0.000 ms; writers' waits from 50 us on 2 in all, 0.400 ms"
+        );
+    }
+
+    #[test]
+    fn a_threads_reads_of_the_wraps_are_counted_as_what_it_does_and_then_as_before() {
+        let now = || READS_FROM.with(std::cell::Cell::get);
+        assert_eq!(now(), reads_from::RECORDING);
+        {
+            let _submitting = ReadsFrom::submission();
+            assert_eq!(now(), reads_from::SUBMISSION);
+            {
+                let _heaps = ReadsFrom::of(reads_from::HEAPS);
+                assert_eq!(now(), reads_from::HEAPS);
+            }
+            assert_eq!(now(), reads_from::SUBMISSION);
+        }
+        assert_eq!(now(), reads_from::RECORDING);
     }
 
     #[test]
