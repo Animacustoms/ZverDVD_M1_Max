@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 32;
+pub(crate) const ABI: u64 = 33;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,33 @@ pub(crate) enum Call {
     #[cfg(test)]
     PgTest = 28,
     CoreWait = 29,
+    Placed = 30,
+}
+
+/// `placed` (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): by `op`, 0 the
+/// size and alignment a private texture of the description takes in a heap,
+/// 1 a private placement heap of `size` bytes (its `handle`, its `size` as
+/// made), 2 a texture of the description in `heap` at `offset`.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PlacedArgs {
+    pub(crate) op: u64,
+    pub(crate) heap: u64,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) kind: u64,
+    pub(crate) format: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) depth: u64,
+    pub(crate) layers: u64,
+    pub(crate) levels: u64,
+    pub(crate) samples: u64,
+    pub(crate) usage: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) resource_id: u64,
 }
 
 /// `core_wait` (`VICTORY_METAL_CORE_WAIT=1`, `super::frame_thread`): `how` 0,

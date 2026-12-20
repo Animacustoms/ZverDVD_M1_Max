@@ -446,7 +446,9 @@ fn lines(w: &[u64; lw::WORDS], when: &str, secs: f64, ring: &Ring) -> Vec<String
     // The pipelines' estimate: the mean of the clean makings, for all.
     let pipes = if samples > 0 { (w[lw::PIPE_BYTES] as f64 / samples as f64 * pipes_n as f64) as u64 } else { 0 };
     let heaps = w[lw::TEX_HEAPS] + w[lw::RT_HEAPS] + w[lw::BUF_HEAPS];
-    let ours = w[lw::RING] + w[lw::SCRATCH] + w[lw::HELPERS] + w[lw::UPSCALE] + w[lw::FG];
+    // (And the placement heaps of the render targets' pool, `VICTORY_METAL_ALIAS_SHARE`: 0 without it.)
+    let pool_heaps = super::poolheap::heaps_bytes();
+    let ours = w[lw::RING] + w[lw::SCRATCH] + w[lw::HELPERS] + w[lw::UPSCALE] + w[lw::FG] + pool_heaps;
     let parts = w[lw::WRAPS] + w[lw::BUFFERS] + w[lw::TEXTURES] + heaps + ours + pipes;
     let device = w[lw::DEVICE];
     let tex = texture_kinds();
@@ -465,7 +467,7 @@ fn lines(w: &[u64; lw::WORDS], when: &str, secs: f64, ring: &Ring) -> Vec<String
          the parts {:.2}, not accounted {:+.2}: title wraps {:.2}; standalone buffers {:.2} (the title's sections {:.2}); \
          standalone textures {:.3}; tex heaps {} {:.2} (used {:.2}); rt heaps {} {:.2} (used {:.2}); buf heaps {} {:.2} \
          (used {:.2}); mesh pull ring {:.2}; scratch {:.3}; helpers {:.3}; upscaler {:.3} ({} made, {} measured); frame \
-         generation {:.3}; pipelines {:.3} [estimate: {} made, {} measured, {:.0} KiB each]",
+         generation {:.3}; pipelines {:.3} [estimate: {} made, {} measured, {:.0} KiB each]; render targets' pool heaps {:.3}",
         gib(device),
         gib(w[lw::WORKING_SET]),
         gib(w[lw::RESIDENT_SET]),
@@ -496,6 +498,7 @@ fn lines(w: &[u64; lw::WORDS], when: &str, secs: f64, ring: &Ring) -> Vec<String
         pipes_n,
         samples,
         if samples > 0 { w[lw::PIPE_BYTES] as f64 / samples as f64 / 1024.0 } else { 0.0 },
+        gib(pool_heaps),
     );
     let tex_sum: u64 = tex.iter().map(|t| t.1).sum();
     let _ = write!(

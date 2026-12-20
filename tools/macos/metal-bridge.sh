@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 32
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1200,9 +1200,13 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
 }
 
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
+// The render targets' pool's placement heaps alive now and their bytes (entry 30; VICTORY_METAL_ALIAS_SHARE).
+static _Atomic long long placed_heaps, placed_heap_bytes;
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
+    if (atomic_load(&placed_heaps))
+        fprintf(stderr, "victory_metal: render targets' pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
     // Other threads add and prune heaps meanwhile: enumerating a pool unlocked threw NSGenericException.
     os_unfair_lock_lock(&tex_heap_lock);
     double gt = pool_gib(tex_heaps, &nt), ut = pool_used, gr = pool_gib(rt_heaps, &nr), ur = pool_used;
@@ -1439,7 +1443,8 @@ static NTSTATUS resident(void *p)
         os_unfair_lock_unlock(&residency_lock);
         make_resident_now(b);
         a->ns = now_ns() - t;
-        a->in_heap = [(id<MTLResource>)b heap] != nil;
+        // (A heap itself may be asked about, by tests: it lies in none and has no such method.)
+        a->in_heap = [(id)b respondsToSelector:@selector(heap)] && [(id<MTLResource>)b heap] != nil;
     }
     return 0;
 }
@@ -3460,6 +3465,11 @@ static NTSTATUS release_now(void *raw)
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
+        // (VICTORY_METAL_ALIAS_SHARE: a placement heap of the render targets' pool goes; its textures went before.)
+        if ([object conformsToProtocol:@protocol(MTLHeap)] && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {
+            atomic_fetch_sub(&placed_heaps, 1);
+            atomic_fetch_sub(&placed_heap_bytes, (long long)((id<MTLHeap>)object).size);
+        }
         // Only make_buffer makes buffers in a heap (the buffer heap pool): one let go, for the "section buffers" line.
         if (from_heap && [object conformsToProtocol:@protocol(MTLBuffer)]) {
             atomic_fetch_add(&sb_gone_n, 1);
@@ -11096,6 +11106,73 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     return t;
 }
 
+// 30: the title's pool of render targets as a placement heap (VICTORY_METAL_ALIAS_SHARE=1, victory-gpu
+// metal/poolheap.rs; after winmac's entry 21, GPL-3.0, tools/macos/metal-bridge.sh). By `op`:
+// 0: the size and alignment a private texture of the description takes in a heap (`size`, `align` out; size 0: not
+//    one a heap can hold);
+// 1: a private placement heap of `size` bytes, made resident at once (`handle` out, `size` as made), given back when
+//    its handle and the handles of every texture in it are released;
+// 2: a texture of the description placed in `heap` at `offset` (`handle`, `resource_id` out). Metal has two textures
+//    whose ranges overlap share that memory: what one holds is undefined once the other is written. The caller keeps
+//    the offset on `align` and the range inside the heap.
+struct placed_args { u64 op, heap, offset, size, align, type, format, width, height, depth, layers, levels, samples, usage, ok, handle, resource_id; };
+static void make_resident_now(id<MTLAllocation> allocation);
+static NTSTATUS placed(void *p)
+{
+    struct placed_args *a = p;
+    a->ok = 0;
+    @autoreleasepool {
+        if (!device) return 0;
+        if (a->op == 1) {
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.type = MTLHeapTypePlacement;
+            hd.storageMode = MTLStorageModePrivate;
+            hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+            hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            hd.size = a->size;
+            lg_mark();
+            id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+            lg_mark();
+            if (!h) return 0;
+            h.label = @"render targets' pool";
+            atomic_fetch_add(&placed_heaps, 1);
+            atomic_fetch_add(&placed_heap_bytes, (long long)h.size);
+            // As a buffer heap is: added, committed and asked for before a texture of it is handed out.
+            make_resident_now(h);
+            a->size = h.size;
+            a->handle = hand_out(h);
+            a->ok = 1;
+            return 0;
+        }
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = (MTLTextureType)a->type;
+        d.pixelFormat = (MTLPixelFormat)a->format;
+        d.width = a->width;
+        d.height = a->height;
+        d.depth = a->depth ? a->depth : 1;
+        d.arrayLength = a->layers ? a->layers : 1;
+        d.mipmapLevelCount = a->levels ? a->levels : 1;
+        d.sampleCount = a->samples ? a->samples : 1;
+        d.usage = (MTLTextureUsage)a->usage;
+        d.storageMode = MTLStorageModePrivate;
+        d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+        d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
+        a->size = sa.size;
+        a->align = sa.align;
+        if (a->op == 0) { a->ok = sa.size != 0; return 0; }
+        if (a->op != 2 || !a->heap || sa.size == 0 || sa.align == 0) return 0;
+        id<MTLHeap> h = OBJ(a->heap);
+        if (h.type != MTLHeapTypePlacement || a->offset % sa.align || a->offset + sa.size > h.size) return 0;
+        id<MTLTexture> t = [h newTextureWithDescriptor:d offset:a->offset];
+        if (!t) return 0;
+        a->resource_id = t.gpuResourceID._impl;
+        a->handle = hand_out(t);
+        a->ok = 1;
+    }
+    return 0;
+}
+
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id, size; };
@@ -11657,6 +11734,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     resident,
     pg_test,
     core_wait,
+    placed,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
