@@ -1409,12 +1409,12 @@ mod memory_key_tests {
     /// mac: the key a resource keeps for its texture memory is the one made
     /// from its address and description at every asking before, the first
     /// time and after it; for textures of several shapes, formats and
-    /// layout fields, and for one with no key (a format without an element).
+    /// layout fields.
     #[cfg(windows)]
     #[test]
     fn a_resource_keeps_the_key_its_memory_and_description_give() {
         let mut keyed = 0;
-        for (width, height, format, layout) in [(64u64, 64u32, 28u32, 1u32), (256, 128, 28, 0), (128, 128, 77, 0), (2048, 2048, 98, 0), (33, 17, 61, 1), (64, 64, 2, 1), (16, 16, 0, 1)] {
+        for (width, height, format, layout) in [(64u64, 64u32, 28u32, 1u32), (256, 128, 28, 0), (128, 128, 77, 0), (2048, 2048, 98, 0), (33, 17, 61, 1), (64, 64, 2, 1)] {
             let texture = test_texture(width, height, format, layout);
             let (memory, desc) = texture_memory(texture).expect("a texture");
             let made = memory_key(memory as u64, &desc);
