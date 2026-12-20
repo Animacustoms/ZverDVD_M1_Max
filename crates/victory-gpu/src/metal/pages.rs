@@ -218,6 +218,11 @@ struct Owners {
     ids: Vec<Option<Named>>,
     free: std::collections::VecDeque<u32>,
     tables: Vec<Weak<Table>>,
+    /// mac (`VICTORY_METAL_LAZY_WRAPS`, `super::lazy_sections`): by wrap
+    /// id, the buffers made without residency no page of which was named
+    /// yet: resident before the first is ([`Owners::expose`]), the moment a
+    /// shader can reach it by an address it computes.
+    lazy: std::collections::BTreeMap<u32, Arc<super::lazy_sections::Lazy>>,
 }
 
 /// Lock-free reverse map from 1-based block index to 256 MiB region index,
@@ -251,6 +256,7 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
     tables: Vec::new(),
+    lazy: std::collections::BTreeMap::new(),
 });
 
 /// The bytes of a window made for a root address outside buffers, as the
@@ -331,14 +337,27 @@ impl Owners {
         self.ids[id as usize].map(|n| (id, n.va))
     }
 
+    /// A page of wrap `id` is named in the page tables: it counts as
+    /// exposed, and a buffer made without residency is resident when this
+    /// returns, before the tables say so (the bridge's call, once a
+    /// buffer, under this lock: a shader must not find the page first).
+    fn expose(&mut self, id: u32) {
+        if let Some(Some(n)) = self.ids.get_mut(id as usize) {
+            n.exposed = true;
+        }
+        if !self.lazy.is_empty()
+            && let Some(lazy) = self.lazy.remove(&id)
+        {
+            lazy.resident_now(super::lazy_sections::Why::PageTable);
+        }
+    }
+
     fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
         let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
         self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
         let named = self.named(entry);
-        if let Some((id, _)) = named
-            && let Some(Some(n)) = self.ids.get_mut(id as usize)
-        {
-            n.exposed = true;
+        if let Some((id, _)) = named {
+            self.expose(id);
         }
         for t in self.live() {
             t.name(entry, named);
@@ -364,10 +383,8 @@ impl Owners {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
                 }
                 let named = self.named(entry);
-                if let Some((id, _)) = named
-                    && let Some(Some(n)) = self.ids.get_mut(id as usize)
-                {
-                    n.exposed = true;
+                if let Some((id, _)) = named {
+                    self.expose(id);
                 }
                 for t in self.live() {
                     t.name(entry, named);
@@ -418,8 +435,9 @@ pub(crate) fn name_holding(address: u64, len: u64) {
 
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its
 /// id (none: past [`IDS`]); it takes the pages it holds more of than their
-/// owners.
-pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
+/// owners. `lazy` (mac, `VICTORY_METAL_LAZY_WRAPS`): its buffer, made
+/// without residency: resident when a page of it is first named.
+pub(crate) fn added(va: u64, len: u64, gpu: u64, lazy: Option<Arc<super::lazy_sections::Lazy>>) -> Option<u32> {
     let mut o = owners();
     let id = match o.free.pop_front() {
         Some(id) => id,
@@ -427,9 +445,13 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
             o.ids.push(None);
             o.ids.len() as u32 - 1
         }
+        // (No id: the tables never name it, and a lookup makes it resident.)
         None => return None,
     };
     o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
+    if let Some(lazy) = lazy {
+        o.lazy.insert(id, lazy);
+    }
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -470,6 +492,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         }
     }
     o.ids[id as usize] = None;
+    o.lazy.remove(&id);
     for t in o.live() {
         t.pair(id, 0, 0);
     }
@@ -542,9 +565,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         for page in 0..BLOCK {
             let entry = (b + 1) * BLOCK + page;
             if let Some(named) = o.named(entry) {
-                if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
-                    n.exposed = true;
-                }
+                o.expose(named.0);
                 t.name(entry, Some(named));
             }
         }

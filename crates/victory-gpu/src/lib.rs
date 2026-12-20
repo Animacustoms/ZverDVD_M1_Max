@@ -309,8 +309,18 @@ pub use physical_runs::{
 /// Wraps committed title memory `[at, at + len)` for Metal (`VICTORY_GPU=metal`).
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
+    title_memory_committed_with(at, len, false);
+}
+
+/// mac: [`title_memory_committed`] for a commit of the title's; `cpu_only`:
+/// it asked for memory the GPU does not use (XMem flags & 3 = 1, or the
+/// protection's 0x800). With `VICTORY_METAL_LAZY_WRAPS` such a commit, or
+/// a large one, is wrapped without residency until the GPU can reach it
+/// (`metal::lazy_sections`); without the switch nothing differs.
+#[cfg(windows)]
+pub fn title_memory_committed_with(at: usize, len: usize, cpu_only: bool) {
     if metal::on() && at != 0 {
-        metal::memory::wrap(at, len);
+        metal::memory::wrap_committed(at, len, cpu_only);
     }
 }
 

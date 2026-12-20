@@ -16,9 +16,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::Handle;
+use super::lazy_sections::{self, Lazy};
 
 /// One wrapped range.
 #[derive(Debug)]
@@ -40,6 +41,26 @@ pub(crate) struct Wrap {
     pub(crate) owned: bool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
+    /// mac (`VICTORY_METAL_LAZY_WRAPS`, `super::lazy_sections`): its buffer,
+    /// while made without residency (a CPU-only commit, a step of a large
+    /// one): resident once something hands it to GPU work ([`Wrap::used`]).
+    pub(crate) lazy: Option<Arc<Lazy>>,
+}
+
+impl Wrap {
+    /// This wrap is handed to GPU work (under the wraps' lock): it counts
+    /// as touched, and a buffer left out of the residency set is queued to
+    /// be resident when the lookup is over (`lazy_sections::settle`, which
+    /// every lookup ends with, the locks let go). Whether it was queued.
+    fn used(&self) -> bool {
+        if !self.touched.load(Ordering::Relaxed) {
+            self.touched.store(true, Ordering::Release);
+        }
+        match &self.lazy {
+            Some(lazy) => lazy_sections::queue(lazy),
+            None => false,
+        }
+    }
 }
 
 /// Monotonic unique id for every wrap and span instance.
@@ -291,12 +312,13 @@ impl WrapsTable {
                         return None;
                     }
                     if touch && !slot.touched.load(Ordering::Relaxed) {
-                        if let Some(w) = self.map.get(&held.start)
-                            && !w.touched.load(Ordering::Relaxed)
-                        {
-                            w.touched.store(true, Ordering::Release);
+                        // (A wrap still to be made resident is asked again by
+                        // the next lookup through this page: that one waits
+                        // for the first's call, and must not go on before it.)
+                        let waiting = self.map.get(&held.start).is_some_and(Wrap::used);
+                        if !waiting {
+                            slot.touched.store(true, Ordering::Release);
                         }
-                        slot.touched.store(true, Ordering::Release);
                     }
                     streaming::tick(C::WrapDir);
                     return Some(held);
@@ -308,8 +330,8 @@ impl WrapsTable {
         if va - start >= w.len {
             return None;
         }
-        if touch && !w.touched.load(Ordering::Relaxed) {
-            w.touched.store(true, Ordering::Release);
+        if touch {
+            w.used();
         }
         streaming::tick(C::WrapTree);
         Some(Held::of(start, w))
@@ -449,6 +471,15 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    let found = root_view_place(va);
+    // mac (`VICTORY_METAL_LAZY_WRAPS`): what the lookup found still out of
+    // the residency set is resident before the place goes to GPU work, the
+    // wraps' lock let go (one load without the switch).
+    lazy_sections::settle();
+    found
+}
+
+fn root_view_place(va: u64) -> Option<Place> {
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -493,6 +524,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     s + l > va_u && w.id.is_some() && (s + l >= hi_limit || map.starts(s + l).is_none())
                 })
                 .map(|(&(s, _), w)| {
+                    w.used();
                     let offset = va_u - s;
                     Place {
                         handle: w.handle,
@@ -529,6 +561,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 /// views in the same chunk share one span. Under `WRAPS`' read lock (`map`).
 fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
     let place_of = |start: usize, w: &Wrap| {
+        w.used();
         let offset = va - start;
         Place {
             handle: w.handle,
@@ -582,18 +615,15 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         run_start = prev_start;
     }
     let first_wrap = map.get(&run_start)?;
-    if !first_wrap.touched.load(Ordering::Relaxed) {
-        first_wrap.touched.store(true, Ordering::Release);
-    }
+    first_wrap.used();
     let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
+    let first_lazy = first_wrap.lazy.clone();
     let mut same_section = true;
     let mut next_base = first_base + first_wrap.len;
     let mut cur = run_start + first_wrap.len;
     while cur < run_end {
         let Some(next) = map.get(&cur) else { break };
-        if !next.touched.load(Ordering::Relaxed) {
-            next.touched.store(true, Ordering::Release);
-        }
+        next.used();
         if next.handle != first_handle || next.base_offset != next_base {
             same_section = false;
         }
@@ -615,6 +645,8 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                // (Slices of one buffer: the section's, if it still waits.)
+                lazy: first_lazy,
             },
             None,
         )
@@ -631,6 +663,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                lazy: None,
             },
             Some((m, made.handle)),
         )
@@ -873,6 +906,13 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
+    let found = checked_place(va, len);
+    // mac (`VICTORY_METAL_LAZY_WRAPS`): as in [`translate_root_view`].
+    lazy_sections::settle();
+    found
+}
+
+fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
@@ -959,6 +999,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         }
         let lowest = end.saturating_sub(max_len);
         let (&(start, _), w) = spans.range((lowest, 0)..=(va, usize::MAX)).rev().find(|&(&(s, l), _)| s + l >= end)?;
+        w.used();
         let offset = va - start;
         Some(Place {
             handle: w.handle,
@@ -978,9 +1019,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     }
     // The run: wraps each starting where the last ended, up to `end`.
     let (&first, w) = map.range(..=va).next_back()?;
-    if !w.touched.load(Ordering::Relaxed) {
-        w.touched.store(true, Ordering::Release);
-    }
+    w.used();
+    let first_lazy = w.lazy.clone();
     let first_handle = w.handle;
     let first_base = w.base_offset;
     let first_gpu = w.gpu;
@@ -990,9 +1030,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     while run_end < end {
         match map.get(&run_end) {
             Some(next) => {
-                if !next.touched.load(Ordering::Relaxed) {
-                    next.touched.store(true, Ordering::Release);
-                }
+                next.used();
                 if next.handle != first_handle || next.base_offset != next_base {
                     same_section = false;
                 }
@@ -1018,6 +1056,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                // (Slices of one buffer: the section's, if it still waits.)
+                lazy: first_lazy,
             },
             None,
         )
@@ -1034,6 +1074,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                lazy: None,
             },
             Some((m, made.handle)),
         )
@@ -1044,6 +1085,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         if let Some(p) = find_span(&spans) {
             Some(p)
         } else if let Some(w) = spans.get(&(first, run_len)) {
+            w.used();
             let offset = va - first;
             Some(Place {
                 handle: w.handle,
@@ -1146,7 +1188,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
     let adj_touched = map.range(..at).next_back().is_some_and(|(&s, w)| s + w.len == at && w.touched.load(Ordering::Acquire))
         || map.get(&at.saturating_add(len)).is_some_and(|w| w.touched.load(Ordering::Acquire));
-    let id = super::pages::added(at as u64, len as u64, gpu);
+    let id = super::pages::added(at as u64, len as u64, gpu, None);
     map.insert(
         at,
         Wrap {
@@ -1158,6 +1200,7 @@ fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, bas
             wrap_id: next_wrap_id(),
             owned: false,
             touched: AtomicBool::new(false),
+            lazy: None,
         },
     );
     WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
@@ -1266,6 +1309,65 @@ pub(crate) fn wrap(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    wrap_range(m, at, len, None);
+}
+
+/// mac (`VICTORY_METAL_LAZY_WRAPS`, `super::lazy_sections`): the large
+/// commits wrapped as steps, start to length: `unwrap` with no length lets
+/// go of all of one's steps by it.
+static SPLIT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The length to release for `at` where none was given: a commit wrapped as
+/// steps whole, else `one` (the wrap that starts there).
+fn split_len(at: usize, one: Option<usize>) -> Option<usize> {
+    SPLIT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied().or(one)
+}
+
+/// `[at, at + len)` is released: the commits wrapped as steps that start
+/// in it are no longer.
+fn split_gone(at: usize, len: usize) {
+    let mut split = SPLIT.lock().unwrap_or_else(|e| e.into_inner());
+    if split.is_empty() {
+        return;
+    }
+    let gone: Vec<usize> = split.range(at..at.saturating_add(len.max(1))).map(|(&s, _)| s).collect();
+    for s in gone {
+        split.remove(&s);
+    }
+}
+
+/// [`wrap`] for a commit of the title's (`crate::title_memory_committed_with`);
+/// `cpu_only`: asked for as memory the GPU does not use. With
+/// `VICTORY_METAL_LAZY_WRAPS` such a commit (`cpu`), and each 32 MiB step
+/// of one of 64 MiB or more (`large`), is wrapped without residency until
+/// the GPU can reach it. Without the switch, [`wrap`].
+pub(crate) fn wrap_committed(at: usize, len: usize, cpu_only: bool) {
+    wrap_committed_as(at, len, cpu_only, lazy_sections::wraps());
+}
+
+/// [`wrap_committed`] with the switch's (cpu, large) given (tests).
+pub(crate) fn wrap_committed_as(at: usize, len: usize, cpu_only: bool, (cpu, large): (bool, bool)) {
+    use lazy_sections::{Kind, LARGE_MIN, LARGE_STEP};
+    let Some(m) = super::metal() else { return };
+    if len == 0 {
+        return;
+    }
+    let cpu = cpu && cpu_only;
+    if large && len >= LARGE_MIN {
+        // (Asked again with the same length, each step finds itself there.)
+        SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+        let kind = if cpu { Kind::CpuWrap } else { Kind::LargeStep };
+        for from in (at..at + len).step_by(LARGE_STEP) {
+            wrap_range(m, from, (at + len - from).min(LARGE_STEP), Some(kind));
+        }
+        return;
+    }
+    wrap_range(m, at, len, cpu.then_some(Kind::CpuWrap));
+}
+
+/// [`wrap`]'s one range; `lazy`: its buffer is left out of the residency
+/// set until the GPU can reach it, as that kind.
+fn wrap_range(m: &super::Metal, at: usize, len: usize, lazy: Option<lazy_sections::Kind>) {
     loop {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Wrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -1281,11 +1383,14 @@ pub(crate) fn wrap(at: usize, len: usize) {
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable(m, at, len) {
+        let wrapped = match wrap_writable_as(m, at, len, lazy.is_some()) {
             Some(w) => {
                 let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
                     || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                let id = super::pages::added(at as u64, len as u64, w.gpu);
+                let lazy = lazy.map(|kind| lazy_sections::wrap_made(w.handle, len, kind));
+                // (A page of it that a buffer or a window covers already is
+                // named at once, and the buffer resident with it.)
+                let id = super::pages::added(at as u64, len as u64, w.gpu, lazy.clone());
                 map.insert(
                     at,
                     Wrap {
@@ -1297,6 +1402,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                         wrap_id: next_wrap_id(),
                         owned: true,
                         touched: AtomicBool::new(false),
+                        lazy,
                     },
                 );
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
@@ -1334,6 +1440,12 @@ pub(crate) fn wrap(at: usize, len: usize) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
+    wrap_writable_as(m, at, len, false)
+}
+
+/// [`wrap_writable`]; `deferred`: the buffer is left out of the residency
+/// set (`VICTORY_METAL_LAZY_WRAPS`).
+fn wrap_writable_as(m: &super::Metal, at: usize, len: usize, deferred: bool) -> Option<super::Wrapped> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -1356,7 +1468,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapp
         }
         here = region_end.max(here + 1);
     }
-    let made = m.wrap(at as *const u8, len);
+    let made = m.wrap_made(at as *const u8, len, deferred);
     for (from, bytes, old) in changed {
         let mut was = 0;
         // SAFETY: as above.
@@ -1785,8 +1897,10 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let wrapped = if len == 0 { map.get(&at).map(|w| w.len) } else { Some(len) };
+        // mac (`VICTORY_METAL_LAZY_WRAPS`): a commit wrapped as steps goes whole.
+        let wrapped = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)) } else { Some(len) };
         let len = wrapped.unwrap_or(1);
+        split_gone(at, len);
         // mac (`VICTORY_PAID_BEFORE_UNMAP`): looked at while no submission is
         // between its addresses and its list of writes.
         let looked = if wrapped.is_none() && super::queue::any_unpaid() { region_len(at) } else { len };
@@ -1815,7 +1929,8 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        let len = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)).unwrap_or(1) } else { len };
+        split_gone(at, len);
         // mac (`VICTORY_PAID_BEFORE_UNMAP`): as in `unwrap`.
         let unpaid = super::queue::unpaid_to(at, at.saturating_add(len));
         (remove_in(&mut map, at, len), unpaid)
@@ -2007,7 +2122,27 @@ pub(crate) fn ledger_wraps_line(kind: impl Fn(usize) -> Option<(u32, u64)>) -> S
     for (name, [n, b, un, ub]) in NAMES.iter().zip(c) {
         l.push_str(&format!(" {name} {n} {:.3} GiB, never used {un} {:.3};", gib(b), gib(ub)));
     }
+    // mac (`VICTORY_METAL_LAZY_WRAPS`): what was wrapped without residency
+    // and what of it the GPU reached since the start (the "lazy wraps" line
+    // has the kinds and the calls).
+    let [made, made_b, resident, resident_b] = lazy_sections::wraps_figures();
+    if made != 0 {
+        l.push_str(&format!(
+            " wrapped without residency (VICTORY_METAL_LAZY_WRAPS) {made} {:.3} GiB, of them made resident {resident} {:.3};",
+            gib(made_b),
+            gib(resident_b)
+        ));
+    }
     l
+}
+
+/// Tests: of the wrap that starts at `at`, its instance id, its buffer,
+/// and, made without residency, whether it still waits and the calls made
+/// for it; nothing is touched.
+#[cfg(test)]
+pub(crate) fn tests_wrap(at: usize) -> Option<(u64, Handle, Option<(bool, u64)>)> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&at).map(|w| (w.wrap_id, w.handle, w.lazy.as_ref().map(|l| (!l.resident(), l.calls()))))
 }
 
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
@@ -2046,6 +2181,7 @@ mod tests {
             wrap_id: at as u64,
             owned: true,
             touched: AtomicBool::new(false),
+            lazy: None,
         }
     }
 
@@ -2396,5 +2532,21 @@ mod tests {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             VirtualFree(dst as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    /// A wrap is marked as handed to GPU work only through `Wrap::used`,
+    /// which also sees to a buffer made without residency
+    /// (`VICTORY_METAL_LAZY_WRAPS`): the mark is stored nowhere else in
+    /// this file but for the directory's own page mark.
+    #[test]
+    fn a_wrap_is_marked_touched_only_through_used() {
+        let source = include_str!("memory.rs");
+        let needle = concat!("touched.store(", "true");
+        let stores: Vec<&str> = source.lines().filter(|l| l.contains(needle)).map(str::trim).collect();
+        assert_eq!(
+            stores,
+            [concat!("self.touched.store(", "true, Ordering::Release);"), concat!("slot.touched.store(", "true, Ordering::Release);")],
+            "a new store of the mark: call `Wrap::used` there instead"
+        );
     }
 }

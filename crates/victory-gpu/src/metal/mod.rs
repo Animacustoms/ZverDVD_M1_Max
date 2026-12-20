@@ -234,7 +234,13 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
-        let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
+        self.wrap_made(va, len, false)
+    }
+
+    /// [`Self::wrap`]; `deferred`: left out of the residency set until
+    /// [`Self::resident`] (`VICTORY_METAL_LAZY_WRAPS`, `lazy_sections`).
+    pub(crate) fn wrap_made(&self, va: *const u8, len: usize, deferred: bool) -> Option<Wrapped> {
+        let mut a = WrapArgs { va: va as u64, len: len as u64, ok: if deferred { 2 } else { 0 }, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })

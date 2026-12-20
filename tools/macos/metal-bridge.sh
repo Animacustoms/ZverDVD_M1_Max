@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3249,6 +3249,11 @@ static _Atomic u64 wrap_split_ns[3];
 static NTSTATUS wrap(void *p)
 {
     struct wrap_args *a = p;
+    // With `ok` 2 on entry (VICTORY_METAL_LAZY_WRAPS): the buffer is made and left out of the residency set until
+    // call 27 (`resident`) puts it there, before the first submission whose work reaches it (after winmac's wrap,
+    // GPL-3.0, tools/macos/metal-bridge.sh): a page no one wired or touched does not exist.
+    const int deferred = a->ok == 2;
+    a->ok = 0;
     static int split_on = -1;
     if (split_on < 0) split_on = getenv("VICTORY_METAL_CPU_TIMES") != NULL;
     u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
@@ -3307,7 +3312,7 @@ static NTSTATUS wrap(void *p)
         }
         b.label = @"w";
         atomic_fetch_add(&mem_wrap, (long long)a->len);
-        make_resident(b);
+        if (!deferred) make_resident(b);
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->ok = 1;

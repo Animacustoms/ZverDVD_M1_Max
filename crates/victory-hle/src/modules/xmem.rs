@@ -286,7 +286,14 @@ pub extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, (at as usize).saturating_add(size));
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-        victory_gpu::title_memory_committed(at as usize, size);
+        // mac (`VICTORY_METAL_LAZY_WRAPS=cpu`; nothing differs without it):
+        // whether the title asked for CPU-only memory, as florida's
+        // `FDS_METAL_LAZY_CPU_WRAPS` tells it (GPL-3.0,
+        // crates/fds-hle/src/modules/xmem.rs): XMem flags bits 0-1 of 1
+        // (3 is graphics), or the console protection's 0x800 alone of its
+        // bits 11-18 (no access for graphics).
+        let cpu_only = cpu_only_commit(flags, asked);
+        victory_gpu::title_memory_committed_with(at as usize, size, cpu_only);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -351,6 +358,12 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     at
+}
+
+/// mac (`VICTORY_METAL_LAZY_WRAPS=cpu`): whether a commit with XMem `flags`
+/// and the title's `protect` asks for memory the GPU does not use.
+fn cpu_only_commit(flags: u64, protect: u32) -> bool {
+    flags & 3 == 1 || protect & 0x7_F800 == 0x0800
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the

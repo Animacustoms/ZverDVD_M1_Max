@@ -15,6 +15,21 @@
 //! still waiting as late (a way to a section this file does not know of).
 //! Residency is not taken back when a view goes: frames in flight may still
 //! read it. It goes with the section (`XMemFreePhysicalPages`).
+//!
+//! **`VICTORY_METAL_LAZY_WRAPS=cpu|large|cpu,large`** (off by default;
+//! spec_memory_levers2.md, lever A): the same for the title's commits. A
+//! commit is wrapped at once, as ever, so the page tables know it, but its
+//! buffer is left out of the residency set until the GPU can reach it: a
+//! lookup hands it to GPU work (`memory::Wrap::used`) or a page of it is
+//! named in a page table (`pages`), the only ways a shader reaches title
+//! memory. `cpu`: commits the title asked for as CPU-only (XMem flags & 3
+//! = 1, or the protection's 0x800: the condition of florida's
+//! `FDS_METAL_LAZY_CPU_WRAPS`, GPL-3.0, crates/fds-hle/src/modules/xmem.rs).
+//! `large`: any commit of 64 MiB or more, wrapped as steps of 32 MiB, each
+//! a buffer of its own (winmac's `WINMAC_METAL_LAZY_RESIDENCY`, GPL-3.0,
+//! crates/winmac-gpu/src/metal/memory.rs, whose mechanism this is). A page
+//! the title committed and never wrote is not wired then, so it does not
+//! exist.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -65,19 +80,140 @@ fn parse_count(v: Option<&str>, default: usize) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default)
 }
 
-/// Why a section was made resident.
+/// Why a buffer was made resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// XMem, before mapping a title view onto it.
     Mapped,
     /// `wrap_slice`, finding it still waiting: a way XMem did not see.
     Late,
+    /// A lookup handed it to GPU work (`memory::Wrap::used`).
+    Lookup,
+    /// A page of it was named in a page table (`pages`).
+    PageTable,
+}
+const WHYS: usize = 4;
+
+/// What a buffer made without residency is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A section of a physical allocation (`VICTORY_METAL_PHYS_LAZY`).
+    Section,
+    /// A commit the title asked for as CPU-only (`VICTORY_METAL_LAZY_WRAPS=cpu`).
+    CpuWrap,
+    /// A step of a large commit (`VICTORY_METAL_LAZY_WRAPS=large`).
+    LargeStep,
 }
 
-/// A section's buffer made without residency.
+/// `VICTORY_METAL_LAZY_WRAPS`: (cpu, large).
+pub fn wraps() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_wraps(std::env::var("VICTORY_METAL_LAZY_WRAPS").ok().as_deref());
+        if on.0 || on.1 {
+            tracing::info!(
+                cpu = on.0,
+                large = on.1,
+                "VICTORY_METAL_LAZY_WRAPS: the title's commits wrapped without residency until the GPU can reach them"
+            );
+        }
+        on
+    })
+}
+
+fn parse_wraps(v: Option<&str>) -> (bool, bool) {
+    let mut on = (false, false);
+    for word in v.unwrap_or("").split(',').map(str::trim) {
+        match word {
+            "cpu" => on.0 = true,
+            "large" => on.1 = true,
+            _ => {}
+        }
+    }
+    on
+}
+
+/// A commit of this many bytes or more is wrapped as steps (`large`), and a
+/// step's bytes.
+pub(crate) const LARGE_MIN: usize = 64 << 20;
+pub(crate) const LARGE_STEP: usize = 32 << 20;
+
+/// Wraps made without residency (count, bytes) and gone (count, bytes, of
+/// them resident), by kind (`CpuWrap`, `LargeStep`).
+static WRAPS_MADE: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static WRAPS_GONE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The wrap's buffer `handle` of `len` bytes was made without residency.
+pub(crate) fn wrap_made(handle: Handle, len: usize, kind: Kind) -> Arc<Lazy> {
+    let k = usize::from(kind == Kind::LargeStep);
+    WRAPS_MADE[k][0].fetch_add(1, Relaxed);
+    WRAPS_MADE[k][1].fetch_add(len as u64, Relaxed);
+    Arc::new(Lazy { handle, len, kind, resident: AtomicBool::new(false), calls: AtomicU64::new(0), gate: Mutex::new(()) })
+}
+
+impl std::fmt::Debug for Lazy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lazy({:?} {:#x}, {} bytes, resident {})", self.kind, self.handle, self.len, self.resident())
+    }
+}
+
+impl Drop for Lazy {
+    /// A wrap's goes with the wrap (a section's is counted by [`gone`]).
+    fn drop(&mut self) {
+        if self.kind != Kind::Section {
+            let g = &WRAPS_GONE[usize::from(self.kind == Kind::LargeStep)];
+            g[0].fetch_add(1, Relaxed);
+            g[1].fetch_add(self.len as u64, Relaxed);
+            if self.resident.load(Relaxed) {
+                g[2].fetch_add(self.len as u64, Relaxed);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The buffers a lookup of this thread found still waiting, to be made
+    /// resident once the lookup's locks are let go ([`settle`]).
+    static PENDING: std::cell::RefCell<Vec<Arc<Lazy>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Buffers queued by lookups and not settled yet (all threads): a lookup
+/// with none skips the thread's list.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// `lazy` was handed to GPU work under a lock of the wraps: it is resident
+/// when the thread's lookup is over ([`settle`]). Nothing if it is already.
+pub(crate) fn queue(lazy: &Arc<Lazy>) -> bool {
+    if lazy.resident() {
+        return false;
+    }
+    QUEUED.fetch_add(1, Relaxed);
+    PENDING.with_borrow_mut(|p| p.push(lazy.clone()));
+    true
+}
+
+/// After a lookup, with no lock of the wraps held: what it queued is
+/// resident when this returns (the bridge's call takes milliseconds: not
+/// under the wraps' lock, where every other lookup would wait for it).
+#[inline]
+pub(crate) fn settle() {
+    if QUEUED.load(Relaxed) == 0 {
+        return;
+    }
+    let queued = PENDING.with_borrow_mut(std::mem::take);
+    if queued.is_empty() {
+        return;
+    }
+    QUEUED.fetch_sub(queued.len(), Relaxed);
+    for lazy in queued {
+        lazy.resident_now(Why::Lookup);
+    }
+}
+
+/// A buffer made without residency.
 pub struct Lazy {
     handle: Handle,
     len: usize,
+    kind: Kind,
     resident: AtomicBool,
     /// Its `resident` calls into the bridge (one at most).
     calls: AtomicU64,
@@ -92,15 +228,15 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// Made (count, bytes); resident (count, bytes) by [`Why`]; gone (count,
 /// bytes, of them resident).
 static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static RESIDENT: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static RESIDENT: [[AtomicU64; 2]; WHYS] = [const { [const { AtomicU64::new(0) }; 2] }; WHYS];
 static GONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `resident` calls since the line before: count, ns, the longest; and the
-/// threads that waited for another's.
-static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// threads that waited for another's. For sections, and for wraps.
+static CALLS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 
 /// The buffer `handle` of `len` bytes was made without residency.
 pub(crate) fn made(handle: Handle, len: usize) -> Arc<Lazy> {
-    let lazy = Arc::new(Lazy { handle, len, resident: AtomicBool::new(false), calls: AtomicU64::new(0), gate: Mutex::new(()) });
+    let lazy = Arc::new(Lazy { handle, len, kind: Kind::Section, resident: AtomicBool::new(false), calls: AtomicU64::new(0), gate: Mutex::new(()) });
     SECTIONS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(handle, lazy.clone());
     LIVE.fetch_add(1, Relaxed);
     MADE[0].fetch_add(1, Relaxed);
@@ -140,10 +276,11 @@ impl Lazy {
         if self.resident() {
             return;
         }
+        let calls = &CALLS[usize::from(self.kind != Kind::Section)];
         let waited = self.gate.try_lock().is_err();
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if waited {
-            CALLS[3].fetch_add(1, Relaxed);
+            calls[3].fetch_add(1, Relaxed);
         }
         if self.resident() {
             return;
@@ -154,9 +291,9 @@ impl Lazy {
         let k = why as usize;
         RESIDENT[k][0].fetch_add(1, Relaxed);
         RESIDENT[k][1].fetch_add(self.len as u64, Relaxed);
-        CALLS[0].fetch_add(1, Relaxed);
-        CALLS[1].fetch_add(ns, Relaxed);
-        CALLS[2].fetch_max(ns, Relaxed);
+        calls[0].fetch_add(1, Relaxed);
+        calls[1].fetch_add(ns, Relaxed);
+        calls[2].fetch_max(ns, Relaxed);
         if why == Why::Late {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
@@ -185,7 +322,9 @@ pub(crate) fn resident_by_handle(handle: Handle) {
 /// Every 5 s while any were made (from `memory::reap`): the sections and
 /// what was made resident, and the cost.
 pub(crate) fn maybe_log() {
-    if MADE[0].load(Relaxed) == 0 {
+    let (sections, wraps) =
+        (MADE[0].load(Relaxed) != 0, WRAPS_MADE[0][0].load(Relaxed) + WRAPS_MADE[1][0].load(Relaxed) != 0);
+    if !sections && !wraps {
         return;
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -196,7 +335,57 @@ pub(crate) fn maybe_log() {
         }
         *last = Some(Instant::now());
     }
-    tracing::info!("{}", line());
+    if sections {
+        tracing::info!("{}", line());
+    }
+    if wraps {
+        tracing::info!("{}", wraps_line());
+    }
+}
+
+/// "lazy wraps (...)": the commits wrapped without residency by kind, what
+/// of them the GPU reached and how, and the calls' cost (the 5 s before).
+fn wraps_line() -> String {
+    let mib = |b: u64| b as f64 / 1048576.0;
+    let made = |k: usize, i: usize| WRAPS_MADE[k][i].load(Relaxed);
+    let gone = |k: usize, i: usize| WRAPS_GONE[k][i].load(Relaxed);
+    let r = |why: Why, i: usize| RESIDENT[why as usize][i].load(Relaxed);
+    let c = &CALLS[1];
+    let (n, ns, most, waited) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed), c[3].swap(0, Relaxed));
+    let kind = |k: usize, name: &str| {
+        format!(
+            "{name} made {} ({:.0} MiB), gone {} ({:.0} MiB, {:.0} of it resident)",
+            made(k, 0),
+            mib(made(k, 1)),
+            gone(k, 0),
+            mib(gone(k, 1)),
+            mib(gone(k, 2)),
+        )
+    };
+    format!(
+        "lazy wraps (VICTORY_METAL_LAZY_WRAPS): {}; {}; made resident in all: by a lookup {} ({:.0} MiB), by a page \
+         table {} ({:.0} MiB); resident calls (5 s): {n}, {:.1} ms in all, longest {:.1} ms; waited for another thread {waited}",
+        kind(0, "CPU-only commits"),
+        kind(1, "steps of large commits"),
+        r(Why::Lookup, 0),
+        mib(r(Why::Lookup, 1)),
+        r(Why::PageTable, 0),
+        mib(r(Why::PageTable, 1)),
+        ns as f64 / 1e6,
+        most as f64 / 1e6,
+    )
+}
+
+/// For the memory ledger's wraps line: lazy wraps made and of them made
+/// resident (count, bytes each), since the start.
+pub(crate) fn wraps_figures() -> [u64; 4] {
+    let resident = |i: usize| RESIDENT[Why::Lookup as usize][i].load(Relaxed) + RESIDENT[Why::PageTable as usize][i].load(Relaxed);
+    [
+        WRAPS_MADE[0][0].load(Relaxed) + WRAPS_MADE[1][0].load(Relaxed),
+        WRAPS_MADE[0][1].load(Relaxed) + WRAPS_MADE[1][1].load(Relaxed),
+        resident(0),
+        resident(1),
+    ]
 }
 
 fn line() -> String {
@@ -213,12 +402,8 @@ fn line() -> String {
         }
     }
     let r = |k: usize, i: usize| RESIDENT[k][i].load(Relaxed);
-    let (n, ns, most, waited) = (
-        CALLS[0].swap(0, Relaxed),
-        CALLS[1].swap(0, Relaxed),
-        CALLS[2].swap(0, Relaxed),
-        CALLS[3].swap(0, Relaxed),
-    );
+    let c = &CALLS[0];
+    let (n, ns, most, waited) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed), c[3].swap(0, Relaxed));
     format!(
         "lazy sections (VICTORY_METAL_PHYS_LAZY=map, {} pages each): live {live} ({:.0} MiB), resident {res} ({:.0} MiB), \
          not yet {} ({:.0} MiB); made {} ({:.0} MiB) in all; made resident in all: by a view mapped {} ({:.0} MiB), \
@@ -258,5 +443,14 @@ mod tests {
         assert_eq!(parse_count(Some("16"), 512), 16);
         assert_eq!(parse_count(Some("0"), 512), 512);
         assert_eq!(parse_count(Some("x"), 513), 513);
+    }
+
+    #[test]
+    fn the_lazy_wraps_switch_is_read() {
+        assert_eq!(parse_wraps(None), (false, false));
+        assert_eq!(parse_wraps(Some("1")), (false, false));
+        assert_eq!(parse_wraps(Some("cpu")), (true, false));
+        assert_eq!(parse_wraps(Some("large")), (false, true));
+        assert_eq!(parse_wraps(Some(" cpu , large ")), (true, true));
     }
 }

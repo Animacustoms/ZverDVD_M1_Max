@@ -2531,6 +2531,124 @@ fn a_buffer_made_without_residency_joins_the_set_when_asked() {
     assert_eq!(heap.lazy_calls(), Some(1));
 }
 
+/// `VICTORY_METAL_LAZY_WRAPS` (`lazy_sections`, lever A): a commit wrapped
+/// without residency is out of the set until something hands it to GPU
+/// work: a lookup of an address in it (one call of the bridge however many
+/// threads look, each back only when it is resident) or a page of it named
+/// in the page tables, before or after it was wrapped. One never reached
+/// is let go without harm.
+#[test]
+fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
+    let Some(m) = bridge("a_lazy_wrap_is_resident_once_looked_up_or_named") else { return };
+    let lazily = |memory: &Memory| memory::wrap_committed_as(memory.at as usize, memory.len, true, (true, false));
+    let state = |memory: &Memory| memory::tests_wrap(memory.at as usize).expect("wrapped").2;
+    // Not CPU-only, or the switch off: as ever.
+    let plain = Memory::new(1 << 16);
+    memory::wrap_committed_as(plain.at as usize, plain.len, false, (true, false));
+    assert_eq!(state(&plain), None);
+    memory::unwrap(plain.at as usize, 0);
+    memory::wrap_committed_as(plain.at as usize, plain.len, true, (false, false));
+    assert_eq!(state(&plain), None);
+    memory::unwrap(plain.at as usize, 0);
+    // The bridge left it out of the set.
+    let out = Memory::new(1 << 16);
+    lazily(&out);
+    assert_eq!(state(&out), Some((true, 0)));
+    let handle = memory::tests_wrap(out.at as usize).expect("wrapped").1;
+    assert_eq!(m.resident_args(handle).was, 0, "out of the residency set until asked");
+    memory::unwrap(out.at as usize, 0);
+    // A lookup: resident when it returns, once.
+    let looked = Memory::new(1 << 16);
+    lazily(&looked);
+    assert_eq!(state(&looked), Some((true, 0)));
+    let place = memory::translate(looked.at as u64 + 256, 16).expect("wrapped");
+    assert_eq!(state(&looked), Some((false, 1)));
+    assert_eq!(m.resident_args(place.handle).was, 1, "in the set after the lookup");
+    memory::translate(looked.at as u64, 16).expect("wrapped");
+    assert_eq!(state(&looked), Some((false, 1)), "asked once");
+    // Four threads look at once: one call, and each is back with it resident.
+    let raced = Memory::new(1 << 16);
+    lazily(&raced);
+    let at = raced.at as u64;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(move || {
+                memory::translate(at + 64, 16).expect("wrapped");
+                assert_eq!(memory::tests_wrap(at as usize).expect("wrapped").2.map(|l| l.0), Some(false));
+            });
+        }
+    });
+    assert_eq!(state(&raced), Some((false, 1)), "one call for four threads");
+    // A page of it named in the page tables: after it was wrapped, and before.
+    let named = Memory::new(1 << 16);
+    lazily(&named);
+    pages::name_buffer(named.at as u64, named.len as u64);
+    assert_eq!(state(&named), Some((false, 1)), "resident when its page was named");
+    let covered = Memory::new(1 << 16);
+    pages::name_buffer(covered.at as u64, covered.len as u64);
+    lazily(&covered);
+    assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages");
+    // The GPU writes one that a lookup made resident.
+    let mut s = Stream::default();
+    s.fill(place.handle, place.offset, 4096, 0x5a);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    assert!(looked.bytes()[256..256 + 4096].iter().all(|&x| x == 0x5a));
+    // One never reached goes without harm.
+    let never = Memory::new(1 << 16);
+    lazily(&never);
+    memory::unwrap(never.at as usize, 0);
+    assert!(memory::tests_wrap(never.at as usize).is_none());
+    for memory in [&looked, &raced, &named, &covered] {
+        memory::unwrap(memory.at as usize, 0);
+    }
+    pages::buffer_released(named.at as u64, named.len as u64);
+    pages::buffer_released(covered.at as u64, covered.len as u64);
+    assert_eq!(m.errors(), 0);
+}
+
+/// `VICTORY_METAL_LAZY_WRAPS=large`: a commit of 64 MiB or more is wrapped
+/// as steps of 32 MiB, each lazy; asked again it is left as it is; a range
+/// across two steps is one span whose bytes are the commit's; released
+/// with no length, all its steps go.
+#[test]
+fn a_large_commit_is_wrapped_as_lazy_steps() {
+    let Some(m) = bridge("a_large_commit_is_wrapped_as_lazy_steps") else { return };
+    const STEP: usize = 32 << 20;
+    let memory = Memory::new(3 * STEP - (1 << 16));
+    let at = memory.at as usize;
+    let wrap = || memory::wrap_committed_as(at, memory.len, false, (false, true));
+    wrap();
+    let steps: Vec<_> = (0..3).map(|k| memory::tests_wrap(at + k * STEP).expect("a step")).collect();
+    assert!(steps.iter().all(|s| s.2 == Some((true, 0))), "each step waits: {steps:?}");
+    assert!(steps[0].1 != steps[1].1 && steps[1].1 != steps[2].1, "a buffer of its own each");
+    wrap();
+    let again: Vec<_> = (0..3).map(|k| memory::tests_wrap(at + k * STEP).expect("a step")).collect();
+    assert_eq!(steps, again, "asked again: the same wraps");
+    // A lookup in the last step alone makes that one resident.
+    memory::translate((at + 2 * STEP + 4096) as u64, 16).expect("wrapped");
+    let now: Vec<_> = (0..3).map(|k| memory::tests_wrap(at + k * STEP).expect("a step").2).collect();
+    assert_eq!(now, [Some((true, 0)), Some((true, 0)), Some((false, 1))]);
+    // Across the first two steps: a span, written by the GPU, read by us.
+    let across = (at + STEP - 4096) as u64;
+    let place = memory::translate(across, 8192).expect("a span over two steps");
+    assert!(place.left >= 8192, "{place:?}");
+    let mut s = Stream::default();
+    s.fill(place.handle, place.offset, 8192, 0xc3);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    let bytes = memory.bytes();
+    assert!(bytes[STEP - 4096..STEP + 4096].iter().all(|&x| x == 0xc3), "the span's bytes are the commit's");
+    assert_eq!((bytes[STEP - 4097], bytes[STEP + 4096]), (0, 0));
+    // Released as the title releases it, with no length: every step.
+    memory::unwrap(at, 0);
+    assert!((0..3).all(|k| memory::tests_wrap(at + k * STEP).is_none()));
+    assert!(memory::translate((at + 2 * STEP) as u64, 16).is_none());
+    assert_eq!(m.errors(), 0);
+}
+
 /// The present gaps' count (`pg_shown`, the bridge's): a gap counts for the
 /// picture that ends it, for all and for its kind (own; generated and mixed
 /// as made); one never shown counts no gap; p95/p99 from 0.5 ms bins.
