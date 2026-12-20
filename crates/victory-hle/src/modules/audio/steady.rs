@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_TOO_LARGE, AudioObjectType, DEVICE_STATE, EDataFlow, ERole, IAudioFormatEnumerator, IMMDevice,
-    IMMDevice_Impl, IMMDeviceCollection, IMMDeviceEnumerator, IMMDeviceEnumerator_Impl, IMMNotificationClient,
+    IMMDevice_Impl, IMMDeviceCollection, IMMDeviceCollection_Impl, IMMDeviceEnumerator, IMMDeviceEnumerator_Impl, IMMNotificationClient,
     ISpatialAudioClient, ISpatialAudioClient_Impl, ISpatialAudioObject, ISpatialAudioObjectRenderStream,
     ISpatialAudioObjectRenderStream_Impl, ISpatialAudioObjectRenderStreamBase, ISpatialAudioObjectRenderStreamBase_Impl,
     WAVEFORMATEX,
@@ -116,7 +116,9 @@ struct SteadyEnumerator {
 impl IMMDeviceEnumerator_Impl for SteadyEnumerator_Impl {
     fn EnumAudioEndpoints(&self, flow: EDataFlow, mask: DEVICE_STATE) -> Result<IMMDeviceCollection> {
         // SAFETY: a plain call on the host's live enumerator.
-        unsafe { self.host.EnumAudioEndpoints(flow, mask) }
+        let host = unsafe { self.host.EnumAudioEndpoints(flow, mask) }?;
+        // Its devices wrapped too, as the default one is (winmac hands these on as they are).
+        Ok(SteadyCollection { host }.into())
     }
     fn GetDefaultAudioEndpoint(&self, flow: EDataFlow, role: ERole) -> Result<IMMDevice> {
         // SAFETY: as above.
@@ -135,6 +137,23 @@ impl IMMDeviceEnumerator_Impl for SteadyEnumerator_Impl {
     fn UnregisterEndpointNotificationCallback(&self, client: Ref<IMMNotificationClient>) -> Result<()> {
         // SAFETY: as above.
         unsafe { self.host.UnregisterEndpointNotificationCallback(client.as_ref()) }
+    }
+}
+
+#[implement(IMMDeviceCollection)]
+struct SteadyCollection {
+    host: IMMDeviceCollection,
+}
+
+impl IMMDeviceCollection_Impl for SteadyCollection_Impl {
+    fn GetCount(&self) -> Result<u32> {
+        // SAFETY: a plain call on the host's live collection.
+        unsafe { self.host.GetCount() }
+    }
+    fn Item(&self, index: u32) -> Result<IMMDevice> {
+        // SAFETY: as above.
+        let device = unsafe { self.host.Item(index) }?;
+        Ok(SteadyDevice { host: device }.into())
     }
 }
 

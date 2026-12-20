@@ -1969,6 +1969,115 @@ static id<MTLTexture> fg_fit(id<MTLTexture> have, id<MTLTexture> like)
     lg_add(LG_FG, t);
     return t;
 }
+// The gaps between pictures shown (log only, on unless VICTORY_PRESENT_GAPS=0): every drawable given to the
+// display, with a generator or without, says when it reached it (its presented time, 0 if never shown), and the gap
+// since the picture before counts for the kind of the one that ends it: the title's own frame, a generated one, or a
+// mix of two of the title's. Every 5 s a line: pictures by kind and those never shown, and for all, the own and the
+// made (generated and mixed) the mean, p95, p99 and longest gap and the gaps over 50 and 100 ms (since the start too).
+// Percentiles from bins of 0.5 ms up to 500 ms. One block a picture, run on Metal's thread.
+enum { PG_OWN, PG_MADE, PG_ALL, PG_KINDS };
+#define PG_BINS 1000
+static os_unfair_lock pg_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t pg_bins[PG_KINDS][PG_BINS + 1];
+static u64 pg_n[PG_KINDS], pg_50[PG_KINDS], pg_100[PG_KINDS], pg_50_all[PG_KINDS], pg_100_all[PG_KINDS];
+static double pg_sum[PG_KINDS], pg_most[PG_KINDS], pg_last_at;
+static u64 pg_shown_n[3], pg_never;
+static int pg_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VICTORY_PRESENT_GAPS"); on = !(e && strcmp(e, "0") == 0); }
+    return on;
+}
+// `kind` 0 the title's own, 1 generated, 2 a mix; `at` the presented time (s).
+static void pg_shown(int kind, double at)
+{
+    os_unfair_lock_lock(&pg_lock);
+    if (at <= 0.0) { pg_never++; os_unfair_lock_unlock(&pg_lock); return; }
+    pg_shown_n[kind]++;
+    if (pg_last_at > 0.0 && at > pg_last_at) {
+        const double ms = (at - pg_last_at) * 1e3;
+        const int ks[2] = { kind == 0 ? PG_OWN : PG_MADE, PG_ALL };
+        int bin = (int)(ms * 2.0);
+        if (bin > PG_BINS) bin = PG_BINS;
+        for (int i = 0; i < 2; i++) {
+            const int k = ks[i];
+            pg_bins[k][bin]++; pg_n[k]++; pg_sum[k] += ms;
+            if (ms > pg_most[k]) pg_most[k] = ms;
+            if (ms > 50.0) { pg_50[k]++; pg_50_all[k]++; }
+            if (ms > 100.0) { pg_100[k]++; pg_100_all[k]++; }
+        }
+    }
+    if (at > pg_last_at) pg_last_at = at;
+    os_unfair_lock_unlock(&pg_lock);
+}
+static void pg_watch(id<CAMetalDrawable> drawable, int kind)
+{
+    if (!pg_on()) return;
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) { pg_shown(kind, shown.presentedTime); }];
+}
+// The gap (ms, the bin's upper edge, at most the longest) at or below which `share` of kind `k`'s fall. Under pg_lock.
+static double pg_quantile(int k, double share)
+{
+    if (!pg_n[k]) return 0.0;
+    const u64 want = (u64)ceil(share * (double)pg_n[k]);
+    u64 seen = 0;
+    for (int b = 0; b <= PG_BINS; b++) {
+        seen += pg_bins[k][b];
+        if (seen >= want) return b == PG_BINS ? pg_most[k] : fmin((b + 1) * 0.5, pg_most[k]);
+    }
+    return pg_most[k];
+}
+// 28 (tests): pictures of kinds `kind` shown at `at` (s) go through pg_shown on a clean slate; out, for all, own and
+// made: gaps, over 50 and over 100 ms, p95 and p99 and the longest (µs); the slate is clean again after.
+struct pg_test_args { u64 n, kind[16]; double at[16]; u64 out[PG_KINDS][6]; };
+static void pg_clear(void)
+{
+    memset(pg_bins, 0, sizeof pg_bins);
+    memset(pg_n, 0, sizeof pg_n); memset(pg_50, 0, sizeof pg_50); memset(pg_100, 0, sizeof pg_100);
+    memset(pg_sum, 0, sizeof pg_sum); memset(pg_most, 0, sizeof pg_most);
+    memset(pg_shown_n, 0, sizeof pg_shown_n); pg_never = 0;
+}
+static NTSTATUS pg_test(void *p)
+{
+    struct pg_test_args *a = p;
+    os_unfair_lock_lock(&pg_lock);
+    pg_clear(); pg_last_at = 0.0;
+    os_unfair_lock_unlock(&pg_lock);
+    for (u64 i = 0; i < a->n && i < 16; i++) pg_shown((int)a->kind[i], a->at[i]);
+    os_unfair_lock_lock(&pg_lock);
+    for (int k = 0; k < PG_KINDS; k++) {
+        a->out[k][0] = pg_n[k]; a->out[k][1] = pg_50[k]; a->out[k][2] = pg_100[k];
+        a->out[k][3] = (u64)(pg_quantile(k, 0.95) * 1e3); a->out[k][4] = (u64)(pg_quantile(k, 0.99) * 1e3);
+        a->out[k][5] = (u64)(pg_most[k] * 1e3 + 0.5);
+    }
+    pg_clear(); pg_last_at = 0.0;
+    memset(pg_50_all, 0, sizeof pg_50_all); memset(pg_100_all, 0, sizeof pg_100_all);
+    os_unfair_lock_unlock(&pg_lock);
+    return 0;
+}
+// From each present of the title's: the line every 5 s.
+static void pg_report(void)
+{
+    static _Atomic u64 last;
+    const u64 now = now_ns(), was = atomic_load(&last);
+    if (!pg_on() || now - was < 5000000000ull || !atomic_compare_exchange_strong(&last, &(u64){ was }, now)) return;
+    if (!was) return;
+    char line[1024];
+    os_unfair_lock_lock(&pg_lock);
+    int n = snprintf(line, sizeof line, "victory_metal: present gaps (5 s): shown own %llu, generated %llu, mixed %llu, never shown %llu;",
+                     pg_shown_n[0], pg_shown_n[1], pg_shown_n[2], pg_never);
+    static const char *const names[PG_KINDS] = { "own", "made", "all" };
+    const int order[PG_KINDS] = { PG_ALL, PG_OWN, PG_MADE };
+    for (int i = 0; i < PG_KINDS && n > 0 && n < (int)sizeof line; i++) {
+        const int k = order[i];
+        n += snprintf(line + n, sizeof line - n, " %s %llu: mean %.1f ms, p95 %.1f, p99 %.1f, longest %.1f, over 50 ms %llu, over 100 ms %llu (since the start %llu, %llu);",
+                      names[k], pg_n[k], pg_n[k] ? pg_sum[k] / (double)pg_n[k] : 0.0, pg_quantile(k, 0.95), pg_quantile(k, 0.99), pg_most[k],
+                      pg_50[k], pg_100[k], pg_50_all[k], pg_100_all[k]);
+    }
+    pg_clear();
+    os_unfair_lock_unlock(&pg_lock);
+    fprintf(stderr, "%s\n", line);
+}
 // With a generator: when each picture reached the display (the drawable's presented time), as how far the title's
 // frame stood from the middle between the generated frames before and after it; 0 is an even rhythm, half the pair's
 // length is the two pictures of a pair shown one right after the other. Counted over whole generated -> title's ->
@@ -2778,6 +2887,7 @@ static void fg_show(int p, int l)
         }
         [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
+        pg_watch(drawable, p == -2 ? 1 : p >= 0 ? 2 : 0);
         if (fg_mvfg()) {
             int generated = p == -2;
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) { fg_presented(generated, shown.presentedTime); }];
@@ -2914,6 +3024,7 @@ static NTSTATUS present(void *p)
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     atomic_fetch_add(&present_no, 1);
+    pg_report();
     @autoreleasepool {
         if (!layer) {
             // (A test's present, and only a test's: the title's window has its layer before the first one. It
@@ -3040,6 +3151,7 @@ static NTSTATUS present(void *p)
             snprintf(shots[nshots].name, 64, "window"); if (shot_copy(blit, target, &shots[nshots])) nshots++;
             [blit endEncoding];
         }
+        pg_watch(drawable, 0);
         [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
@@ -11411,6 +11523,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     ph_test,
     ledger,
     resident,
+    pg_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

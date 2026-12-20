@@ -57,6 +57,21 @@ pub(crate) enum Call {
     PhTest = 25,
     Ledger = 26,
     Resident = 27,
+    #[cfg(test)]
+    PgTest = 28,
+}
+
+/// `pg_test` (tests): pictures of kinds `kind` (0 own, 1 generated, 2 a mix)
+/// shown at `at` (s) through the present gaps' count; out, for all, own and
+/// made (`[k]` 2, 0, 1): gaps, over 50 ms, over 100 ms, p95, p99, longest (µs).
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PgTestArgs {
+    pub(crate) n: u64,
+    pub(crate) kind: [u64; 16],
+    pub(crate) at: [f64; 16],
+    pub(crate) out: [[u64; 6]; 3],
 }
 
 /// `resident` (`VICTORY_METAL_PHYS_LAZY`): a buffer made without residency

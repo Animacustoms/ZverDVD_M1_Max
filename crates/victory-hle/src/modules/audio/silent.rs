@@ -660,6 +660,11 @@ mod tests {
         unsafe {
             let active = routed.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
             assert_eq!(active.GetCount().unwrap(), 1);
+            // The listed device is the host's, wrapped as the default one is.
+            let listed = active.Item(0).unwrap();
+            let host = native.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap().Item(0).unwrap();
+            assert_ne!(listed.as_raw(), host.as_raw());
+            assert_eq!(listed.GetId().unwrap().to_string().unwrap(), host.GetId().unwrap().to_string().unwrap());
         }
     }
 

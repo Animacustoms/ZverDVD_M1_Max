@@ -2530,3 +2530,30 @@ fn a_buffer_made_without_residency_joins_the_set_when_asked() {
     heap.resident_now();
     assert_eq!(heap.lazy_calls(), Some(1));
 }
+
+/// The present gaps' count (`pg_shown`, the bridge's): a gap counts for the
+/// picture that ends it, for all and for its kind (own; generated and mixed
+/// as made); one never shown counts no gap; p95/p99 from 0.5 ms bins.
+#[test]
+fn present_gaps_count_for_the_picture_that_ends_them() {
+    let Some(m) = bridge("present_gaps_count_for_the_picture_that_ends_them") else { return };
+    // Own at 0, 16 and 33 ms; generated at 41; mixed at 49; never shown; own
+    // at 169 (a gap of 120 ms); generated at 229 (60 ms).
+    let shown = [(0, 1.000), (0, 1.016), (0, 1.033), (1, 1.041), (2, 1.049), (1, 0.0), (0, 1.169), (1, 1.229)];
+    let mut a = bridge::PgTestArgs { n: shown.len() as u64, ..Default::default() };
+    for (i, (kind, at)) in shown.into_iter().enumerate() {
+        a.kind[i] = kind;
+        a.at[i] = at;
+    }
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::PgTest, &mut a) };
+    let [own, made, all] = a.out;
+    assert_eq!(all[..3], [6, 2, 1], "6 gaps, 2 over 50 ms, 1 over 100");
+    assert_eq!(own[..3], [3, 1, 1], "16, 17 and 120 ms end with the title's own");
+    assert_eq!(made[..3], [3, 1, 0], "8, 8 and 60 ms with made ones");
+    assert_eq!(all[5], 120_000, "the longest");
+    assert_eq!(made[5], 60_000);
+    // Of 6 gaps p95 and p99 are the longest; of the own 3, p95 too.
+    assert_eq!((all[3], all[4]), (120_000, 120_000));
+    assert_eq!(own[3], 120_000);
+}
