@@ -862,6 +862,10 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
+            if let Some(line) = crate::descriptor::metal::kept_line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (log only): dispatches recorded with no groups, which still end a pass and take an encoder.
             let [empty, ended] = crate::list::metal::take_empty_dispatches();
             tracing::info!(

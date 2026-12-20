@@ -2031,6 +2031,12 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    /// Tests: whether the wrap or span `handle` is pinned here.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, handle: super::Handle) -> bool {
+        self.handles.contains(&handle)
+    }
+
     /// Merges pins already acquired in `other` into `self`, releasing
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
@@ -2126,7 +2132,7 @@ fn note_miss() {
     });
 }
 
-fn collect(handle: super::Handle) {
+fn collect(handle: super::Handle) -> bool {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut()
             && pins.handles.insert(handle)
@@ -2134,8 +2140,20 @@ fn collect(handle: super::Handle) {
             let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let state = state.get_or_insert_with(PinState::default);
             *state.counts.entry(handle).or_default() += 1;
+            return true;
         }
-    });
+        false
+    })
+}
+
+/// mac (`VICTORY_HEAP_SYNC_CACHE`, `crate::descriptor::metal`'s `made`):
+/// pins the wrap or span `handle` for what this thread records or resolves
+/// now, as a lookup that finds it does ([`translate`]); for a slot written
+/// from what was kept of an earlier lookup, which asks no lookup. The
+/// caller holds `BUILDING`'s read lock and knows the wrap is there. Whether
+/// it was not pinned already (nothing where nothing is being collected).
+pub(crate) fn pin(handle: super::Handle) -> bool {
+    collect(handle)
 }
 
 /// Each present's frame and the serial submitted by then, oldest first.

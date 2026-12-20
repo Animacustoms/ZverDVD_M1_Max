@@ -80,6 +80,10 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 #[derive(Default)]
 struct SlotMeta {
     wrap_id: u64,
+    /// mac (`made`): the wrap's (or span's) object, which a lookup pins for
+    /// the segment being recorded; a slot written from what was kept pins it
+    /// the same (`crate::metal::memory::pin`).
+    wrap_handle: u64,
     null_view: u64,
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
@@ -105,6 +109,14 @@ struct SlotMeta {
     mip: bool,
     mip_ident: u64,
     mip_null: bool,
+}
+
+/// mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): a line for every frame
+/// summary, over its `frames` frames, of what the slots written from what
+/// was kept did besides: the wraps they pinned that their segment had not
+/// pinned yet. `None` without the switch.
+pub(crate) fn kept_line(frames: f64) -> Option<String> {
+    made::on().then(|| made::line(frames.max(1.0), made::take_pinned()))
 }
 
 /// Why a buffer or constant buffer view is not kept by its view record
@@ -435,6 +447,9 @@ mod made {
         /// takes when the wrap goes.
         pub(super) wrap_id: u64,
         pub(super) null_view: u64,
+        /// The wrap's object (0: not known), pinned at each writing from
+        /// this as a lookup pins it.
+        pub(super) wrap_handle: u64,
         /// The memory named for the page table at each making: address, bytes.
         pub(super) named: (u64, u64),
         /// `crate::metal::upload_stats::kind`.
@@ -501,6 +516,26 @@ mod made {
         Some(*made)
     }
 
+    /// Wraps pinned at a writing from what was kept that were not pinned
+    /// already, since the last [`take_pinned`] (log only).
+    static PINNED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn pinned() {
+        PINNED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_pinned() -> u64 {
+        PINNED.swap(0, Ordering::Relaxed)
+    }
+
+    /// [`super::kept_line`] from its counts.
+    pub(super) fn line(frames: f64, pinned: u64) -> String {
+        format!(
+            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned {:.1} wraps a frame that their segment had not pinned",
+            pinned as f64 / frames
+        )
+    }
+
     /// Keeps `made` (in the place of whatever record was there).
     pub(super) fn put(made: Made) {
         *place(made.key).lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
@@ -536,6 +571,7 @@ mod made {
                 stride: 16,
                 wrap_id,
                 null_view: 9,
+                wrap_handle: 0,
                 named: (0x1000, 64),
                 kind: crate::metal::upload_stats::kind::BUFFER,
             }
@@ -1686,6 +1722,7 @@ impl MetalHeap {
                 stride,
                 wrap_id: meta.wrap_id,
                 null_view: meta.null_view,
+                wrap_handle: meta.wrap_handle,
                 named,
                 kind: meta.kind,
             });
@@ -1730,6 +1767,13 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
+        // The wrap is pinned for the segment being recorded, as the lookup of the slot's first making
+        // pinned it for that one (`memory::translate`): what is kept asks no lookup, and without the pin
+        // a segment whose slot came from here did not hold the wrap it names; released by the title
+        // before the GPU was past that segment, the wrap was buried without waiting for it.
+        if kept.wrap_handle != 0 && crate::metal::memory::pin(kept.wrap_handle) {
+            made::pinned();
+        }
         pages::name_holding(kept.named.0, kept.named.1);
         let meta = SlotMeta { wrap_id: kept.wrap_id, null_view: kept.null_view, kind: kept.kind, ..SlotMeta::default() };
         let slot = MadeSlot { entry: kept.entry, meta, words: kept.words, stride: kept.stride, has_view: true, epoch_before: 0 };
@@ -3034,6 +3078,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
             // mac (`made`): kept by its view record if one wrap holds all of
             // it and it is no typed view (those have texture buffers of
             // their own, made and swept apart).
@@ -3490,6 +3535,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
             meta.null_view = view;
             // mac (`made`): kept by its view record if one wrap holds all of it.
             if p.wrap_id != 0 && size <= p.left as u64 {
@@ -5147,7 +5193,15 @@ mod tests {
         let marked = Entry { metadata: 128, ..kept.entry };
         made::put(made::Made { entry: marked, ..kept });
         record(1);
-        sync();
+        // (As a list's recording has it: what its lookups pin is collected. The slot written from what
+        // was kept asks no lookup, and pins the wrap all the same.)
+        let wrap = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
+        assert_eq!(kept.wrap_handle, wrap);
+        let ((), pins) = crate::metal::memory::collecting(|| {
+            sync();
+        });
+        assert!(pins.holds(wrap), "the wrap of a slot written from what was kept is not pinned");
+        drop(pins);
         assert_eq!(entry_at(1), marked, "not written from what was kept");
         assert_eq!(entry_at(0), first, "an unchanged slot is left alone");
         assert_eq!((words_at(1), stride_at(1)), (words_at(0), stride_at(0)));
