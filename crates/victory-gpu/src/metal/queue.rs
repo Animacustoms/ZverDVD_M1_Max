@@ -549,6 +549,8 @@ fn pump(s: &mut State) {
                 {
                     None
                 } else {
+                    // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): its lookups counted apart.
+                    let _from = super::memory::ReadsFrom::submission();
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
