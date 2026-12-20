@@ -80,6 +80,12 @@ pub fn thread_cpu_ns() -> Option<u64> {
     metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
 }
 
+/// mac (`VICTORY_METAL_CORE_WAIT=1`): the bridge's `core_wait` with `how`
+/// (`super::frame_thread`); `None` without the bridge.
+pub(crate) fn core_wait(how: u64) -> Option<bridge::CoreWaitArgs> {
+    Some(metal()?.bridge.core_wait(how))
+}
+
 /// The calling thread's priority as macOS has it, base and current (Wine's
 /// server makes the base one of the Windows priority; the current one is
 /// what the scheduler runs it at); `None` without the Metal bridge.

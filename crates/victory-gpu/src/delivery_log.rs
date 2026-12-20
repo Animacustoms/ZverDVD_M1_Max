@@ -165,6 +165,10 @@ const ROW_NAMES: [&str; FAULT_ROWS] = ["other threads", "submitting", "presentin
 const ROW_ORDER: [usize; FAULT_ROWS] = [Role::Presents as usize, Role::Submits as usize, CLOSING, Role::Other as usize];
 /// Per row: write faults that took the lock, ns waited, longest wait (ns).
 static FAULT_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
+/// The same for the holds of writes said beforehand (`watch::writing`; Lada's
+/// ask of 19 December, report_lada_qos.md section 4: whose are their 11.5 ms
+/// a frame).
+static WRITING_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
 /// Remaps of a view's memory looked at ([`remap_looked`]: every
 /// [`REMAP_LOOK_EVERY`]th), and those of them that found nothing of the
 /// guards' in their range.
@@ -259,8 +263,13 @@ pub(crate) fn guard_held(who: Who, waited_ns: u64, held_ns: u64) {
     g[1].fetch_add(waited_ns, Relaxed);
     g[2].fetch_add(held_ns, Relaxed);
     g[3].fetch_max(held_ns, Relaxed);
-    if who == Who::Fault {
-        let f = &FAULT_BY[fault_row(crate::frame::current())];
+    let by = match who {
+        Who::Fault => Some(&FAULT_BY),
+        Who::Writing => Some(&WRITING_BY),
+        _ => None,
+    };
+    if let Some(by) = by {
+        let f = &by[fault_row(crate::frame::current())];
         f[0].fetch_add(1, Relaxed);
         f[1].fetch_add(waited_ns, Relaxed);
         f[2].fetch_max(waited_ns, Relaxed);
@@ -315,24 +324,29 @@ pub(crate) fn log(frames: f64) {
             format!("{} {:.1} takes, waited {:.2} ms, held {:.2} ms, longest {:.2} ms", WHO_NAMES[i], n as f64 / f, ms(w), ms(h), m as f64 / 1e6)
         })
         .collect();
-    let faults: Vec<String> = ROW_ORDER
-        .into_iter()
-        .map(|i| {
-            let g = &FAULT_BY[i];
-            let (n, w, m) = (g[0].swap(0, Relaxed), g[1].swap(0, Relaxed), g[2].swap(0, Relaxed));
-            format!("{} {:.1} faults, waited {:.2} ms, longest wait {:.2} ms", ROW_NAMES[i], n as f64 / f, ms(w), m as f64 / 1e6)
-        })
-        .collect();
+    let by_row = |by: &[[AtomicU64; 3]; FAULT_ROWS], what: &str| -> Vec<String> {
+        ROW_ORDER
+            .into_iter()
+            .map(|i| {
+                let g = &by[i];
+                let (n, w, m) = (g[0].swap(0, Relaxed), g[1].swap(0, Relaxed), g[2].swap(0, Relaxed));
+                format!("{} {:.1} {what}, waited {:.2} ms, longest wait {:.2} ms", ROW_NAMES[i], n as f64 / f, ms(w), m as f64 / 1e6)
+            })
+            .collect()
+    };
+    let faults = by_row(&FAULT_BY, "faults");
+    let writings = by_row(&WRITING_BY, "takes");
     tracing::info!(
         "metal delivery split (per frame): second phase, thread time: {}; written pages hashed by what marked them \
          (VICTORY_METAL_DIRTY_WHY=1): {}; guard lock: {}; of the view remaps looked at (every 8th) {} found nothing of the guards' in their range {}; \
-         write faults' waits by thread: {}",
+         write faults' waits by thread: {}; writes said before, waits by thread: {}",
         steps.join(", "),
         marks.join(", "),
         guards.join("; "),
         REMAPS_LOOKED.swap(0, Relaxed),
         REMAPS_EMPTY.swap(0, Relaxed),
-        faults.join("; ")
+        faults.join("; "),
+        writings.join("; ")
     );
     // mac (`VICTORY_STREAMED_FINAL=log|check`; L7-0): the final chunks' counts.
     #[cfg(windows)]
