@@ -6519,6 +6519,28 @@ static int n00_count(void)
     }
     return on;
 }
+// VICTORY_METAL_PULL_CULL=1 (off by default until measured; N-066; with VICTORY_METAL_MESH_PULL=1): a pull variant's
+// compute form leaves out the triangles that cannot show (victory-shader `Options::mesh_pull_cull`, made with the
+// same switch by victory-gpu `pipeline::pull_cull`): at its end each thread reads its primitive's three positions
+// from the group's shared memory and writes the indices of a triangle wholly outside one side of the clip volume, or
+// facing away where the draw culls that face, as the group's first vertex thrice (no area), as a primitive the
+// title culled is written. How a draw culls is this draw's alone, so the bridge says it in dword 3 of the draw's
+// record (`pull_cull_mode`; 0: nothing is left out), from the pass's K_RASTER and K_VIEWPORTS before the draw.
+// With VICTORY_METAL_AB=cull the word is 0 in half A: one set of programs for both halves.
+// VICTORY_METAL_PULL_CULL=count (a measure, programs of their own): the forms also count, in three cells past the
+// ring's end (the ring is 64 bytes shorter), the triangles they looked at, those left out as outside and those as
+// facing away; the mesh pull line says them. 0 off, 1 on, 2 on and counted.
+static int pull_cull(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_PULL_CULL");
+        on = !v ? 0 : strcmp(v, "1") == 0 ? 1 : strcmp(v, "count") == 0 ? 2 : 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_CULL=%s: pulled draws' kernels leave out the triangles outside the clip "
+                        "volume and those facing away%s\n", v, on == 2 ? "; the mesh pull line counts them" : "");
+    }
+    return on;
+}
 // VICTORY_METAL_MESH_PULL_SORT=1 (off by default): a pass's mesh pull kernels run by compute pipeline, not in the draws'
 // order (`pull_next` in `submit`). With VICTORY_METAL_AB=sort (C6 of series 3), in every other AB_FRAMES presents; the
 // "ab frames" line then has the compute pipelines the kernels set, by half.
@@ -6542,7 +6564,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -6801,6 +6823,7 @@ static NTSTATUS pad_count(void *p)
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_N00, PH_N00_X,
+       PH_CULL_SEEN, PH_CULL_OUTSIDE, PH_CULL_BACK,
        PH_WORDS = 16 };
 static id<MTLBuffer> pull_ring_buf, pull_head_buf;
 // VICTORY_METAL_MESH_PULL with VICTORY_MEMORY_LEDGER=1: the ring's bytes the GPU took from one present to the next
@@ -6866,7 +6889,8 @@ _Static_assert(sizeof(struct pull_params) == 16, "pull_params must match MSL Pul
 // argument ring, and its groups (an indirect draw's at `args_gpu`).
 // VICTORY_METAL_PULL_MERGE: `run` is 0 for a draw with a kernel of its own, the draws of the run it begins, or
 // PULL_IN_RUN for one after that (the run's kernel does its work); `run_off` the run's groups in the scratch.
-struct pull_draw { const u64 *pa; u64 out_off, toff, args_gpu, groups, run_off; uint32_t run; };
+// `mode`: how the draw culls (`pull_cull_mode`; VICTORY_METAL_PULL_CULL).
+struct pull_draw { const u64 *pa; u64 out_off, toff, args_gpu, groups, run_off; uint32_t run, mode; };
 #define PULL_IN_RUN (~0u)
 // VICTORY_METAL_PULL_MERGE=1 (victory-gpu `pipeline::pull_merge`; off until measured): neighbouring pulled draws of a
 // pass that run one compute pipeline with the same heaps and the same arguments but for their user data run as one
@@ -6910,6 +6934,9 @@ static int pull_run_breaks(const u64 *a, const u64 *b)
 static const char *PULL_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    // `threads`: the threads of a group in its low 8 bits (128 at most), and above them the draw's cull word
+    // (VICTORY_METAL_PULL_CULL, `pull_cull_mode`), which goes to dword 3 of its record. `n00`: bit 0
+    // VICTORY_METAL_N00_COUNT, bit 1 VICTORY_METAL_PULL_CULL=count.
     "struct PullJob { ulong args_gpu; uint groups, threads, vertex_bytes, out_off; };\n"
     "struct PullParams { uint jobs, ring_bytes, ahead, n00; };\n"
     // The place to take next (bytes) and counters: 64-byte units taken, wraps, overflows, draws, groups, empty draws,
@@ -6917,7 +6944,10 @@ static const char *PULL_SOURCE =
     // are its first thread's alone, and so are the last two: the place of the pass before
     // (VICTORY_METAL_MESH_PULL_AHEAD). With VICTORY_METAL_N00_COUNT (`p.n00`): the indirect draws of no group whose
     // arguments are (x, 0, 0) or (x, 0, 1) or (x, 1, 0) with x above 0, and their x in all.
-    "struct PullHead { atomic_uint cursor, units, wraps, overflows, draws, groups, empty, pass_most, prev_start, prev_end, n00, n00_x; };\n"
+    // With VICTORY_METAL_PULL_CULL=count: the three cells the compute forms count in, past the ring's end, as they
+    // stood when this prep ran.
+    "struct PullHead { atomic_uint cursor, units, wraps, overflows, draws, groups, empty, pass_most, prev_start, prev_end, n00, n00_x,\n"
+    "                  cull_seen, cull_outside, cull_back; };\n"
     "static uint groups_of(PullJob j) {\n"
     "    if (j.args_gpu == 0ul) return j.groups;\n"
     "    device const uint *a = (device const uint *)j.args_gpu;\n"
@@ -6930,10 +6960,11 @@ static const char *PULL_SOURCE =
     // The vertices, the indices, and a vertex of slack: the first vertex is a whole number of vertices from the ring's start.
     "static ulong need_of(PullJob j, uint groups) {\n"
     "    uint stride = max(j.vertex_bytes & ~3u, 4u);\n"
-    "    return groups == 0u ? 0ul : ulong(groups) * ulong(j.threads) * ulong(stride + 12u) + ulong(stride);\n"
+    "    return groups == 0u ? 0ul : ulong(groups) * ulong(j.threads & 0xffu) * ulong(stride + 12u) + ulong(stride);\n"
     "}\n"
     "kernel void pull_prep(device const PullJob *jobs [[buffer(0)]], device uchar *base [[buffer(1)]],\n"
     "                      device PullHead &head [[buffer(2)]], constant PullParams &p [[buffer(3)]],\n"
+    "                      device const uint *ring [[buffer(4)]],\n"
     "                      uint lane [[thread_index_in_threadgroup]]) {\n"
     "    threadgroup ulong sums[64];\n"
     "    threadgroup ulong run[3];\n"
@@ -6990,6 +7021,12 @@ static const char *PULL_SOURCE =
     "        run[0] = 0ul;\n"
     "        run[1] = ulong(from);\n"
     "        run[2] = ulong(cap);\n"
+    "        if ((p.n00 & 2u) != 0u) {\n"
+    "            device const uint *cells = ring + p.ring_bytes / 4u;\n"
+    "            atomic_store_explicit(&head.cull_seen, cells[0], memory_order_relaxed);\n"
+    "            atomic_store_explicit(&head.cull_outside, cells[1], memory_order_relaxed);\n"
+    "            atomic_store_explicit(&head.cull_back, cells[2], memory_order_relaxed);\n"
+    "        }\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     // 2: each draw's place: the pass's, plus the bytes of the draws before it.
@@ -7016,9 +7053,9 @@ static const char *PULL_SOURCE =
     "        bool placed = groups != 0u && end <= run[2];\n"
     // (With VICTORY_METAL_MESH_N00 such a record has groups: counted all the same, the records the switch gave life.)
     "#ifdef MESH_N00\n"
-    "        if (p.n00 != 0u && j.args_gpu != 0ul) {\n"
+    "        if ((p.n00 & 1u) != 0u && j.args_gpu != 0ul) {\n"
     "#else\n"
-    "        if (groups == 0u && p.n00 != 0u && j.args_gpu != 0ul) {\n"
+    "        if (groups == 0u && (p.n00 & 1u) != 0u && j.args_gpu != 0ul) {\n"
     "#endif\n"
     "            device const uint *a = (device const uint *)j.args_gpu;\n"
     "            if (a[0] != 0u && (a[1] == 0u || a[2] == 0u)) {\n"
@@ -7034,16 +7071,18 @@ static const char *PULL_SOURCE =
     "            atomic_fetch_add_explicit(&head.draws, 1u, memory_order_relaxed);\n"
     "            atomic_fetch_add_explicit(&head.groups, groups, memory_order_relaxed);\n"
     "        }\n"
-    "        uint slots = groups * j.threads;\n"
+    "        uint slots = groups * (j.threads & 0xffu);\n"
     "        uint stride = max(j.vertex_bytes & ~3u, 4u);\n"
     "        uint start = placed ? uint(run[1] + end - need) : 0u;\n"
     "        uint first = (start + stride - 1u) / stride;\n"
     "        uint vertices_at = first * stride;\n"
     "        uint indices_at = vertices_at + slots * stride;\n"
     "        device uint *out = (device uint *)(base + j.out_off);\n"
-    "        out[0] = vertices_at; out[1] = indices_at; out[2] = first; out[3] = 0u;\n"
+    "        out[0] = vertices_at; out[1] = indices_at; out[2] = first; out[3] = j.threads >> 8u;\n"
     "        out[4] = groups; out[5] = groups != 0u ? 1u : 0u; out[6] = out[5]; out[7] = 0u;\n"
     "        out[8] = slots * 3u; out[9] = out[5]; out[10] = indices_at / 4u; out[11] = 0u; out[12] = 0u;\n"
+    // VICTORY_METAL_PULL_CULL=count: the byte in the ring of the cells the compute form counts in.
+    "        out[14] = p.ring_bytes;\n"
     "    }\n"
     "}\n"
     // VICTORY_METAL_PULL_MERGE, a thread group a run and a thread a draw: each draw's first group in the run's grid
@@ -7157,6 +7196,28 @@ static float as_float(u64 bits)
     float f;
     memcpy(&f, &b, 4);
     return f;
+}
+
+// VICTORY_METAL_PULL_CULL: how a pulled draw culls, from the operands of the K_RASTER and the K_VIEWPORTS before it in
+// its pass (NULL: none yet), for dword 3 of its record, which the compute form reads (victory-shader
+// `Lower::pull_cull_end`; 23 bits, they ride above the job's threads). Bit 0: triangles wholly outside one of the
+// clip volume's four sides are left out (whatever the state: they reach no pixel of the viewport). Bits 1 and 2:
+// so are those whose determinant of (x, y, w) is above 0, or below it: only for filled triangles with a face
+// culled and one viewport of a size known here, whose half width and height in 8 pixels are bits 3-12 and 13-22
+// (rounded down, which only widens the form's margin for what the rasteriser's snapping may turn). A determinant
+// above 0 is a triangle clockwise on the screen, the front where the winding is clockwise (MTLWindingClockwise 0);
+// MTLCullModeFront 1, MTLCullModeBack 2.
+static uint32_t pull_cull_mode(const u64 *raster, const u64 *viewports)
+{
+    uint32_t m = 1;
+    if (!raster || !viewports || viewports[0] != 1 || raster[2] != MTLTriangleFillModeFill) return m;
+    if (raster[0] != MTLCullModeFront && raster[0] != MTLCullModeBack) return m;
+    const float w = as_float(viewports[2]), h = as_float(viewports[2] >> 32);
+    if (!(w >= 16.0f && h >= 16.0f && w < 16384.0f && h < 16384.0f)) return m;
+    const int front_above = raster[1] == MTLWindingClockwise, cull_front = raster[0] == MTLCullModeFront;
+    m |= front_above == cull_front ? 2u : 4u;
+    m |= ((uint32_t)w / 16u) << 3 | ((uint32_t)h / 16u) << 13;
+    return m;
 }
 
 // The stages a fence or barrier waits for or covers in a render pass.
@@ -8202,6 +8263,13 @@ static void pull_say(void)
         n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_N00_COUNT: draws of no group with x above 0 and y or z 0 %u "
                       "(%.1f a present), their x %u (%.1f a present)", d[PH_N00], presents ? (double)d[PH_N00] / (double)presents : 0.0,
                       d[PH_N00_X], presents ? (double)d[PH_N00_X] / (double)presents : 0.0);
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (pull_cull() == 2)
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PULL_CULL=count: triangles looked at %u (%.0f a present), left out as "
+                      "outside the clip volume %u (%.1f%%), as facing away %u (%.1f%%)", d[PH_CULL_SEEN],
+                      presents ? (double)d[PH_CULL_SEEN] / (double)presents : 0.0, d[PH_CULL_OUTSIDE],
+                      d[PH_CULL_SEEN] ? 100.0 * d[PH_CULL_OUTSIDE] / d[PH_CULL_SEEN] : 0.0, d[PH_CULL_BACK],
+                      d[PH_CULL_SEEN] ? 100.0 * d[PH_CULL_BACK] / d[PH_CULL_SEEN] : 0.0);
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (atomic_load(&skip_n))
         n += snprintf(line + n, sizeof line - n, "; dispatches left out (VICTORY_METAL_SKIP_DISPATCH) %llu", atomic_exchange(&skip_done, 0));
@@ -9558,6 +9626,10 @@ static NTSTATUS submit(void *p)
                 const u64 pull_first = pull_n;
                 if (pull_draws && scratch && !ph_in) {
                     const u64 *pp = NULL; // the K_PARGS since the last mesh draw
+                    // VICTORY_METAL_PULL_CULL: the pass's K_RASTER and K_VIEWPORTS before the draw at hand (the pass
+                    // is encoded after this, so they are read here as the scan meets them), in this half.
+                    const u64 *cull_raster = NULL, *cull_viewports = NULL;
+                    const int cull_on = pull_cull() && AB_ON("cull");
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
                         if (pull_n < pargs && tlab_ptr && plen && tlab_used + plen <= tlab_cap && pp[4] + 8 <= plen && pp[5] + 8 <= plen \
@@ -9568,7 +9640,8 @@ static NTSTATUS submit(void *p)
                             memcpy(tlab_ptr + t_off + pp[5], &ring, 8); \
                             tlab_used += (plen + 15) & ~15ull; \
                             scratch_used = o_off + 64; \
-                            pull_draws[pull_n] = (struct pull_draw){ pp, o_off, t_off, (gpu), (n_groups), 0, 0 }; \
+                            pull_draws[pull_n] = (struct pull_draw){ pp, o_off, t_off, (gpu), (n_groups), 0, 0, \
+                                                                     cull_on ? pull_cull_mode(cull_raster, cull_viewports) : 0 }; \
                             (role) = (int32_t)++pull_n; \
                         } \
                     } while (0)
@@ -9577,6 +9650,8 @@ static NTSTATUS submit(void *p)
                         if (l == 0 || PH_SCAN_END(i, hk)) break;
                         const u64 *c = w + i + 1;
                         if (hk == K_PARGS && l == 15) pp = c;
+                        else if (hk == K_RASTER && l == 8) cull_raster = c;
+                        else if (hk == K_VIEWPORTS && l >= 2 && c[0] <= 16 && l == 2 + 3 * c[0]) cull_viewports = c;
                         else if (hk == K_INDIRECT && l == 17) {
                             if (pp && c[0] == 3 && c[4] == 1 && !c[5] && c[1] && pull_ind && !(merge_role && merge_role[k])) {
                                 __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
@@ -9610,7 +9685,9 @@ static NTSTATUS submit(void *p)
                         scratch_used = jobs_off + pulled * sizeof(struct pull_job);
                         for (u64 q = 0; q < pulled; q++) {
                             const struct pull_draw *pd = &pull_draws[pull_first + q];
-                            jobs[q] = (struct pull_job){ pd->args_gpu, (uint32_t)pd->groups, (uint32_t)(pd->pa[8] * pd->pa[9] * pd->pa[10]), (uint32_t)pd->pa[7],
+                            const uint32_t threads = (uint32_t)(pd->pa[8] * pd->pa[9] * pd->pa[10]);
+                            // (A group of more than 255 threads has no room for the cull word: none.)
+                            jobs[q] = (struct pull_job){ pd->args_gpu, (uint32_t)pd->groups, threads <= 0xff ? threads | pd->mode << 8 : threads, (uint32_t)pd->pa[7],
                                                          (uint32_t)pd->out_off };
                         }
                         // VICTORY_METAL_PULL_MERGE: the pass's runs and their tables. Whether this window merges
@@ -9659,7 +9736,10 @@ static NTSTATUS submit(void *p)
                                 q += n;
                             }
                         }
-                        struct pull_params prm = { (uint32_t)pulled, (uint32_t)PULL_RING_BYTES, (uint32_t)pull_ahead(), (uint32_t)n00_count() };
+                        // VICTORY_METAL_PULL_CULL=count: the ring's last 64 bytes are the counting cells.
+                        const int cull_cells = pull_cull() == 2;
+                        struct pull_params prm = { (uint32_t)pulled, (uint32_t)(PULL_RING_BYTES - (cull_cells ? 64 : 0)), (uint32_t)pull_ahead(),
+                                                   (uint32_t)(n00_count() | cull_cells << 1) };
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
@@ -9672,6 +9752,7 @@ static NTSTATUS submit(void *p)
                         [compute setBuffer:scratch offset:0 atIndex:1];
                         [compute setBuffer:pull_head_buf offset:0 atIndex:2];
                         [compute setBytes:&prm length:sizeof prm atIndex:3];
+                        [compute setBuffer:pull_ring_buf offset:0 atIndex:4];
                         // One thread group: it takes the pass's place in the ring, then each draw's by prefix sums.
                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         if (run_jobs) {

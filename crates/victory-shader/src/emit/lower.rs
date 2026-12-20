@@ -434,6 +434,12 @@ struct Lower<'a> {
     /// first vertex in the draw; made in the entry block on first use
     /// ([`Lower::pull_base`]).
     pull: Option<(V, V, V, V)>,
+    /// Mac (`Mac::mesh_pull_cull`): the group's shared memory with each
+    /// thread's position and primitive ([`Lower::pull_cull_begin`]).
+    pull_cull: Option<V>,
+    /// And the block every way out of the program goes through, made on
+    /// first use ([`Lower::pull_cull_end`]).
+    pull_cull_end: Option<usize>,
     user_reads: BTreeMap<u32, UserData>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
@@ -1139,6 +1145,8 @@ impl<'a> Lower<'a> {
             merged_row: None,
             run_table_at: None,
             pull: None,
+            pull_cull: None,
+            pull_cull_end: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
@@ -11140,6 +11148,8 @@ impl<'a> Lower<'a> {
         ready.sort_by_key(|&(id, col, ..)| (id, col));
         if pull {
             let stores: Vec<(usize, u8, V)> = ready.iter().map(|&(id, col, _, x)| (id, col, x)).collect();
+            // Mac (`Mac::mesh_pull_cull`): its position also to the group's memory.
+            self.pull_cull_position(&stores);
             self.pull_vertex(&stores)?;
             ready.clear();
         }
@@ -11185,6 +11195,15 @@ impl<'a> Lower<'a> {
             args.push(self.s.m.select(c, culled, z, i));
         }
         let void = self.s.t.void;
+        if self.x.mac.mesh_pull && self.pull_cull.is_some() {
+            // Mac (`Mac::mesh_pull_cull`): the export's word, as it is, to
+            // the group's memory; the program's end writes the ring.
+            let c = self.cur;
+            let p = self.pull_cull_primitive(c);
+            self.s.m.store(c, p, x);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         if self.x.mac.mesh_pull {
             // The primitive's indices to the scratch ring, counted from the
             // ring's start (a culled one's stay the group's first vertex
@@ -11451,7 +11470,12 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                if self.pull_cull.is_some() {
+                    // Mac (`Mac::mesh_pull_cull`): through the one end.
+                    Term::Br(self.pull_cull_end())
+                } else {
+                    Term::Ret
+                }
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -11497,7 +11521,13 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let out = if self.pull_cull.is_some() {
+            // Mac (`Mac::mesh_pull_cull`): a stopped lane writes its primitive too.
+            Term::Br(self.pull_cull_end())
+        } else {
+            Term::Ret
+        };
+        self.s.m.terminate(a, out);
         self.abort = Some(a);
         a
     }
