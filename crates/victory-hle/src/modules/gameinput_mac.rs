@@ -44,6 +44,10 @@
 //! - A second XInput module (`xinput1_3.dll`, its own handles and read thread
 //!   in Wine) reads the same pads all along. Its packet number moving while
 //!   ours stays still means our read is behind: the slot shows its reading.
+//!   It is loaded only `SECOND_AFTER` after our XInput first answered: its
+//!   first call starts its read thread, whose look for HID devices through
+//!   setupapi at the same moment as ours crashed Wine's setupapi twice in
+//!   609 runs (19 December, report_timur_s9prep.md section 3).
 //! - A pad off rest with the same packet number for `REARM_STILL`, or behind
 //!   the second module, gets its read re-armed: `XInputEnable(FALSE)` then
 //!   `TRUE`, which cancels each pad's read and issues a new one and keeps the
@@ -780,6 +784,11 @@ impl PadRearm {
         if !self.on() {
             return main.flatten().map(|(pad, _)| pad);
         }
+        if main.is_some()
+            && let Some(helper) = &self.helper
+        {
+            helper.main_answered();
+        }
         let second = match self.helper.as_ref().and_then(helper::Helper::second) {
             Some(get) if main != Some(None) => {
                 let mut state =
@@ -807,7 +816,7 @@ impl PadRearm {
 mod helper {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock, mpsc};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputEnable};
@@ -822,6 +831,8 @@ mod helper {
         requests: mpsc::Sender<()>,
         finished: Arc<AtomicU64>,
         second: Arc<OnceLock<Option<GetState>>>,
+        /// When our XInput first answered.
+        answered: Arc<OnceLock<Instant>>,
     }
 
     /// The second module's `XInputGetState`; its first call starts its read
@@ -862,19 +873,30 @@ mod helper {
             let (requests, asked) = mpsc::channel::<()>();
             let finished = Arc::new(AtomicU64::new(0));
             let second = Arc::new(OnceLock::new());
-            let (done, module) = (finished.clone(), second.clone());
+            let answered = Arc::new(OnceLock::new());
+            let (done, module, first) = (finished.clone(), second.clone(), answered.clone());
             std::thread::Builder::new()
                 .name("pad rearm".into())
                 .spawn(move || {
-                    let _ = module.set(load_second());
                     // `XInputEnable(TRUE)` issues each pad's next read from
                     // this thread, and Wine cancels the reads of a thread
-                    // that ends: this one never does.
+                    // that ends: this one never does. Re-arms are made as
+                    // they come while the second module waits.
                     loop {
-                        if asked.recv().is_err() {
-                            loop {
+                        if module.get().is_none() && super::second_due(first.get().copied(), Instant::now()) {
+                            let _ = module.set(load_second());
+                        }
+                        let got = if module.get().is_some() {
+                            asked.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                        } else {
+                            asked.recv_timeout(Duration::from_millis(100))
+                        };
+                        match got {
+                            Ok(()) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => loop {
                                 std::thread::park();
-                            }
+                            },
                         }
                         let start = Instant::now();
                         // SAFETY: plain calls.
@@ -893,7 +915,15 @@ mod helper {
                 requests,
                 finished,
                 second,
+                answered,
             })
+        }
+
+        /// Our XInput answered (the first time counts).
+        pub(super) fn main_answered(&self) {
+            if self.answered.get().is_none() {
+                let _ = self.answered.set(Instant::now());
+            }
         }
 
         pub(super) fn finished(&self) -> u64 {
@@ -908,6 +938,18 @@ mod helper {
             let _ = self.requests.send(());
         }
     }
+}
+
+/// How long after our XInput first answered the second module is loaded
+/// (`VICTORY_PAD_REARM`; see the module notes).
+#[cfg(any(windows, test))]
+const SECOND_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the second XInput module is due: our XInput answered (`answered`)
+/// [`SECOND_AFTER`] before `now` or longer.
+#[cfg(any(windows, test))]
+fn second_due(answered: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    answered.is_some_and(|at| now.saturating_duration_since(at) >= SECOND_AFTER)
 }
 
 /// The watch line's rumble part for one slot.
@@ -1054,6 +1096,19 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second XInput module waits for our XInput's first answer and
+    /// two seconds more (its look for devices crashed setupapi alongside ours).
+    #[test]
+    fn the_second_module_waits_two_seconds_after_the_first_answer() {
+        let at = std::time::Instant::now();
+        assert!(!second_due(None, at + std::time::Duration::from_secs(60)));
+        assert!(!second_due(Some(at), at));
+        assert!(!second_due(Some(at), at + std::time::Duration::from_millis(1999)));
+        assert!(second_due(Some(at), at + SECOND_AFTER));
+        // A clock read before the answer is not due.
+        assert!(!second_due(Some(at + std::time::Duration::from_secs(5)), at));
+    }
 
     const A: u32 = 4;
 
