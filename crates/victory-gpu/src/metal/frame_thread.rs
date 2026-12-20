@@ -496,6 +496,7 @@ fn process_line() -> Option<String> {
     let (before, before_frame) = last?;
     let frames = frame.saturating_sub(before_frame).max(1);
     tracing::info!("{}", super::memory::wraps_wait_line(frames));
+    tracing::info!("{}", super::memory::wraps_reads_line(frames));
     Some(process_text(&before, &now, frames, &seen.join(", ")))
 }
 
