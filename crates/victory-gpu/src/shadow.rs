@@ -2664,6 +2664,17 @@ pub(crate) fn lookup_epoch() -> u64 {
     LOOKUP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// mac (`VICTORY_METAL_ROOT_KEEP=2`): counts the title buffers that came
+/// and went ([`register`], [`unregister`], under `BUFFERS`' write lock):
+/// all that changes [`buffer_holding`]'s answer, which reads the keys and
+/// ends of `BUFFERS` and `BIG_BUFFERS` and nothing of the copies, of
+/// `ALIASED` or of `LOOSE`, each of which steps [`LOOKUP_EPOCH`] too.
+static BOUNDS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn bounds_epoch() -> u64 {
+    BOUNDS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn lookup_changed() {
     LOOKUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
@@ -2703,6 +2714,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .insert((start, resource), end);
     }
+    BOUNDS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     lookup_changed();
 }
 
@@ -2720,6 +2732,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         if crate::metal::on() {
             crate::metal::pages::buffer_released(start, entry.end - start);
         }
+        BOUNDS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         if entry.shadow.is_some() {
             changed();
         } else {

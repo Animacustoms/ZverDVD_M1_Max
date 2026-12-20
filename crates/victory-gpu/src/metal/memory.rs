@@ -530,10 +530,12 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
     let held = std::array::from_fn(|i| WRAPS_HELD[i].swap(0, Ordering::Relaxed));
     let now = [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)];
     let epochs = std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)));
-    let kept = root_keep().then(|| {
-        let buffers = crate::shadow::lookup_epoch();
-        let stepped = buffers.saturating_sub(BUFFERS_SAID.swap(buffers, Ordering::Relaxed));
-        std::array::from_fn(|i| if i == 4 { stepped } else { ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed) })
+    let kept = (root_keep() != RootKeep::Off).then(|| {
+        let buffers = [crate::shadow::lookup_epoch(), crate::shadow::bounds_epoch()];
+        std::array::from_fn(|i| match i.checked_sub(4) {
+            Some(b) => buffers[b].saturating_sub(BUFFERS_SAID[b].swap(buffers[b], Ordering::Relaxed)),
+            None => ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed),
+        })
     });
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
@@ -547,14 +549,14 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
 /// places kept between lists would have been emptied; with
 /// `VICTORY_METAL_ROOT_KEEP=1` what became of the root views a list being
 /// recorded asked for (`kept`, by [`kept_said`], and then the steps of the
-/// title's buffers' epoch).
+/// title's buffers' two epochs).
 fn wraps_reads_text(
     frames: u64,
     reads: [[[u64; 4]; 2]; reads_from::COUNT],
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<[u64; 5]>,
+    kept: Option<[u64; 6]>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -570,12 +572,13 @@ fn wraps_reads_text(
         format!(
             "; root views kept between lists (VICTORY_METAL_ROOT_KEEP=1): found {:.0} a frame, looked up {:.0} a frame, \
              found and looked up after all (the places moved meanwhile) {} in all, the kept ones let go {:.1} times a frame \
-             (the title's buffers changed {:.1} times a frame)",
+             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame)",
             k[kept_said::FOUND] as f64 / frames,
             k[kept_said::ASKED] as f64 / frames,
             k[kept_said::LATE],
             k[kept_said::EMPTIED] as f64 / frames,
             k[4] as f64 / frames,
+            k[5] as f64 / frames,
         )
     });
     format!(
@@ -738,7 +741,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // mac (`VICTORY_METAL_ROOT_KEEP=1`, [`root_keep`]): a list being
     // recorded asks the thread's kept places first, the wraps' lock not
     // taken.
-    let stamp = (root_keep() && READS_FROM.with(std::cell::Cell::get) == reads_from::RECORDING).then(root_stamp);
+    let keep = root_keep();
+    let stamp = (keep != RootKeep::Off && READS_FROM.with(std::cell::Cell::get) == reads_from::RECORDING).then(|| root_stamp(keep));
     if let Some(stamp) = stamp {
         let (kept, emptied) = ROOTS_KEPT.with_borrow_mut(|k| k.find(va, stamp));
         let counting = super::frame_thread::core_wait();
@@ -752,7 +756,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             // first. Else the lookup, as without the switch (the pin of
             // what went is let go with the list's others).
             collect(p.handle);
-            if root_stamp() == stamp {
+            if root_stamp(keep) == stamp {
                 if counting {
                     ROOTS_KEPT_SAID[kept_said::FOUND].fetch_add(1, Ordering::Relaxed);
                 }
@@ -788,18 +792,44 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 /// the frame are what they were ([`root_stamp`]): the rule a list's own
 /// cache and a submission's second resolution stand on. A submission and
 /// the heaps' sync look up as before.
-fn root_keep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+///
+/// `=2`: the same, and of the title's buffers only those that came or went
+/// let the kept places go (`crate::shadow::bounds_epoch`), not every copy
+/// and window made (`=1`: `crate::shadow::lookup_epoch`).
+fn root_keep() -> RootKeep {
+    static ON: std::sync::OnceLock<RootKeep> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_METAL_ROOT_KEEP");
-        if on {
+        let set = root_keep_rule(std::env::var("VICTORY_METAL_ROOT_KEEP").ok().as_deref());
+        if set != RootKeep::Off {
             tracing::info!(
-                "VICTORY_METAL_ROOT_KEEP=1: a thread keeps the places of root views between its lists \
-                 (with VICTORY_METAL_CORE_WAIT=1 the \"wraps lock reads by source\" line counts them)"
+                "VICTORY_METAL_ROOT_KEEP={}: a thread keeps the places of root views between its lists, until {} \
+                 (with VICTORY_METAL_CORE_WAIT=1 the \"wraps lock reads by source\" line counts them)",
+                if set == RootKeep::Bounds { 2 } else { 1 },
+                if set == RootKeep::Bounds { "a title buffer comes or goes" } else { "anything of the title's buffers changes" },
             );
         }
-        on
+        set
     })
+}
+
+/// What `VICTORY_METAL_ROOT_KEEP` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootKeep {
+    Off,
+    /// `=1`: kept until anything of the title's buffers changes.
+    Lookups,
+    /// `=2`: kept until a title buffer comes or goes.
+    Bounds,
+}
+
+/// The setting for the switch's value: `2`, or on as any switch is (set,
+/// and not `0`: `crate::switch`).
+fn root_keep_rule(value: Option<&str>) -> RootKeep {
+    match value.map(str::trim) {
+        Some("2") => RootKeep::Bounds,
+        None | Some("0") => RootKeep::Off,
+        Some(_) => RootKeep::Lookups,
+    }
 }
 
 /// What a kept place of a root view counts under: the epochs and the frame.
@@ -809,12 +839,14 @@ fn root_keep() -> bool {
 /// ([`root_view_place`]), and a buffer that comes or goes there steps
 /// neither of ours. Kept past that, a place found under a shorter buffer
 /// would leave a shader that reads the longer one with too few bytes.
-fn root_stamp() -> [u64; 4] {
-    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current(), crate::shadow::lookup_epoch()]
+fn root_stamp(keep: RootKeep) -> [u64; 4] {
+    let buffers = if keep == RootKeep::Bounds { crate::shadow::bounds_epoch() } else { crate::shadow::lookup_epoch() };
+    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current(), buffers]
 }
 
-/// The title's buffers' epoch at the line before.
-static BUFFERS_SAID: AtomicU64 = AtomicU64::new(1);
+/// The title's buffers' two epochs at the line before (`lookup_epoch`,
+/// `bounds_epoch`).
+static BUFFERS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
 
 /// Sets of two in a thread's [`RootsKept`].
 const ROOTS_KEPT_SETS: usize = 256;
@@ -2638,15 +2670,25 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some([30_000, 3000, 7, 125, 40]));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some([30_000, 3000, 7, 125, 40, 15]));
         assert!(
             line.ends_with(
                 "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=1): found 3000 a \
                  frame, looked up 300 a frame, found and looked up after all (the places moved meanwhile) 7 in all, the kept ones let \
-                 go 12.5 times a frame (the title's buffers changed 4.0 times a frame)"
+                 go 12.5 times a frame (the title's buffers changed 4.0 times a frame, of them \
+                 one came or went 1.5 times a frame)"
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_root_views_are_kept_only_when_asked_and_by_the_buffers_bounds_with_two() {
+        assert_eq!(root_keep_rule(None), RootKeep::Off);
+        assert_eq!(root_keep_rule(Some("0")), RootKeep::Off);
+        assert_eq!(root_keep_rule(Some("3")), RootKeep::Lookups);
+        assert_eq!(root_keep_rule(Some("1")), RootKeep::Lookups);
+        assert_eq!(root_keep_rule(Some(" 2 ")), RootKeep::Bounds);
     }
 
     #[test]
