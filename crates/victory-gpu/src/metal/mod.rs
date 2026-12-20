@@ -862,6 +862,13 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (log only): dispatches recorded with no groups, which still end a pass and take an encoder.
+            let [empty, ended] = crate::list::metal::take_empty_dispatches();
+            tracing::info!(
+                a_frame = format_args!("{:.1}", empty as f64 / frames),
+                ending_a_pass = format_args!("{:.1}", ended as f64 / frames),
+                "metal: direct dispatches of no groups recorded (each takes a compute encoder)"
+            );
             // mac: submissions of texture uploads that failed, in a line of their own (the summary's
             // fields stay as the tools that read them know them); none, no line.
             let failed = queue::upload_errors();

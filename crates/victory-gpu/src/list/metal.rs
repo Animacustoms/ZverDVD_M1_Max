@@ -3134,6 +3134,14 @@ impl Recording {
             crate::pipeline::note_left_out(r.pipeline as This);
             return;
         };
+        // mac (log only): a dispatch of no groups is recorded as any other; counted, and whether a
+        // pass was open that it ends ([`take_empty_dispatches`]).
+        if groups.contains(&0) {
+            EMPTY_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+            if r.pass.is_some() {
+                EMPTY_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         r.flush_pending_clears(ClearWhy::Dispatch);
         r.end_pass();
         r.thread_counts = threads;
@@ -3182,6 +3190,21 @@ impl Recording {
         r.ambient(p);
         r.alpha_light(p);
     }
+}
+
+/// mac (log only): direct dispatches recorded with a group count of 0 in
+/// some dimension, which run nothing, and those of them that found a pass
+/// open: each still flushes the clears put off, ends the pass and has the
+/// bridge take a compute encoder, and an encoder's boundary costs the GPU
+/// some 17 to 27 us of idle. (WinMac's 852a73c leaves such a dispatch out;
+/// how many there are a frame was not known. A dispatch from a buffer has
+/// its counts on the GPU and is not seen here.)
+static EMPTY_DISPATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The dispatches of no groups recorded since the last call, and those of
+/// them that ended an open pass.
+pub(crate) fn take_empty_dispatches() -> [u64; 2] {
+    std::array::from_fn(|i| EMPTY_DISPATCHES[i].swap(0, Ordering::Relaxed))
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
