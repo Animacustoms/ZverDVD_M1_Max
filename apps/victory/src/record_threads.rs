@@ -26,10 +26,12 @@
 //! What it cannot see: patches placed after the title has started (at a
 //! first exception, say).
 //!
-//! `6`, `7`, `8` (the installation, steps 2 and 3) are not in this build:
-//! said, and the title keeps its five.
+//! `6`, `7`, `8` (steps 2 and 3): the installation, [`install`], placed
+//! by [`threads_at_load`] where the first look is.
 
 use std::ops::Range;
+
+pub mod install;
 
 use victory_game::record_threads::RecordThreads;
 use victory_loader::relocate::{self, MoveError, Moved, Site};
@@ -43,7 +45,7 @@ pub enum Asked {
     /// Unset, empty or `5`: the title as it is.
     Off,
     Check,
-    /// `6` to `8`: not in this build.
+    /// `6` to `8`: the installation ([`threads_at_load`]).
     Threads(u8),
     /// Anything else.
     Unknown,
@@ -170,11 +172,9 @@ pub struct Check {
 /// look needs (`check` on the known build only).
 pub fn at_load(value: Option<&str>, build: &str, base: usize, size: usize) -> (Vec<String>, Option<Check>) {
     match asked(value) {
-        Asked::Off => return (Vec::new(), None),
-        Asked::Threads(n) => {
-            return (vec![format!("{SWITCH}={n}: the installation is not in this build (only `check`); the title keeps its five")], None);
-        }
-        Asked::Unknown => return (vec![format!("{SWITCH}: only `check` is known; the title keeps its five")], None),
+        // (A count: `threads_at_load`.)
+        Asked::Off | Asked::Threads(_) => return (Vec::new(), None),
+        Asked::Unknown => return (vec![format!("{SWITCH}: only `check`, 6, 7 and 8 are known; the title keeps its five")], None),
         Asked::Check => {}
     }
     let Some(table) = victory_game::record_threads::for_build(build) else {
@@ -249,6 +249,19 @@ pub fn at_load(value: Option<&str>, build: &str, base: usize, size: usize) -> (V
         .filter_map(|range| bytes(base, size, range.start, range.len()).map(|b| (range, b.to_vec())))
         .collect();
     (lines, Some(Check { base, size, table, sites, code }))
+}
+
+/// `6` to `8`: the installation, right after the image is loaded and before
+/// any other patch. `None`: not asked for. `Ok`: the line to print, and
+/// whether the threads were added (async compute is off then, by the
+/// title's own switch). `Err`: the image is partly patched and the title
+/// must not be started.
+pub fn threads_at_load(value: Option<&str>, build: &str, base: usize) -> Option<Result<(String, bool), String>> {
+    let Asked::Threads(n) = asked(value) else { return None };
+    Some(install::recording_threads(usize::from(n), build, base).map(|outcome| match outcome {
+        install::Outcome::Installed(said) => (said, true),
+        install::Outcome::Kept(why) => (format!("{SWITCH}={n}: {why}"), false),
+    }))
 }
 
 /// The runs of bytes that differ between `was` and `now` (equal lengths),
@@ -368,7 +381,10 @@ mod tests {
     fn nothing_is_looked_at_unless_check_on_the_build() {
         let build = victory_game::record_threads::BUILD;
         assert!(matches!(at_load(None, build, 0, 0), (lines, None) if lines.is_empty()));
-        assert!(matches!(at_load(Some("7"), build, 0, 0), (lines, None) if lines[0].contains("not in this build")));
+        assert!(matches!(at_load(Some("7"), build, 0, 0), (lines, None) if lines.is_empty()));
+        assert!(threads_at_load(None, build, 0).is_none() && threads_at_load(Some("check"), build, 0).is_none());
+        // Another build: said, and nothing is written.
+        assert!(matches!(threads_at_load(Some("7"), "0000", 0), Some(Ok((said, false))) if said.contains("another executable")));
         assert!(matches!(at_load(Some("check"), "0000", 0, 0), (lines, None) if lines[0].contains("another executable")));
     }
 
