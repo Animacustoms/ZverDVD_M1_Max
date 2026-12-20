@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 34;
+pub(crate) const ABI: u64 = 35;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +63,8 @@ pub(crate) enum Call {
     Placed = 30,
     #[cfg(test)]
     FgPaceTest = 31,
+    #[cfg(test)]
+    SkipTest = 32,
 }
 
 /// `placed` (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): by `op`, 0 the
@@ -144,6 +146,21 @@ pub(crate) struct FgPaceTestArgs {
     pub(crate) steps: u64,
     pub(crate) d: [f64; 3],
     pub(crate) mid: f64,
+}
+
+/// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
+/// lists `handle` among the pipelines whose dispatches are left out, 1 lets
+/// it go, 2 neither; out, whether the table read without the lock (`fast`)
+/// and the list walked under it (`listed`) hold it, and the list's count.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SkipTestArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) fast: u64,
+    pub(crate) listed: u64,
+    pub(crate) n: u64,
 }
 
 /// `resident` (`VICTORY_METAL_PHYS_LAZY`): a buffer made without residency

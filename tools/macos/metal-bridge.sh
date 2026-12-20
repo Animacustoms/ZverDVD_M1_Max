@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 34
+#define ABI 35
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4427,21 +4427,41 @@ static void br_say(void)
 // it names (victory-gpu tells each when it is made: `make_pipeline`, kind 0x600), whose dispatches, direct and from a
 // buffer, are not encoded, nor the clamp of their groups: the ray chain's, whose light we make ourselves. The barriers
 // around them stay. With VICTORY_METAL_AB=skip, in every other AB_FRAMES presents.
+//
+// Whether a pipeline is one of them is asked at every dispatch, four times at one from a buffer: some 4,500 times a
+// frame on the submitting thread, and each took the lock and walked the whole list (61 pipelines in the README's
+// set), all of it for a pipeline not listed. The list is kept as it was, under its lock, for who is in and how many
+// (skip_add, skip_drop, at a pipeline's making and release); beside it a table by the handle's hash that skip_has
+// reads without the lock: a slot holds 0 (never used), 1 (a handle that went) or a handle, and a lookup walks from
+// the handle's slot to the first 0. A slot changes by one atomic store under the lock, so a reader sees a handle
+// either in or out, as it did when it took the lock just before or just after the change.
 #define SKIP_MAX 1024
+#define SKIP_SLOTS 4096 // a power of two, four times the list
+#define SKIP_GONE 1ull
 static u64 skip_handles[SKIP_MAX];
+static _Atomic u64 skip_table[SKIP_SLOTS];
+static int skip_used; // slots of the table not 0 (under the lock)
 static _Atomic int skip_n;
 static _Atomic u64 skip_done; // dispatches left out, since the mesh pull line before
 static os_unfair_lock skip_lock = OS_UNFAIR_LOCK_INIT;
-static void skip_add(u64 handle)
+static unsigned skip_slot(u64 handle) { return (unsigned)(((handle >> 4) * 0x9E3779B97F4A7C15ull) >> 52) & (SKIP_SLOTS - 1); }
+// The slot of the table that holds `handle`, or -1; `*free_at`: the first slot on its way a handle may take (one
+// that went, else the 0 the walk ended at), or -1. Under the lock.
+static int skip_find(u64 handle, int *free_at)
 {
-    os_unfair_lock_lock(&skip_lock);
-    const int n = atomic_load(&skip_n);
-    if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
-    os_unfair_lock_unlock(&skip_lock);
-    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
-    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+    int gone = -1;
+    for (unsigned i = skip_slot(handle), k = 0; k < SKIP_SLOTS; i = (i + 1) & (SKIP_SLOTS - 1), k++) {
+        const u64 at = atomic_load_explicit(&skip_table[i], memory_order_relaxed);
+        if (at == handle) { if (free_at) *free_at = gone; return (int)i; }
+        if (at == SKIP_GONE && gone < 0) gone = (int)i;
+        if (at == 0) { if (free_at) *free_at = gone >= 0 ? gone : (int)i; return -1; }
+    }
+    if (free_at) *free_at = gone;
+    return -1;
 }
-static int skip_has(u64 handle)
+// Whether the list holds `handle`, as skip_has found it until 20 December: the lock, and the whole list walked. For
+// a handle the table cannot hold (0, 1), and for the test that the table says the same.
+static int skip_listed(u64 handle)
 {
     int found = 0;
     os_unfair_lock_lock(&skip_lock);
@@ -4450,14 +4470,60 @@ static int skip_has(u64 handle)
     os_unfair_lock_unlock(&skip_lock);
     return found;
 }
+static void skip_add(u64 handle)
+{
+    os_unfair_lock_lock(&skip_lock);
+    int n = atomic_load(&skip_n);
+    if (n < SKIP_MAX) {
+        int free_at = -1;
+        // (In the table once, however many times in the list. A new slot only while three quarters of them are
+        // not used up, so that a walk always ends at a 0.)
+        if (handle > SKIP_GONE && skip_find(handle, &free_at) < 0) {
+            const int fresh = free_at >= 0 && atomic_load_explicit(&skip_table[free_at], memory_order_relaxed) == 0;
+            if (free_at < 0 || (fresh && skip_used >= SKIP_SLOTS / 4 * 3)) n = SKIP_MAX;
+            else { skip_used += fresh; atomic_store_explicit(&skip_table[free_at], handle, memory_order_release); }
+        }
+        if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
+    }
+    os_unfair_lock_unlock(&skip_lock);
+    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
+    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+}
+static int skip_has(u64 handle)
+{
+    if (handle <= SKIP_GONE) return skip_listed(handle);
+    for (unsigned i = skip_slot(handle), k = 0; k < SKIP_SLOTS; i = (i + 1) & (SKIP_SLOTS - 1), k++) {
+        const u64 at = atomic_load_explicit(&skip_table[i], memory_order_acquire);
+        if (at == handle) return 1;
+        if (at == 0) return 0;
+    }
+    return 0;
+}
 static void skip_drop(u64 handle)
 {
     if (!atomic_load(&skip_n)) return;
     os_unfair_lock_lock(&skip_lock);
-    int n = atomic_load(&skip_n);
+    int n = atomic_load(&skip_n), still = 0;
     for (int i = 0; i < n; i++) if (skip_handles[i] == handle) { skip_handles[i] = skip_handles[--n]; break; }
     atomic_store(&skip_n, n);
+    // (Out of the table when the list holds it no more: the list let one of two go, as it always did.)
+    for (int i = 0; i < n && !still; i++) still = skip_handles[i] == handle;
+    const int at = still || handle <= SKIP_GONE ? -1 : skip_find(handle, NULL);
+    if (at >= 0) atomic_store_explicit(&skip_table[at], SKIP_GONE, memory_order_release);
     os_unfair_lock_unlock(&skip_lock);
+}
+// Tests: `op` 0 lists `handle`, 1 lets it go, 2 neither; then what the table (`fast`) and the list (`listed`) say of
+// it, and how many the list holds.
+struct skip_test_args { u64 op, handle, fast, listed, n; };
+static NTSTATUS skip_test(void *p)
+{
+    struct skip_test_args *a = p;
+    if (a->op == 0) skip_add(a->handle);
+    if (a->op == 1) skip_drop(a->handle);
+    a->fast = (u64)skip_has(a->handle);
+    a->listed = (u64)skip_listed(a->handle);
+    a->n = (u64)atomic_load(&skip_n);
+    return 0;
 }
 // VICTORY_METAL_BARRIER_FREE=<groups> (none by default; spec_concurrent_timur.md 2; the owner lifted the ban on the
 // group clamp and the barriers for this test on 18 December): the compute pipelines of programs the list declares
@@ -11869,6 +11935,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     core_wait,
     placed,
     fg_pace_test,
+    skip_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
