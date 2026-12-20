@@ -473,7 +473,15 @@ fn lay_out(
         if skipped(&member.desc) {
             continue;
         }
-        let Some((size, align)) = m.heap_texture_size(&args) else { continue };
+        let Some((mut size, mut align)) = m.heap_texture_size(&args) else { continue };
+        // With `VICTORY_METAL_RT_LAZY_USAGE` a target is made at first without shader write and pixel format
+        // views, and Metal may ask more bytes or a coarser alignment for that one than for the one with them
+        // (on the M1 Max a 64x64 RGBA8 target: 16512 bytes aligned to 128 against 16384): room for either.
+        if super::rt_usage::lazy() {
+            let Some((lazy_size, lazy_align)) = m.heap_texture_size(&TextureArgs { usage: args.usage & !(2 | 0x10), ..args }) else { continue };
+            size = size.max(lazy_size);
+            align = align.max(lazy_align);
+        }
         spans.push((address, member.end));
         sized.push((size, align));
         shapes.push(shape(&args));
