@@ -133,8 +133,18 @@ const POOL_PAGES: [usize; 2] = [0x1290, 0x2C60];
 /// be made of sections resident when the GPU reaches them
 /// (`VICTORY_METAL_ALIAS_LAZY=1`).
 pub fn pool_allocation(pages: usize) -> bool {
+    match pool_switch() {
+        None => false,
+        Some(Some(named)) => pages == named,
+        Some(None) => POOL_PAGES.contains(&pages),
+    }
+}
+
+/// `VICTORY_METAL_ALIAS_LAZY`: off, or on with the count of pages named
+/// (none: the table's).
+fn pool_switch() -> Option<Option<usize>> {
     static ON: OnceLock<Option<Option<usize>>> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         if !std::env::var("VICTORY_METAL_ALIAS_LAZY").is_ok_and(|v| v.trim() == "1") {
             return None;
         }
@@ -144,12 +154,23 @@ pub fn pool_allocation(pages: usize) -> bool {
             "VICTORY_METAL_ALIAS_LAZY: the render targets' pool's physical pages in sections of 1 MiB, resident when the GPU reaches them"
         );
         Some(named)
-    });
-    match on {
-        None => false,
-        Some(Some(named)) => pages == named,
-        Some(None) => POOL_PAGES.contains(&pages),
+    })
+}
+
+/// With `VICTORY_METAL_ALIAS_LAZY` on and no section of the pool made a
+/// minute into the run: said once (no allocation had the pool's count of
+/// pages, so the switch does nothing).
+fn pool_not_found() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some(named) = pool_switch() else { return };
+    if POOL_MADE.load(Relaxed) != 0 || START.get_or_init(Instant::now).elapsed().as_secs() < 60 || SAID.swap(true, Relaxed) {
+        return;
     }
+    tracing::warn!(
+        pages = ?named.map_or(POOL_PAGES.to_vec(), |n| vec![n]),
+        "VICTORY_METAL_ALIAS_LAZY: no physical allocation of the pool's count of pages in the run's first minute: 0 sections of the pool made, the switch does nothing (the \"XMem physical allocation\" lines say the counts; VICTORY_METAL_ALIAS_LAZY_PAGES names one)"
+    );
 }
 
 fn parse_pages(v: Option<&str>) -> Option<usize> {
@@ -298,11 +319,14 @@ pub(crate) fn made(handle: Handle, len: usize) -> Arc<Lazy> {
 /// [`made`] for a section of the render targets' pool.
 pub(crate) fn made_pool(handle: Handle, len: usize) -> Arc<Lazy> {
     POOL_LIVE.fetch_add(1, Relaxed);
+    POOL_MADE.fetch_add(1, Relaxed);
     made_as(handle, len, Kind::PoolSection)
 }
 
-/// Live sections of the pool, for a lookup skipped while there are none.
+/// Live sections of the pool, for a lookup skipped while there are none;
+/// and those made since the start.
 static POOL_LIVE: AtomicUsize = AtomicUsize::new(0);
+static POOL_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn made_as(handle: Handle, len: usize, kind: Kind) -> Arc<Lazy> {
     let lazy = Arc::new(Lazy { handle, len, kind, resident: AtomicBool::new(false), calls: AtomicU64::new(0), gate: Mutex::new(()) });
@@ -422,6 +446,7 @@ pub(crate) fn waiting_pool(handle: Handle) -> Option<Arc<Lazy>> {
 /// Every 5 s while any were made (from `memory::reap`): the sections and
 /// what was made resident, and the cost.
 pub(crate) fn maybe_log() {
+    pool_not_found();
     let (sections, wraps) =
         (MADE[0].load(Relaxed) != 0, WRAPS_MADE[0][0].load(Relaxed) + WRAPS_MADE[1][0].load(Relaxed) != 0);
     if !sections && !wraps {
@@ -514,8 +539,9 @@ fn line() -> String {
     let r = |k: usize, i: usize| RESIDENT[0][k][i].load(Relaxed);
     let of_pool = if pool[0] != 0 || r(Why::Lookup as usize, 0) + r(Why::PageTable as usize, 0) != 0 {
         format!(
-            "; of them the render targets' pool's (VICTORY_METAL_ALIAS_LAZY, {POOL_SECTION_PAGES} pages each): live {} ({:.0} MiB), \
+            "; of them the render targets' pool's (VICTORY_METAL_ALIAS_LAZY, {POOL_SECTION_PAGES} pages each): made {}, live {} ({:.0} MiB), \
              resident {} ({:.0} MiB); made resident in all: by a lookup {} ({:.0} MiB), by a page table {} ({:.0} MiB)",
+            POOL_MADE.load(Relaxed),
             pool[0],
             mib(pool[1]),
             pool[2],

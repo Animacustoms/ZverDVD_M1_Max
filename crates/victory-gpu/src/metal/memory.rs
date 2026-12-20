@@ -278,7 +278,12 @@ impl WrapsTable {
                         match (rest.next(), rest.next()) {
                             (None, _) => true,
                             (Some((&s, w)), None) => {
-                                let touched = AtomicBool::new(w.touched.load(Ordering::Acquire));
+                                // (Not for a wrap still to be made resident: its mark is set at
+                                // once and its buffer is resident only when the lookup that set
+                                // it is over, so the next lookup through this page must ask it
+                                // too, as in `holding`. Timur's review of 20 December.)
+                                let waits = w.lazy.as_ref().is_some_and(|l| !l.resident());
+                                let touched = AtomicBool::new(w.touched.load(Ordering::Acquire) && !waits);
                                 *slot = DirSlot { wraps: DirWraps::One, touched, held: Held::of(s, w) };
                                 false
                             }
@@ -1368,6 +1373,9 @@ pub(crate) fn wrap_committed_as(at: usize, len: usize, cpu_only: bool, (cpu, lar
         }
         return;
     }
+    // (Not as steps: a commit wrapped as steps that started here before, and
+    // was not released, is no longer what `unwrap` with no length lets go of.)
+    split_gone(at, len);
     wrap_range(m, at, len, cpu.then_some(Kind::CpuWrap));
 }
 
