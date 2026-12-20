@@ -148,6 +148,22 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    // mac (`VICTORY_RECORD_THREADS=check`, log only; off unless set): whether
+    // the fork's table for more recording threads fits this image, looked at
+    // here, before any patch, and again before the title starts.
+    #[cfg(windows)]
+    let record_check = {
+        let (lines, check) = crate::record_threads::at_load(
+            std::env::var(crate::record_threads::SWITCH).ok().as_deref(),
+            &hash,
+            image.base(),
+            image.info().size_of_image as usize,
+        );
+        for line in lines {
+            println!("record threads {line}");
+        }
+        check
+    };
     // clwb faults under Rosetta, an exception per write-back loop (#135).
     // Only there, the same check fault tracking uses; `VICTORY_NOP_CLWB=0`
     // turns it off and `1` turns it on elsewhere.
@@ -578,6 +594,14 @@ pub fn run(
     );
     if let Some(line) = victory_gpu::profile::start(titled) {
         println!("profile        {line}");
+    }
+    // mac (`VICTORY_RECORD_THREADS=check`): the second look, after every
+    // patch placed at start-up.
+    #[cfg(windows)]
+    if let Some(check) = record_check {
+        for line in check.at_end() {
+            println!("record threads {line}");
+        }
     }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };

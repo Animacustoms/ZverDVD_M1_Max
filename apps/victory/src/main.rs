@@ -9,6 +9,8 @@ mod inspect;
 mod mips;
 #[cfg(windows)]
 mod prebuild;
+#[cfg(windows)]
+mod record_threads;
 mod replay;
 mod run;
 mod shader;

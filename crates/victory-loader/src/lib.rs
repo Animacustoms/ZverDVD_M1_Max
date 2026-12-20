@@ -36,6 +36,9 @@ pub mod ps5_rumble;
 pub mod srl_slice;
 pub mod time_step;
 pub mod range_allocator;
+/// mac (`VICTORY_RECORD_THREADS`): static data of the title's moved out of
+/// its image, and the search for what addresses it.
+pub mod relocate;
 pub mod turn_limit;
 pub mod wide;
 #[cfg(windows)]
