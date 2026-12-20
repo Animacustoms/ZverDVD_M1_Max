@@ -2970,6 +2970,13 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
     return NO;
 }
 // Every 300 frames of the title's: what became of them since the start.
+// (Log only.) The frame generator's thread asks the layer for a drawable twice a title's frame, and the layer has
+// three (the system's limit; maximumDrawableCount is not set): one is held from here until it is shown, which is the
+// GPU's lag (the pass waits for the fence) and the hold of VICTORY_FRAMEGEN_PACE. With no drawable free the call
+// waits, and nothing said how long: counted in fg_show, with the waits of FG_DW_LONG_MS (a refresh at 120 Hz) or longer,
+// for the "framegen: shown" line.
+#define FG_DW_LONG_MS 8
+static _Atomic u64 fg_dw_n, fg_dw_ns, fg_dw_long, fg_dw_worst;
 static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
@@ -2991,6 +2998,10 @@ static void fg_report(void)
         fprintf(stderr, "; a generated picture held %llu refreshes of %.2f ms (the title's frame taken as %.1f ms), %llu generated ones not shown "
                 "since the start (the title's next frame was there first)", fg_hold_steps(fg_dt_pace, fg_refresh(), fg_pace()), fg_refresh() * 1e3,
                 fg_dt_pace * 1e3, atomic_load(&fg_n_dropped));
+    // The waits for a drawable (fg_show): the layer has three, and the fourth asking waits for one to come back.
+    const u64 dw_n = atomic_exchange(&fg_dw_n, 0), dw_ns = atomic_exchange(&fg_dw_ns, 0), dw_long = atomic_exchange(&fg_dw_long, 0), dw_worst = atomic_exchange(&fg_dw_worst, 0);
+    fprintf(stderr, "; a drawable asked for %llu times, %.2f ms on average, %.1f at worst, %llu of them %d ms or longer", dw_n,
+            dw_n ? (double)dw_ns * 1e-6 / (double)dw_n : 0.0, (double)dw_worst * 1e-6, dw_long, FG_DW_LONG_MS);
     fprintf(stderr, "\n");
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
@@ -2998,7 +3009,12 @@ static void fg_report(void)
 static void fg_show(int p, int l, double hold)
 {
     @autoreleasepool {
+        const u64 asked = now_ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        const u64 waited = now_ns() - asked;
+        atomic_fetch_add(&fg_dw_n, 1); atomic_fetch_add(&fg_dw_ns, waited);
+        if (waited >= (u64)FG_DW_LONG_MS * 1000000ull) atomic_fetch_add(&fg_dw_long, 1);
+        if (waited > atomic_load(&fg_dw_worst)) atomic_store(&fg_dw_worst, waited); // (one thread shows)
         if (!drawable) return;
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
