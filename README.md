@@ -236,11 +236,9 @@ What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 
 ## Known limitations
 
-- **The frame is bound by the GPU.** Where the world is not fully loaded and the draws fall three- to fourfold, the frame rate rises to 20 and more: such driving windows in the base runs take 40–46 ms of GPU time at 365–614 draws, against 58–62 ms at about 1,300–2,300 draws in ordinary driving. But even a nearly empty scene costs about 40 ms of GPU time: most of the GPU time does not depend on how full the world is.
-- **The world is not fully loaded while driving:** models of the surroundings and vehicles stay at a lower level of detail and fill in about three seconds after the car stops. So it is a delay, not the draw distance; it is not memory, not the map's streaming budget and not the console profile. The cause is still being traced.
+- **Most frames are bound by the GPU, the slowest by the CPU.** In ordinary frames the GPU works about 41 ms of the frame; in the slowest tenth it waits for the next frame's work, which the title's own code under Rosetta prepares too slowly.
 - `VICTORY_METAL_TEX_MIP_DROP=0` needs `VICTORY_MIPS_ON_CARD=1`: without it memory runs out (21.8 GiB on the device), and `MIP_DROP=2` is the fallback, with part of the loading screen's 2D art softer.
 - **The picture is about 3 % too wide.** The 1920x1080 output is fitted into the 1720x938 window without keeping its proportions (16:9 into 1.83:1); a fix is in progress.
-- Purple textures on asphalt now and then: open.
 - The first start with an empty shader cache translates shaders for several minutes.
 - The Series X console profile is slower on the M1 Max (frame +2.7 ms, twice the hitches, 3.3 GiB more memory).
 - Measured on one M1 Max with 32 GB; other chips and smaller memory have not been tried.
