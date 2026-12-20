@@ -5290,6 +5290,12 @@ mod tests {
         }
         // (Its records kept are looked for: not while a test of `made` releases wraps by the hundred.)
         let _alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // (With the check on for the process no slot is written from what was kept: what this tells apart
+        // by a mark on what is kept cannot be seen. The check has its part at the end.)
+        if made::checking() {
+            println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE_CHECK=1 makes every slot the usual way");
+            return;
+        }
         made::TEST_ON.store(true, Ordering::Relaxed);
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
