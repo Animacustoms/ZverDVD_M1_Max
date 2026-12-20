@@ -310,6 +310,9 @@ static GONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `resident` calls since the line before: count, ns, the longest; and the
 /// threads that waited for another's. For sections, and for wraps.
 static CALLS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+/// The longest `resident` call (ns) since the start, by [`Why`]: one at a
+/// page's naming is made under the page tables' lock (Timur's review, R3).
+static LONGEST: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 
 /// The buffer `handle` of `len` bytes was made without residency.
 pub(crate) fn made(handle: Handle, len: usize) -> Arc<Lazy> {
@@ -403,6 +406,7 @@ impl Lazy {
         calls[0].fetch_add(1, Relaxed);
         calls[1].fetch_add(ns, Relaxed);
         calls[2].fetch_max(ns, Relaxed);
+        LONGEST[k].fetch_max(ns, Relaxed);
         if why == Why::Late {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
@@ -489,7 +493,8 @@ fn wraps_line() -> String {
     };
     format!(
         "lazy wraps (VICTORY_METAL_LAZY_WRAPS): {}; {}; made resident in all: by a lookup {} ({:.0} MiB), by a page \
-         table {} ({:.0} MiB); resident calls (5 s): {n}, {:.1} ms in all, longest {:.1} ms; waited for another thread {waited}",
+         table {} ({:.0} MiB); resident calls (5 s): {n}, {:.1} ms in all, longest {:.1} ms; waited for another thread {waited}; \
+         the longest call since the start (wraps and sections): by a lookup {:.1} ms, by a page table (under the tables' lock) {:.1} ms",
         kind(0, "CPU-only commits"),
         kind(1, "steps of large commits"),
         r(Why::Lookup, 0),
@@ -498,6 +503,8 @@ fn wraps_line() -> String {
         mib(r(Why::PageTable, 1)),
         ns as f64 / 1e6,
         most as f64 / 1e6,
+        LONGEST[Why::Lookup as usize].load(Relaxed) as f64 / 1e6,
+        LONGEST[Why::PageTable as usize].load(Relaxed) as f64 / 1e6,
     )
 }
 
@@ -540,7 +547,8 @@ fn line() -> String {
     let of_pool = if pool[0] != 0 || r(Why::Lookup as usize, 0) + r(Why::PageTable as usize, 0) != 0 {
         format!(
             "; of them the render targets' pool's (VICTORY_METAL_ALIAS_LAZY, {POOL_SECTION_PAGES} pages each): made {}, live {} ({:.0} MiB), \
-             resident {} ({:.0} MiB); made resident in all: by a lookup {} ({:.0} MiB), by a page table {} ({:.0} MiB)",
+             resident {} ({:.0} MiB); made resident in all: by a lookup {} ({:.0} MiB), by a page table {} ({:.0} MiB); the \
+             longest call since the start (sections and wraps): by a lookup {:.1} ms, by a page table (under the tables' lock) {:.1} ms",
             POOL_MADE.load(Relaxed),
             pool[0],
             mib(pool[1]),
@@ -550,6 +558,8 @@ fn line() -> String {
             mib(r(Why::Lookup as usize, 1)),
             r(Why::PageTable as usize, 0),
             mib(r(Why::PageTable as usize, 1)),
+            LONGEST[Why::Lookup as usize].load(Relaxed) as f64 / 1e6,
+            LONGEST[Why::PageTable as usize].load(Relaxed) as f64 / 1e6,
         )
     } else {
         String::new()
