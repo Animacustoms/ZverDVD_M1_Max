@@ -3448,13 +3448,14 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
-// VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
+// VICTORY_METAL_HOLD_RELEASE (on unless 0): command buffers are made without retained references, so a released
 // buffer or texture (a wrap of title memory, a texture of a heap) is held (and one not in a heap kept in the residency set) until the GPU has
 // finished every command buffer committed up to the next serial after its release, then let go at a
 // later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
 // command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
-// after long play with much memory churn. Off by default.
-static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = v && strcmp(v, "1") == 0; if (on) fprintf(stderr, "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE)\n"); } return on; }
+// after long play with much memory churn. It was off unless set to 1 until 20 December, and set in the README's
+// command only: a profile started without that command let objects go under the GPU. `=0` is that, as it was.
+static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = !(v && strcmp(v, "0") == 0); fprintf(stderr, on ? "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE, on unless 0)\n" : "victory_metal: VICTORY_METAL_HOLD_RELEASE=0: a released object leaves at once, also under a command buffer in flight\n"); } return on; }
 static NSMutableArray *held_objects;     // released objects, oldest first
 static NSMutableArray *held_serials;     // NSNumber: the serial each must see completed
 static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
