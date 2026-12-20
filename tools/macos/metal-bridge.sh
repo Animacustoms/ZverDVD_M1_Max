@@ -931,6 +931,31 @@ static _Atomic u64 dmm_runs, dmm_draws;
 struct merge_job {
     uint32_t table_off, addrs_off, args_off, n;
 };
+// VICTORY_METAL_MESH_N00=1 (off by default until it is measured; from the WinMac port's WINMAC_METAL_MESH_N00, GPL-3.0):
+// an indirect mesh draw's record whose first count is not zero runs as (n, 1, 1). The title writes such records as
+// (n, 0, 0), which the clamp of the other two counts to at most 1 leaves at no group at all (in the WinMac port the
+// sand next to the camera drew black). (0, y, z) stays empty. In the three kernels that work out a record's groups:
+// the clamp (CLAMP_SOURCE), the draw merge's sums (MERGE_SOURCE) and the mesh pull's prep (PULL_SOURCE), by the
+// macro MESH_N00; a direct draw's groups are the stream's as before. With it VICTORY_METAL_N00_COUNT counts nothing
+// (the draws it counts have groups).
+static int mesh_n00(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_MESH_N00");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_MESH_N00=1: indirect mesh records (n, 0, 0) run as (n, 1, 1)\n");
+    }
+    return on;
+}
+// The compile options of those kernels' libraries: nil without the switch, as before it.
+static MTLCompileOptions *mesh_n00_options(void)
+{
+    if (!mesh_n00()) return nil;
+    MTLCompileOptions *co = [MTLCompileOptions new];
+    co.preprocessorMacros = @{@"MESH_N00": @1};
+    return co;
+}
 static const char *MERGE_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -944,7 +969,11 @@ static const char *MERGE_SOURCE =
     "    uint groups = 0;\n"
     "    if (lane < j.n) {\n"
     "        device const uint *a = (device const uint *)addrs[lane];\n"
+    "#ifdef MESH_N00\n"
+    "        groups = min(a[0], 65535u);\n"
+    "#else\n"
     "        groups = min(a[0], 65535u) * min(a[1], 1u) * min(a[2], 1u);\n"
+    "#endif\n"
     "    }\n"
     "    sums[lane] = groups;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -969,7 +998,7 @@ static id<MTLComputePipelineState> merge_runs_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MERGE_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MERGE_SOURCE] options:mesh_n00_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"merge_runs"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: the draw merge's compute did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -5407,7 +5436,11 @@ static const char *CLAMP_SOURCE =
     "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
+    "#ifdef MESH_N00\n"
+    "        g = uint3(min(g.x, 65535u), g.x ? 1u : min(g.y, 1u), g.x ? 1u : min(g.z, 1u));\n"
+    "#else\n"
     "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "#endif\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
@@ -6400,7 +6433,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:mesh_n00_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -6888,7 +6921,11 @@ static const char *PULL_SOURCE =
     "static uint groups_of(PullJob j) {\n"
     "    if (j.args_gpu == 0ul) return j.groups;\n"
     "    device const uint *a = (device const uint *)j.args_gpu;\n"
+    "#ifdef MESH_N00\n"
+    "    return min(a[0], 65535u);\n"
+    "#else\n"
     "    return min(a[0], 65535u) * min(a[1], 1u) * min(a[2], 1u);\n"
+    "#endif\n"
     "}\n"
     // The vertices, the indices, and a vertex of slack: the first vertex is a whole number of vertices from the ring's start.
     "static ulong need_of(PullJob j, uint groups) {\n"
@@ -7037,7 +7074,7 @@ static id<MTLComputePipelineState> pull_prep_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:mesh_n00_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"pull_prep"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: mesh pull: the prep compute did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -7051,7 +7088,7 @@ static id<MTLComputePipelineState> pull_runs_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:mesh_n00_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"pull_runs"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (made && made.maxTotalThreadsPerThreadgroup < PULL_RUN_MAX) made = nil;
