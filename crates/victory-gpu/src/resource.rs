@@ -2600,6 +2600,15 @@ fn hand_out_resource(
             .insert(at);
         let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
         map.entry(resource.data() as u64).or_default().push(at);
+        drop(map);
+        // mac (`VICTORY_METAL_ALIAS_SHARE`; one load without it): a texture
+        // at an address of the title's pool of render targets is a member
+        // of it (`metal::poolheap`).
+        if crate::metal::poolheap::share() {
+            let start = resource.data() as usize;
+            let size = footprint(&desc).map_or(0, |f| f.size as usize);
+            crate::metal::poolheap::member(at, start, start.saturating_add(size), desc);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2733,6 +2742,12 @@ impl Drop for Resource {
                 .remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             let mut emptied = false;
             let at = self.data() as u64;
+            // mac (`VICTORY_METAL_ALIAS_SHARE`; one load without it): no
+            // longer a member of the render targets' pool.
+            #[cfg(windows)]
+            if crate::metal::poolheap::share() {
+                crate::metal::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
+            }
             {
                 let mut map = TEXTURES_AT.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(list) = map.get_mut(&at) {

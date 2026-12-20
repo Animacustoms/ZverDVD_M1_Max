@@ -62,6 +62,14 @@ mod tls;
 mod clzero;
 #[cfg(windows)]
 pub mod detour;
+/// mac (`VICTORY_RECORD_THREADS=6..8`): something of ours right after one
+/// call of the title's returns.
+#[cfg(windows)]
+pub mod after;
+/// mac (`VICTORY_RECORD_THREADS=6..8`): a title function run again for the
+/// recording threads added.
+#[cfg(windows)]
+pub mod replay;
 #[cfg(windows)]
 pub use detour::{DetourError, replace};
 #[cfg(windows)]

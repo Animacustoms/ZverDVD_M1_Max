@@ -2611,6 +2611,16 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     pages::name_buffer(covered.at as u64, covered.len as u64);
     lazily(&covered);
     assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages");
+    // And where the pages were named as a window around an address no buffer
+    // holds (`pages::name_holding`, 4 MiB kept for the run): a wrap made in
+    // the window afterwards is resident as it enters. (What made this test
+    // fail in the whole suite before `Memory::apart`, here on purpose; the
+    // address named is in this test's own reservation, two pages on.)
+    let windowed = Memory::apart(1 << 16);
+    pages::name_holding(windowed.at as u64 + (2 << 16), 1);
+    lazily(&windowed);
+    assert_eq!(state(&windowed), Some((false, 1)), "resident as it entered a window named before");
+    memory::unwrap(windowed.at as usize, 0);
     // The GPU writes one that a lookup made resident.
     let mut s = Stream::default();
     s.fill(place.handle, place.offset, 4096, 0x5a);
@@ -2721,6 +2731,90 @@ fn a_pool_section_waits_for_the_gpu_not_for_a_view() {
         memory::unwrap_deferred(at.at as usize, PAGE);
     }
     assert_eq!(m.errors(), 0);
+}
+
+/// The bridge's entry 30 (`VICTORY_METAL_ALIAS_SHARE`, `poolheap`): a
+/// placement heap, the size and alignment a texture takes in one, and
+/// textures placed in it. Two at one offset share memory (the copy into the
+/// second runs with the first still alive, and what the first holds after
+/// is not asked); one placed apart keeps what it held. (winmac's test of
+/// its entry 21.)
+#[cfg(victory_dxc_metal)]
+#[test]
+fn textures_placed_in_a_heap_overlap_where_asked_and_nowhere_else() {
+    let Some(m) = bridge("textures_placed_in_a_heap_overlap_where_asked_and_nowhere_else") else { return };
+    const N: u32 = 256;
+    // A render target as the title's are made: read, views, render target, shader write.
+    let target = TextureArgs {
+        kind: texture::kind::TWO,
+        format: format::mtl::RGBA8_UNORM,
+        width: u64::from(N),
+        height: u64::from(N),
+        usage: 1 | 2 | 4 | 0x10,
+        storage: 2,
+        ..Default::default()
+    };
+    let (size, align) = m.heap_texture_size(&target).expect("a size for a render target");
+    assert!(size >= u64::from(N * N * 4) && align.is_power_of_two(), "size {size}, alignment {align}");
+    // Kinds the pool has: depth, multisampled, 16-bit float with mips, a 3D texture.
+    for other in [
+        TextureArgs { format: format::mtl::DEPTH32_FLOAT, usage: 1 | 4, ..target },
+        TextureArgs { kind: texture::kind::TWO_MULTISAMPLE, samples: 4, usage: 1 | 4, ..target },
+        TextureArgs { format: format::mtl::RGBA16_FLOAT, levels: 9, ..target },
+        TextureArgs { kind: texture::kind::THREE, depth: 32, usage: 1 | 2 | 0x10, ..target },
+    ] {
+        let (s, a) = m.heap_texture_size(&other).unwrap_or_else(|| panic!("a size for {other:?}"));
+        assert!(s > 0 && a.is_power_of_two(), "{other:?}: size {s}, alignment {a}");
+    }
+    let apart = size.next_multiple_of(align);
+    let (heap, heap_size) = m.placement_heap(apart + size).expect("a placement heap");
+    assert!(heap_size >= apart + size);
+    assert_eq!(m.resident_args(heap).was, 1, "the heap is resident as it is made");
+    let (a, a_size) = m.placed_texture(heap, 0, &target).expect("a texture at 0");
+    let (b, _) = m.placed_texture(heap, 0, &target).expect("a second texture at 0, over the first");
+    let (c, _) = m.placed_texture(heap, apart, &target).expect("a texture behind them");
+    assert_eq!(a_size, size);
+    assert!(a.resource_id != b.resource_id && b.resource_id != c.resource_id);
+    // Refused: off its alignment, and past the heap's end.
+    assert!(m.placed_texture(heap, 1, &target).is_none(), "placed off its alignment");
+    assert!(m.placed_texture(heap, heap_size.next_multiple_of(align), &target).is_none(), "placed past the end");
+    let shared = |fill: u8| {
+        let t = m.texture(TextureArgs { usage: 1, storage: 0, ..target }).expect("a shared RGBA8 texture");
+        let mut pixels = vec![fill; (N * N * 4) as usize];
+        m.texture_region(t.handle, true, (N, N), pixels.as_mut_ptr(), (N * 4) as usize);
+        t
+    };
+    let (ones, twos, out) = (shared(0x11), shared(0x22), shared(0));
+    let run = |from: Handle, to: Handle| {
+        let mut s = Stream::default();
+        s.copy_texture((from, 0, 0), [0; 3], [N, N, 1], (to, 0, 0), [0; 3]);
+        let serial = m.submit(&mut s).expect("submit a copy");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    };
+    let read = |from: Handle| {
+        run(from, out.handle);
+        let mut pixels = vec![0u8; (N * N * 4) as usize];
+        m.texture_region(out.handle, false, (N, N), pixels.as_mut_ptr(), (N * 4) as usize);
+        pixels
+    };
+    run(ones.handle, a.handle);
+    run(ones.handle, c.handle);
+    assert!(read(a.handle).iter().all(|&p| p == 0x11), "the first holds what was copied into it");
+    // Written over through the second: the second holds it, the one apart is as it was, and reading the first again
+    // is no error (what it holds is undefined).
+    run(twos.handle, b.handle);
+    assert!(read(b.handle).iter().all(|&p| p == 0x22), "the second holds what was copied into it");
+    assert!(read(c.handle).iter().all(|&p| p == 0x11), "the one placed apart was written through another");
+    let first = read(a.handle);
+    println!(
+        "the first of two textures at one offset, after the second was written: {} of {} bytes are the second's",
+        first.iter().filter(|&&p| p == 0x22).count(),
+        first.len()
+    );
+    assert_eq!(m.errors(), 0);
+    for h in [a.handle, b.handle, c.handle, ones.handle, twos.handle, out.handle, heap] {
+        m.release(h);
+    }
 }
 
 /// The present gaps' count (`pg_shown`, the bridge's): a gap counts for the
