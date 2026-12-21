@@ -672,7 +672,7 @@ mod direct {
             // was found here ([`translate`]) and does not look again (a view longer than its wrap
             // is a walk of the spans' tree). Not with the check, which is to compare two lookups.
             if mode() == Mode::On {
-                FOUND.with_borrow_mut(|f| f.push((address, size, place.clone())));
+                FOUND.with_borrow_mut(|f| f.push((address, size, epoch_before, place)));
             }
             return Err(if place.is_some() { PART } else { NO_WRAP });
         }
@@ -690,23 +690,38 @@ mod direct {
 
     thread_local! {
         /// What [`slot`] found for the views it gave to the usual way and
-        /// the usual way has not made yet: address, bytes, the place.
-        static FOUND: std::cell::RefCell<Vec<(u64, u64, Option<crate::metal::memory::Place>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// the usual way has not made yet: address, bytes, the wraps'
+        /// epoch read before the lookup, the place.
+        static FOUND: std::cell::RefCell<Vec<(u64, u64, u64, Option<crate::metal::memory::Place>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// `crate::metal::memory::translate` for a view's entry made the usual
     /// way: what [`slot`] found for the same bytes when it gave the slot
-    /// over, if it did (taken out), else a lookup.
+    /// over, if it did (taken out) and no wrap has entered since, else a
+    /// lookup; a lookup and nothing else without `=1`.
+    ///
+    /// A wrap can enter under a shared hold of `BUILDING`
+    /// (`VICTORY_MIRROR_VIEW_NOLOCK=1`). The usual way's guard against one
+    /// that enters while a slot with no wrap is being made is the wraps'
+    /// epoch, read before its lookup and again when the slot is written
+    /// (`write_made_in_stripe`): an answer found before the usual way read
+    /// its epoch would pass that guard as if it were the usual way's own,
+    /// and leave the slot empty, or cut short, beside the wrap that came
+    /// (Lada's review of da3d9cac, D.4). So what was found counts only
+    /// while the epoch is the one read before it was found.
     pub(super) fn translate(address: u64, size: u64) -> Option<crate::metal::memory::Place> {
+        if mode() != Mode::On {
+            return crate::metal::memory::translate(address, size);
+        }
         let found = FOUND.with_borrow_mut(|f| {
             if f.is_empty() {
                 return None;
             }
-            f.iter().position(|x| (x.0, x.1) == (address, size)).map(|i| f.swap_remove(i).2)
+            f.iter().position(|x| (x.0, x.1) == (address, size)).map(|i| f.swap_remove(i))
         });
         match found {
-            Some(place) => place,
-            None => crate::metal::memory::translate(address, size),
+            Some((_, _, epoch, place)) if epoch == crate::metal::memory::wrap_epoch() => place,
+            _ => crate::metal::memory::translate(address, size),
         }
     }
 
@@ -6693,6 +6708,38 @@ mod tests {
         // The slots given over for a wrap that holds part of the view, or none, were looked up once each
         // by the direct way and not again by the usual one: nothing found is left over.
         direct::all_made();
+        // What the direct way found for a slot it gave over is the usual way's only while no wrap has
+        // entered since (one can, under a shared hold of BUILDING: `VICTORY_MIRROR_VIEW_NOLOCK=1`): "no
+        // wrap" found before the wrap came is looked up again, and finds it.
+        let late = alloc();
+        let [i, generation] = super::super::inline::words(&View::Constant(late + 0x100, 256), true).expect("named whole");
+        direct::TEST_MODE.store(1, Ordering::Relaxed);
+        assert_eq!(direct::slot(i, generation, true, true).err(), Some(direct::NO_WRAP));
+        crate::metal::memory::wrap(late as usize, 1 << 16);
+        let found = direct::translate(late + 0x100, 256);
+        assert!(found.is_some(), "{name}: the wrap that entered after the direct way's lookup is not found");
+        // And "part of a wrap" found before the wrap beside it came.
+        let [pair, beside] = {
+            // SAFETY: a fresh allocation of ours, two 64 KiB halves.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            [at, at + (1 << 16)]
+        };
+        crate::metal::memory::wrap(pair as usize, 1 << 16);
+        let [i, generation] = super::super::inline::words(&View::Constant(pair + 0xff00, 512), true).expect("named whole");
+        assert_eq!(direct::slot(i, generation, true, true).err(), Some(direct::PART));
+        crate::metal::memory::wrap(beside as usize, 1 << 16);
+        let across = direct::translate(pair + 0xff00, 512).expect("wrapped");
+        assert!(across.left as u64 >= 512, "{name}: the view is cut short beside the wrap that came: {across:?}");
+        direct::all_made();
+        direct::TEST_MODE.store(0, Ordering::Relaxed);
+        for at in [late, pair, beside] {
+            crate::metal::memory::unwrap(at as usize, 0);
+        }
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(late as *mut _, 0, MEM_RELEASE);
+            VirtualFree(pair as *mut _, 0, MEM_RELEASE);
+        }
         // The check: the same slots worked out, made the usual way and compared.
         let (check_heap, checked_slots) = made_in(2);
         assert_eq!(checked_slots, usual, "{name}: with the check the slots are the usual way's");
