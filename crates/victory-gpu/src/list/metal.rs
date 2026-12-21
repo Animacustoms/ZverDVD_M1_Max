@@ -3432,7 +3432,13 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    with_state(this, |r| r.clear_target(&record, colour, rects));
+    with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
+        r.clear_target(&record, colour, rects)
+    });
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
@@ -3440,6 +3446,10 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             if !rects.is_empty()

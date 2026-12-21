@@ -754,7 +754,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if crate::list::light_sets::on() {
         for &list in lists {
             if let Some(log) = crate::list::metal::light_log(list) {
-                crate::list::light_sets::executed(log);
+                crate::list::light_sets::executed(log, queue as usize);
             }
         }
     }

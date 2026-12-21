@@ -125,8 +125,10 @@ pub(super) struct Dispatch {
     memory_unread: u64,
     choices: u64,
     unknown_slots: u64,
-    /// W's draws (the reviewer's spec_light_parallel.md): only what they may
-    /// write is kept; their reads counted.
+    /// A draw's stage of W (counted apart); and, for a dispatch that keeps
+    /// only what it may write (none now: N-560 takes draws' reads too), the
+    /// reads not taken.
+    draw: bool,
     writes_only: bool,
     reads_not_taken: u64,
 }
@@ -222,6 +224,8 @@ pub(crate) struct Chain {
     log: Vec<Piece>,
     log_frame: u64,
     other_open: bool,
+    /// The pieces were given to a submission already.
+    given: bool,
 }
 
 /// A piece of a list's work in a sampled frame.
@@ -515,7 +519,7 @@ impl Chain {
         self.other_open = false;
         if !compute {
             self.end(Some(stream));
-            // W's draws: what they may write.
+            // W's draws, what they read too (the reviewer's N-560).
             return self.other(hash, true);
         }
         if let Some(k) = chain_of(hash) {
@@ -554,13 +558,13 @@ impl Chain {
 
     /// In a sampled frame, work that is not of a chain (`what`: its
     /// program, "draw ..."; `writes_only` for draws): a dispatch to fill.
-    fn other(&mut self, what: &str, writes_only: bool) -> Option<Dispatch> {
+    fn other(&mut self, what: &str, draw: bool) -> Option<Dispatch> {
         if !crate::frame::current().is_multiple_of(8) {
             return None;
         }
         self.other_open = true;
-        let hash = if writes_only { format!("draw {what}") } else { what.to_owned() };
-        Some(Dispatch { hash, writes_only, ..Dispatch::default() })
+        let hash = if draw { format!("draw {what}") } else { what.to_owned() };
+        Some(Dispatch { hash, draw, ..Dispatch::default() })
     }
 
     fn piece(&mut self, p: Piece) {
@@ -583,8 +587,8 @@ impl Chain {
             }
         }
         for &(va, len, access) in memory {
-            match crate::metal::memory::translate(va, len) {
-                Some(p) => d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64)),
+            match crate::metal::memory::peek(va) {
+                Some((gpu, left)) => d.touch(Domain::Buffer, access, gpu, len.min(left)),
                 None => d.unknown_slots += 1,
             }
         }
@@ -593,7 +597,14 @@ impl Chain {
 
     /// The list's pieces of sampled frames, for the submission.
     pub(super) fn take_log(&mut self) -> Option<Log> {
-        (!self.log.is_empty()).then(|| Log { frame: self.log_frame, pieces: std::mem::take(&mut self.log) })
+        if self.log.is_empty() {
+            if self.given {
+                executed_again();
+            }
+            return None;
+        }
+        self.given = true;
+        Some(Log { frame: self.log_frame, pieces: std::mem::take(&mut self.log) })
     }
 
     /// The list closes: a chain under way ends with it.
@@ -628,16 +639,29 @@ impl Drop for Chain {
 struct Between {
     frame: u64,
     after_a: bool,
+    queue: usize,
     pieces: Vec<Dispatch>,
 }
 
-static BETWEEN: Mutex<Between> = Mutex::new(Between { frame: 0, after_a: false, pieces: Vec::new() });
+static BETWEEN: Mutex<Between> = Mutex::new(Between { frame: 0, after_a: false, queue: 0, pieces: Vec::new() });
+
+/// A list of a sampled frame executed again with no reset: its pieces were
+/// given at its first execution, W misses them here (N-560).
+pub(crate) fn executed_again() {
+    window().w_again += 1;
+}
 
 /// The lists of a submission, in their order (`metal::queue::execute`): W is
 /// what lies between chain A's last end and chain B's first start of a
 /// frame, through any lists; a W whose frame ends without B is counted.
-pub(crate) fn executed(log: Log) {
+pub(crate) fn executed(log: Log, queue: usize) {
     let mut b = BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the queue chain A ended on: another queue's order of calls is not the GPU's (counted).
+    if b.after_a && queue != b.queue {
+        let n = log.pieces.iter().filter(|p| matches!(p, Piece::Other(_))).count() as u64;
+        window().w_other_queue += n;
+        return;
+    }
     if b.after_a && b.frame != log.frame {
         b.after_a = false;
         b.pieces.clear();
@@ -648,6 +672,7 @@ pub(crate) fn executed(log: Log) {
             Piece::End(0) => {
                 // After A's last end: W begins (again).
                 b.after_a = true;
+                b.queue = queue;
                 b.frame = log.frame;
                 b.pieces.clear();
             }
@@ -696,6 +721,10 @@ struct Window {
     w_without_b: u64,
     w_reads_not_taken: u64,
     w_unknown: u64,
+    /// Pieces of another queue's lists while W was under way; lists of a
+    /// sampled frame executed again with no reset.
+    w_other_queue: u64,
+    w_again: u64,
     /// W's pages by address as GPU ranges, and those with no wrap now.
     w_pages: (Vec<(Domain, u64, u64)>, u64),
 }
@@ -729,7 +758,7 @@ impl Window {
     fn add_w(&mut self, pieces: Vec<Dispatch>) {
         self.w_runs += 1;
         for d in pieces {
-            let kind = if d.writes_only {
+            let kind = if d.draw {
                 1
             } else if matches!(d.hash.as_str(), "pass" | "copy" | "clear") {
                 2
@@ -779,6 +808,8 @@ impl Window {
             w_without_b: 0,
             w_reads_not_taken: 0,
             w_unknown: 0,
+            w_other_queue: 0,
+            w_again: 0,
             w_pages: (Vec::new(), 0),
         }
     }
@@ -945,7 +976,7 @@ fn w_words(w: &Window) -> String {
         "; W (between A and B, {} sampled runs): computes {}, draws {}, passes/copies/clears {}; writes {} ranges / {:.1} MiB (of it pass targets {} textures), may write {} / {:.1} MiB, reads {} / {:.1} MiB; \
          pages W wrote by address {} ranges / {:.1} MiB (snapshots of W read {}, not taken {}, with no wrap now {unwrapped}); \
          B reads ∩ W writes {} (with W's may-write {}); B writes ∩ W reads {}; B writes ∩ W writes {} (with may-write {}); B reads ∩ W's pages by address {}; \
-         W without B {}; draw reads not taken {}; W pieces not worked out {}",
+         W without B {}; draw reads not taken {}; W pieces not worked out {}; pieces of other queues left out {}; lists executed again (pieces gone) {}",
         w.w_runs,
         w.w_kinds[0],
         w.w_kinds[1],
@@ -970,6 +1001,8 @@ fn w_words(w: &Window) -> String {
         w.w_without_b,
         w.w_reads_not_taken,
         w.w_unknown,
+        w.w_other_queue,
+        w.w_again,
     );
     let b_reads = of(b, &[Read]);
     let b_any = of(b, &[Read, Written, MayWrite]);
@@ -1173,23 +1206,25 @@ mod tests {
         use Domain::{Buffer, Texture};
         let d = |hash: &str, ranges: Vec<(Domain, Access, u64, u64)>| Dispatch { hash: hash.into(), ranges, ..Dispatch::default() };
         let was = std::mem::replace(&mut *window(), Window::new());
-        *BETWEEN.lock().unwrap() = Between { frame: 0, after_a: false, pieces: Vec::new() };
+        *BETWEEN.lock().unwrap() = Between { frame: 0, after_a: false, queue: 0, pieces: Vec::new() };
         // Frame 8: before A (not W), A, then W over two lists, then B; another piece after B (not W).
-        executed(Log { frame: 8, pieces: vec![Piece::Other(d("before", vec![(Buffer, Written, 0, 10)])), Piece::Start(0), Piece::End(0), Piece::Other(d("3287", vec![(Texture, Written, 7, 8)]))] });
+        executed(Log { frame: 8, pieces: vec![Piece::Other(d("before", vec![(Buffer, Written, 0, 10)])), Piece::Start(0), Piece::End(0), Piece::Other(d("3287", vec![(Texture, Written, 7, 8)]))] }, 1);
+        // Another queue's piece meanwhile: left out, counted.
+        executed(Log { frame: 8, pieces: vec![Piece::Other(d("async", vec![(Texture, Written, 7, 8)]))] }, 2);
         executed(Log {
             frame: 8,
             pieces: vec![
                 Piece::Other(d("pass", vec![(Texture, Written, 9, 10)])),
-                Piece::Other(Dispatch { hash: "draw ab".into(), writes_only: true, reads_not_taken: 3, ranges: vec![(Buffer, MayWrite, 100, 200)], ..Dispatch::default() }),
+                Piece::Other(Dispatch { hash: "draw ab".into(), draw: true, reads_not_taken: 3, ranges: vec![(Buffer, MayWrite, 100, 200)], ..Dispatch::default() }),
                 Piece::Start(1),
                 Piece::Other(d("after", vec![(Buffer, Written, 0, 10)])),
             ],
-        });
+        }, 1);
         // Frame 16: A ends and its frame ends with no B.
-        executed(Log { frame: 16, pieces: vec![Piece::Start(0), Piece::End(0), Piece::Other(d("x", vec![]))] });
-        executed(Log { frame: 24, pieces: vec![] });
+        executed(Log { frame: 16, pieces: vec![Piece::Start(0), Piece::End(0), Piece::Other(d("x", vec![]))] }, 1);
+        executed(Log { frame: 24, pieces: vec![] }, 1);
         let mut w = std::mem::replace(&mut *window(), was);
-        assert_eq!((w.w_runs, w.w_without_b, w.w_kinds, w.w_reads_not_taken), (1, 1, [1, 1, 1], 3));
+        assert_eq!((w.w_runs, w.w_without_b, w.w_kinds, w.w_reads_not_taken, w.w_other_queue), (1, 1, [1, 1, 1], 3, 1));
         let names: Vec<&str> = w.w.iter().map(|p| p.hash.as_str()).collect();
         assert_eq!(names, ["3287", "pass", "draw ab"]);
         w.places[1] = vec![Place { hash: "8bbc".into(), ranges: vec![(Texture, Read, 7, 8), (Buffer, Read, 150, 160)] }];

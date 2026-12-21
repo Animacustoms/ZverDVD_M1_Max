@@ -1379,6 +1379,14 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     found
 }
 
+/// mac (`VICTORY_LIGHT_SETS`, log only): the GPU address of `va` and the
+/// bytes of its wrap from there, if a wrap holds it; nothing pinned, cached,
+/// counted or made resident (the reviewer's W.1).
+pub(crate) fn peek(va: u64) -> Option<(u64, u64)> {
+    let map = wraps_read_counted(false);
+    find(&map, va as usize).map(|p| (p.gpu, p.left as u64))
+}
+
 fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
