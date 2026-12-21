@@ -2770,6 +2770,40 @@ thread_local! {
     static HOLDING_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// mac (log only): this thread's [`buffer_holding`] calls answered from a
+    /// buffer's range (`VICTORY_ARGS_LEAN=2`), so far.
+    static HOLDING_RANGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// mac (log only): the calling thread's [`buffer_holding`] calls answered
+/// from a buffer's range, so far.
+pub(crate) fn holding_ranged() -> u64 {
+    HOLDING_RANGED.with(std::cell::Cell::get)
+}
+
+/// mac (`VICTORY_ARGS_LEAN=2`): a small buffer found under the map's lock,
+/// kept to answer other one-byte questions inside it: its start and end,
+/// and the start of the map's next buffer after it (`u64::MAX`: none). Kept
+/// only for a buffer that alone starts at its start.
+#[derive(Clone, Copy, Default)]
+struct HeldRange {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+impl HeldRange {
+    /// Whether the map's search for `[address, address + 1)` would give
+    /// this buffer: the search walks down from `address` over the buffers
+    /// starting in its window and takes the first that reaches the end. No
+    /// buffer starts between `start` and `address` (`address < next`), one
+    /// alone starts at `start`, it is in the window and it reaches.
+    fn answers(&self, address: u64) -> bool {
+        self.end != 0 && self.start <= address && address < self.end && address < self.next && (address + 1).saturating_sub(BIG_THRESHOLD) <= self.start
+    }
+}
+
 /// mac (log only): the calling thread's [`buffer_holding`] calls that were
 /// looked up under the map's lock, so far.
 pub(crate) fn holding_misses() -> u64 {
@@ -2778,6 +2812,11 @@ pub(crate) fn holding_misses() -> u64 {
 
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
+    buffer_holding_with(address, len, crate::args_lean::level() >= 2)
+}
+
+/// [`buffer_holding`], with or without the ranges of `VICTORY_ARGS_LEAN=2`.
+fn buffer_holding_with(address: u64, len: u64, ranges: bool) -> Option<(u64, u64)> {
     let end = address.checked_add(len.max(1))?;
     let epoch = LOOKUP_EPOCH.load(Ordering::Acquire);
     thread_local! {
@@ -2785,6 +2824,9 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         // `found_len == u64::MAX` caches a miss.
         static HOLD_CACHE: std::cell::RefCell<(u64, [(u64, u64, u64, u64); 256])> =
             const { std::cell::RefCell::new((0, [(0, 0, 0, 0); 256])) };
+        // mac (`VICTORY_ARGS_LEAN=2`): the epoch they are of, the ranges, and the place of the next one kept.
+        static HOLD_RANGES: std::cell::RefCell<(u64, [HeldRange; 8], usize)> =
+            const { std::cell::RefCell::new((0, [HeldRange { start: 0, end: 0, next: 0 }; 8], 0)) };
     }
     let slot = holding_slot(address, len);
     let cached = HOLD_CACHE.with(|c| {
@@ -2804,6 +2846,21 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     if let Some(res) = cached {
         return res;
     }
+    // mac (`VICTORY_ARGS_LEAN=2`): a question of one byte inside a buffer found before, of this epoch.
+    let ranged = ranges && len <= 1;
+    if ranged
+        && let Some(found) = HOLD_RANGES.with(|c| {
+            let mut g = c.borrow_mut();
+            if g.0 != epoch {
+                *g = (epoch, [HeldRange::default(); 8], 0);
+                return None;
+            }
+            g.1.iter().find(|r| r.answers(address)).map(|r| (r.start, r.end - r.start))
+        })
+    {
+        HOLDING_RANGED.with(|m| m.set(m.get().wrapping_add(1)));
+        return Some(found);
+    }
     // mac (log only, `VICTORY_ARGS_STATS=1` reads it): looked up under the map's lock.
     HOLDING_MISSES.with(|m| m.set(m.get().wrapping_add(1)));
     let res = {
@@ -2817,6 +2874,23 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         } else {
             None
         };
+        // mac (`VICTORY_ARGS_LEAN=2`): its range kept, if it alone starts at its start; with the next buffer's start.
+        if ranged && let Some((start, blen)) = small {
+            let mut from = map.range((start, 0)..);
+            let alone = from.next().is_some_and(|(k, _)| k.0 == start);
+            let next = from.next().map(|(k, _)| k.0);
+            if alone && next != Some(start) {
+                let kept = HeldRange { start, end: start + blen, next: next.unwrap_or(u64::MAX) };
+                HOLD_RANGES.with(|c| {
+                    let mut g = c.borrow_mut();
+                    if g.0 == epoch {
+                        let at = g.2;
+                        g.1[at] = kept;
+                        g.2 = (at + 1) % 8;
+                    }
+                });
+            }
+        }
         if small.is_some() {
             small
         } else {
@@ -5578,6 +5652,56 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(buffer_holding(base, 257), Some((base, 512)));
         unregister(2, base);
         assert_eq!(buffer_holding(base, 257), None);
+    }
+
+    /// `VICTORY_ARGS_LEAN=2`: a question of one byte is answered from the
+    /// range of a buffer found before as the map answers it: in the second
+    /// of two buffers in a row, in a buffer inside another and after it, at
+    /// a start two buffers share, and past the window of the small buffers.
+    #[test]
+    fn a_range_answers_as_the_map_does() {
+        let base = 0x7f30_0000_0000u64;
+        // Two in a row; one inside the first; two of one start; a long one (looked up among the big).
+        register(11, base, 4096);
+        register(12, base + 4096, 4096);
+        register(13, base + 1024, 512);
+        register(14, base + 0x10_0000, 2048);
+        register(15, base + 0x10_0000, 1024);
+        register(16, base + 0x20_0000, BIG_THRESHOLD * 2);
+        let asked: Vec<u64> = [
+            0, 16, 1023, 1024, 1500, 1535, 1536, 4000, 4095, 4096, 4097, 8000, 8191, 8192,
+            0x10_0000, 0x10_0000 + 1000, 0x10_0000 + 1024, 0x10_0000 + 2047, 0x10_0000 + 2048,
+            0x20_0000, 0x20_0000 + 100, 0x20_0000 + BIG_THRESHOLD, 0x20_0000 + BIG_THRESHOLD + 5, 0x20_0000 + 2 * BIG_THRESHOLD,
+        ]
+        .iter()
+        .map(|o| base + o)
+        .collect();
+        // Each on a thread of its own (the answers kept are the thread's): asked twice over, so that the
+        // second round meets the ranges the first kept; and in another order.
+        let ask = |ranges: bool, order: Vec<u64>| {
+            std::thread::spawn(move || {
+                let answers: Vec<(u64, Option<(u64, u64)>)> = order.iter().chain(order.iter()).map(|&a| (a, buffer_holding_with(a, 1, ranges))).collect();
+                (answers, holding_ranged())
+            })
+            .join()
+            .unwrap()
+        };
+        let mut back = asked.clone();
+        back.reverse();
+        // (Offsets with no neighbour asked at the same place of the exact cache would hide nothing: the
+        // ranges are asked before the lock, after the exact cache, whose second round hits anyway; so a
+        // third thread asks every other byte of the first buffer, most of them from the range.)
+        let dense: Vec<u64> = (0..4096).step_by(3).map(|o| base + o).collect();
+        for order in [asked, back, dense] {
+            let (plain, none) = ask(false, order.clone());
+            let (lean, ranged) = ask(true, order.clone());
+            assert_eq!(plain, lean);
+            assert_eq!(none, 0);
+            assert!(ranged > 0, "no question was answered from a range");
+        }
+        for (id, at) in [(11, 0), (12, 4096), (13, 1024), (14, 0x10_0000), (15, 0x10_0000), (16, 0x20_0000)] {
+            unregister(id, base + at);
+        }
     }
 
     #[test]

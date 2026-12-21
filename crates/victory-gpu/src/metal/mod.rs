@@ -890,6 +890,10 @@ impl Metal {
             if let Some(line) = crate::watch::take_lean(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_METAL_WRAP_CACHE=ring`, `=ring_check`): the kept cache of wraps by the ring of released ones.
+            if let Some(line) = memory::wrap_ring_line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.
             if let Some(line) = crate::list::light_sets::line() {
                 tracing::info!("metal: {line}");

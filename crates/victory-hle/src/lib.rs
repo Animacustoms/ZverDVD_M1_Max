@@ -12,6 +12,8 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+// mac: which variables the program reads (`VICTORY_ENV_READS=1`, log only).
+pub mod env_reads;
 pub mod modules;
 // macOS port: `VICTORY_PROMPTS`, PlayStation symbols in place of the
 // title's Xbox button pictures (from vodka-macos e64c6ae, GPL-3.0).

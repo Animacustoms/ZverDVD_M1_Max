@@ -23,7 +23,7 @@ for raw in text.split("\n"):
         only = None
         continue
     if line.startswith('case "$profile" in'):
-        in_case = True
+        in_case = "esac" not in line  # a case written whole on one line opens nothing
         continue
     if line == "esac":
         in_case, only = False, None

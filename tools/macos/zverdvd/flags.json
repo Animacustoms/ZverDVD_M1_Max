@@ -1075,10 +1075,7 @@
     "not_gives": "With MSC_FLAGS=0x487 it decides little by itself.",
     "risks": "Own cache folder (-a10): changing it means a cold cache.",
     "source": "legend 5.1, 5.3.11"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_SHADER_OPT",
@@ -1177,10 +1174,7 @@
     "not_gives": "On a warm cache it barely matters in game.",
     "risks": "A small value: a draw without its pipeline is left out (objects vanish until it is made).",
     "source": "legend 3, 5.1, 5.5.1"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_PIPELINE_WAITED_FAST",
@@ -1946,10 +1940,7 @@
     "not_gives": "—",
     "risks": "Without it the instruction is not available under Rosetta.",
     "source": "legend 5.2"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_METAL_HIGH_PRIORITY",
@@ -2068,10 +2059,7 @@
     "not_gives": "—",
     "risks": "Removing it is not advised.",
     "source": "metal-bridge.sh"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_METAL_HOLD_RELEASE",
@@ -2142,10 +2130,7 @@
     "not_gives": "Speed.",
     "risks": "Without it, garbage on screen. Do not test.",
     "source": "metal-bridge.sh"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_METAL_BUDGET_GB",
@@ -2319,10 +2304,7 @@
     "not_gives": "Serial mode as a whole is slower.",
     "risks": "None. Verdict: remove from the profile.",
     "source": "A/B 11 Dec"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_ASYNC_SUBMIT",
@@ -2547,10 +2529,7 @@
     "not_gives": "—",
     "risks": "Picture: how fast the eye adapts at low fps.",
     "source": "legend 5.2"
-   },
-   "script_profiles": [
-    "recomendado"
-   ]
+   }
   },
   {
    "name": "VICTORY_AUTO_DRIVE",
@@ -2690,7 +2669,6 @@
    "on": "1",
    "off": null,
    "default": "0",
-   "script_default": "1",
    "category": "diag",
    "status": "diag",
    "ru": {

@@ -544,6 +544,36 @@ mod slot_textures_tests {
 /// and left off without): a thread keeps a short form by shape number, and
 /// without that switch the title's shapes run to millions (every view of a
 /// buffer a shape of its own), hundreds of megabytes a thread.
+/// mac: `VICTORY_SLOT_COUNT_LOCAL=1` (off by default; an audit of the hot
+/// path of 21 December): the counts of slots made direct (by kind), given
+/// to the usual way (by why) and of kept records found
+/// (`VICTORY_HEAP_SYNC_CACHE=thread2`) are added up by each thread in cells
+/// of its own and poured into the shared counters once a sync of changed
+/// slots (`MetalHeap::sync_changed`), not written into them for every slot:
+/// about 62,000 atomic writes a frame from ten threads into one cache line.
+/// The lines say the same numbers.
+fn count_local() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SLOT_COUNT_LOCAL").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_SLOT_COUNT_LOCAL=1: the slots' counts (made direct, given, kept records found) are added up by thread and poured out once a sync");
+        }
+        on
+    })
+}
+
+/// What a thread counted in cells of its own ([`count_local`]) goes into the
+/// shared counters when this is dropped: at the end of a sync of changed slots.
+struct CountsPoured;
+
+impl Drop for CountsPoured {
+    fn drop(&mut self) {
+        direct::pour();
+        made::pour();
+    }
+}
+
 mod direct {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -805,13 +835,43 @@ mod direct {
         }
     }
 
+    thread_local! {
+        /// `VICTORY_SLOT_COUNT_LOCAL=1`: this thread's counts not poured out yet: made (2), given (4).
+        static LOCAL: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    }
+
+    fn local(at: usize) {
+        LOCAL.with(|c| {
+            let mut counts = c.get();
+            counts[at] += 1;
+            c.set(counts);
+        });
+    }
+
+    /// The thread's counts go into the shared ones (`super::CountsPoured`).
+    pub(super) fn pour() {
+        let counts = LOCAL.with(|c| c.replace([0; 6]));
+        for (shared, n) in MADE.iter().chain(&GIVEN).zip(counts) {
+            if n != 0 {
+                shared.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// A slot was made direct, of this kind.
     pub(super) fn made(slot_kind: u8) {
-        MADE[usize::from(slot_kind == kind::BUFFER)].fetch_add(1, Ordering::Relaxed);
+        let at = usize::from(slot_kind == kind::BUFFER);
+        if super::count_local() {
+            return local(at);
+        }
+        MADE[at].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A slot was given to the usual way.
     pub(super) fn given(why: usize) {
+        if super::count_local() {
+            return local(2 + why);
+        }
         GIVEN[why].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1003,6 +1063,17 @@ mod made {
         SEQ.store(seq + 1, Ordering::Release);
     }
 
+    /// The wraps released from `since` up to `now` (a reading of [`released`]),
+    /// if all of them are still remembered: none if more than the ring holds
+    /// were released since, or the ring went on over them while it was read.
+    pub(super) fn released_between(since: u64, now: u64) -> Option<Vec<u64>> {
+        if now.wrapping_sub(since) > RELEASED as u64 {
+            return None;
+        }
+        let gone = (since..now).map(|seq| RING[seq as usize % RELEASED].load(Ordering::Acquire)).collect();
+        (released().wrapping_sub(since) <= RELEASED as u64).then_some(gone)
+    }
+
     /// Whether wrap `wrap_id`, there when [`released`] was `since`, is still
     /// there as far as is remembered: not among the wraps released from then
     /// on, all of which are still remembered; and the count now.
@@ -1026,7 +1097,12 @@ mod made {
                 t.get(key)
             });
             if found.is_some() {
-                THREAD2_SAID[0].fetch_add(1, Ordering::Relaxed);
+                // mac (`VICTORY_SLOT_COUNT_LOCAL=1`): counted by the thread, poured out once a sync.
+                if super::count_local() {
+                    FOUND_LOCAL.with(|c| c.set(c.get() + 1));
+                } else {
+                    THREAD2_SAID[0].fetch_add(1, Ordering::Relaxed);
+                }
             }
             return found;
         }
@@ -1449,6 +1525,19 @@ mod made {
     /// found; times a thread let everything go; records let go with their
     /// wraps, and the walks that did it; records that took another's place.
     static THREAD2_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    thread_local! {
+        /// `VICTORY_SLOT_COUNT_LOCAL=1`: records this thread found, not poured out yet.
+        static FOUND_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The thread's count goes into the shared one (`super::CountsPoured`).
+    pub(super) fn pour() {
+        let n = FOUND_LOCAL.with(|c| c.replace(0));
+        if n != 0 {
+            THREAD2_SAID[0].fetch_add(n, Ordering::Relaxed);
+        }
+    }
 
     pub(super) fn take_thread2() -> [u64; 5] {
         std::array::from_fn(|i| THREAD2_SAID[i].swap(0, Ordering::Relaxed))
@@ -2554,6 +2643,8 @@ impl MetalHeap {
         // only), added once when the sync is done.
         use crate::metal::upload_stats::{self as stats, kind};
         let mut kinds = [0u64; kind::COUNT];
+        // mac (`VICTORY_SLOT_COUNT_LOCAL=1`): what this thread counts below is poured out when this sync ends.
+        let _poured = count_local().then_some(CountsPoured);
         // mac (`VICTORY_HEAP_SYNC_CACHE=1`, `made`): a slot whose view record
         // was made before and kept is written from that; asked, found, and
         // found no longer good (its wrap released), counted for the line.
@@ -4844,6 +4935,24 @@ pub(crate) fn forget_made(index: u32, generation: u32) {
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
 /// returned to be buried once in-flight GPU work finishes.
+/// mac (`VICTORY_METAL_WRAP_CACHE=ring`, `crate::metal::memory`): how many
+/// wraps and spans were released so far, and those released from `since` up
+/// to `now` (none if the ring of the last 256 no longer holds them all).
+pub(crate) fn wraps_released() -> u64 {
+    made::released()
+}
+
+pub(crate) fn wraps_gone_since(since: u64, now: u64) -> Option<Vec<u64>> {
+    made::released_between(since, now)
+}
+
+/// mac: a wrap was put over another that started at the same address, with
+/// no release (`WrapsTable::insert`; not known to happen): the ring of
+/// released wraps is told, so that what was kept by the old one's number goes.
+pub(crate) fn wrap_replaced(wrap_id: u64) {
+    made::wrap_gone(wrap_id);
+}
+
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
     // longer good (remembered whether or not a slot still names the wrap).

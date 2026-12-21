@@ -47,7 +47,9 @@ const SAME_DRAW: usize = 7;
 const TIMED: usize = 8;
 const PART_NS: usize = 9;
 const CLOCKS: usize = PART_NS + 4;
-const COUNTS: usize = CLOCKS + 1;
+/// `shadow::buffer_holding` calls answered from a buffer's range (`VICTORY_ARGS_LEAN=2`).
+const RANGED: usize = CLOCKS + 1;
+const COUNTS: usize = RANGED + 1;
 
 static SHARED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -70,6 +72,7 @@ pub(super) struct Probe {
     own: Own,
     timed: bool,
     misses_before: u64,
+    ranged_before: u64,
 }
 
 /// A call begins: for a dispatch or stage `stage` of a draw, of the program
@@ -99,7 +102,7 @@ pub(super) fn begin(compute: bool, stage: usize, program: usize, tables: impl It
     if timed {
         own.counts[TIMED] += 1;
     }
-    Some(Probe { own, timed, misses_before: crate::shadow::holding_misses() })
+    Some(Probe { own, timed, misses_before: crate::shadow::holding_misses(), ranged_before: crate::shadow::holding_ranged() })
 }
 
 impl Probe {
@@ -131,6 +134,7 @@ impl Drop for Probe {
     fn drop(&mut self) {
         let mut own = self.own;
         own.counts[HOLDING_MISSES] += crate::shadow::holding_misses().wrapping_sub(self.misses_before);
+        own.counts[RANGED] += crate::shadow::holding_ranged().wrapping_sub(self.ranged_before);
         if own.calls % 64 == 0 {
             for (shared, count) in SHARED.iter().zip(&mut own.counts) {
                 if *count != 0 {
@@ -161,7 +165,8 @@ fn words(frames: f64, c: [u64; COUNTS], clock_ns: u64) -> String {
         "draw arguments (VICTORY_ARGS_STATS=1): {:.0} calls a frame for draws' stages, {:.0} for dispatches; about ms a frame (every 64th \
          call timed, the clock's own time taken off): constants and user data {:.2}, root views {:.2}, the tables' walk {:.2}, changed slots \
          made in it {:.2}; root views {:.0} a frame, {:.0} of them looked up under the buffers' lock; table entries asked {:.0}, to be made \
-         {:.0}; stages with the table roots of the stage before {:.0}, with the program and table roots of the draw before {:.0}",
+         {:.0}; stages with the table roots of the stage before {:.0}, with the program and table roots of the draw before {:.0}; \
+         buffers found by a range kept (VICTORY_ARGS_LEAN=2) {:.0}",
         a(c[CALLS_DRAW]),
         a(c[CALLS_COMPUTE]),
         ms(CONSTANTS),
@@ -174,6 +179,7 @@ fn words(frames: f64, c: [u64; COUNTS], clock_ns: u64) -> String {
         a(c[DIRTY]),
         a(c[SAME_STAGE]),
         a(c[SAME_DRAW]),
+        a(c[RANGED]),
     )
 }
 
@@ -202,7 +208,11 @@ mod tests {
         assert!(line.contains("3000 calls a frame for draws' stages, 200 for dispatches"), "{line}");
         assert!(line.contains("constants and user data 0.55, root views 1.37, the tables' walk 1.37, changed slots made in it 2.19"), "{line}");
         assert!(line.contains("root views 4500 a frame, 1500 of them looked up under the buffers' lock; table entries asked 10000, to be made 2500"), "{line}");
-        assert!(line.ends_with("stages with the table roots of the stage before 1250, with the program and table roots of the draw before 500"), "{line}");
+        assert!(line.contains("stages with the table roots of the stage before 1250, with the program and table roots of the draw before 500"), "{line}");
+        assert!(line.ends_with("buffers found by a range kept (VICTORY_ARGS_LEAN=2) 0"), "{line}");
+        let mut ranged = c;
+        ranged[RANGED] = 8000;
+        assert!(words(2.0, ranged, 100).ends_with("(VICTORY_ARGS_LEAN=2) 4000"));
         assert!(words(1.0, [0; COUNTS], 100).contains("0 calls a frame"));
     }
 }

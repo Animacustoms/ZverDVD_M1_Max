@@ -98,7 +98,7 @@ Version 0.2.0 (21 December 2026) has a short main screen; everything else is und
 |---|---|
 | **Repository** | The built checkout (the folder with `tools/macos/forjavi-play.sh`). |
 | **Game** | Your copy of the game's executable. |
-| **Picture: 1080p / 720p** | 1080p passes nothing: the script's profile gives 1920x1080, the set the numbers were measured with. 720p passes `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`, the only two switches of the set that name a size; the rest of the profile is the same. 720p is lighter for the GPU and has not been measured with this set. |
+| **Picture: 1080p / 720p** | 1080p passes nothing: the script's profile gives 1920x1080, the set the numbers were measured with. 720p passes `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`, the only two switches of the set that name a size; the rest of the profile is the same. The set was measured at 1920x1080; 720p (and any other size, under Advanced) is being checked: no run of 18 to 21 December was made at it. |
 | **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1 VICTORY_PAD_REARM=1 VICTORY_PROMPTS=auto VICTORY_MOUSE=0 VICTORY_AUTO_DRIVE=0`. Leave it off for another pad or the keyboard. |
 | **Play**, **Stop**, **Copy the command** | As before; the command shown is exactly what Play runs. |
 

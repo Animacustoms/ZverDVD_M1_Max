@@ -1755,19 +1755,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. Lighter for the GPU; not measured with this set yet."
+            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p is being checked."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. Mais leve para a GPU; ainda não medido com este conjunto."
+            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p está em verificação."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Легче для видеокарты; на этом наборе ещё не измерено."
+            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p проверяется."
           }
         }
       }

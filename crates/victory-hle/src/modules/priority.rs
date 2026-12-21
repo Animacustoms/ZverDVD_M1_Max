@@ -69,7 +69,15 @@
 //!   normal. `record_feed` (V2): our DirectStorage workers and XMA decoder
 //!   run above normal (31 -> 36), level with the recording threads, and the
 //!   title's thread that orders reads, set idle (-15, 0 on macOS: the last
-//!   to get a core), runs at normal (31) and reads back idle. `record_all`
+//!   to get a core), runs at normal (31) and reads back idle.
+//!   `record_feed_pool` and `record_all_pool` (session 9: with `record_all`
+//!   the heap sync took 3.2 ms a frame more, its slots being synced by
+//!   rayon's global pool at normal, under the lifted threads): as
+//!   `record_feed` and `record_all`, and the threads of rayon's global pool
+//!   run above normal too (36), level with the recording threads. They are
+//!   in the 5 s line as "rayon N", their macOS priority read again at each
+//!   line. Not with `VICTORY_METAL_HIGH_PRIORITY=2`, which sets the pool
+//!   highest by itself (the later of the two wins). `record_all`
 //!   (V3): both. Each is lifted once, on its own thread (the frame thread at
 //!   a present, the orderer at a read it orders, ours as they start), and
 //!   only from what the title asked of it: a frame thread at anything but
@@ -107,6 +115,9 @@ pub struct Mode {
     /// With `record`: our streaming workers and XMA decoder run above
     /// normal, and the title's idle thread that orders reads at normal.
     pub feed: bool,
+    /// With `feed`: rayon's global pool (the heap sync's slots, texture
+    /// detiling) runs above normal too.
+    pub pool: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
@@ -119,7 +130,7 @@ pub(crate) const IDLE: i32 = -15;
 pub(crate) const LOWEST: i32 = -2;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false }
+    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false }
 }
 
 /// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle`, `record`,
@@ -136,6 +147,8 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
         Some("record_frame") => Mode { record: true, frame: true, ..Mode::default() },
         Some("record_feed") => Mode { record: true, feed: true, ..Mode::default() },
         Some("record_all") => Mode { record: true, frame: true, feed: true, ..Mode::default() },
+        Some("record_feed_pool") => Mode { record: true, feed: true, pool: true, ..Mode::default() },
+        Some("record_all_pool") => Mode { record: true, frame: true, feed: true, pool: true, ..Mode::default() },
         _ => Mode::default(),
     }
 }
@@ -143,18 +156,20 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
 /// The switch's value as the 5 s line names it (`record` and its kin).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn value_name(mode: Mode) -> &'static str {
-    match (mode.frame, mode.feed) {
-        (true, true) => "record_all",
-        (true, false) => "record_frame",
-        (false, true) => "record_feed",
-        (false, false) => "record",
+    match (mode.frame, mode.feed, mode.pool) {
+        (true, true, true) => "record_all_pool",
+        (false, true, true) => "record_feed_pool",
+        (true, true, false) => "record_all",
+        (true, false, _) => "record_frame",
+        (false, true, false) => "record_feed",
+        (false, false, _) => "record",
     }
 }
 
 /// The switch, read once.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let mode = *MODE.get_or_init(|| {
         let mode = parse(std::env::var("VICTORY_THREAD_PRIORITY").ok().as_deref());
         if mode != Mode::default() {
             tracing::info!(
@@ -165,12 +180,13 @@ pub(crate) fn mode() -> Mode {
                 record = mode.record,
                 frame = mode.frame,
                 feed = mode.feed,
+                pool = mode.pool,
                 halves = halves_of(mode).is_some(),
                 "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
                  streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2); \
                  record = the title's threads at normal that record command lists at above normal; \
                  frame = the title's frame thread at highest; feed = our streaming workers and XMA decoder at above normal, \
-                 the title's idle thread that orders reads at normal"
+                 the title's idle thread that orders reads at normal; pool = rayon's global pool at above normal"
             );
         }
         #[cfg(windows)]
@@ -182,7 +198,18 @@ pub(crate) fn mode() -> Mode {
             victory_gpu::on_title_present(host::presenting);
         }
         mode
-    })
+    });
+    // The pool is lifted outside the reading above (a review's note): the broadcast waits for every thread
+    // of the pool, and a thread that asks the mode meanwhile does not wait on it (it finds the flag set and goes on).
+    #[cfg(windows)]
+    if mode.pool {
+        static LIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // (A load first: the flag is written once, not at every asking of the mode.)
+        if !LIFTED.load(std::sync::atomic::Ordering::Relaxed) && !LIFTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            host::raise_pool();
+        }
+    }
+    mode
 }
 
 /// Whose lift `ab` (`VICTORY_METAL_AB`) asks for by halves with `mode`: the
@@ -758,6 +785,25 @@ mod host {
         SEEN.with(|seen| lift_from_ask(Part::Orderer, IDLE, NORMAL, seen));
     }
 
+    /// `record_feed_pool`, `record_all_pool`: every thread of rayon's global
+    /// pool runs above normal, and is in the line as "rayon".
+    pub(super) fn raise_pool() {
+        victory_gpu::pool_threads(|| raise_ours("rayon"));
+    }
+
+    /// The pool's threads read their priority as macOS has it again (the
+    /// line's thread, every 5 s).
+    fn note_pool() {
+        victory_gpu::pool_threads(|| {
+            // SAFETY: a plain query.
+            let id = unsafe { GetCurrentThreadId() };
+            let mac = victory_gpu::metal_thread_mac_priority();
+            if let Some(t) = OURS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|t| t.1 == id) {
+                t.2 = mac;
+            }
+        });
+    }
+
     /// `record_feed`: the calling thread, one of ours (`part`), runs above
     /// normal from its start on, and is said in the line.
     pub(super) fn raise_ours(part: &'static str) {
@@ -830,6 +876,9 @@ mod host {
                     let threads: Vec<(u32, Option<[u32; 2]>)> = list.iter().filter(|t| t.part == Part::Record).map(|t| (t.id, t.mac)).collect();
                     let others: Vec<_> = list.iter().filter(|t| matches!(t.part, Part::Frame | Part::Orderer)).map(|t| (t.part, t.id, t.asked, t.given(true), t.mac)).collect();
                     drop(list);
+                    if mode().pool {
+                        note_pool();
+                    }
                     let ours = OURS.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let again = AGAIN.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
@@ -1128,6 +1177,12 @@ mod tests {
         assert_eq!(feed, Mode { record: true, feed: true, ..Mode::default() });
         assert_eq!(all, Mode { record: true, frame: true, feed: true, ..Mode::default() });
         assert_eq!(parse(Some("record_both")), Mode::default());
+        // With the pool: as their kin, and rayon's pool lifted too.
+        let (feed_pool, all_pool) = (parse(Some("record_feed_pool")), parse(Some("record_all_pool")));
+        assert_eq!(feed_pool, Mode { pool: true, ..feed });
+        assert_eq!(all_pool, Mode { pool: true, ..all });
+        assert_eq!([value_name(feed_pool), value_name(all_pool)], ["record_feed_pool", "record_all_pool"]);
+        assert_eq!(parse(Some("record_pool")), Mode::default());
         assert_eq!([value_name(parse(Some("record"))), value_name(frame), value_name(feed), value_name(all)], ["record", "record_frame", "record_feed", "record_all"]);
         for mode in [frame, feed, all] {
             for asked in [IDLE, LOWEST, BELOW_NORMAL, NORMAL, ABOVE_NORMAL, HIGHEST, 15] {

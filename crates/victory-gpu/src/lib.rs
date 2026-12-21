@@ -223,6 +223,8 @@ mod delivery_log;
 mod memory_kinds;
 mod sync_census;
 mod switch;
+// mac: a draw's arguments with less work (`VICTORY_ARGS_LEAN`, off by default).
+pub(crate) mod args_lean;
 #[cfg(windows)]
 mod tdr;
 mod wait_probe;
@@ -436,6 +438,13 @@ pub(crate) fn title_present() {
     if n % 64 == 0 {
         told(n == 0);
     }
+}
+
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_feed_pool`): runs
+/// `each` once on every thread of rayon's global pool (the heap sync's
+/// slots and the textures' detiling run there), and waits for them.
+pub fn pool_threads(each: impl Fn() + Sync) {
+    rayon::broadcast(|_| each());
 }
 
 /// mac: the calling thread's priority as macOS has it, base and current

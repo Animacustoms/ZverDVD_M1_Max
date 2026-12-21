@@ -201,6 +201,10 @@ impl WrapsTable {
         }
         if let Some(old) = self.map.remove(&at) {
             self.left(at, old.len);
+            // mac (`VICTORY_METAL_WRAP_CACHE=ring`): a wrap replaced with no release (not known to happen):
+            // counted for the ring's line, and its number put in the ring of released wraps.
+            WRAP_RING_SAID[ring_said::REPLACED].fetch_add(1, Ordering::Relaxed);
+            crate::descriptor::metal::wrap_replaced(old.wrap_id);
         }
         let held = Held::of(at, &w);
         self.map.insert(at, w);
@@ -538,7 +542,9 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
             None => ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed),
         })
     });
-    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts));
+    // mac (`VICTORY_ARGS_LEAN=3`, `=check`): the places worked out from a wrap's range.
+    let ranged: [u64; 5] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
+    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts, ranged));
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
 
@@ -559,7 +565,7 @@ fn wraps_reads_text(
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<(u8, [u64; 6])>,
+    kept: Option<(u8, [u64; 6], [u64; 5])>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -571,11 +577,25 @@ fn wraps_reads_text(
         .zip(&reads)
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
-    let kept = kept.map_or_else(String::new, |(value, k)| {
+    let kept = kept.map_or_else(String::new, |(value, k, ranged)| {
+        let ranged = if ranged == [0; 5] {
+            String::new()
+        } else {
+            format!(
+                "; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given {:.0} a frame; checked against the \
+                 lookup: the same place {:.0} a frame, the same but for a pair's id given since {} in all, another object over the same memory {} in all, \
+                 another place in the same object or an object that went {} in all (given is counted with VICTORY_METAL_CORE_WAIT=1)",
+                ranged[0] as f64 / frames,
+                ranged[1] as f64 / frames,
+                ranged[4],
+                ranged[2],
+                ranged[3]
+            )
+        };
         format!(
             "; root views kept between lists (VICTORY_METAL_ROOT_KEEP={value}): found {:.0} a frame, looked up {:.0} a frame, \
              found and looked up after all (the places moved meanwhile) {} in all, the kept ones let go {:.1} times a frame \
-             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame)",
+             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame){ranged}",
             k[kept_said::FOUND] as f64 / frames,
             k[kept_said::ASKED] as f64 / frames,
             k[kept_said::LATE],
@@ -779,17 +799,134 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         } else if counting {
             ROOTS_KEPT_SAID[kept_said::ASKED].fetch_add(1, Ordering::Relaxed);
         }
+        // mac (`VICTORY_ARGS_LEAN=3`, `=check`; `crate::args_lean`): a place worked out from one found before in
+        // the same wrap, for the same title buffer. Pinned and the epochs looked at again, as the kept one above.
+        let (ranges, check) = (crate::args_lean::level() >= 3, crate::args_lean::check());
+        if kept.is_none()
+            && (ranges || check)
+            && let Some(p) = ROOTS_KEPT.with_borrow(|k| k.place_in_range(va))
+        {
+            collect(p.handle);
+            if root_stamp(keep) == stamp {
+                if check {
+                    // The whole lookup is the answer; the place worked out is compared with it.
+                    let whole = root_view_place(va).map(|(p, _)| p);
+                    lazy_sections::settle();
+                    // (Another object, a span over the same memory, has a GPU address of its own: it is
+                    // counted, not an error. The same object must give the same place.)
+                    // A span gets its pair's id later with no step of an epoch: a place that differs in
+                    // that alone is counted apart. And "another object" only while the object worked out
+                    // from is still there over the address (a place out of an object that went is an error).
+                    let said = match whole {
+                        Some(w) if w == p => kept_said::RANGE_SAME,
+                        Some(w) if (Place { id: p.id, ..w }) == p => kept_said::RANGE_ID,
+                        Some(w) if w.handle != p.handle && object_holds(&p, va) => kept_said::RANGE_OTHER,
+                        _ => {
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                                tracing::warn!(va = format_args!("{va:#x}"), worked_out = ?p, looked_up = ?whole, "VICTORY_ARGS_LEAN=check: a root view's place worked out from its wrap's range is not the lookup's place in the same object");
+                            }
+                            // (Tests run with `VICTORY_ARGS_LEAN=check` stop here.)
+                            #[cfg(test)]
+                            panic!("VICTORY_ARGS_LEAN=check: worked out {p:?}, looked up {whole:?} for {va:#x}");
+                            #[cfg_attr(test, allow(unreachable_code))]
+                            kept_said::RANGE_WRONG
+                        }
+                    };
+                    ROOTS_KEPT_SAID[said].fetch_add(1, Ordering::Relaxed);
+                    return whole;
+                }
+                // (Counted with the instrument alone, as the counts beside it.)
+                if counting {
+                    ROOTS_KEPT_SAID[kept_said::RANGE_FOUND].fetch_add(1, Ordering::Relaxed);
+                }
+                lazy_sections::settle();
+                // (Kept by its own address too: asked again, it is found at once.)
+                ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
+                return Some(p);
+            }
+        }
     }
     let found = root_view_place(va);
+    let (found, range) = (found.map(|(p, _)| p), found.and_then(|(_, range)| range));
     // mac (`VICTORY_METAL_LAZY_WRAPS`): what the lookup found still out of
     // the residency set is resident before the place goes to GPU work, the
     // wraps' lock let go (one load without the switch).
     lazy_sections::settle();
     if let (Some(stamp), Some(p)) = (stamp, found) {
         // (Kept once resident; under another stamp by now, it counts for nothing.)
-        ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
+        ROOTS_KEPT.with_borrow_mut(|k| {
+            k.keep(va, stamp, p);
+            // mac (`VICTORY_ARGS_LEAN=3`, `=check`): and with its wrap's range, for other addresses in it.
+            if let Some((first, first_end, buffer)) = range.filter(|_| crate::args_lean::level() >= 3 || crate::args_lean::check()) {
+                k.keep_range(stamp, KeptRange { first, first_end, va, place: p, buffer });
+            }
+        });
     }
     found
+}
+
+/// `VICTORY_ARGS_LEAN=check`: whether the wrap or span `place` is of is
+/// still in the wraps' map or among the spans, over `va`.
+fn object_holds(place: &Place, va: u64) -> bool {
+    let va = va as usize;
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    if map.holding(va, false).is_some_and(|held| held.wrap_id == place.wrap_id) {
+        return true;
+    }
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    spans.iter().any(|(&(start, len), w)| w.wrap_id == place.wrap_id && start <= va && va < start + len)
+}
+
+/// mac (`VICTORY_ARGS_LEAN=3`): a root view's place found by the lookup,
+/// kept with what it was found for: the wrap holding the address
+/// (`[first, first_end)`), the address, and the title buffer the lookup took
+/// its limits from (`crate::shadow::buffer_holding`'s answer).
+#[derive(Clone, Copy, Debug)]
+struct KeptRange {
+    first: u64,
+    first_end: u64,
+    va: u64,
+    place: Place,
+    buffer: Option<(u64, u64)>,
+}
+
+impl KeptRange {
+    /// The place of `va`, another address in the same wrap: the kept
+    /// place's object, the distance on. Only where the lookup would have
+    /// taken the same limits: the same title buffer holds `va` (asked of
+    /// `buffer_holding`, as the lookup asks it), and, where the limits are
+    /// a window of the address' own (a buffer over 32 MiB, or none), the
+    /// same 16 MiB chunk. And only inside the kept place's object.
+    fn place_for(&self, va: u64) -> Option<Place> {
+        const CHUNK: u64 = 16 << 20;
+        const MAX_BUF: u64 = 32 << 20;
+        if va < self.first || va >= self.first_end {
+            return None;
+        }
+        let by_chunk = self.buffer.is_none_or(|(_, len)| len > MAX_BUF);
+        if by_chunk && va & !(CHUNK - 1) != self.va & !(CHUNK - 1) {
+            return None;
+        }
+        if crate::shadow::buffer_holding(va, 1) != self.buffer {
+            return None;
+        }
+        let p = self.place;
+        let (start, end) = (self.va - p.wrap_offset, self.va + p.left as u64);
+        if va < start || va >= end {
+            return None;
+        }
+        let at = va - start;
+        Some(Place {
+            handle: p.handle,
+            offset: p.offset - p.wrap_offset + at,
+            wrap_offset: at,
+            gpu: p.gpu - p.wrap_offset + at,
+            left: (end - va) as usize,
+            id: p.id,
+            wrap_id: p.wrap_id,
+        })
+    }
 }
 
 /// mac: `VICTORY_METAL_ROOT_KEEP=1` (off by default): a thread keeps the
@@ -869,11 +1006,15 @@ struct RootsKept {
     stamp: [u64; 4],
     turn: u64,
     sets: Box<[[(u64, u64, Option<Place>); 2]]>,
+    /// mac (`VICTORY_ARGS_LEAN=3`): the wraps places were found in, of this
+    /// turn (`.0`), the one kept last at `ranges_next - 1`.
+    ranges: [(u64, Option<KeptRange>); 16],
+    ranges_next: usize,
 }
 
 impl RootsKept {
     fn new() -> Self {
-        Self { stamp: [0; 4], turn: 0, sets: Vec::new().into_boxed_slice() }
+        Self { stamp: [0; 4], turn: 0, sets: Vec::new().into_boxed_slice(), ranges: [(0, None); 16], ranges_next: 0 }
     }
 
     fn set(va: u64) -> usize {
@@ -902,6 +1043,35 @@ impl RootsKept {
             return (set[0].2, false);
         }
         (None, false)
+    }
+
+    /// The kept range of this turn whose wrap holds `va` (after [`RootsKept::find`], which moves the turn on).
+    #[cfg(test)]
+    fn in_range(&self, va: u64) -> Option<KeptRange> {
+        let turn = self.turn;
+        self.ranges.iter().find_map(|&(t, r)| r.filter(|r| t == turn && turn != 0 && r.first <= va && va < r.first_end))
+    }
+
+    /// The place of `va` from a kept range of this turn: each range whose wrap holds `va` is tried (a wrap
+    /// may be kept under two title buffers).
+    fn place_in_range(&self, va: u64) -> Option<Place> {
+        let turn = self.turn;
+        self.ranges.iter().filter(|&&(t, _)| t == turn && turn != 0).find_map(|&(_, r)| r?.place_for(va))
+    }
+
+    /// Keeps a place's range, found by a lookup begun under `stamp` (nothing
+    /// if the cache has gone on to another since, or the wrap is kept).
+    fn keep_range(&mut self, stamp: [u64; 4], range: KeptRange) {
+        if self.turn == 0 || self.stamp != stamp {
+            return;
+        }
+        let turn = self.turn;
+        if self.ranges.iter().any(|&(t, r)| t == turn && r.is_some_and(|r| r.first == range.first && r.buffer == range.buffer)) {
+            return;
+        }
+        let at = self.ranges_next % self.ranges.len();
+        self.ranges[at] = (turn, Some(range));
+        self.ranges_next = at + 1;
     }
 
     /// Keeps `place`, found for `va` by a lookup begun under `stamp`
@@ -934,13 +1104,28 @@ mod kept_said {
     pub(super) const LATE: usize = 2;
     /// Times a thread's kept places went, the stamp another.
     pub(super) const EMPTIED: usize = 3;
+    /// `VICTORY_ARGS_LEAN=3`: worked out from a place kept for the same wrap, the lock not taken.
+    pub(super) const RANGE_FOUND: usize = 4;
+    /// `VICTORY_ARGS_LEAN=check`: worked out so and the whole lookup gave the same place; another object
+    /// over the same memory (a span made since: its own handle and GPU address, the same bytes); the
+    /// same object and another place, or no place (an error).
+    pub(super) const RANGE_SAME: usize = 5;
+    pub(super) const RANGE_OTHER: usize = 6;
+    pub(super) const RANGE_WRONG: usize = 7;
+    /// `=check`: the same place but for the pair's id (a span's, given since).
+    pub(super) const RANGE_ID: usize = 8;
+    pub(super) const COUNT: usize = 9;
 }
 
 /// With `VICTORY_METAL_ROOT_KEEP=1` and `VICTORY_METAL_CORE_WAIT=1`: the
 /// kept places' counts ([`kept_said`]), all threads, since the line before.
-static ROOTS_KEPT_SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ROOTS_KEPT_SAID: [AtomicU64; kept_said::COUNT] = [const { AtomicU64::new(0) }; kept_said::COUNT];
 
-fn root_view_place(va: u64) -> Option<Place> {
+/// The place of root view `va` by the whole lookup, and with it what it was
+/// found for (the wrap holding `va` and the title buffer whose limits were
+/// taken), for `VICTORY_ARGS_LEAN=3`'s ranges.
+#[allow(clippy::type_complexity)]
+fn root_view_place(va: u64) -> Option<(Place, Option<(u64, u64, Option<(u64, u64)>)>)> {
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -1017,7 +1202,7 @@ fn root_view_place(va: u64) -> Option<Place> {
     if let Some(p) = found {
         collect(p.handle);
     }
-    found
+    found.map(|p| (p, Some((first as u64, first_end as u64, buf))))
 }
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
@@ -1223,6 +1408,125 @@ struct KeptWraps {
     frame: u64,
     last: KeptWrap,
     sets: Box<[[KeptWrap; 2]]>,
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: the count of released wraps at the last entering.
+    seen: u64,
+}
+
+/// mac: `VICTORY_METAL_WRAP_CACHE=ring` and `=ring_check` (off by default;
+/// an audit of the hot path of 21 December and its specification): a
+/// thread's kept cache of wraps lets go only the wraps that went, not all it
+/// holds whenever any wrap or span goes (52 to 58 a frame: 76 % of 69,600
+/// lookups a frame were answered from the cache, the rest under the wraps'
+/// lock). The wraps released are remembered by number in a ring of 256
+/// (`crate::descriptor::metal`'s, written at every release under the
+/// exclusive `BUILDING`, before `UNMAP_EPOCH` steps); entering the cache
+/// (under `BUILDING` held shared) reads the ring's count: the same, nothing;
+/// else the entries of the wraps released since are put out, or all of
+/// them if the ring no longer holds every one. The epoch is not asked: a
+/// release may then step it and write the ring at different times. A new
+/// frame empties the cache as before. `ring_check`: the cache works as
+/// without the switch, and a second one beside it by the ring; where the
+/// second holds what the first does not, its place is compared with the
+/// lookup's, which is given. A "wrap cache by the ring" line after the
+/// frame summary counts both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WrapRing {
+    Off,
+    Check,
+    On,
+}
+
+fn wrap_ring_of(value: Option<&str>) -> WrapRing {
+    match value.map(str::trim) {
+        Some("ring") => WrapRing::On,
+        Some("ring_check") => WrapRing::Check,
+        _ => WrapRing::Off,
+    }
+}
+
+fn wrap_ring() -> WrapRing {
+    static MODE: std::sync::OnceLock<WrapRing> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = wrap_ring_of(std::env::var("VICTORY_METAL_WRAP_CACHE").ok().as_deref());
+        if mode != WrapRing::Off {
+            tracing::info!(
+                ?mode,
+                "VICTORY_METAL_WRAP_CACHE=ring: a thread's kept cache of wraps lets go the wraps that went, by the ring of released wraps \
+                 (ring_check: beside the cache as it is, compared with the lookup); the \"wrap cache by the ring\" line counts it"
+            );
+        }
+        mode
+    })
+}
+
+/// The counts of the ring's line ([`WRAP_RING_SAID`]).
+mod ring_said {
+    /// Enterings that emptied the cache: the frame was another; the ring did not hold all released since.
+    pub(super) const NEW_FRAME: usize = 0;
+    pub(super) const NOT_HELD: usize = 1;
+    /// Entries put out by their wrap's number.
+    pub(super) const PUT_OUT: usize = 2;
+    /// `ring_check`: lookups the second cache would have answered and the first did not; of them, another place than the lookup's.
+    pub(super) const WOULD: usize = 3;
+    pub(super) const WRONG: usize = 4;
+    /// Wraps replaced with no release (`WrapsTable::insert`).
+    pub(super) const REPLACED: usize = 5;
+    pub(super) const COUNT: usize = 6;
+}
+
+static WRAP_RING_SAID: [AtomicU64; ring_said::COUNT] = [const { AtomicU64::new(0) }; ring_said::COUNT];
+
+thread_local! {
+    /// The thread's counts for the ring's line, poured out when its guard ends.
+    static WRAP_RING_OWN: std::cell::Cell<[u64; ring_said::COUNT]> = const { std::cell::Cell::new([0; ring_said::COUNT]) };
+}
+
+fn ring_count(what: usize, n: u64) {
+    WRAP_RING_OWN.with(|c| {
+        let mut own = c.get();
+        own[what] += n;
+        c.set(own);
+    });
+}
+
+fn ring_pour() {
+    let own = WRAP_RING_OWN.with(|c| c.replace([0; ring_said::COUNT]));
+    for (shared, n) in WRAP_RING_SAID.iter().zip(own) {
+        if n != 0 {
+            shared.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The line after the frame summary, `None` without the switch.
+pub(crate) fn wrap_ring_line(frames: f64) -> Option<String> {
+    let mode = wrap_ring();
+    (mode != WrapRing::Off).then(|| {
+        let c: [u64; ring_said::COUNT] = std::array::from_fn(|i| WRAP_RING_SAID[i].swap(0, Ordering::Relaxed));
+        wrap_ring_words(mode, frames.max(1.0), c)
+    })
+}
+
+fn wrap_ring_words(mode: WrapRing, frames: f64, c: [u64; ring_said::COUNT]) -> String {
+    let a = |n: u64| n as f64 / frames;
+    let check = if mode == WrapRing::Check {
+        format!(
+            "; lookups the ring's cache would have answered and the cache did not {:.0} a frame, of them another place than the lookup's {} in all",
+            a(c[ring_said::WOULD]),
+            c[ring_said::WRONG]
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "wrap cache by the ring (VICTORY_METAL_WRAP_CACHE={}): emptied {:.1} times a frame for a new frame and {:.2} for more released than the ring holds, \
+         entries put out by their wrap's number {:.1} a frame{check}; wraps replaced with no release {} in all",
+        if mode == WrapRing::Check { "ring_check" } else { "ring" },
+        a(c[ring_said::NEW_FRAME]),
+        a(c[ring_said::NOT_HELD]),
+        a(c[ring_said::PUT_OUT]),
+        c[ring_said::REPLACED],
+    )
 }
 
 impl KeptWraps {
@@ -1233,6 +1537,59 @@ impl KeptWraps {
             frame: u64::MAX,
             last: KeptWrap::default(),
             sets: vec![[KeptWrap::default(); 2]; WRAP_CACHE_SETS].into_boxed_slice(),
+            seen: 0,
+        }
+    }
+
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: before a thread's lookups, under `BUILDING` held shared. `now` is
+    /// the count of released wraps, `gone_since` the wraps released since a count (none if the ring no
+    /// longer holds them all). What it did: emptied for a new frame, emptied for the ring, how many
+    /// entries it put out.
+    fn enter_ring(&mut self, frame: u64, now: u64, gone_since: impl FnOnce(u64, u64) -> Option<Vec<u64>>) -> (bool, bool, u64) {
+        if self.stamp == 0 || self.frame != frame {
+            self.frame = frame;
+            self.stamp += 1;
+            self.seen = now;
+            return (true, false, 0);
+        }
+        if now == self.seen {
+            return (false, false, 0);
+        }
+        let Some(gone) = gone_since(self.seen, now) else {
+            self.stamp += 1;
+            self.seen = now;
+            return (false, true, 0);
+        };
+        // (`now` was read before the ring: a wrap released since is met at the next entering.)
+        self.seen = now;
+        let stamp = self.stamp;
+        let mut put_out = 0;
+        let mut out = |e: &mut KeptWrap| {
+            if e.stamp == stamp && e.wrap.end != 0 && gone.contains(&e.wrap.wrap_id) {
+                e.wrap.end = 0;
+                put_out += 1;
+            }
+        };
+        out(&mut self.last);
+        for set in self.sets.iter_mut() {
+            out(&mut set[0]);
+            out(&mut set[1]);
+        }
+        (false, false, put_out)
+    }
+
+    /// [`KeptWraps::enter_ring`] by the ring of released wraps, counted for the line.
+    fn enter_by_ring(&mut self, frame: u64) {
+        let now = crate::descriptor::metal::wraps_released();
+        let (new_frame, not_held, put_out) = self.enter_ring(frame, now, crate::descriptor::metal::wraps_gone_since);
+        if new_frame {
+            ring_count(ring_said::NEW_FRAME, 1);
+        }
+        if not_held {
+            ring_count(ring_said::NOT_HELD, 1);
+        }
+        if put_out != 0 {
+            ring_count(ring_said::PUT_OUT, put_out);
         }
     }
 
@@ -1282,6 +1639,8 @@ struct WrapCache {
     entries: [CachedWrap; 8],
     /// `VICTORY_METAL_WRAP_CACHE=1`: the kept cache, in place of `entries`.
     kept: Option<Box<KeptWraps>>,
+    /// `VICTORY_METAL_WRAP_CACHE=ring_check`: a second kept cache, by the ring, asked only to compare.
+    ring: Option<Box<KeptWraps>>,
 }
 
 impl WrapCache {
@@ -1299,6 +1658,7 @@ impl WrapCache {
                 wrap_id: 0,
             }; 8],
             kept: None,
+            ring: None,
         }
     }
 }
@@ -1326,7 +1686,18 @@ impl WrapCacheGuard {
             if c.active == 0 {
                 if kept {
                     let (epoch, frame) = (UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current());
-                    c.kept.get_or_insert_with(|| Box::new(KeptWraps::new())).enter(epoch, frame);
+                    // mac (`VICTORY_METAL_WRAP_CACHE=ring`): by the ring of released wraps, not the epoch;
+                    // `ring_check`: as ever, and a second cache by the ring beside it.
+                    let ring = wrap_ring();
+                    let cache = c.kept.get_or_insert_with(|| Box::new(KeptWraps::new()));
+                    if ring == WrapRing::On {
+                        cache.enter_by_ring(frame);
+                    } else {
+                        cache.enter(epoch, frame);
+                    }
+                    if ring == WrapRing::Check {
+                        c.ring.get_or_insert_with(|| Box::new(KeptWraps::new())).enter_by_ring(frame);
+                    }
                 } else {
                     c.kept = None;
                     c.next = 0;
@@ -1356,6 +1727,10 @@ impl Drop for WrapCacheGuard {
         if ended {
             // mac: this thread's lookups, for the frame line (`super::streaming`).
             super::streaming::flush();
+            // mac (`VICTORY_METAL_WRAP_CACHE=ring`): and its counts for the ring's line.
+            if wrap_ring() != WrapRing::Off {
+                ring_pour();
+            }
         }
     }
 }
@@ -1408,6 +1783,15 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
+    // mac (`VICTORY_METAL_WRAP_CACHE=ring_check`): what the ring's cache would have answered, to compare below.
+    let would = WRAP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.active == 0 {
+            return None;
+        }
+        let end_need = va.checked_add(len.max(1))?;
+        c.ring.as_mut()?.find(va, end_need)
+    });
     let map = wraps_read_counted(false);
     let place = find(&map, va as usize);
     let mut is_single = true;
@@ -1436,6 +1820,20 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         other => other,
     };
+    if let Some(would) = would {
+        ring_count(ring_said::WOULD, 1);
+        // The lookup's place is the answer; the ring's must be it (no place found: the wrap went, and
+        // the ring's cache still held it).
+        if found != Some(would) {
+            ring_count(ring_said::WRONG, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(va = format_args!("{va:#x}"), len, by_the_ring = ?would, looked_up = ?found, "VICTORY_METAL_WRAP_CACHE=ring_check: the ring's cache holds another place than the lookup's");
+            }
+            #[cfg(test)]
+            panic!("VICTORY_METAL_WRAP_CACHE=ring_check: by the ring {would:?}, looked up {found:?} for {va:#x}");
+        }
+    }
     if let Some(p) = found {
         collect(p.handle);
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
@@ -1453,6 +1851,9 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
                         id: p.id,
                         wrap_id: p.wrap_id,
                     };
+                    if let Some(ring) = c.ring.as_mut() {
+                        ring.keep(va, wrap);
+                    }
                     if let Some(kept) = c.kept.as_mut() {
                         kept.keep(va, wrap);
                     } else {
@@ -2043,6 +2444,9 @@ pub(crate) struct Pins {
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
+    /// mac (`VICTORY_PIN_LAST=1`): the object pinned or found pinned last. It
+    /// is in `handles`, which only gains objects until it is dropped whole.
+    last: Option<super::Handle>,
 }
 
 impl Pins {
@@ -2147,15 +2551,45 @@ fn note_miss() {
     });
 }
 
+/// mac: `VICTORY_PIN_LAST=1` (off by default; an audit of the hot path of
+/// 21 December): a segment's pins remember the object pinned last, and a
+/// lookup that finds the same one again (about 53,000 hits of a thread's
+/// wrap cache a frame, slots in a row being of one wrap) is done at one
+/// comparison, the set of pins not asked. The pins are the same: the set
+/// took no object twice before either. The idea is WinMac's (#500, its third
+/// part: the pins' most recent one).
+fn pin_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PIN_LAST").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_PIN_LAST=1: a segment's pins remember the object pinned last; a lookup that finds it again does not ask the set");
+        }
+        on
+    })
+}
+
 fn collect(handle: super::Handle) -> bool {
+    collect_with(handle, pin_last())
+}
+
+/// [`collect`], remembering the last object (`VICTORY_PIN_LAST=1`) or not.
+fn collect_with(handle: super::Handle, last: bool) -> bool {
     SINK.with(|s| {
-        if let Some(pins) = s.borrow_mut().as_mut()
-            && pins.handles.insert(handle)
-        {
-            let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = state.get_or_insert_with(PinState::default);
-            *state.counts.entry(handle).or_default() += 1;
-            return true;
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            if last {
+                // In the set already (it holds what was pinned last): nothing to do, as the insert would find.
+                if pins.last == Some(handle) {
+                    return false;
+                }
+                pins.last = Some(handle);
+            }
+            if pins.handles.insert(handle) {
+                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+                return true;
+            }
         }
         false
     })
@@ -2672,6 +3106,121 @@ mod tests {
     /// mac (`VICTORY_METAL_CORE_WAIT=1`): the wraps lock's line gives each
     /// wait per frame, its count and its longest, in the order writers, the
     /// span lookups' reads, the span under the read lock.
+    /// `VICTORY_ARGS_LEAN=3`: a place worked out from a kept one is the kept one's object the distance on,
+    /// only inside the wrap the kept one was found in, inside the object, and for the same title buffer
+    /// (here none: then also in the same 16 MiB chunk); a range is kept once a wrap and found by its turn.
+    /// `VICTORY_PIN_LAST=1`: an object found again is pinned once, as without it; the counts of the pins
+    /// are the same, and they go when the pins are dropped. A set given to another keeps what it remembers
+    /// true: what it remembers is still in it.
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: entering lets go the wraps released since the last entering and no
+    /// other; all of them when the ring does not hold every one released, or the frame is another; a wrap
+    /// that went and came again at the same addresses is found anew, as another object.
+    #[test]
+    fn a_kept_cache_lets_go_the_wraps_that_went() {
+        let wrap = |start: u64, wrap_id: u64| CachedWrap { start, end: start + 0x1_0000, base_offset: 0, base_gpu: 0x9_0000_0000 + start, handle: 100 + wrap_id, id: Some(wrap_id as u32), wrap_id };
+        let (a, b) = (0x7e10_0000_0000u64, 0x7e10_0001_0000u64);
+        let none = |_: u64, _: u64| -> Option<Vec<u64>> { panic!("the ring is not read") };
+        let mut k = KeptWraps::new();
+        assert_eq!(k.enter_ring(5, 40, none), (true, false, 0));
+        k.keep(a, wrap(a, 1));
+        k.keep(b, wrap(b, 2));
+        // (Both in their sets, the second also the one found last.)
+        assert_eq!(k.find(a + 8, a + 16).map(|p| (p.wrap_id, p.wrap_offset)), Some((1, 8)));
+        assert_eq!(k.find(b, b + 1).map(|p| p.wrap_id), Some(2));
+        // Nothing released: nothing asked of the ring, nothing let go.
+        assert_eq!(k.enter_ring(5, 40, none), (false, false, 0));
+        // Another wrap went: both stay, with the places they had.
+        assert_eq!(k.enter_ring(5, 41, |since, now| ((since, now) == (40, 41)).then(|| vec![9])), (false, false, 0));
+        assert_eq!(k.find(a + 8, a + 16).map(|p| (p.wrap_id, p.gpu)), Some((1, 0x9_0000_0000 + a + 8)));
+        assert!(k.find(b, b + 1).is_some());
+        // The second went (it is the one found last and in its set: both entries go); the first stays.
+        assert_eq!(k.enter_ring(5, 43, |since, now| ((since, now) == (41, 43)).then(|| vec![2, 7])), (false, false, 2));
+        assert_eq!(k.find(b, b + 1), None);
+        assert!(k.find(a, a + 1).is_some());
+        // It came again at the same addresses, another object: found anew.
+        k.keep(b, wrap(b, 3));
+        assert_eq!(k.find(b, b + 1).map(|p| (p.wrap_id, p.handle)), Some((3, 103)));
+        // More released than the ring holds: everything goes.
+        assert_eq!(k.enter_ring(5, 43 + 257, |_, _| None), (false, true, 0));
+        assert_eq!((k.find(a, a + 1), k.find(b, b + 1)), (None, None));
+        k.keep(a, wrap(a, 1));
+        // Another frame: everything goes, the ring not asked.
+        assert_eq!(k.enter_ring(6, 300, none), (true, false, 0));
+        assert_eq!(k.find(a, a + 1), None);
+        assert_eq!(wrap_ring_of(Some("ring")), WrapRing::On);
+        assert_eq!(wrap_ring_of(Some(" ring_check ")), WrapRing::Check);
+        assert_eq!([wrap_ring_of(Some("1")), wrap_ring_of(None)], [WrapRing::Off; 2]);
+        let line = wrap_ring_words(WrapRing::Check, 10.0, [10, 1, 250, 30_000, 0, 0]);
+        assert_eq!(
+            line,
+            "wrap cache by the ring (VICTORY_METAL_WRAP_CACHE=ring_check): emptied 1.0 times a frame for a new frame and 0.10 for more released than the ring holds, \
+             entries put out by their wrap's number 25.0 a frame; lookups the ring's cache would have answered and the cache did not 3000 a frame, of them another place \
+             than the lookup's 0 in all; wraps replaced with no release 0 in all"
+        );
+    }
+
+    #[test]
+    fn the_last_pinned_object_is_not_pinned_again() {
+        let count = |h: Handle| PIN_STATE.lock().unwrap().as_ref().and_then(|s| s.counts.get(&h).copied()).unwrap_or(0);
+        // (Handles no test's wrap has: nothing is buried under them.)
+        let (a, b) = (0x7e57_0000_0000_a001u64 as Handle, 0x7e57_0000_0000_a002u64 as Handle);
+        for last in [false, true] {
+            let (answers, pins) = collecting(|| [a, a, a, b, a, a, b].map(|h| collect_with(h, last)));
+            assert_eq!(answers, [true, false, false, true, false, false, false], "remembering the last: {last}");
+            assert!(pins.holds(a) && pins.holds(b));
+            assert_eq!((count(a), count(b)), (1, 1));
+            // Taken up again (a list's next method): the same object is still not pinned twice.
+            let mut pins = pins;
+            let again = collecting_into(&mut pins, || collect_with(b, last));
+            assert!(!again);
+            // Merged into another segment's pins that hold one of them: that one's second pin is let go.
+            let (_, mut other) = collecting(|| collect_with(a, last));
+            assert_eq!(count(a), 2);
+            other.extend_from(pins);
+            assert_eq!((count(a), count(b)), (1, 1));
+            let again = collecting_into(&mut other, || [collect_with(a, last), collect_with(b, last)]);
+            assert_eq!(again, [false, false]);
+            drop(other);
+            assert_eq!((count(a), count(b)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_root_views_place_is_worked_out_inside_its_wrap() {
+        let base = 0x7e00_4000_0000u64;
+        let place = Place { handle: 77, offset: 0x1100, wrap_offset: 0x100, gpu: 0x9000_0100, left: 0x2f00, id: Some(5), wrap_id: 9 };
+        // Found for base + 0x1100 in the wrap [base + 0x1000, base + 0x2000) of a span from base + 0x1000 on 0x3000 bytes.
+        let r = KeptRange { first: base + 0x1000, first_end: base + 0x2000, va: base + 0x1100, place, buffer: None };
+        assert_eq!(r.place_for(base + 0x1100), Some(place));
+        assert_eq!(
+            r.place_for(base + 0x1ff0),
+            Some(Place { handle: 77, offset: 0x1ff0, wrap_offset: 0xff0, gpu: 0x9000_0ff0, left: 0x2010, id: Some(5), wrap_id: 9 })
+        );
+        assert_eq!(r.place_for(base + 0x1000).map(|p| (p.wrap_offset, p.gpu, p.left)), Some((0, 0x9000_0000, 0x3000)));
+        // Outside the wrap (though inside the span), and before it.
+        assert_eq!(r.place_for(base + 0x2000), None);
+        assert_eq!(r.place_for(base + 0xfff), None);
+        // A wrap across a 16 MiB line, with no title buffer: only the kept address' chunk.
+        let line = (base + (16 << 20)) & !((16 << 20) - 1);
+        let across = KeptRange { first: line - 0x1000, first_end: line + 0x1000, va: line - 0x10, place: Place { wrap_offset: 0xff0, left: 0x1010, ..place }, buffer: None };
+        assert!(across.place_for(line - 0x20).is_some());
+        assert_eq!(across.place_for(line + 0x20), None);
+        // Under a title buffer the lookup's answer must be the kept one's.
+        let under = KeptRange { buffer: Some((base, 0x10_0000)), ..r };
+        assert_eq!(under.place_for(base + 0x1200), None, "no such buffer is registered");
+        // Kept once a wrap, found while the turn is the same.
+        let mut kept = RootsKept::new();
+        let stamp = [1, 1, 1, 1];
+        assert_eq!(kept.find(r.va, stamp), (None, false));
+        kept.keep_range(stamp, r);
+        kept.keep_range(stamp, KeptRange { va: base + 0x1200, ..r });
+        assert_eq!(kept.ranges.iter().filter(|(_, r)| r.is_some()).count(), 1);
+        assert_eq!(kept.in_range(base + 0x1800).map(|k| k.va), Some(base + 0x1100));
+        assert!(kept.in_range(base + 0x2800).is_none());
+        let _ = kept.find(r.va, [2, 1, 1, 1]);
+        assert!(kept.in_range(base + 0x1800).is_none(), "another stamp: another turn");
+    }
+
     #[test]
     fn the_wraps_lock_line_gives_each_wait_a_frame_with_its_count_and_longest() {
         let line = wraps_wait_text(10, [[30_000_000, 4, 20_000_000], [1_000_000, 200, 500_000], [0, 0, 0]]);
@@ -2706,7 +3255,7 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 5])));
         assert!(
             line.ends_with(
                 "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
@@ -2714,6 +3263,14 @@ mod tests {
                  go 12.5 times a frame (the title's buffers changed 4.0 times a frame, of them \
                  one came or went 1.5 times a frame)"
             ),
+            "{line}"
+        );
+        // `VICTORY_ARGS_LEAN=3` and `=check`: the places worked out from a wrap's range, said only when there are any.
+        assert!(!line.contains("worked out"), "{line}");
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0, 2])));
+        assert!(
+            line.ends_with("checked against the lookup: the same place 500 a frame, the same but for a pair's id given since 2 in all, another object over the same memory 3 in all, another place in the same object or an object that went 0 in all (given is counted with VICTORY_METAL_CORE_WAIT=1)")
+                && line.contains("(VICTORY_ARGS_LEAN=3, check): given 2000 a frame"),
             "{line}"
         );
     }
