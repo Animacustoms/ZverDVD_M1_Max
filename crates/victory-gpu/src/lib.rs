@@ -438,6 +438,13 @@ pub(crate) fn title_present() {
     }
 }
 
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_feed_pool`): runs
+/// `each` once on every thread of rayon's global pool (the heap sync's
+/// slots and the textures' detiling run there), and waits for them.
+pub fn pool_threads(each: impl Fn() + Sync) {
+    rayon::broadcast(|_| each());
+}
+
 /// mac: the calling thread's priority as macOS has it, base and current
 /// (`None` without the Metal bridge).
 #[cfg(windows)]
