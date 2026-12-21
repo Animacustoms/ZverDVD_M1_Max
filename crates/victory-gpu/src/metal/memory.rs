@@ -539,7 +539,7 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
         })
     });
     // mac (`VICTORY_ARGS_LEAN=3`, `=check`): the places worked out from a wrap's range.
-    let ranged: [u64; 4] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
+    let ranged: [u64; 5] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
     let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts, ranged));
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
@@ -561,7 +561,7 @@ fn wraps_reads_text(
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<(u8, [u64; 6], [u64; 4])>,
+    kept: Option<(u8, [u64; 6], [u64; 5])>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -574,14 +574,16 @@ fn wraps_reads_text(
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
     let kept = kept.map_or_else(String::new, |(value, k, ranged)| {
-        let ranged = if ranged == [0; 4] {
+        let ranged = if ranged == [0; 5] {
             String::new()
         } else {
             format!(
                 "; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given {:.0} a frame; checked against the \
-                 lookup: the same place {:.0} a frame, another object over the same memory {} in all, another place in the same object {} in all",
+                 lookup: the same place {:.0} a frame, the same but for a pair's id given since {} in all, another object over the same memory {} in all, \
+                 another place in the same object or an object that went {} in all (given is counted with VICTORY_METAL_CORE_WAIT=1)",
                 ranged[0] as f64 / frames,
                 ranged[1] as f64 / frames,
+                ranged[4],
                 ranged[2],
                 ranged[3]
             )
@@ -798,7 +800,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         let (ranges, check) = (crate::args_lean::level() >= 3, crate::args_lean::check());
         if kept.is_none()
             && (ranges || check)
-            && let Some(p) = ROOTS_KEPT.with_borrow(|k| k.in_range(va)).and_then(|r| r.place_for(va))
+            && let Some(p) = ROOTS_KEPT.with_borrow(|k| k.place_in_range(va))
         {
             collect(p.handle);
             if root_stamp(keep) == stamp {
@@ -808,9 +810,13 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     lazy_sections::settle();
                     // (Another object, a span over the same memory, has a GPU address of its own: it is
                     // counted, not an error. The same object must give the same place.)
+                    // A span gets its pair's id later with no step of an epoch: a place that differs in
+                    // that alone is counted apart. And "another object" only while the object worked out
+                    // from is still there over the address (a place out of an object that went is an error).
                     let said = match whole {
                         Some(w) if w == p => kept_said::RANGE_SAME,
-                        Some(w) if w.handle != p.handle => kept_said::RANGE_OTHER,
+                        Some(w) if (Place { id: p.id, ..w }) == p => kept_said::RANGE_ID,
+                        Some(w) if w.handle != p.handle && object_holds(&p, va) => kept_said::RANGE_OTHER,
                         _ => {
                             static SAID: AtomicU64 = AtomicU64::new(0);
                             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -826,7 +832,10 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     ROOTS_KEPT_SAID[said].fetch_add(1, Ordering::Relaxed);
                     return whole;
                 }
-                ROOTS_KEPT_SAID[kept_said::RANGE_FOUND].fetch_add(1, Ordering::Relaxed);
+                // (Counted with the instrument alone, as the counts beside it.)
+                if counting {
+                    ROOTS_KEPT_SAID[kept_said::RANGE_FOUND].fetch_add(1, Ordering::Relaxed);
+                }
                 lazy_sections::settle();
                 // (Kept by its own address too: asked again, it is found at once.)
                 ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
@@ -851,6 +860,18 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         });
     }
     found
+}
+
+/// `VICTORY_ARGS_LEAN=check`: whether the wrap or span `place` is of is
+/// still in the wraps' map or among the spans, over `va`.
+fn object_holds(place: &Place, va: u64) -> bool {
+    let va = va as usize;
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    if map.holding(va, false).is_some_and(|held| held.wrap_id == place.wrap_id) {
+        return true;
+    }
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    spans.iter().any(|(&(start, len), w)| w.wrap_id == place.wrap_id && start <= va && va < start + len)
 }
 
 /// mac (`VICTORY_ARGS_LEAN=3`): a root view's place found by the lookup,
@@ -1021,9 +1042,17 @@ impl RootsKept {
     }
 
     /// The kept range of this turn whose wrap holds `va` (after [`RootsKept::find`], which moves the turn on).
+    #[cfg(test)]
     fn in_range(&self, va: u64) -> Option<KeptRange> {
         let turn = self.turn;
         self.ranges.iter().find_map(|&(t, r)| r.filter(|r| t == turn && turn != 0 && r.first <= va && va < r.first_end))
+    }
+
+    /// The place of `va` from a kept range of this turn: each range whose wrap holds `va` is tried (a wrap
+    /// may be kept under two title buffers).
+    fn place_in_range(&self, va: u64) -> Option<Place> {
+        let turn = self.turn;
+        self.ranges.iter().filter(|&&(t, _)| t == turn && turn != 0).find_map(|&(_, r)| r?.place_for(va))
     }
 
     /// Keeps a place's range, found by a lookup begun under `stamp` (nothing
@@ -1079,7 +1108,9 @@ mod kept_said {
     pub(super) const RANGE_SAME: usize = 5;
     pub(super) const RANGE_OTHER: usize = 6;
     pub(super) const RANGE_WRONG: usize = 7;
-    pub(super) const COUNT: usize = 8;
+    /// `=check`: the same place but for the pair's id (a span's, given since).
+    pub(super) const RANGE_ID: usize = 8;
+    pub(super) const COUNT: usize = 9;
 }
 
 /// With `VICTORY_METAL_ROOT_KEEP=1` and `VICTORY_METAL_CORE_WAIT=1`: the
@@ -2957,7 +2988,7 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 4])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 5])));
         assert!(
             line.ends_with(
                 "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
@@ -2969,9 +3000,10 @@ mod tests {
         );
         // `VICTORY_ARGS_LEAN=3` and `=check`: the places worked out from a wrap's range, said only when there are any.
         assert!(!line.contains("worked out"), "{line}");
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0, 2])));
         assert!(
-            line.ends_with("; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given 2000 a frame; checked against the lookup: the same place 500 a frame, another object over the same memory 3 in all, another place in the same object 0 in all"),
+            line.ends_with("checked against the lookup: the same place 500 a frame, the same but for a pair's id given since 2 in all, another object over the same memory 3 in all, another place in the same object or an object that went 0 in all (given is counted with VICTORY_METAL_CORE_WAIT=1)")
+                && line.contains("(VICTORY_ARGS_LEAN=3, check): given 2000 a frame"),
             "{line}"
         );
     }
