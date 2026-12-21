@@ -166,7 +166,10 @@ const TEB_GS_BASE: usize = 0x16B8;
 /// written at `key`'s place (asked with the system's probes, which read
 /// under an exception handler: its query of memory does not know a
 /// pthread's values, which are not Wine's to map), and that holds the
-/// thread's block at `0x30`, as `gs:[0x30]` does.
+/// thread's block at `0x30`, as `gs:[0x30]` does. (A probe of a bad address
+/// faults under its own handler, but through our vectored one first; with
+/// the thread whose base it is stopped holding the guards' lock, that would
+/// wait for ever. No base on this Wine is bad: 29 threads of 29 in the test.)
 ///
 /// # Safety
 /// `teb` is a living thread's block.
@@ -195,8 +198,12 @@ pub fn fill_other_threads() -> (usize, usize) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+        WaitForSingleObject,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    /// `CONTEXT_CONTROL` for this processor: the least a context can be asked for.
+    const CONTEXT_CONTROL: u32 = 0x0010_0001;
     /// `SYNCHRONIZE`: the right to ask whether a thread has ended.
     const SYNCHRONIZE: u32 = 0x0010_0000;
     #[link(name = "ntdll")]
@@ -218,21 +225,37 @@ pub fn fill_other_threads() -> (usize, usize) {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return (0, 0);
+            // (How many threads there are is not known: one left stands for that.)
+            return (0, 1);
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = size_of::<THREADENTRY32>() as u32;
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             if entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId() {
-                let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | SYNCHRONIZE, 0, entry.th32ThreadID);
-                if !thread.is_null() {
+                let thread =
+                    OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, 0, entry.th32ThreadID);
+                if thread.is_null() {
+                    // (Not opened: a thread that may live with no value.)
+                    left += 1;
+                } else {
                     let fresh = Box::leak(Box::new(0usize)) as *mut usize as usize;
+                    // (Room for it in the list now: nothing is allocated while the thread stands still.)
+                    words.reserve(1);
                     let mut used = false;
                     if SuspendThread(thread) != u32::MAX {
+                        // The call comes back before the thread has stopped (under Wine it is stopped by a
+                        // signal, and goes on a while inside a system call that holds signals off): asking
+                        // for its context waits until it has.
+                        let mut context: CONTEXT = std::mem::zeroed();
+                        context.ContextFlags = CONTEXT_CONTROL;
+                        let stopped = GetThreadContext(thread, &mut context) != 0;
                         let mut basic = [0usize; 6];
                         let lives = WaitForSingleObject(thread, 0) != WAIT_OBJECT_0;
-                        if lives && NtQueryInformationThread(thread, 0, basic.as_mut_ptr().cast(), 48, std::ptr::null_mut()) >= 0 && basic[1] != 0 {
+                        if lives && !(stopped && NtQueryInformationThread(thread, 0, basic.as_mut_ptr().cast(), 48, std::ptr::null_mut()) >= 0 && basic[1] != 0) {
+                            // (Living, and not stopped for sure or its block not told: left.)
+                            left += 1;
+                        } else if lives {
                             let teb = basic[1];
                             let base = ((teb + TEB_GS_BASE) as *const usize).read_volatile();
                             if is_base(base, teb, key) {
