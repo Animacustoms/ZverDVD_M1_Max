@@ -361,6 +361,32 @@ pub fn ab_half_b() -> bool {
     frame::half_b(frame::current())
 }
 
+/// mac: what [`on_title_recording`] was given.
+static TITLE_RECORDING: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// mac: `told` is called on a thread of the title's when it first starts a
+/// command list's recording (with `true`), and at every 64th start after
+/// (with `false`): for a switch outside this crate that goes by the
+/// recording threads (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record`).
+/// Given once; nothing is counted until it is.
+pub fn on_title_recording(told: fn(bool)) {
+    let _ = TITLE_RECORDING.set(told);
+}
+
+/// mac: the calling thread starts a command list's recording
+/// ([`on_title_recording`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn title_recording() {
+    let Some(told) = TITLE_RECORDING.get() else { return };
+    thread_local! {
+        static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = STARTS.with(|s| s.replace(s.get().wrapping_add(1)));
+    if n % 64 == 0 {
+        told(n == 0);
+    }
+}
+
 /// mac: the calling thread's priority as macOS has it, base and current
 /// (`None` without the Metal bridge).
 #[cfg(windows)]

@@ -2709,6 +2709,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac (`VICTORY_THREAD_PRIORITY=record`): the thread starts a recording; nothing without the switch.
+    crate::title_recording();
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
     let reset_cpu = crate::metal::frame_thread::recording_processor();
     with_state(this, |r| {

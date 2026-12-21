@@ -406,7 +406,7 @@ pub(crate) fn module() -> HleModule {
         hle_export!(SetUnhandledExceptionFilter),
         hle_export!(SuspendThread),
     ];
-    // `VICTORY_THREAD_PRIORITY=title|title_ds|log`: the title's thread
+    // `VICTORY_THREAD_PRIORITY=title|title_ds|log|idle|record`: the title's thread
     // priorities pass through us; otherwise they go to the host as before.
     if super::priority::bound() {
         use super::priority::{GetThreadPriority, SetThreadPriority};
