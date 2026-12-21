@@ -204,7 +204,8 @@ pub(crate) fn mode() -> Mode {
     #[cfg(windows)]
     if mode.pool {
         static LIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LIFTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        // (A load first: the flag is written once, not at every asking of the mode.)
+        if !LIFTED.load(std::sync::atomic::Ordering::Relaxed) && !LIFTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
             host::raise_pool();
         }
     }
