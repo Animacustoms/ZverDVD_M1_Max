@@ -435,7 +435,7 @@ fn xma_words(voices: usize, counts: [u64; 5], takes: [u64; 2], seconds: f64, dif
     format!(
         "XMA decoder (5 s): voices enabled {voices}, audio frames decoded {:.0} a second ({:.0} of looping voices), \
          decoding {:.1} ms a second in {:.0} passes, {:.0} wakes a second; the title's takes {:.0} a second, \
-         {} in all took everything the decoder had ready with input left (the title caught up with the ring's writing){check}",
+         {} of the 5 s' took everything the decoder had ready with input left (the title caught up with the ring's writing){check}",
         per(counts[XMA_FRAMES]),
         per(counts[XMA_LOOPED]),
         per(counts[XMA_PASS_NS]) / 1e6,
