@@ -27,7 +27,8 @@ public struct ScriptProfile: Sendable, Equatable {
                 continue
             }
             if line == "fi", !inCase { only = nil; continue }
-            if line.hasPrefix(#"case "$profile" in"#) { inCase = true; continue }
+            // (A case written whole on one line, as the script's check of the profile's name, opens nothing.)
+            if line.hasPrefix(#"case "$profile" in"#) { inCase = !line.contains("esac"); continue }
             if line == "esac" { inCase = false; only = nil; continue }
             if inCase, let m = Self.match(line, #"^([a-z-]+)\)"#) {
                 only = m

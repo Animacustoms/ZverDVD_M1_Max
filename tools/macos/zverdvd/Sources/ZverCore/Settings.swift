@@ -81,6 +81,8 @@ public struct Settings: Codable, Equatable, Sendable {
         // drop): those values would now override the script's profile with an older set. They go; the paths,
         // the language, the console, the time step and the render size stay.
         if (try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 2) < 3 {
+            // (A DualSense turned on among the old switches stays on, as the new switch.)
+            if flags["VICTORY_DUALSENSE"] == "1" { dualSense = true }
             flags = [:]
             output = d.output
             uiSize = d.uiSize

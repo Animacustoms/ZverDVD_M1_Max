@@ -234,6 +234,11 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(s.flags, [:])
         XCTAssertEqual([s.output, s.uiSize, s.mipDrop], ["", "", ""])
         XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
+        XCTAssertFalse(s.dualSense)
+        let pad = #"{"repoRoot":"/r","flags":{"VICTORY_DUALSENSE":"1","VICTORY_DS_HAPTICS":"1"}}"#
+        let withPad = try JSONDecoder().decode(Settings.self, from: Data(pad.utf8))
+        XCTAssertTrue(withPad.dualSense)
+        XCTAssertEqual(withPad.flags, [:])
         var mine = Settings()
         mine.flags = ["VICTORY_HOST_DAZ": "0"]
         mine.output = "1280x720"
@@ -254,6 +259,7 @@ final class ScriptProfileTests: XCTestCase {
     /// setting met wins, as `d` sets a switch only when it is not set; values the shell works out are left.
     func testReadsTheScriptsForms() {
         let p = ScriptProfile(script: """
+        case "$profile" in recomendado|baja) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
         d() { eval "..." || export "$1=$2"; }
         # d VICTORY_COMMENTED 1
         if [ "$profile" = recomendado ]; then
@@ -292,6 +298,10 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertEqual(v["VICTORY_UI_SIZE"], "1920x1080")
         XCTAssertEqual(v["VICTORY_THREAD_PRIORITY"], "record_all")
         XCTAssertEqual(p.values(for: "baja")["VICTORY_OUTPUT"], "1280x720")
+        // The common defaults are every profile's (the script checks the profile's name in a case of one line).
+        XCTAssertEqual(p.values(for: "baja")["VICTORY_PIPELINE_WAIT_MS"], "50")
+        XCTAssertEqual(v["VICTORY_PIPELINE_WAIT_MS"], "5")
+        XCTAssertEqual(p.values(for: "baja")["WINEMSYNC"], "1")
         for (name, _) in EnvBuilder.dualSense { XCTAssertNil(v[name], name) }
     }
 
