@@ -4700,13 +4700,13 @@ static NTSTATUS skip_test(void *p)
     return 0;
 }
 // Tests of VICTORY_METAL_PRESENT_ONE_PASS and VICTORY_METAL_UPSCALER_PACK, with no window: a picture of `w` x `h`
-// noise and an overlay of noise with every alpha are shown on a target of `tw` x `th` in two passes (as without the
+// noise and an overlay of noise with every alpha (of the target's size, or `ow` x `oh`) are shown on a target of `tw` x `th` in two passes (as without the
 // switch) and in one, and read back: `one` is the largest difference of a channel between the two, of 255. For a
 // target of the picture's size: `exact`, the largest difference between the picture alone sampled and read (0: the
 // same bits), and `one_exact`, between one pass sampled and one pass read. `pack_n` colours (around every power of
 // two the word holds, and noise) are packed both ways on the GPU: `pack_differ` words differ, and of the colours
 // they unpack to the largest difference is `pack_ppm` millionths of the colour's largest channel.
-struct present_test_args { u64 w, h, tw, th, ok, one, exact, one_exact, pack_n, pack_differ, pack_ppm; };
+struct present_test_args { u64 w, h, tw, th, ok, one, exact, one_exact, pack_n, pack_differ, pack_ppm, ow, oh; };
 static const char *UPSCALE_SOURCE; // (the upscaler's passes, below)
 static uint32_t pt_noise(uint32_t *state) { *state ^= *state << 13; *state ^= *state >> 17; *state ^= *state << 5; return *state; }
 static id<MTLTexture> pt_texture(NSUInteger w, NSUInteger h, MTLPixelFormat format, uint32_t *noise, int target)
@@ -4774,7 +4774,8 @@ static NTSTATUS present_test(void *p)
         if (!sharp || !overlay_pipeline || !test_one_pipeline || (sharp_env && strcmp(sharp_env, "0") == 0)) return 0;
         uint32_t noise = 0x9e3779b9u;
         id<MTLTexture> plane = pt_texture(a->w, a->h, MTLPixelFormatRGBA8Unorm, &noise, 0);
-        id<MTLTexture> over = pt_texture(a->tw, a->th, MTLPixelFormatRGBA8Unorm, &noise, 0);
+        // (The overlay of the target's size, or of `ow` x `oh` if given: it is sampled by its own size either way.)
+        id<MTLTexture> over = pt_texture(a->ow ? a->ow : a->tw, a->oh ? a->oh : a->th, MTLPixelFormatRGBA8Unorm, &noise, 0);
         if (!plane || !over) return 0;
         const NSUInteger n = a->tw * a->th * 4;
         uint8_t *two = pt_draw(sharp, overlay_pipeline, plane, over, a->tw, a->th);

@@ -93,6 +93,9 @@ pub(crate) struct PresentTestArgs {
     pub(crate) pack_n: u64,
     pub(crate) pack_differ: u64,
     pub(crate) pack_ppm: u64,
+    /// The overlay's size; 0: the target's.
+    pub(crate) ow: u64,
+    pub(crate) oh: u64,
 }
 
 /// `tls_key` (`VICTORY_TLS_DIRECT`): `op` 0, the pthread key of the
