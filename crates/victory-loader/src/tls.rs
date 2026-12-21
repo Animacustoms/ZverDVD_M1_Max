@@ -29,8 +29,9 @@
 //! threads that were there before the key get their word and value when
 //! the key is given, written from the giving thread at the key's place
 //! from each thread's own `gs` base, which this Wine keeps in the thread's
-//! block ([`fill_other_threads`]); one whose base cannot be read so keeps
-//! an empty value and reads 0. Only the first image redirected reads so;
+//! block ([`fill_other_threads`]: believed only if the giving thread's own
+//! block names its own base there); with any thread left without a value
+//! `=1` keeps the thunks. Only the first image redirected reads so;
 //! another with static TLS keeps its thunks.
 //!
 //! `=check` keeps the thunks and has each compare the block's address it
@@ -73,6 +74,10 @@ const TEB_TLS_ARRAY: usize = 0x58;
 /// index of the image that reads through it plus one (0: no image yet).
 static DIRECT_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DIRECT_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The threads that were there before the key and whose value of it could
+/// not be written ([`fill_other_threads`], at the key's giving): with any,
+/// `=1` keeps the thunks (such a thread would read 0 in place).
+static DIRECT_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The threads' words: each thread's block (`TEB`) and the word the key's
 /// value on it points to. A thread that ends is taken out; its word is
@@ -156,28 +161,60 @@ fn word_of(teb: usize) -> usize {
 /// thread's block, as `gs:[0x30]` is.
 const TEB_GS_BASE: usize = 0x16B8;
 
+/// Whether `base` can be what a thread's block names as its `gs` base for
+/// the thread whose block is `teb`: memory that reads at `0x30` and can be
+/// written at `key`'s place (asked with the system's probes, which read
+/// under an exception handler: its query of memory does not know a
+/// pthread's values, which are not Wine's to map), and that holds the
+/// thread's block at `0x30`, as `gs:[0x30]` does.
+///
+/// # Safety
+/// `teb` is a living thread's block.
+unsafe fn is_base(base: usize, teb: usize, key: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{IsBadReadPtr, IsBadWritePtr};
+    // SAFETY: the probes fault at most under their own handler; the read follows a probe that passed.
+    unsafe {
+        base != 0
+            && base % 8 == 0
+            && IsBadReadPtr((base + 0x30) as *const c_void, 8) == 0
+            && IsBadWritePtr((base + 8 * key as usize) as *mut c_void, 8) == 0
+            && ((base + 0x30) as *const usize).read_volatile() == teb
+    }
+}
+
 /// The threads that were there before the key: each gets its word, and its
 /// value of the key is written from here, at the key's place from the
 /// thread's own `gs` base as its block names it ([`TEB_GS_BASE`]). The
-/// threads written, and those left (no base named, or not one that holds
-/// the thread's block where `gs:[0x30]` does; the base is read on trust
-/// before that: the system's own query of memory does not know a pthread's
-/// values, which are not Wine's to map, so it cannot be asked first): on those the key reads as it
-/// did, which `=check` counts. The calling thread is not among either.
+/// threads written, and those left (no base named that [`is_base`], or the
+/// thread could not be stopped): on those the key reads as it did, which
+/// `=check` counts and with which `=1` keeps the thunks. A thread is
+/// stopped while its block is read and its value written, and passed by if
+/// it has ended. The calling thread is not among either.
 #[doc(hidden)]
 pub fn fill_other_threads() -> (usize, usize) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    };
+    /// `SYNCHRONIZE`: the right to ask whether a thread has ended.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationThread(thread: *mut c_void, class: u32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
     }
     let Some(key) = direct_key() else { return (0, 0) };
+    let index = DIRECT_INDEX.load(std::sync::atomic::Ordering::Acquire).checked_sub(1);
     let (mut written, mut left) = (0, 0);
-    // SAFETY: a snapshot of threads, walked and closed; each thread's basic information (class 0: exit
-    // status, TEB, ids, affinity, priorities: 48 bytes) read through a handle of ours, closed once; the
-    // thread's block and the words its gs base names are read, and our key's value there written.
+    // The list is held throughout, so that no thread stopped below holds it; and a word is made
+    // before its thread is stopped, so that nothing is allocated while a thread that may hold the
+    // allocator's lock stands still.
+    let mut words = words();
+    // SAFETY: a snapshot of threads, walked and closed. Each thread is stopped while its block and the
+    // words its gs base names are read and our key's value there is written, so it cannot end and
+    // have them freed meanwhile; one that has ended already is passed by. Its basic information
+    // (class 0: exit status, TEB, ids, affinity, priorities: 48 bytes) is read through a handle of
+    // ours, closed once.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
@@ -188,18 +225,40 @@ pub fn fill_other_threads() -> (usize, usize) {
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             if entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId() {
-                let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
+                let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | SYNCHRONIZE, 0, entry.th32ThreadID);
                 if !thread.is_null() {
-                    let mut basic = [0usize; 6];
-                    if NtQueryInformationThread(thread, 0, basic.as_mut_ptr().cast(), 48, std::ptr::null_mut()) >= 0 && basic[1] != 0 {
-                        let teb = basic[1];
-                        let base = ((teb + TEB_GS_BASE) as *const usize).read_volatile();
-                        if base != 0 && base % 8 == 0 && ((base + 0x30) as *const usize).read_volatile() == teb {
-                            ((base + 8 * key as usize) as *mut usize).write_volatile(word_of(teb));
-                            written += 1;
-                        } else {
-                            left += 1;
+                    let fresh = Box::leak(Box::new(0usize)) as *mut usize as usize;
+                    let mut used = false;
+                    if SuspendThread(thread) != u32::MAX {
+                        let mut basic = [0usize; 6];
+                        let lives = WaitForSingleObject(thread, 0) != WAIT_OBJECT_0;
+                        if lives && NtQueryInformationThread(thread, 0, basic.as_mut_ptr().cast(), 48, std::ptr::null_mut()) >= 0 && basic[1] != 0 {
+                            let teb = basic[1];
+                            let base = ((teb + TEB_GS_BASE) as *const usize).read_volatile();
+                            if is_base(base, teb, key) {
+                                let word = match words.iter().find(|w| w.0 == teb) {
+                                    Some(w) => w.1,
+                                    None => {
+                                        used = true;
+                                        words.push((teb, fresh));
+                                        fresh
+                                    }
+                                };
+                                if let Some(index) = index {
+                                    (word as *mut usize).write_volatile(block_of(teb, index as usize));
+                                }
+                                ((base + 8 * key as usize) as *mut usize).write_volatile(word);
+                                written += 1;
+                            } else {
+                                left += 1;
+                            }
                         }
+                        ResumeThread(thread);
+                    } else {
+                        left += 1;
+                    }
+                    if !used {
+                        drop(Box::from_raw(fresh as *mut usize));
                     }
                     CloseHandle(thread);
                 }
@@ -209,6 +268,19 @@ pub fn fill_other_threads() -> (usize, usize) {
         CloseHandle(snapshot);
     }
     (written, left)
+}
+
+/// Whether what the calling thread's block names as its `gs` base
+/// ([`TEB_GS_BASE`]) is that: it [`is_base`], and `probe`, just written as
+/// the thread's value of `key` from `gs`, is read at the key's place from
+/// it. Asked once, on the thread that gives the key, before any other
+/// thread's base is believed.
+fn own_base_holds(key: u32, probe: usize) -> bool {
+    // SAFETY: this thread's block; the base it names, read after the probes of `is_base` passed.
+    unsafe {
+        let base = ((teb() + TEB_GS_BASE) as *const usize).read_volatile();
+        is_base(base, teb(), key) && ((base + 8 * key as usize) as *const usize).read_volatile() == probe
+    }
 }
 
 /// The calling thread ends: its word is filled no more.
@@ -241,11 +313,23 @@ pub fn set_direct_key(key: u32) -> Result<(), String> {
         set_key_value(key, before);
         return Err(format!("key {key}'s value written from gs read back as {read:#x}"));
     }
+    // The threads there are already are written through the gs base their blocks name: only if this
+    // thread's own block names its base so.
+    if !own_base_holds(key, probe) {
+        set_key_value(key, before);
+        return Err("this thread's block does not name its gs base where this Wine is known to keep it".into());
+    }
     DIRECT_KEY.store(key + 1, std::sync::atomic::Ordering::Release);
     thread_started();
     // The threads there are already (ours, some of which run the title's callbacks later).
     let (written, left) = fill_other_threads();
-    tracing::info!(key, written, left, "VICTORY_TLS_DIRECT: the key's value written for the threads that were there before it (left: no gs base read for them; =check counts their reads as empty)");
+    DIRECT_LEFT.store(left as u32, std::sync::atomic::Ordering::Release);
+    tracing::info!(
+        key,
+        written,
+        left,
+        "VICTORY_TLS_DIRECT: the key's value written for the threads that were there before it (with any left, =1 keeps the thunks; =check counts their reads as empty)"
+    );
     Ok(())
 }
 
@@ -303,6 +387,11 @@ fn take_direct(index: u32) -> Option<(Direct, u32)> {
         tracing::warn!("VICTORY_TLS_DIRECT: no key was given (it is the Metal bridge's: VICTORY_GPU=metal); the reads keep their thunks");
         return None;
     };
+    let left = DIRECT_LEFT.load(Acquire);
+    if direct == Direct::On && left != 0 {
+        tracing::warn!(left, "VICTORY_TLS_DIRECT=1: threads that were there before the key have no value of it, and would read 0 in place; the reads keep their thunks");
+        return None;
+    }
     let words = words();
     if DIRECT_INDEX.compare_exchange(0, index + 1, AcqRel, Acquire).is_err() {
         tracing::info!(index, "VICTORY_TLS_DIRECT: another image reads through the key already; this one keeps its thunks");
