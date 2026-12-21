@@ -1247,7 +1247,7 @@ mod tests {
         // One that cannot be made the second way says so (its container is
         // gone; the hash is that of no bytes).
         let before = counts();
-        second_half(m, &Shader::for_test("compute", super::super::Translated { host: kept[0].stages[0].0.translated().unwrap().host.clone(), used: Vec::new(), format: false }), &crate::metal::ComputePipeline { handle: kept[0].handle, threads: kept[0].threads }, &kept[0].layout);
+        second_half(m, &Shader::for_test("compute", super::super::Translated { host: kept[0].stages[0].0.translated().unwrap().host.clone(), used: Vec::new(), format: false, tables: Default::default() }), &crate::metal::ComputePipeline { handle: kept[0].handle, threads: kept[0].threads }, &kept[0].layout);
         assert_eq!(counts()[SecondMade::Failed as usize], before[SecondMade::Failed as usize] + 1);
         assert_eq!(crate::mac_switches::ab_second(), Some(Second::Loops));
     }

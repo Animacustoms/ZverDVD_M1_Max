@@ -393,6 +393,11 @@ pub(crate) struct Recording {
     wave_dry: crate::metal::barrier_stats::DryRun,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
+    /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
+    /// (taken for the call and given back); and a draw's heap handles while the heaps bound are the same.
+    lean_values: Vec<u32>,
+    lean_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
+    lean_heaps: Option<(Handle, Handle)>,
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -1526,6 +1531,23 @@ impl Recording {
     /// The view and sampler heaps' Metal twins; with no view heap bound,
     /// ours (for title memory).
     #[inline]
+    /// mac (`VICTORY_ARGS_LEAN`): [`Recording::heap_handles`], kept while the heaps bound are the same.
+    /// Kept only where both come from the bound heaps' own twins (or no sampler heap is bound): a
+    /// twin's handle is its for good, so what is kept is what would be found.
+    fn heap_handles_lean(&mut self) -> (Handle, Handle) {
+        if crate::args_lean::level() == 0 {
+            return self.heap_handles();
+        }
+        if let Some(kept) = self.lean_heaps {
+            return kept;
+        }
+        let found = self.heap_handles();
+        if self.heap_spans[0].is_some() && (self.heap_spans[1].is_some() || self.heaps[1] == 0) {
+            self.lean_heaps = Some(found);
+        }
+        found
+    }
+
     fn heap_handles(&self) -> (Handle, Handle) {
         let views = self.view_twin().map_or(0, |t| t.handle());
         let samplers = self.heap_spans[1]
@@ -1573,6 +1595,33 @@ impl Recording {
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
     ) -> bool {
+        let lean = crate::args_lean::level() > 0;
+        let ok = self.arguments_into_as(p, stage, compute, out, arg_fixes, lean);
+        // Tests run with `VICTORY_ARGS_LEAN` set make every call's arguments the plain way too and compare:
+        // the bytes and the fixes are the same (the slots the first making made are made; the uses it
+        // noted are noted once).
+        #[cfg(test)]
+        if lean {
+            let noted = self.pending_twin_uses.len();
+            let (mut plain, mut plain_fixes) = (Vec::new(), ArgFixes::new());
+            let plain_ok = self.arguments_into_as(p, stage, compute, &mut plain, &mut plain_fixes, false);
+            self.pending_twin_uses.truncate(noted);
+            assert_eq!((ok, &*out, format!("{arg_fixes:?}")), (plain_ok, &plain, format!("{plain_fixes:?}")), "VICTORY_ARGS_LEAN: a call's arguments differ");
+        }
+        ok
+    }
+
+    /// [`Recording::arguments_into`], the plain way or `lean` (`VICTORY_ARGS_LEAN`, `crate::args_lean`).
+    #[allow(clippy::too_many_arguments)]
+    fn arguments_into_as(
+        &mut self,
+        p: &crate::pipeline::metal::MetalPipeline,
+        stage: usize,
+        compute: bool,
+        out: &mut Vec<u8>,
+        arg_fixes: &mut ArgFixes,
+        lean: bool,
+    ) -> bool {
         use crate::metal::stream::ArgFix;
         out.clear();
         arg_fixes.clear();
@@ -1597,6 +1646,11 @@ impl Recording {
         if out.capacity() < 192 {
             out.reserve(192 - out.len());
         }
+        // mac (`VICTORY_ARGS_LEAN`): the view heap's twin found once for the call (the heaps bound do not
+        // change inside it), and the buffers below kept by the recording.
+        let twin_once = lean.then(|| self.view_twin());
+        let mut lean_values = if lean { std::mem::take(&mut self.lean_values) } else { Vec::new() };
+        let mut lean_places = if lean { std::mem::take(&mut self.lean_places) } else { Vec::new() };
         let seen = |v: Visibility| v == *visibility || v == Visibility::All;
         for (index, param) in p.layout.root.params.iter().enumerate() {
             // Each stage's container carries `layout.root.for_stage(*visibility)`,
@@ -1612,18 +1666,34 @@ impl Recording {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
                     let n = dwords as usize;
-                    let mut values_stack = [0u32; 64];
+                    // mac (`VICTORY_ARGS_LEAN`): only the words of this parameter are zeroed, in the
+                    // recording's buffer; else 64 words here whatever the parameter holds.
+                    let mut values_stack = std::mem::MaybeUninit::<[u32; 64]>::uninit();
                     let mut values_heap = Vec::new();
-                    let values: &mut [u32] = if n <= values_stack.len() {
-                        &mut values_stack[..n]
+                    let values: &mut [u32] = if lean {
+                        lean_values.clear();
+                        lean_values.resize(n, 0);
+                        &mut lean_values
+                    } else if n <= 64 {
+                        &mut values_stack.write([0u32; 64])[..n]
                     } else {
                         values_heap.resize(n, 0);
                         &mut values_heap
                     };
                     if binding.user_data.is_some_and(|(at, _)| at == index) {
-                        let mut rp_stack = [(0u64, None); 16];
+                        // mac (`VICTORY_ARGS_LEAN`): the places found for this parameter's root views go into the
+                        // recording's list (emptied here), not into 16 zeroed places and a list of the call's.
+                        let mut rp_stack = std::mem::MaybeUninit::<[(u64, Option<crate::metal::memory::Place>); 16]>::uninit();
+                        let rp_stack: &mut [(u64, Option<crate::metal::memory::Place>)] =
+                            if lean { &mut [] } else { &mut rp_stack.write([(0u64, None); 16])[..] };
                         let mut rp_len = 0usize;
-                        let mut rp_heap: Vec<(u64, Option<crate::metal::memory::Place>)> = Vec::new();
+                        let mut rp_heap_own: Vec<(u64, Option<crate::metal::memory::Place>)> = Vec::new();
+                        let rp_heap = if lean {
+                            lean_places.clear();
+                            &mut lean_places
+                        } else {
+                            &mut rp_heap_own
+                        };
                         for u in &t.user_data {
                             let root_addr = if u.root == RootType::Descriptor
                                 && matches!(
@@ -1674,7 +1744,7 @@ impl Recording {
                                     } else if u.dword == victory_shader::emit::ROOT_SRV_VIEW
                                         || u.dword == victory_shader::emit::ROOT_UAV_VIEW
                                     {
-                                        if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
+                                        if let Some(first) = twin_once.unwrap_or_else(|| self.view_twin()).and_then(|tw| tw.pair_first()) {
                                             arg_fixes.push(ArgFix::PairIndex {
                                                 byte,
                                                 va: address,
@@ -1716,7 +1786,7 @@ impl Recording {
                         && matches!(title_slot, Some(victory_shader::emit::DRAW_TABLE | victory_shader::emit::PULL_RECORD)))
                         || (matches!(param.kind, ParamKind::Uav) && title_slot == Some(victory_shader::emit::PULL_RING));
                     let gpu = match slot_addr {
-                        _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
+                        _ if strides => twin_once.unwrap_or_else(|| self.view_twin()).and_then(|t| t.strides()).unwrap_or(0),
                         _ if draw_table => 0,
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
@@ -1756,7 +1826,7 @@ impl Recording {
                         // Title memory: the page table, the written-pages
                         // bitmap and the view addresses (`crate::metal::pages`).
                         None => {
-                            let memory = self.view_twin().and_then(|t| t.memory());
+                            let memory = twin_once.unwrap_or_else(|| self.view_twin()).and_then(|t| t.memory());
                             let ours = if binding.memory == Some(index) {
                                 memory.map(|(table, _)| table)
                             } else if binding.memory_dirty == Some(index) {
@@ -1764,7 +1834,7 @@ impl Recording {
                             } else if binding.view_addresses == Some(index) {
                                 memory.map(|(_, addresses)| addresses)
                             } else if p.layout.marks.is_some_and(|(marks, _)| marks == index) {
-                                self.view_twin().and_then(|t| t.marks())
+                                twin_once.unwrap_or_else(|| self.view_twin()).and_then(|t| t.marks())
                             } else if p.layout.marks.is_some_and(|(_, writes)| writes == index) {
                                 crate::metal::pages::view_writes()
                             } else {
@@ -1786,6 +1856,12 @@ impl Recording {
                 probe.part(part_kind, part_started);
             }
         }
+        // mac (`VICTORY_ARGS_LEAN`): the call's buffers back to the recording (a call that stops early
+        // leaves them to be made again).
+        if lean {
+            self.lean_values = lean_values;
+            self.lean_places = lean_places;
+        }
         let tables_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
         // The stage's static samplers' table, after its parameters
         // (`descriptor::metal::static_sampler_table`).
@@ -1801,7 +1877,16 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
-        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+        // mac (`VICTORY_ARGS_LEAN`): the program's tables picked out once, not at every call.
+        let (mut picked, mut all);
+        let tables: &mut dyn Iterator<Item = &victory_shader::UsedResource> = if lean {
+            picked = translated.tables().iter();
+            &mut picked
+        } else {
+            all = translated.used.iter().filter(|u| u.root == RootType::Table);
+            &mut all
+        };
+        for u in tables {
             let resolved = match last_slot {
                 Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
                 _ => {
@@ -2290,7 +2375,7 @@ impl Recording {
         };
         let pull = if pullable && p.mesh { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
-        let heaps = self.heap_handles();
+        let heaps = self.heap_handles_lean();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
         if stages.len() < n_stages {
@@ -2891,6 +2976,7 @@ extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
     with_state(this, |r| {
         r.heaps = [0; 2];
         r.heap_spans = [None; 2];
+        r.lean_heaps = None;
         for &h in hs {
             if h.is_null() {
                 continue;

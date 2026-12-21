@@ -233,6 +233,17 @@ pub(crate) struct Translated {
     /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
     /// typed view's texture, which the mirror does not give (#35).
     pub(crate) format: bool,
+    /// mac (`VICTORY_ARGS_LEAN`): the ranges of `used` that are tables, in
+    /// its order, picked out once ([`Translated::tables`]).
+    pub(crate) tables: std::sync::OnceLock<Box<[victory_shader::UsedResource]>>,
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// The descriptor ranges the program reads from tables, in `used`'s order.
+    pub(crate) fn tables(&self) -> &[victory_shader::UsedResource] {
+        self.tables.get_or_init(|| self.used.iter().filter(|u| u.root == victory_shader::RootType::Table).copied().collect())
+    }
 }
 
 #[cfg(windows)]
@@ -500,7 +511,7 @@ fn with_resources(
     };
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
     let used = program.map(|p| p.used).unwrap_or_default();
-    Ok(Translated { host, used, format })
+    Ok(Translated { host, used, format, tables: Default::default() })
 }
 
 /// Whether console code has a buffer access with a format; code that
@@ -661,12 +672,14 @@ pub(crate) fn translate_linked(
                 host: ms_host,
                 used: ms_used,
                 format: ms_format,
+                tables: Default::default(),
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
                     format: p.translated()?.format,
+                    tables: Default::default(),
                 })),
                 _ => None,
             };
@@ -909,12 +922,14 @@ pub(crate) fn translate_merged(
                     host: ms_host,
                     used: ms.translated()?.used.clone(),
                     format: ms.translated()?.format,
+                    tables: Default::default(),
                 });
                 let pixel = match (ps, ps_host) {
                     (Some(p), Some(host)) => Some(p.with_translation(Translated {
                         host,
                         used: p.translated()?.used.clone(),
                         format: p.translated()?.format,
+                        tables: Default::default(),
                     })),
                     _ => None,
                 };

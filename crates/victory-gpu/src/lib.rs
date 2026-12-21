@@ -223,6 +223,8 @@ mod delivery_log;
 mod memory_kinds;
 mod sync_census;
 mod switch;
+// mac: a draw's arguments with less work (`VICTORY_ARGS_LEAN`, off by default).
+pub(crate) mod args_lean;
 #[cfg(windows)]
 mod tdr;
 mod wait_probe;
