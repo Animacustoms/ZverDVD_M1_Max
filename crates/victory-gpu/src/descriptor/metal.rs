@@ -901,6 +901,11 @@ mod made {
         #[test]
         fn a_record_kept_is_found_until_its_resource_or_its_wrap_is_released() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_thread() {
+                println!("SKIPPED a_record_kept_is_found_until_its_resource_or_its_wrap_is_released: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (a, b, c) = (0xfff1_0000_0000_0011u64, 0xfff1_0000_0000_0012u64, 0xfff1_0000_0000_0013u64);
             let (wrap_a, wrap_b) = (0xfff1_0000_0000_00a0u64, 0xfff1_0000_0000_00b0u64);
             let mut stale = 0;
@@ -936,6 +941,11 @@ mod made {
         #[test]
         fn a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_thread() {
+                println!("SKIPPED a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (d, wrap_d) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_00d0u64);
             let mut stale = 0;
             put(made(d, wrap_d));
@@ -956,6 +966,11 @@ mod made {
         #[test]
         fn a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_thread() {
+                println!("SKIPPED a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (e, wrap_e) = (0xfff3_0000_0000_0031u64, 0xfff3_0000_0000_00e0u64);
             let mut stale = 0;
             // The count is read before the entry is made (`MetalHeap::write_view_in_stripe`): a wrap
@@ -5503,6 +5518,11 @@ mod tests {
         // by a mark on what is kept cannot be seen. The check has its part at the end.)
         if made::checking() {
             println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE_CHECK=1 makes every slot the usual way");
+            return;
+        }
+        // (And with the threads' tables on for the process its first parts, which are the shared table's.)
+        if made::by_thread() {
+            println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
             return;
         }
         made::TEST_ON.store(true, Ordering::Relaxed);
