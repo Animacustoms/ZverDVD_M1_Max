@@ -188,6 +188,7 @@ fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostSha
         uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1857,6 +1858,7 @@ fn lower_cs32_mac(
         uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let (true, Ok(mut v)) = (
         validate,

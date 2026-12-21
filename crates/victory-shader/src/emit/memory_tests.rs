@@ -167,6 +167,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -335,6 +336,7 @@ fn program() -> HostShader {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -591,6 +593,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -738,6 +741,7 @@ fn writes_through_views_mark_their_pages() {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -1028,6 +1032,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -1146,6 +1151,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -1351,6 +1357,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         uav_writes: vs_lowered.uav_writes,
         view_marks: vs_lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
 
     let ps_words: [u32; 12] = [
@@ -1432,6 +1439,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         uav_writes: ps_lowered.uav_writes,
         view_marks: ps_lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1909,6 +1917,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
