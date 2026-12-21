@@ -9,23 +9,81 @@ struct MainView: View {
         let t = model.t
         VStack(alignment: .leading, spacing: 12) {
             MacHeader(mac: model.mac, t: t)
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 12) {
-                    consoleBox(t)
-                    graphicsBox(t)
-                    TimeStepBox(model: model)
-                }
-                .frame(width: 450)
-                VStack(alignment: .leading, spacing: 12) {
-                    pathsBox(t)
-                    presetBox(t)
-                }
-            }
+            simpleBox(t)
             runBox(t)
+            // Everything else: closed unless opened, and what it holds overrides the profile only where set.
+            DisclosureGroup(t("main.advanced"), isExpanded: $model.settings.advancedOpen) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            consoleBox(t)
+                            graphicsBox(t)
+                            TimeStepBox(model: model)
+                        }
+                        .frame(width: 450)
+                        VStack(alignment: .leading, spacing: 12) {
+                            pathsBox(t)
+                            presetBox(t)
+                            profileBox(t)
+                        }
+                    }
+                    logBox(t)
+                }
+                .padding(.top, 8)
+            }
         }
         .padding(16)
         .frame(minWidth: 1000)
         .environment(\.locale, model.lang.locale)
+    }
+
+    // MARK: The simple screen
+
+    /// The two folders, the picture's size and the pad: all a run needs.
+    private func simpleBox(_ t: Loc) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                PathRow(t: t, title: t("main.repo"), path: Binding(get: { model.settings.repoRoot }, set: { model.settings.repoRoot = $0; model.reloadCatalog() }),
+                        wine: "", placeholder: t("main.repo.placeholder")) {
+                    model.choose(file: false, start: model.settings.repoRoot)
+                }
+                PathRow(t: t, title: t("main.game"), path: $model.settings.exePath, wine: model.exeWine,
+                        placeholder: t("paths.exe.placeholder")) {
+                    model.choose(file: true, start: model.settings.exePath, types: ["exe"])
+                }
+                HStack(spacing: 16) {
+                    Picker(t("main.resolution"), selection: Binding(get: { model.resolution }, set: { model.resolution = $0 })) {
+                        Text("1080p").tag("1080p")
+                        Text("720p").tag("720p")
+                        if model.resolution == "other" { Text(model.effectiveOutput).tag("other") }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 300)
+                    Toggle("DualSense", isOn: $model.settings.dualSense)
+                        .help(t("main.dualsense.help"))
+                    Spacer()
+                }
+                Text(t(model.resolution == "720p" ? "main.resolution.note.720" : "main.resolution.note.1080"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(t("main.profile.note", model.settings.profile, model.scriptValues.count))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// What the script's profile sets by itself, read from the script: every switch of the set, to be seen.
+    private func profileBox(_ t: Loc) -> some View {
+        GroupBox(t("main.profile.title", model.settings.profile, model.scriptValues.count)) {
+            ScrollView {
+                Text(model.scriptValues.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n"))
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 150)
+        }
     }
 
     // MARK: Console
@@ -60,7 +118,7 @@ struct MainView: View {
                 GridRow {
                     Text(t("graphics.output"))
                     Picker("", selection: $model.settings.output) {
-                        Text(t("graphics.output.script", model.settings.profile == "ultra-calidad" ? "1920x1080" : "1280x720")).tag("")
+                        Text(t("graphics.output.script", model.scriptOutput)).tag("")
                         ForEach(LauncherModel.modes, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
@@ -69,7 +127,7 @@ struct MainView: View {
                 GridRow {
                     Text(t("graphics.ui"))
                     Picker("", selection: $model.settings.uiSize) {
-                        Text(t("graphics.ui.unset")).tag("")
+                        Text(model.scriptValues["VICTORY_UI_SIZE"].map { t("graphics.output.script", $0) } ?? t("graphics.ui.unset")).tag("")
                         ForEach(LauncherModel.modes, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
@@ -92,7 +150,7 @@ struct MainView: View {
                 GridRow {
                     Text(t("graphics.textures"))
                     Picker("", selection: $model.settings.mipDrop) {
-                        Text(t("graphics.textures.script")).tag("")
+                        Text(t("graphics.output.script", model.scriptMipDrop)).tag("")
                         Text(t("graphics.textures.0")).tag("0")
                         Text(t("graphics.textures.1")).tag("1")
                         Text(t("graphics.textures.2")).tag("2")
@@ -111,10 +169,6 @@ struct MainView: View {
     private func pathsBox(_ t: Loc) -> some View {
         GroupBox(t("paths.title")) {
             VStack(alignment: .leading, spacing: 8) {
-                PathRow(t: t, title: t("paths.exe"), path: $model.settings.exePath, wine: model.exeWine,
-                        placeholder: t("paths.exe.placeholder")) {
-                    model.choose(file: true, start: model.settings.exePath, types: ["exe"])
-                }
                 PathRow(t: t, title: t("paths.data"), path: $model.settings.dataDir,
                         wine: model.settings.dataDir.isEmpty ? "" : Wine.path(model.settings.dataDir, prefix: model.prefix),
                         placeholder: t("paths.data.placeholder")) {
@@ -228,19 +282,24 @@ struct MainView: View {
                     .padding(6)
                     .background(Color(nsColor: .textBackgroundColor))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
-                if !model.output.isEmpty {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            Text(model.output.suffix(200).joined(separator: "\n"))
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Color.clear.frame(height: 1).id("end")
-                        }
-                        .frame(height: 110)
-                        .onChange(of: model.output.count) { proxy.scrollTo("end") }
-                    }
+            }
+        }
+    }
+
+    /// The run's output, in Advanced.
+    @ViewBuilder
+    private func logBox(_ t: Loc) -> some View {
+        if !model.output.isEmpty {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(model.output.suffix(200).joined(separator: "\n"))
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Color.clear.frame(height: 1).id("end")
                 }
+                .frame(height: 110)
+                .onChange(of: model.output.count) { proxy.scrollTo("end") }
             }
         }
     }
@@ -257,7 +316,7 @@ struct PathRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title).frame(width: 80, alignment: .leading)
+                Text(title).frame(width: 100, alignment: .leading)
                 TextField(placeholder, text: $path).textFieldStyle(.roundedBorder)
                 Button(t("paths.choose")) { if let p = choose() { path = p } }
                 Button { path = "" } label: { Image(systemName: "xmark.circle") }
@@ -265,7 +324,7 @@ struct PathRow: View {
             }
             if !wine.isEmpty {
                 Text("Wine: \(wine)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                    .padding(.leading, 88).lineLimit(1).truncationMode(.middle)
+                    .padding(.leading, 108).lineLimit(1).truncationMode(.middle)
             }
         }
     }

@@ -1,10 +1,10 @@
 {
- "version": 2,
- "updated": "2026-12-11",
+ "version": 3,
+ "updated": "2026-12-21",
  "provisional_note": {
-  "ru": "Каталог для v0.1.0: серия A/B на M1 Max для этой версии закончена. Цифры — только измеренные, с источником; «A/B 11.12» — ab_results.md (база base2: base_plus6 ×2 + base2_long, шум ~2,3 мс кадра и ~3,2 мс gpu_ms на забег), «легенда» — m1max-legend.md (старые сборки, с текущими числами не сравнивать). «Не доказан» — эффект не вышел за шум или не мерился.",
-  "pt-BR": "Catálogo da v0.1.0: a série A/B no M1 Max para esta versão terminou. Só números medidos, com fonte; «A/B 11/12» — ab_results.md (base base2: base_plus6 ×2 + base2_long, ruído ~2,3 ms de quadro e ~3,2 ms de gpu_ms por execução), «legenda» — m1max-legend.md (builds antigos, não comparar com os números atuais). «Não comprovado» — o efeito não passou do ruído ou não foi medido.",
-  "en-GB": "Catalogue for v0.1.0: the A/B series on the M1 Max is finished for this version. Measured numbers only, with their source; «A/B 11 Dec» — ab_results.md (base base2: base_plus6 ×2 + base2_long, noise ~2.3 ms of frame and ~3.2 ms of gpu_ms a run), «legend» — m1max-legend.md (older builds, not comparable with today's numbers). «Unproven» — the effect stayed within the noise or was not measured."
+  "ru": "Каталог для v0.2.0. Набор ключей теперь задаёт сам скрипт запуска (профиль recomendado, набор 21 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.2.0. O conjunto de opções agora é definido pelo próprio script de execução (perfil recomendado, conjunto de 21 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.2.0. The set of switches is now the launch script's own (the recomendado profile, the set of 21 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {
@@ -240,7 +240,11 @@
     "not_gives": "Does not touch render or streaming.",
     "risks": "With 0, CONCURRENT_PIPES, CONCURRENT_RUN and SERIAL_NO_BARRIER do nothing. The serial run of 11 Dec had 2 × code 3 (9.1 min, 18.2 GiB).",
     "source": "A/B 11 Dec (serial); legend 5.3.1"
-   }
+   },
+   "script_default": "0",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_MESH_PULL",
@@ -285,7 +289,11 @@
     "not_gives": "Not all gain: without it compute −6.9 ms but render +5.9 ms (A/B 11 Dec).",
     "risks": "Needs MSC_FLAGS=0x487. Overshadows MERGE_DRAWS and limits MERGE_PASSES (legend 5.3).",
     "source": "A/B 11 Dec (no_mesh_pull); legend 1, 5.1"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_MESH_PULL_AHEAD",
@@ -330,7 +338,11 @@
     "not_gives": "No ring overflow was seen at 512 MiB either.",
     "risks": "A code 3 suspect; +0.5 GiB of memory.",
     "source": "legend 1, 5.1; ab_results section 8"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_MESH_PULL_SORT",
@@ -441,7 +453,11 @@
     "not_gives": "A pass with our pass prep is not merged; with MESH_PULL most are like that.",
     "risks": "Low.",
     "source": "A/B 11 Dec; legend 2, 5.3.3"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_RR_FRAG_WAIT",
@@ -518,7 +534,11 @@
     "not_gives": "No proven gain at 1080p. The sign depends on the scene. rend_ms is no measure for it: at level 3 it includes overlapped waiting.",
     "risks": "Turning it off is safe (it is the default). Kept in the v0.1.0 base: the base was measured with it. In v0.1.1 it goes only together with CLAMP_NO_SPLIT.",
     "source": "A/B 11 Dec (no_rr_frag, no_rr_frag_day ×2); ab_results 00.5, 0.6"
-   }
+   },
+   "script_default": "3",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_CLAMP_NO_SPLIT",
@@ -551,7 +571,11 @@
     "not_gives": "No proven gain: the ~2 ms expected cannot be told apart in one short run.",
     "risks": "Relies on a barrier ordering the read of indirect arguments; the bridge's own comment says otherwise. A code 3 at load happened without it too (no_clamp_nosplit, 1.3 min) — it is not the cause; there are no data on failures at minutes 9–16. In v0.1.1 it goes only together with RR_FRAG_WAIT.",
     "source": "A/B 11 Dec (no_clamp_nosplit); ab_results 00.6; legend 5.1, 5.6"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_HALVES_GROUP_SKIP",
@@ -595,7 +619,11 @@
     "not_gives": "—",
     "risks": "Low. Changing it means a cold shader cache.",
     "source": "legend 1, 5.1"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_HALVES_WALK",
@@ -696,7 +724,11 @@
     "not_gives": "Did not move fragment time.",
     "risks": "Changing it means a cold cache (a second run is needed).",
     "source": "legend 1, 5.1"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_FAST_MINMAX",
@@ -740,7 +772,11 @@
     "not_gives": "1–2 ms not reproduced in a long run.",
     "risks": "Changing it means a cold cache.",
     "source": "legend 1, 2, 5.1; A/B 11 Dec (no_shader_extras)"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_HALVES_FAST_FIRST",
@@ -784,7 +820,11 @@
     "not_gives": "—",
     "risks": "Changing it means a cold cache.",
     "source": "legend 2, 5.1; A/B 11 Dec"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_MSC_STAGE_FLAGS",
@@ -817,7 +857,11 @@
     "not_gives": "—",
     "risks": "Its own cache folder (-s1): changing it means a cold Metal cache.",
     "source": "legend 2, 5.1, 5.3.11"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_RT_LAZY_USAGE",
@@ -850,7 +894,11 @@
     "not_gives": "Legend: 76.70 against 77.00.",
     "risks": "A code 3 suspect (promotion to a copy).",
     "source": "legend 2, 5.1; A/B 11 Dec"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_F16_HOST",
@@ -883,7 +931,11 @@
     "not_gives": "—",
     "risks": "Picture: the code comment says the converter rounds f32→f16 by truncation, «must stay off». Picture risk not assessed. Changing it means a cold cache.",
     "source": "A/B 11 Dec (no_f16_mul_r2); legend 5.1"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_LEGACY_MUL",
@@ -932,7 +984,11 @@
     "not_gives": "—",
     "risks": "Picture: not exact (0 × inf = NaN), the log writes WARN; mask 0x487 has no bit 32, so a NaN is never cleared. Changing it means a cold cache.",
     "source": "A/B 11 Dec; legend 5.1"
-   }
+   },
+   "script_default": "plain",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_MSC_FLAGS",
@@ -981,7 +1037,11 @@
     "not_gives": "Not a tuning lever.",
     "risks": "Changing it means a cold Metal cache (own folder -m487). FAST_IR is forbidden.",
     "source": "legend 2, 5.1, 5.3.2, 5.3.11"
-   }
+   },
+   "script_default": "0x487",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_MSC_APPLE10_FLAGS",
@@ -1015,7 +1075,10 @@
     "not_gives": "With MSC_FLAGS=0x487 it decides little by itself.",
     "risks": "Own cache folder (-a10): changing it means a cold cache.",
     "source": "legend 5.1, 5.3.11"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_SHADER_OPT",
@@ -1086,7 +1149,7 @@
    "name": "VICTORY_PIPELINE_WAIT_MS",
    "type": "int",
    "default": "500",
-   "script_default": "50",
+   "script_default": "5",
    "min": 0,
    "max": 500,
    "category": "shaders",
@@ -1114,7 +1177,10 @@
     "not_gives": "On a warm cache it barely matters in game.",
     "risks": "A small value: a draw without its pipeline is left out (objects vanish until it is made).",
     "source": "legend 3, 5.1, 5.5.1"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_PIPELINE_WAITED_FAST",
@@ -1185,7 +1251,11 @@
     "not_gives": "Does nothing on the GPU. No frame gain proven in one run.",
     "risks": "WRAP_CACHE is a code 3 suspect (13.5 min without it, no code 3 — too little to tell). Without UPLOAD_QUEUE, VIEWED_FAST does less. A code 9 during play happened both with it and without it.",
     "source": "A/B 11 Dec (no_stream_fast); ab_results 00.4; legend 5.1, 5.3.5, 5.3.7"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_WRAP_DIR",
@@ -1393,7 +1463,11 @@
     "not_gives": "—",
     "risks": "Silently falls back to single takes with VICTORY_HOT_OPEN or VICTORY_NMT_PAGES.",
     "source": "legend 5.1, 5.3.6; compare.py 10–11 Dec"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_DETILE_FAST",
@@ -1426,7 +1500,11 @@
     "not_gives": "Frame −1.4 ms — noise; a frame gain is not proven.",
     "risks": "Low.",
     "source": "A/B 11 Dec (base_plus4 against base_plus6)"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_BG_REFRESH",
@@ -1459,7 +1537,11 @@
     "not_gives": "Frame — noise. Legend 10 Dec: submit still waited 7.1 ms a frame for the background look.",
     "risks": "With DIRECT_READ, the game freeing memory waits for readers to leave (watch «frees that waited»).",
     "source": "A/B 11 Dec; legend 5.1, 5.3.8–9"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_DIRECT_READ",
@@ -1492,7 +1574,11 @@
     "not_gives": "—",
     "risks": "With BG_REFRESH: see BG_REFRESH.",
     "source": "legend 5.1; compare.py"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_VIEWED_FAST",
@@ -1536,7 +1622,11 @@
     "not_gives": "—",
     "risks": "—",
     "source": "legend 5.1, 5.3.7"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_HEAP_LOCKS",
@@ -1856,7 +1946,10 @@
     "not_gives": "—",
     "risks": "Without it the instruction is not available under Rosetta.",
     "source": "legend 5.2"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_HIGH_PRIORITY",
@@ -1975,7 +2068,10 @@
     "not_gives": "—",
     "risks": "Removing it is not advised.",
     "source": "metal-bridge.sh"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_HOLD_RELEASE",
@@ -2008,7 +2104,11 @@
     "not_gives": "Speed ~0. Code 3 happened with it too (10 Dec).",
     "risks": "Removing it is dangerous.",
     "source": "legend 5.1, 5.4, 5.6"
-   }
+   },
+   "script_default": "1",
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_WRITABLE_ALIAS",
@@ -2042,7 +2142,10 @@
     "not_gives": "Speed.",
     "risks": "Without it, garbage on screen. Do not test.",
     "source": "metal-bridge.sh"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_METAL_BUDGET_GB",
@@ -2216,7 +2319,10 @@
     "not_gives": "Serial mode as a whole is slower.",
     "risks": "None. Verdict: remove from the profile.",
     "source": "A/B 11 Dec"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_ASYNC_SUBMIT",
@@ -2441,7 +2547,10 @@
     "not_gives": "—",
     "risks": "Picture: how fast the eye adapts at low fps.",
     "source": "legend 5.2"
-   }
+   },
+   "script_profiles": [
+    "recomendado"
+   ]
   },
   {
    "name": "VICTORY_AUTO_DRIVE",
@@ -2689,42 +2798,17 @@
     "en-GB": "Recommended"
    },
    "description": {
-    "ru": "Итоговая база v0.1.0 (base2 в ab_results.md): три забега, 13,7 fps в среднем на выводе 1080p. Без диагностики (A/B мерились с CPU_TIMES, GPU_TIMES, QUEUE_STATS — это пресет «Диагностика»).",
-    "pt-BR": "A base final da v0.1.0 (base2 no ab_results.md): três execuções, 13,7 fps em média com saída 1080p. Sem diagnóstico (os A/B foram medidos com CPU_TIMES, GPU_TIMES, QUEUE_STATS — é a predefinição «Diagnóstico»).",
-    "en-GB": "The final base of v0.1.0 (base2 in ab_results.md): three runs, 13.7 fps on average at a 1080p output. No diagnostics (the A/B runs were measured with CPU_TIMES, GPU_TIMES, QUEUE_STATS — that is the Diagnostics preset)."
+    "ru": "Профиль скрипта как есть: лаунчер не ставит ни одного ключа, весь набор (21 декабря 2026, M1 Max) задаёт tools/macos/forjavi-play.sh.",
+    "pt-BR": "O perfil do script como está: o launcher não define nenhuma opção, todo o conjunto (21 de dezembro de 2026, M1 Max) vem de tools/macos/forjavi-play.sh.",
+    "en-GB": "The script's profile as it is: the launcher sets no switch, the whole set (21 December 2026, M1 Max) is that of tools/macos/forjavi-play.sh."
    },
    "provisional": false,
    "graphics": {
-    "VICTORY_OUTPUT": "1920x1080",
-    "VICTORY_UI_SIZE": "1920x1080",
-    "VICTORY_METAL_TEX_MIP_DROP": "1"
+    "VICTORY_OUTPUT": "",
+    "VICTORY_UI_SIZE": "",
+    "VICTORY_METAL_TEX_MIP_DROP": ""
    },
-   "values": {
-    "VICTORY_AUTO_DRIVE": "0",
-    "VICTORY_PIPELINE_WAIT_MS": "5",
-    "VICTORY_METAL_MSC_FLAGS": "0x487",
-    "VICTORY_METAL_SERIAL_COMPUTE": "0",
-    "VICTORY_METAL_MESH_PULL": "1",
-    "VICTORY_METAL_MESH_PULL_AHEAD": "1",
-    "VICTORY_F16_HOST": "1",
-    "VICTORY_LEGACY_MUL": "plain",
-    "VICTORY_HOST_DAZ": "1",
-    "VICTORY_HALVES_GROUP_SKIP": "1",
-    "VICTORY_METAL_CLAMP_NO_SPLIT": "1",
-    "VICTORY_METAL_RR_FRAG_WAIT": "3",
-    "VICTORY_METAL_HOLD_RELEASE": "1",
-    "VICTORY_METAL_STREAM_FAST": "1",
-    "VICTORY_METAL_TAKE_DIRTY_BATCH": "1",
-    "VICTORY_METAL_DIRECT_READ": "1",
-    "VICTORY_METAL_VIEWED_FAST": "1",
-    "VICTORY_METAL_DETILE_FAST": "1",
-    "VICTORY_METAL_BG_REFRESH": "1",
-    "VICTORY_FAST_MINMAX": "1",
-    "VICTORY_HALVES_FAST_FIRST": "1",
-    "VICTORY_MSC_STAGE_FLAGS": "1",
-    "VICTORY_METAL_MERGE_PASSES": "1",
-    "VICTORY_METAL_RT_LAZY_USAGE": "1"
-   }
+   "values": {}
   },
   {
    "id": "stable",
@@ -2734,9 +2818,9 @@
     "en-GB": "Stable"
    },
    "description": {
-    "ru": "Пока равен рекомендованному. Отличия придут в v0.1.1: RR_FRAG_WAIT и CLAMP_NO_SPLIT по скорости нейтральны и будут сниматься только вместе, после двух длинных забегов.",
-    "pt-BR": "Por enquanto igual ao recomendado. As diferenças vêm na v0.1.1: RR_FRAG_WAIT e CLAMP_NO_SPLIT são neutros em velocidade e só sairão juntos, depois de duas execuções longas.",
-    "en-GB": "Equal to the recommended one for now. The differences come in v0.1.1: RR_FRAG_WAIT and CLAMP_NO_SPLIT are neutral for speed and will be taken out only together, after two long runs."
+    "ru": "Пока равен рекомендуемому.",
+    "pt-BR": "Por enquanto igual ao recomendado.",
+    "en-GB": "Equal to the recommended one for now."
    },
    "provisional": true,
    "base": "recommended",
@@ -2750,9 +2834,9 @@
     "en-GB": "Diagnostics"
    },
    "description": {
-    "ru": "Рекомендованный + CPU_TIMES, GPU_TIMES, QUEUE_STATS: так снимались забеги A/B, их читает compare.py.",
-    "pt-BR": "Recomendado + CPU_TIMES, GPU_TIMES, QUEUE_STATS: assim foram feitas as execuções A/B, o compare.py as lê.",
-    "en-GB": "Recommended + CPU_TIMES, GPU_TIMES, QUEUE_STATS: the A/B runs were made like this, compare.py reads them."
+    "ru": "Рекомендуемый + CPU_TIMES, GPU_TIMES, QUEUE_STATS: строки времени процессора, видеокарты и очередей в логе.",
+    "pt-BR": "Recomendado + CPU_TIMES, GPU_TIMES, QUEUE_STATS: as linhas de tempo de CPU, GPU e filas no log.",
+    "en-GB": "Recommended + CPU_TIMES, GPU_TIMES, QUEUE_STATS: the log's lines of CPU, GPU and queue time."
    },
    "provisional": false,
    "base": "recommended",

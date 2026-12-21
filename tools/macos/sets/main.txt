@@ -1,3 +1,7 @@
+# NOT the current set. Since 21 December 2026 the recomendado profile of forjavi-play.sh carries the measured set by
+# itself (90 switches); this file is kept to repeat the numbers of 20 December. With VICTORY_SET=main its 78 values
+# win over the profile's where they differ, and the script says so when it starts.
+#
 # The measured set of 20 December 2026: the 78 switches of the README's command ("How to run") that the 26 minutes
 # of play at 23.6 fps on the M1 Max were run with, in the README's order. The 79th, VICTORY_METAL_CACHE, names a
 # folder of yours for the shader cache and the pipeline archive, and is given on the command line:

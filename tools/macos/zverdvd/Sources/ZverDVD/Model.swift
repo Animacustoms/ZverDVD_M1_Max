@@ -26,6 +26,8 @@ final class LauncherModel {
     var catalog: Catalog?
     var catalogURL: URL?
     var catalogError: String?
+    /// What the repository's forjavi-play.sh sets by itself, read from its text.
+    var script: ScriptProfile?
     var running = false
     var output: [String] = []
     var lastExit: String?
@@ -111,6 +113,7 @@ final class LauncherModel {
     }
 
     func reloadCatalog() {
+        script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: scriptPath))
         let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/zverdvd/flags.json"),
                           Bundle.main.url(forResource: "flags", withExtension: "json")?.path].compactMap { $0 }
         for path in candidates where FileManager.default.fileExists(atPath: path) {
@@ -128,7 +131,13 @@ final class LauncherModel {
 
     // MARK: - Switch values
 
+    /// What the launch script sets for the profile chosen (empty without a repository).
+    var scriptValues: [String: String] { script?.values(for: settings.profile) ?? [:] }
+
     func profileSetsIt(_ f: Catalog.Flag) -> Bool {
+        if scriptValues[f.name] != nil { return true }
+        // (The script's text knows it: a switch it sets for other profiles alone is not set for this one.)
+        if let script, !script.profiles(setting: f.name).isEmpty { return false }
         guard f.scriptDefault != nil else { return false }
         if let only = f.scriptProfiles { return only.contains(settings.profile) }
         return true
@@ -136,6 +145,7 @@ final class LauncherModel {
 
     /// The value the scripts give a switch the launcher leaves alone (nil: not set at all).
     func scriptValue(_ f: Catalog.Flag) -> String? {
+        if let v = scriptValues[f.name] { return v }
         guard profileSetsIt(f), let v = f.scriptDefault else { return nil }
         if f.name == "VICTORY_METAL_BUDGET_GB" { return EnvBuilder.scriptBudget(memoryBytes: mac.memoryBytes) }
         if f.name == "VICTORY_METAL_MEMLOG", mac.memoryBytes > 34_359_738_368 { return nil }
@@ -231,7 +241,31 @@ final class LauncherModel {
     /// The output the run gets (the scripts' when the field is empty).
     var effectiveOutput: String {
         if !settings.output.isEmpty { return settings.output }
-        return settings.profile == "ultra-calidad" ? "1920x1080" : "1280x720"
+        return scriptOutput
+    }
+
+    /// The output the script's profile gives (1280x720 where it names none).
+    var scriptOutput: String { scriptValues["VICTORY_OUTPUT"] ?? "1280x720" }
+    var scriptMipDrop: String { scriptValues["VICTORY_METAL_TEX_MIP_DROP"] ?? "2" }
+
+    /// The main screen's size switch. "1080p": nothing is passed and the script's profile gives its own
+    /// (1920x1080 for recomendado). "720p": the output and the interface's layout are both 1280x720, the only
+    /// two switches of the set that name a size (the render size follows the output by the title's 2/3; the
+    /// textures' and the memory's switches do not go by it). "other": a size set in Advanced.
+    var resolution: String {
+        get {
+            if settings.output.isEmpty, settings.uiSize.isEmpty { return "1080p" }
+            if settings.output == "1280x720", settings.uiSize == "1280x720" { return "720p" }
+            return "other"
+        }
+        set {
+            switch newValue {
+            case "720p": settings.output = "1280x720"; settings.uiSize = "1280x720"
+            case "1080p": settings.output = ""; settings.uiSize = ""
+            default: break
+            }
+            if !settings.renderSize.isEmpty, !renderOptions.contains(settings.renderSize) { settings.renderSize = "" }
+        }
     }
 
     static func size(_ s: String) -> (Int, Int)? {

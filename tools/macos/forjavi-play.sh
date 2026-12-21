@@ -33,6 +33,7 @@ if [ -n "${VICTORY_SET:-}" ]; then
         case "$name" in VICTORY_*|WINE*) ;; *) echo "$set_file: not a VICTORY_ or WINE variable: $line" >&2; exit 2 ;; esac
         printenv "$name" > /dev/null || export "$name=${line#*=}"
     done < "$set_file"
+    echo "forjavi-play: VICTORY_SET=$VICTORY_SET: the switches of tools/macos/sets/$VICTORY_SET.txt win over the profile's" >&2
 fi
 # The switches given from outside, for the log, before any default below is added.
 given=$(env | grep '^VICTORY_' | sort | tr '\n' ' ')

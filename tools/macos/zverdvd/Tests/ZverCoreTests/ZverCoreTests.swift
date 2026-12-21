@@ -225,13 +225,148 @@ final class CatalogTests: XCTestCase {
         }
     }
 
-    /// Old settings (with the time step as a flag) still load; the flag is dropped.
+    /// Old settings still load. Those of a launcher before 0.2.0 carried the set themselves (the preset's
+    /// switches, the output, the mip drop): they are dropped, so that the script's profile is what runs; the
+    /// paths and the rest stay. Settings of 0.2.0 keep what was set by hand.
     func testOldSettingsLoad() throws {
-        let old = #"{"repoRoot":"/r","profile":"recomendado","output":"1920x1080","flags":{"VICTORY_TIME_STEP_MAX":"0.1","VICTORY_HOST_DAZ":"1"}}"#
+        let old = #"{"repoRoot":"/r","exePath":"/g/game.exe","profile":"recomendado","output":"1920x1080","mipDrop":"1","flags":{"VICTORY_TIME_STEP_MAX":"0.1","VICTORY_HOST_DAZ":"1"}}"#
         let s = try JSONDecoder().decode(Settings.self, from: Data(old.utf8))
-        XCTAssertEqual(s.flags, ["VICTORY_HOST_DAZ": "1"])
+        XCTAssertEqual(s.flags, [:])
+        XCTAssertEqual([s.output, s.uiSize, s.mipDrop], ["", "", ""])
+        XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
+        var mine = Settings()
+        mine.flags = ["VICTORY_HOST_DAZ": "0"]
+        mine.output = "1280x720"
+        let again = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(mine))
+        XCTAssertEqual(again, mine)
         XCTAssertEqual(s.language, "system")
         XCTAssertEqual(s.timeStep, TimeStep.defaultID)
         XCTAssertEqual(s.console, "series-s")
+    }
+}
+
+/// The launch script is where the profiles are written down: the launcher reads them from it and sets none of
+/// their switches itself.
+final class ScriptProfileTests: XCTestCase {
+    private var scriptURL: URL { launcher.deletingLastPathComponent().appendingPathComponent("forjavi-play.sh") }
+
+    /// The script's forms: a block for one profile, the common settings, the branches of the case; the first
+    /// setting met wins, as `d` sets a switch only when it is not set; values the shell works out are left.
+    func testReadsTheScriptsForms() {
+        let p = ScriptProfile(script: """
+        d() { eval "..." || export "$1=$2"; }
+        # d VICTORY_COMMENTED 1
+        if [ "$profile" = recomendado ]; then
+            d VICTORY_OUTPUT '1920x1080'
+            d VICTORY_LIST 'a,b'
+        fi
+        d WINEMSYNC 1
+        d VICTORY_OUTPUT 1280x720;            d VICTORY_TWO 2
+        d VICTORY_METAL_DLL "Z:$(pwd)"
+        case "$profile" in
+          recomendado)   d VICTORY_PIPES c5,e0
+                         d VICTORY_WAKE 1 ;;
+          baja)          d VICTORY_RENDER_SCALE 0.5;          d VICTORY_LOD_SCALE 0.5 ;;
+        esac
+        d VICTORY_AFTER 1
+        """)
+        XCTAssertEqual(p.values(for: "recomendado"), [
+            "VICTORY_OUTPUT": "1920x1080", "VICTORY_LIST": "a,b", "WINEMSYNC": "1", "VICTORY_TWO": "2",
+            "VICTORY_PIPES": "c5,e0", "VICTORY_WAKE": "1", "VICTORY_AFTER": "1",
+        ])
+        XCTAssertEqual(p.values(for: "baja"), [
+            "VICTORY_OUTPUT": "1280x720", "WINEMSYNC": "1", "VICTORY_TWO": "2", "VICTORY_RENDER_SCALE": "0.5",
+            "VICTORY_LOD_SCALE": "0.5", "VICTORY_AFTER": "1",
+        ])
+        XCTAssertEqual(p.profiles(setting: "VICTORY_PIPES"), ["recomendado"])
+        XCTAssertEqual(p.profiles(setting: "VICTORY_TWO"), [])
+    }
+
+    /// The repository's script: the recommended profile's set is read whole (the measured set of 21 December
+    /// 2026 and its companions), and a pad's switches are not in it.
+    func testTheRepositorysRecommendedProfile() throws {
+        let p = try XCTUnwrap(ScriptProfile.load(from: scriptURL))
+        let v = p.values(for: "recomendado")
+        XCTAssertGreaterThanOrEqual(v.count, 90)
+        XCTAssertEqual(v["VICTORY_OUTPUT"], "1920x1080")
+        XCTAssertEqual(v["VICTORY_UI_SIZE"], "1920x1080")
+        XCTAssertEqual(v["VICTORY_THREAD_PRIORITY"], "record_all")
+        XCTAssertEqual(p.values(for: "baja")["VICTORY_OUTPUT"], "1280x720")
+        for (name, _) in EnvBuilder.dualSense { XCTAssertNil(v[name], name) }
+    }
+
+    /// With nothing chosen the launcher passes no switch at all: the run is the script's profile. The DualSense
+    /// switch adds its eight and nothing else; 720p is the output and the interface's size; a switch set by
+    /// hand wins over the DualSense switch.
+    func testTheLauncherAddsOnlyWhatIsChosen() {
+        var s = Settings()
+        let build = { (s: Settings) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true) }
+        XCTAssertTrue(build(s).isEmpty, "\(build(s))")
+        s.dualSense = true
+        XCTAssertEqual(build(s).map(\.0), EnvBuilder.dualSense.map(\.0).sorted())
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), Dictionary(uniqueKeysWithValues: EnvBuilder.dualSense))
+        s.flags["VICTORY_MOUSE"] = "1"
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s))["VICTORY_MOUSE"], "1")
+        s = Settings()
+        s.output = "1280x720"
+        s.uiSize = "1280x720"
+        XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" }, ["VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
+    }
+
+    /// The script itself, run dry with an empty environment, gets what was read from its text; and run with
+    /// what the launcher passes for the DualSense switch it gets the same and those eight, nothing else differing.
+    /// Skipped where the script cannot run dry (no built checkout).
+    func testPlayRunsTheScriptsProfile() throws {
+        let read = try XCTUnwrap(ScriptProfile.load(from: scriptURL)).values(for: "recomendado")
+        guard let alone = dryRun([:]) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        for (k, v) in read { XCTAssertEqual(alone[k], v, k) }
+        var s = Settings()
+        s.dualSense = true
+        let passed = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
+        let with = try XCTUnwrap(dryRun(passed))
+        var want = alone
+        for (k, v) in EnvBuilder.dualSense { want[k] = v }
+        XCTAssertEqual(with, want)
+    }
+
+    /// The switches the script's dry run prints for the recommended profile, given `extra` from outside.
+    private func dryRun(_ extra: [String: String]) -> [String: String]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [scriptURL.path, "recomendado", "C:\\dry.exe"]
+        p.currentDirectoryURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]
+        env.merge(extra) { _, new in new }
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        var out: [String: String] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.hasPrefix("VICTORY_") || line.hasPrefix("WINE") {
+            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 { out[String(parts[0])] = String(parts[1]) }
+        }
+        return out.count > 50 ? out : nil
+    }
+
+    /// flags.json repeats, for the switches it describes, what the script sets: the two agree
+    /// (tools/macos/zverdvd/sync-profile.py brings them in line).
+    func testTheCatalogueSaysWhatTheScriptSets() throws {
+        let p = try XCTUnwrap(ScriptProfile.load(from: scriptURL))
+        let c = try Catalog.load(from: launcher.appendingPathComponent("flags.json"))
+        let recommended = p.values(for: "recomendado")
+        for f in c.flags {
+            guard let v = recommended[f.name] else { continue }
+            XCTAssertEqual(f.scriptDefault, v, "\(f.name): run sync-profile.py")
+            let only = p.settings.contains { $0.name == f.name && $0.profile == nil } ? nil : p.profiles(setting: f.name).sorted()
+            XCTAssertEqual(f.scriptProfiles, only, "\(f.name): run sync-profile.py")
+        }
+        // And the recommended preset sets nothing of its own.
+        let r = c.resolved("recommended")
+        XCTAssertTrue(r.values.isEmpty)
+        XCTAssertEqual(Set(r.graphics.values), [""])
     }
 }

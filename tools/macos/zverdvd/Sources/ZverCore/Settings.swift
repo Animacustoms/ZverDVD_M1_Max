@@ -10,14 +10,14 @@ public struct Settings: Codable, Equatable, Sendable {
     public var console: String = "series-s"
     /// forjavi-play.sh's profile.
     public var profile: String = "recomendado"
-    /// VICTORY_OUTPUT; empty: the script's (1280x720, ultra-calidad 1920x1080).
-    public var output: String = "1920x1080"
-    /// VICTORY_UI_SIZE; empty: not set (the interface is laid out for 3840x2160).
-    public var uiSize: String = "1920x1080"
+    /// VICTORY_OUTPUT; empty: the script's profile's.
+    public var output: String = ""
+    /// VICTORY_UI_SIZE; empty: the script's profile's.
+    public var uiSize: String = ""
     /// VICTORY_RENDER_SIZE; empty: the title's own 2/3.
     public var renderSize: String = ""
-    /// VICTORY_METAL_TEX_MIP_DROP; empty: the script's (2).
-    public var mipDrop: String = "1"
+    /// VICTORY_METAL_TEX_MIP_DROP; empty: the script's profile's.
+    public var mipDrop: String = ""
     /// The game-time slider (`TimeStep.stops` id).
     public var timeStep: String = TimeStep.defaultID
     /// 2 since the default became "as on the console" (12 December 2026); settings without it are older.
@@ -35,6 +35,14 @@ public struct Settings: Codable, Equatable, Sendable {
     /// The switches the launcher sets, by name; one not here is left to the scripts.
     public var flags: [String: String] = [:]
     public var showHidden: Bool = false
+    /// The DualSense switch: the pad's and the controls' switches the script's profiles leave to the user
+    /// (`EnvBuilder.dualSense`).
+    public var dualSense: Bool = false
+    /// Whether "Advanced" is open on the main screen.
+    public var advancedOpen: Bool = false
+    /// 3 since the launcher sets no switch of its own by default (0.2.0, 21 December 2026: the script's
+    /// recomendado profile is the set); settings without it are an older launcher's.
+    public var settingsVersion: Int = 3
 
     public init() {}
 
@@ -67,6 +75,19 @@ public struct Settings: Codable, Equatable, Sendable {
         showHidden = try c.decodeIfPresent(Bool.self, forKey: .showHidden) ?? d.showHidden
         // The slider owns the time step now; an older launcher kept it among the flags.
         flags.removeValue(forKey: "VICTORY_TIME_STEP_MAX")
+        dualSense = try c.decodeIfPresent(Bool.self, forKey: .dualSense) ?? d.dualSense
+        advancedOpen = try c.decodeIfPresent(Bool.self, forKey: .advancedOpen) ?? d.advancedOpen
+        // Before version 3 the launcher carried the set itself (the preset's switches, the output, the mip
+        // drop): those values would now override the script's profile with an older set. They go; the paths,
+        // the language, the console, the time step and the render size stay.
+        if (try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 2) < 3 {
+            flags = [:]
+            output = d.output
+            uiSize = d.uiSize
+            mipDrop = d.mipDrop
+            preset = d.preset
+        }
+        settingsVersion = d.settingsVersion
     }
 
     public static var fileURL: URL { file(in: "ZverDVD") }
@@ -124,6 +145,10 @@ public enum EnvBuilder {
         for (k, v) in s.flags where k != "VICTORY_TIME_STEP_MAX" {
             env[k] = numeric.contains(k) ? EnvNumber.normalize(v) : v
         }
+        // The DualSense switch first: a switch set by hand in Advanced wins over it.
+        if s.dualSense {
+            for (k, v) in dualSense where env[k] == nil { env[k] = v }
+        }
         if !s.output.isEmpty { env["VICTORY_OUTPUT"] = s.output }
         if !s.uiSize.isEmpty { env["VICTORY_UI_SIZE"] = s.uiSize }
         if !s.renderSize.isEmpty, renderSizeOK { env["VICTORY_RENDER_SIZE"] = s.renderSize }
@@ -138,6 +163,13 @@ public enum EnvBuilder {
         if !s.tag.isEmpty { out.insert(("FORJA_TAG", s.tag), at: 0) }
         return out
     }
+
+    /// What the DualSense switch sets: the pad itself, its triggers, motors and haptics, the second look for a
+    /// pad, the pad's prompts, and no mouse or automatic driving beside it (the README's line for a DualSense).
+    public static let dualSense: [(String, String)] = [
+        ("VICTORY_DUALSENSE", "1"), ("VICTORY_DS_TRIGGERS", "1"), ("VICTORY_DS_RUMBLE", "1"), ("VICTORY_DS_HAPTICS", "1"),
+        ("VICTORY_PAD_REARM", "1"), ("VICTORY_PROMPTS", "auto"), ("VICTORY_MOUSE", "0"), ("VICTORY_AUTO_DRIVE", "0"),
+    ]
 
     /// The terminal command, in the form the A/B runs are started with (from the repository root).
     public static func command(_ env: [(String, String)], profile: String, exe: String) -> String {

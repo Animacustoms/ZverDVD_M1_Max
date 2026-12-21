@@ -40,7 +40,7 @@ The full walk-through is in [docs/USAGE.md](../../../docs/USAGE.md).
    ```
 2. Unzip it and move `ZverDVD.app` to Applications (or anywhere you like).
 3. Open it the first time as described in [Opening an unsigned app](#opening-an-unsigned-app).
-4. In **ZverDVD → Settings… (⌘,)**, choose **Repository folder**: the built checkout from the previous section. ZverDVD remembers it.
+4. In the window's first row choose **Repository**: the built checkout from the previous section. ZverDVD remembers it.
 
 ## Building from source
 
@@ -89,6 +89,22 @@ xattr -dr com.apple.quarantine /Applications/ZverDVD.app
 Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
+
+Version 0.2.0 (21 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
+
+### The main screen
+
+| Control | What it does |
+|---|---|
+| **Repository** | The built checkout (the folder with `tools/macos/forjavi-play.sh`). |
+| **Game** | Your copy of the game's executable. |
+| **Picture: 1080p / 720p** | 1080p passes nothing: the script's profile gives 1920x1080, the set the numbers were measured with. 720p passes `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`, the only two switches of the set that name a size; the rest of the profile is the same. 720p is lighter for the GPU and has not been measured with this set. |
+| **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1 VICTORY_PAD_REARM=1 VICTORY_PROMPTS=auto VICTORY_MOUSE=0 VICTORY_AUTO_DRIVE=0`. Leave it off for another pad or the keyboard. |
+| **Play**, **Stop**, **Copy the command** | As before; the command shown is exactly what Play runs. |
+
+**One place for the set.** ZverDVD sets no switch by default. The set of switches is the `recomendado` profile of `tools/macos/forjavi-play.sh`; ZverDVD reads the profile from the script's text to show it (**Advanced → What the profile sets**) and passes only what you choose in the window. A run from ZverDVD with nothing chosen is `tools/macos/forjavi-play.sh recomendado '<the game>'`, switch for switch; a test runs the script dry both ways and compares. Settings saved by version 0.1.0 carried a set of their own (24 switches, an output size and a texture level): they are dropped when 0.2.0 first loads them, the paths stay.
+
+**The first run after updating the checkout translates every shader again** (minutes of stutter, once): judge the second run.
 
 ### This Mac
 
@@ -157,8 +173,8 @@ Presets:
 
 | Preset | What it is |
 |---|---|
-| **Recommended** (default) | The final base of v0.1.0 from the A/B runs on the M1 Max: three runs, 13.7 fps on average at a 1080p output. |
-| **Stable** | For now the same as Recommended. From v0.1.1 it will leave out the two switches that turned out neutral for speed (`RR_FRAG_WAIT`, `CLAMP_NO_SPLIT`), once long runs without them confirm it. |
+| **Recommended** (default) | Nothing set by ZverDVD: the script's profile as it is (the measured set of 21 December 2026 on an M1 Max). |
+| **Stable** | For now the same as Recommended. |
 | **Diagnostics** | Recommended plus the CPU/GPU timing lines the measurements are read from. |
 | **Custom** | Whatever you set yourself. |
 
