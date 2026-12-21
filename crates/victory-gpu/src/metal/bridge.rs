@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 36;
+pub(crate) const ABI: u64 = 37;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +66,33 @@ pub(crate) enum Call {
     #[cfg(test)]
     SkipTest = 32,
     TlsKey = 33,
+    #[cfg(test)]
+    PresentTest = 34,
+}
+
+/// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
+/// `VICTORY_METAL_UPSCALER_PACK`): a picture of `w` x `h` shown on a target
+/// of `tw` x `th`. Out: `one`, the largest difference of a channel (of 255)
+/// between the overlay drawn in a second pass and in the picture's own;
+/// for a target of the picture's size `exact`, between the picture sampled
+/// and read, and `one_exact`, between one pass sampled and one pass read;
+/// `pack_n` colours packed both ways, of which `pack_differ` words differ,
+/// by at most `pack_ppm` millionths of a colour's largest channel.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PresentTestArgs {
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) tw: u64,
+    pub(crate) th: u64,
+    pub(crate) ok: u64,
+    pub(crate) one: u64,
+    pub(crate) exact: u64,
+    pub(crate) one_exact: u64,
+    pub(crate) pack_n: u64,
+    pub(crate) pack_differ: u64,
+    pub(crate) pack_ppm: u64,
 }
 
 /// `tls_key` (`VICTORY_TLS_DIRECT`): `op` 0, the pthread key of the
