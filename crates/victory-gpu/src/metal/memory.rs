@@ -538,7 +538,9 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
             None => ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed),
         })
     });
-    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts));
+    // mac (`VICTORY_ARGS_LEAN=3`, `=check`): the places worked out from a wrap's range.
+    let ranged: [u64; 4] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
+    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts, ranged));
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
 
@@ -559,7 +561,7 @@ fn wraps_reads_text(
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<(u8, [u64; 6])>,
+    kept: Option<(u8, [u64; 6], [u64; 4])>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -571,11 +573,23 @@ fn wraps_reads_text(
         .zip(&reads)
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
-    let kept = kept.map_or_else(String::new, |(value, k)| {
+    let kept = kept.map_or_else(String::new, |(value, k, ranged)| {
+        let ranged = if ranged == [0; 4] {
+            String::new()
+        } else {
+            format!(
+                "; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given {:.0} a frame; checked against the \
+                 lookup: the same place {:.0} a frame, another object over the same memory {} in all, another place in the same object {} in all",
+                ranged[0] as f64 / frames,
+                ranged[1] as f64 / frames,
+                ranged[2],
+                ranged[3]
+            )
+        };
         format!(
             "; root views kept between lists (VICTORY_METAL_ROOT_KEEP={value}): found {:.0} a frame, looked up {:.0} a frame, \
              found and looked up after all (the places moved meanwhile) {} in all, the kept ones let go {:.1} times a frame \
-             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame)",
+             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame){ranged}",
             k[kept_said::FOUND] as f64 / frames,
             k[kept_said::ASKED] as f64 / frames,
             k[kept_said::LATE],
@@ -779,17 +793,115 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         } else if counting {
             ROOTS_KEPT_SAID[kept_said::ASKED].fetch_add(1, Ordering::Relaxed);
         }
+        // mac (`VICTORY_ARGS_LEAN=3`, `=check`; `crate::args_lean`): a place worked out from one found before in
+        // the same wrap, for the same title buffer. Pinned and the epochs looked at again, as the kept one above.
+        let (ranges, check) = (crate::args_lean::level() >= 3, crate::args_lean::check());
+        if kept.is_none()
+            && (ranges || check)
+            && let Some(p) = ROOTS_KEPT.with_borrow(|k| k.in_range(va)).and_then(|r| r.place_for(va))
+        {
+            collect(p.handle);
+            if root_stamp(keep) == stamp {
+                if check {
+                    // The whole lookup is the answer; the place worked out is compared with it.
+                    let whole = root_view_place(va).map(|(p, _)| p);
+                    lazy_sections::settle();
+                    // (Another object, a span over the same memory, has a GPU address of its own: it is
+                    // counted, not an error. The same object must give the same place.)
+                    let said = match whole {
+                        Some(w) if w == p => kept_said::RANGE_SAME,
+                        Some(w) if w.handle != p.handle => kept_said::RANGE_OTHER,
+                        _ => {
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                                tracing::warn!(va = format_args!("{va:#x}"), worked_out = ?p, looked_up = ?whole, "VICTORY_ARGS_LEAN=check: a root view's place worked out from its wrap's range is not the lookup's place in the same object");
+                            }
+                            // (Tests run with `VICTORY_ARGS_LEAN=check` stop here.)
+                            #[cfg(test)]
+                            panic!("VICTORY_ARGS_LEAN=check: worked out {p:?}, looked up {whole:?} for {va:#x}");
+                            #[cfg_attr(test, allow(unreachable_code))]
+                            kept_said::RANGE_WRONG
+                        }
+                    };
+                    ROOTS_KEPT_SAID[said].fetch_add(1, Ordering::Relaxed);
+                    return whole;
+                }
+                ROOTS_KEPT_SAID[kept_said::RANGE_FOUND].fetch_add(1, Ordering::Relaxed);
+                lazy_sections::settle();
+                // (Kept by its own address too: asked again, it is found at once.)
+                ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
+                return Some(p);
+            }
+        }
     }
     let found = root_view_place(va);
+    let (found, range) = (found.map(|(p, _)| p), found.and_then(|(_, range)| range));
     // mac (`VICTORY_METAL_LAZY_WRAPS`): what the lookup found still out of
     // the residency set is resident before the place goes to GPU work, the
     // wraps' lock let go (one load without the switch).
     lazy_sections::settle();
     if let (Some(stamp), Some(p)) = (stamp, found) {
         // (Kept once resident; under another stamp by now, it counts for nothing.)
-        ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
+        ROOTS_KEPT.with_borrow_mut(|k| {
+            k.keep(va, stamp, p);
+            // mac (`VICTORY_ARGS_LEAN=3`, `=check`): and with its wrap's range, for other addresses in it.
+            if let Some((first, first_end, buffer)) = range.filter(|_| crate::args_lean::level() >= 3 || crate::args_lean::check()) {
+                k.keep_range(stamp, KeptRange { first, first_end, va, place: p, buffer });
+            }
+        });
     }
     found
+}
+
+/// mac (`VICTORY_ARGS_LEAN=3`): a root view's place found by the lookup,
+/// kept with what it was found for: the wrap holding the address
+/// (`[first, first_end)`), the address, and the title buffer the lookup took
+/// its limits from (`crate::shadow::buffer_holding`'s answer).
+#[derive(Clone, Copy, Debug)]
+struct KeptRange {
+    first: u64,
+    first_end: u64,
+    va: u64,
+    place: Place,
+    buffer: Option<(u64, u64)>,
+}
+
+impl KeptRange {
+    /// The place of `va`, another address in the same wrap: the kept
+    /// place's object, the distance on. Only where the lookup would have
+    /// taken the same limits: the same title buffer holds `va` (asked of
+    /// `buffer_holding`, as the lookup asks it), and, where the limits are
+    /// a window of the address' own (a buffer over 32 MiB, or none), the
+    /// same 16 MiB chunk. And only inside the kept place's object.
+    fn place_for(&self, va: u64) -> Option<Place> {
+        const CHUNK: u64 = 16 << 20;
+        const MAX_BUF: u64 = 32 << 20;
+        if va < self.first || va >= self.first_end {
+            return None;
+        }
+        let by_chunk = self.buffer.is_none_or(|(_, len)| len > MAX_BUF);
+        if by_chunk && va & !(CHUNK - 1) != self.va & !(CHUNK - 1) {
+            return None;
+        }
+        if crate::shadow::buffer_holding(va, 1) != self.buffer {
+            return None;
+        }
+        let p = self.place;
+        let (start, end) = (self.va - p.wrap_offset, self.va + p.left as u64);
+        if va < start || va >= end {
+            return None;
+        }
+        let at = va - start;
+        Some(Place {
+            handle: p.handle,
+            offset: p.offset - p.wrap_offset + at,
+            wrap_offset: at,
+            gpu: p.gpu - p.wrap_offset + at,
+            left: (end - va) as usize,
+            id: p.id,
+            wrap_id: p.wrap_id,
+        })
+    }
 }
 
 /// mac: `VICTORY_METAL_ROOT_KEEP=1` (off by default): a thread keeps the
@@ -869,11 +981,15 @@ struct RootsKept {
     stamp: [u64; 4],
     turn: u64,
     sets: Box<[[(u64, u64, Option<Place>); 2]]>,
+    /// mac (`VICTORY_ARGS_LEAN=3`): the wraps places were found in, of this
+    /// turn (`.0`), the one kept last at `ranges_next - 1`.
+    ranges: [(u64, Option<KeptRange>); 16],
+    ranges_next: usize,
 }
 
 impl RootsKept {
     fn new() -> Self {
-        Self { stamp: [0; 4], turn: 0, sets: Vec::new().into_boxed_slice() }
+        Self { stamp: [0; 4], turn: 0, sets: Vec::new().into_boxed_slice(), ranges: [(0, None); 16], ranges_next: 0 }
     }
 
     fn set(va: u64) -> usize {
@@ -902,6 +1018,27 @@ impl RootsKept {
             return (set[0].2, false);
         }
         (None, false)
+    }
+
+    /// The kept range of this turn whose wrap holds `va` (after [`RootsKept::find`], which moves the turn on).
+    fn in_range(&self, va: u64) -> Option<KeptRange> {
+        let turn = self.turn;
+        self.ranges.iter().find_map(|&(t, r)| r.filter(|r| t == turn && turn != 0 && r.first <= va && va < r.first_end))
+    }
+
+    /// Keeps a place's range, found by a lookup begun under `stamp` (nothing
+    /// if the cache has gone on to another since, or the wrap is kept).
+    fn keep_range(&mut self, stamp: [u64; 4], range: KeptRange) {
+        if self.turn == 0 || self.stamp != stamp {
+            return;
+        }
+        let turn = self.turn;
+        if self.ranges.iter().any(|&(t, r)| t == turn && r.is_some_and(|r| r.first == range.first && r.buffer == range.buffer)) {
+            return;
+        }
+        let at = self.ranges_next % self.ranges.len();
+        self.ranges[at] = (turn, Some(range));
+        self.ranges_next = at + 1;
     }
 
     /// Keeps `place`, found for `va` by a lookup begun under `stamp`
@@ -934,13 +1071,26 @@ mod kept_said {
     pub(super) const LATE: usize = 2;
     /// Times a thread's kept places went, the stamp another.
     pub(super) const EMPTIED: usize = 3;
+    /// `VICTORY_ARGS_LEAN=3`: worked out from a place kept for the same wrap, the lock not taken.
+    pub(super) const RANGE_FOUND: usize = 4;
+    /// `VICTORY_ARGS_LEAN=check`: worked out so and the whole lookup gave the same place; another object
+    /// over the same memory (a span made since: its own handle and GPU address, the same bytes); the
+    /// same object and another place, or no place (an error).
+    pub(super) const RANGE_SAME: usize = 5;
+    pub(super) const RANGE_OTHER: usize = 6;
+    pub(super) const RANGE_WRONG: usize = 7;
+    pub(super) const COUNT: usize = 8;
 }
 
 /// With `VICTORY_METAL_ROOT_KEEP=1` and `VICTORY_METAL_CORE_WAIT=1`: the
 /// kept places' counts ([`kept_said`]), all threads, since the line before.
-static ROOTS_KEPT_SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ROOTS_KEPT_SAID: [AtomicU64; kept_said::COUNT] = [const { AtomicU64::new(0) }; kept_said::COUNT];
 
-fn root_view_place(va: u64) -> Option<Place> {
+/// The place of root view `va` by the whole lookup, and with it what it was
+/// found for (the wrap holding `va` and the title buffer whose limits were
+/// taken), for `VICTORY_ARGS_LEAN=3`'s ranges.
+#[allow(clippy::type_complexity)]
+fn root_view_place(va: u64) -> Option<(Place, Option<(u64, u64, Option<(u64, u64)>)>)> {
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -1017,7 +1167,7 @@ fn root_view_place(va: u64) -> Option<Place> {
     if let Some(p) = found {
         collect(p.handle);
     }
-    found
+    found.map(|p| (p, Some((first as u64, first_end as u64, buf))))
 }
 
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
@@ -2672,6 +2822,45 @@ mod tests {
     /// mac (`VICTORY_METAL_CORE_WAIT=1`): the wraps lock's line gives each
     /// wait per frame, its count and its longest, in the order writers, the
     /// span lookups' reads, the span under the read lock.
+    /// `VICTORY_ARGS_LEAN=3`: a place worked out from a kept one is the kept one's object the distance on,
+    /// only inside the wrap the kept one was found in, inside the object, and for the same title buffer
+    /// (here none: then also in the same 16 MiB chunk); a range is kept once a wrap and found by its turn.
+    #[test]
+    fn a_root_views_place_is_worked_out_inside_its_wrap() {
+        let base = 0x7e00_4000_0000u64;
+        let place = Place { handle: 77, offset: 0x1100, wrap_offset: 0x100, gpu: 0x9000_0100, left: 0x2f00, id: Some(5), wrap_id: 9 };
+        // Found for base + 0x1100 in the wrap [base + 0x1000, base + 0x2000) of a span from base + 0x1000 on 0x3000 bytes.
+        let r = KeptRange { first: base + 0x1000, first_end: base + 0x2000, va: base + 0x1100, place, buffer: None };
+        assert_eq!(r.place_for(base + 0x1100), Some(place));
+        assert_eq!(
+            r.place_for(base + 0x1ff0),
+            Some(Place { handle: 77, offset: 0x1ff0, wrap_offset: 0xff0, gpu: 0x9000_0ff0, left: 0x2010, id: Some(5), wrap_id: 9 })
+        );
+        assert_eq!(r.place_for(base + 0x1000).map(|p| (p.wrap_offset, p.gpu, p.left)), Some((0, 0x9000_0000, 0x3000)));
+        // Outside the wrap (though inside the span), and before it.
+        assert_eq!(r.place_for(base + 0x2000), None);
+        assert_eq!(r.place_for(base + 0xfff), None);
+        // A wrap across a 16 MiB line, with no title buffer: only the kept address' chunk.
+        let line = (base + (16 << 20)) & !((16 << 20) - 1);
+        let across = KeptRange { first: line - 0x1000, first_end: line + 0x1000, va: line - 0x10, place: Place { wrap_offset: 0xff0, left: 0x1010, ..place }, buffer: None };
+        assert!(across.place_for(line - 0x20).is_some());
+        assert_eq!(across.place_for(line + 0x20), None);
+        // Under a title buffer the lookup's answer must be the kept one's.
+        let under = KeptRange { buffer: Some((base, 0x10_0000)), ..r };
+        assert_eq!(under.place_for(base + 0x1200), None, "no such buffer is registered");
+        // Kept once a wrap, found while the turn is the same.
+        let mut kept = RootsKept::new();
+        let stamp = [1, 1, 1, 1];
+        assert_eq!(kept.find(r.va, stamp), (None, false));
+        kept.keep_range(stamp, r);
+        kept.keep_range(stamp, KeptRange { va: base + 0x1200, ..r });
+        assert_eq!(kept.ranges.iter().filter(|(_, r)| r.is_some()).count(), 1);
+        assert_eq!(kept.in_range(base + 0x1800).map(|k| k.va), Some(base + 0x1100));
+        assert!(kept.in_range(base + 0x2800).is_none());
+        let _ = kept.find(r.va, [2, 1, 1, 1]);
+        assert!(kept.in_range(base + 0x1800).is_none(), "another stamp: another turn");
+    }
+
     #[test]
     fn the_wraps_lock_line_gives_each_wait_a_frame_with_its_count_and_longest() {
         let line = wraps_wait_text(10, [[30_000_000, 4, 20_000_000], [1_000_000, 200, 500_000], [0, 0, 0]]);
@@ -2706,7 +2895,7 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 4])));
         assert!(
             line.ends_with(
                 "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
@@ -2714,6 +2903,13 @@ mod tests {
                  go 12.5 times a frame (the title's buffers changed 4.0 times a frame, of them \
                  one came or went 1.5 times a frame)"
             ),
+            "{line}"
+        );
+        // `VICTORY_ARGS_LEAN=3` and `=check`: the places worked out from a wrap's range, said only when there are any.
+        assert!(!line.contains("worked out"), "{line}");
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0])));
+        assert!(
+            line.ends_with("; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given 2000 a frame; checked against the lookup: the same place 500 a frame, another object over the same memory 3 in all, another place in the same object 0 in all"),
             "{line}"
         );
     }

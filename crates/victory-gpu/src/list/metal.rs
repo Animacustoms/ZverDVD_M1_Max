@@ -2376,6 +2376,9 @@ impl Recording {
         let pull = if pullable && p.mesh { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles_lean();
+        // (Tests: what is kept is what would be found.)
+        #[cfg(test)]
+        assert_eq!(heaps, self.heap_handles(), "VICTORY_ARGS_LEAN: a draw's heap handles kept are not the ones found");
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
         if stages.len() < n_stages {
@@ -2893,10 +2896,12 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     let reset_cpu = crate::metal::frame_thread::recording_processor();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
+        // mac (`VICTORY_ARGS_LEAN`): and the lean calls' buffers.
+        let (lean_values, lean_places) = (std::mem::take(&mut r.lean_values), std::mem::take(&mut r.lean_places));
         let stage_args = std::mem::take(&mut r.stage_args);
         // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
         let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, ..Recording::new_list() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, lean_values, lean_places, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).

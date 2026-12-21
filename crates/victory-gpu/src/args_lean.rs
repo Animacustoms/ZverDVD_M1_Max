@@ -18,34 +18,61 @@
 //! only addresses below the next buffer's start.
 //!
 //! `VICTORY_ARGS_STATS=1` says how many questions the ranges answered.
+//!
+//! `3`: `2`, and with `VICTORY_METAL_ROOT_KEEP` a root view's place is
+//! worked out from a place the thread found before in the same wrap
+//! (`crate::metal::memory::translate_root_view`): the same object and the
+//! same bytes, the address' distance on. `ROOT_KEEP` alone keeps a place
+//! by its exact address, and each draw's constants are at a new one: it
+//! found 12 % of them (session 9). Not the same by construction: where
+//! spans overlap, the whole lookup might give another span over the same
+//! memory (another handle and pair, the same bytes). So first `check`:
+//! `2`, and every place worked out so is also looked up whole and compared
+//! (the GPU address must be the same; another object is counted), the
+//! lookup's answer being the one given. The "wraps lock reads by source"
+//! line (`VICTORY_METAL_CORE_WAIT=1`) counts both.
 
-/// The switch's level: 0 (off), 1 or 2. Read once; said once.
+/// The switch's level: 0 (off), 1, 2 or 3 (`check`: 2, see [`check`]). Read once; said once.
 pub(crate) fn level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        let level = parse(std::env::var("VICTORY_ARGS_LEAN").ok().as_deref());
-        if level > 0 {
+    set().0
+}
+
+/// `VICTORY_ARGS_LEAN=check`: a root view's place worked out from its wrap's
+/// range is compared with the whole lookup's, which is the one given.
+pub(crate) fn check() -> bool {
+    set().1
+}
+
+fn set() -> (u8, bool) {
+    static SET: std::sync::OnceLock<(u8, bool)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse(std::env::var("VICTORY_ARGS_LEAN").ok().as_deref());
+        if set.0 > 0 {
             tracing::info!(
-                level,
-                "VICTORY_ARGS_LEAN: a draw's arguments with less work (1: no zeroing of whole arrays, the view heap's twin once a call, heap handles kept; 2: and a buffer found before answers by its range)"
+                level = set.0,
+                check = set.1,
+                "VICTORY_ARGS_LEAN: a draw's arguments with less work (1: no zeroing of whole arrays, the view heap's twin once a call, heap handles kept;                  2: and a buffer found before answers by its range; 3: and a root view's place is worked out from one found before in its wrap, with                  VICTORY_METAL_ROOT_KEEP; check: 2, and each such place compared with the whole lookup's)"
             );
         }
-        level
+        set
     })
 }
 
-fn parse(value: Option<&str>) -> u8 {
+fn parse(value: Option<&str>) -> (u8, bool) {
     match value.map(str::trim) {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
+        Some("1") => (1, false),
+        Some("2") => (2, false),
+        Some("3") => (3, false),
+        Some("check") => (2, true),
+        _ => (0, false),
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_one_and_two_turn_it_on() {
-        assert_eq!([super::parse(None), super::parse(Some("0")), super::parse(Some("1")), super::parse(Some(" 2 ")), super::parse(Some("3")), super::parse(Some("check"))], [0, 0, 1, 2, 0, 0]);
+    fn its_values() {
+        let levels = [None, Some("0"), Some("1"), Some(" 2 "), Some("3"), Some("check"), Some("4")].map(super::parse);
+        assert_eq!(levels, [(0, false), (0, false), (1, false), (2, false), (3, false), (2, true), (0, false)]);
     }
 }
