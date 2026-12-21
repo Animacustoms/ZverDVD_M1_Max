@@ -1189,9 +1189,13 @@ mod made {
     ///
     /// The places of wraps (`MOVE_EPOCH`) are not looked at, as the shared
     /// table does not: it steps when a wrap or span that was used goes,
-    /// which the ring tells of by the wrap, and when a new wrap lands beside
-    /// a used one, which changes what a range across the two is made of and
-    /// nothing of a record made wholly inside one wrap, the only kind kept.
+    /// which the ring tells of by the wrap or by the span, and when a new
+    /// wrap lands beside a used one, which changes nothing of a record
+    /// already made. A record is kept if one wrap holds all its bytes or a
+    /// span over a run of adjacent wraps does; a span goes when any of its
+    /// wraps does (`memory::remove_in` lets the spans over the range go
+    /// first), and takes the records made from it with it, by its own
+    /// number.
     /// A view record spent ([`FORGOTTEN`]) still lets everything go: it is
     /// rare (under one a frame).
     pub(super) fn by_thread2() -> bool {
@@ -1714,6 +1718,67 @@ mod made {
             })
             .join()
             .unwrap();
+        }
+
+        /// `=thread2`: a record made from a span over two adjacent wraps (a
+        /// view across their boundary) is kept by the span's number, and
+        /// goes when one of the span's wraps is released: the span goes with
+        /// it and is told of in the ring.
+        #[test]
+        fn a_record_made_from_a_span_goes_when_one_of_its_wraps_does() {
+            let name = "a_record_made_from_a_span_goes_when_one_of_its_wraps_does";
+            if crate::metal::metal().is_none() {
+                println!("SKIPPED {name}: no Metal bridge");
+                return;
+            }
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if checking() || by_thread() {
+                println!("SKIPPED {name}: another mode of VICTORY_HEAP_SYNC_CACHE is on for the process");
+                return;
+            }
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+            // SAFETY: a fresh allocation of ours, two 64 KiB halves.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            crate::metal::memory::wrap(at as usize, 1 << 16);
+            crate::metal::memory::wrap(at as usize + (1 << 16), 1 << 16);
+            let halves = [at, at + (1 << 16)].map(|a| crate::metal::memory::translate(a, 1).expect("wrapped").wrap_id);
+            // 512 bytes across the boundary: a span's place, of a number of its own.
+            let across = crate::metal::memory::translate(at + 0xff00, 512).expect("wrapped");
+            if across.wrap_id == 0 || halves.contains(&across.wrap_id) || (across.left as u64) < 512 {
+                println!("SKIPPED {name}: the two halves are not two wraps with a span over them ({halves:?}, {across:?})");
+            } else {
+                std::thread::spawn(move || {
+                    struct On;
+                    impl Drop for On {
+                        fn drop(&mut self) {
+                            TEST_THREAD2.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    TEST_THREAD2.store(true, Ordering::Relaxed);
+                    let _on = On;
+                    let key = 0xfff7_0000_0000_0011u64;
+                    let mut stale = 0;
+                    // (Another test's resource released meanwhile lets go all this thread keeps: tried again then.)
+                    let kept = (0..200).any(|_| {
+                        put(made(key, across.wrap_id));
+                        let there = get(key, &mut stale).is_some();
+                        if !there {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        there
+                    });
+                    assert!(kept, "{name}: a record of the span is not kept");
+                    // The second half is released: the span over the two goes with it.
+                    crate::metal::memory::unwrap(at as usize + (1 << 16), 0);
+                    assert_eq!(get(key, &mut stale), None, "{name}: kept after one of the span's wraps went");
+                })
+                .join()
+                .unwrap();
+            }
+            crate::metal::memory::unwrap(at as usize, 0);
+            crate::metal::memory::unwrap(at as usize + (1 << 16), 0);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
 
         #[test]

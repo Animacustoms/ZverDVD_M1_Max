@@ -3850,6 +3850,33 @@ pub(crate) mod tests {
         drop(busy_c);
     }
 
+    /// `VICTORY_GUARD_WRITING_LEAN`: an alias link made to a page while a
+    /// write to it is under way steps the count of links, so the write's end
+    /// is not one with nothing changed and makes its second marking, with the
+    /// switch as without: the tracker of the page linked has it changed
+    /// after the write.
+    #[test]
+    fn a_lean_write_marks_once_more_after_an_alias_link() {
+        for lean in [Lean::On, Lean::Check, Lean::Off] {
+            LEAN.with(|l| l.set(Some(lean)));
+            let (a, _) = twin_views(1);
+            let (c, _) = twin_views(1);
+            let t = track(a, PAGE, true).expect("views are tracked");
+            assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)]);
+            let write = writing(c, 16);
+            let opened = write.opened;
+            title_memory_aliased(c, &[a]);
+            assert!(since_opening()[1] > opened[1], "{lean:?}: a link made is not counted");
+            assert!(t.changed(a / PAGE), "{lean:?}: the link marks the page linked");
+            drop(write);
+            assert!(t.changed(a / PAGE), "{lean:?}: changed after the write");
+            // The page linked is taken only once the write has ended.
+            assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)], "{lean:?}");
+            drop(t);
+        }
+        LEAN.with(|l| l.set(None));
+    }
+
     /// A write or mapping that runs past the end of the address space (a
     /// title's `fread` with a huge count) covers up to the end; the sum used
     /// to overflow. Up there no test has guarded blocks.
