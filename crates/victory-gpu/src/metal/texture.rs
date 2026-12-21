@@ -1663,9 +1663,9 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
 /// The memory, description and key of title texture `resource`, the key as
 /// the resource keeps it (`crate::resource::texture_memory_keyed`); timed
 /// every 64th time, as the key's making was, for the heap sync split's line
-/// (`super::upload_stats`).
+/// (`super::upload_stats`), which counts the calls that had a texture.
 fn keyed(resource: This) -> Option<(*const u8, ResourceDesc, Option<crate::resource::MemoryKey>)> {
-    super::upload_stats::timed_memory_key(|| crate::resource::texture_memory_keyed(resource))
+    super::upload_stats::timed_memory_key(Option::is_some, || crate::resource::texture_memory_keyed(resource))
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
@@ -1741,7 +1741,7 @@ pub(crate) fn would_promote(t: &MetalTexture) -> bool {
 
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // mac: timed every 64th time, for the heap sync split's line (`super::upload_stats`).
-    let key = super::upload_stats::timed_memory_key(|| crate::resource::memory_key(memory as u64, desc))?;
+    let key = super::upload_stats::timed_memory_key(|_| true, || crate::resource::memory_key(memory as u64, desc))?;
     texture_of_keyed(memory, desc, key)
 }
 
