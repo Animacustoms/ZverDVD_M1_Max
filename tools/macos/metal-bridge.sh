@@ -1150,7 +1150,31 @@ static u64 now_ns(void)
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
-static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// Log only: the Metal objects handed out and not yet let go, by kind, for say_memory's "live objects" line (a few
+// protocol checks and an atomic add where an object is made and where it goes). What the device holds beyond the
+// wraps, buffers and heaps of the "by kind" line is looked for among these: textures outside heaps are counted there
+// in bytes (allocatedSize), here in number, as are views, which have no bytes of their own, and the states.
+enum { LO_TEX, LO_TEX_HEAP, LO_TEX_VIEW, LO_BUF, LO_BUF_HEAP, LO_HEAP, LO_RENDER, LO_COMPUTE, LO_DEPTH, LO_SAMPLER, LO_OTHER, LO_N };
+static _Atomic long long lo_v[LO_N];
+static int lo_kind(id object)
+{
+    if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = object;
+        return (t.parentTexture != nil || t.buffer != nil) ? LO_TEX_VIEW : t.heap != nil ? LO_TEX_HEAP : LO_TEX;
+    }
+    if ([object conformsToProtocol:@protocol(MTLBuffer)]) return ((id<MTLBuffer>)object).heap != nil ? LO_BUF_HEAP : LO_BUF;
+    if ([object conformsToProtocol:@protocol(MTLHeap)]) return LO_HEAP;
+    if ([object conformsToProtocol:@protocol(MTLRenderPipelineState)]) return LO_RENDER;
+    if ([object conformsToProtocol:@protocol(MTLComputePipelineState)]) return LO_COMPUTE;
+    if ([object conformsToProtocol:@protocol(MTLDepthStencilState)]) return LO_DEPTH;
+    if ([object conformsToProtocol:@protocol(MTLSamplerState)]) return LO_SAMPLER;
+    return LO_OTHER;
+}
+static u64 hand_out(id object)
+{
+    if (object) atomic_fetch_add_explicit(&lo_v[lo_kind(object)], 1, memory_order_relaxed);
+    return (u64)(uintptr_t)(__bridge_retained void *)object;
+}
 
 // Textures promoted to one with more usage (`promote_texture`): the old texture's handle and each of its
 // views' handles name the new texture or its view of the same place wherever a stream or a present names
@@ -1228,6 +1252,13 @@ static void say_memory(const char *when)
     os_unfair_lock_unlock(&buf_heap_lock);
     fprintf(stderr, "victory_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
+    // Log only: what is handed out and not let go yet (those held for the GPU after their release are among them
+    // until they go). "textures outside heaps" are the ones whose bytes the line above gives as "textures".
+    fprintf(stderr, "victory_metal: live objects: textures outside heaps %lld, in heaps %lld, views %lld; buffers and wraps %lld, buffers in heaps %lld; "
+            "heaps handed out %lld; render pipelines %lld, compute pipelines %lld, depth states %lld, samplers %lld; other %lld\n",
+            atomic_load(&lo_v[LO_TEX]), atomic_load(&lo_v[LO_TEX_HEAP]), atomic_load(&lo_v[LO_TEX_VIEW]), atomic_load(&lo_v[LO_BUF]),
+            atomic_load(&lo_v[LO_BUF_HEAP]), atomic_load(&lo_v[LO_HEAP]), atomic_load(&lo_v[LO_RENDER]), atomic_load(&lo_v[LO_COMPUTE]),
+            atomic_load(&lo_v[LO_DEPTH]), atomic_load(&lo_v[LO_SAMPLER]), atomic_load(&lo_v[LO_OTHER]));
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
@@ -3621,6 +3652,14 @@ static NTSTATUS release_now(void *raw)
 {
     @autoreleasepool {
         id object = (__bridge_transfer id)raw;
+        // Log only: of the live objects no more (hand_out counted it).
+        if (object) {
+            const int kind = lo_kind(object);
+            // (An object let go that was never handed out by hand_out would take a count under 0: said, the first eight.)
+            static _Atomic int said;
+            if (atomic_fetch_sub_explicit(&lo_v[kind], 1, memory_order_relaxed) <= 0 && atomic_fetch_add(&said, 1) < 8)
+                fprintf(stderr, "victory_metal: live objects: one of kind %d let go that was not counted handed out (%s)\n", kind, object_getClassName(object));
+        }
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
