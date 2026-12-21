@@ -143,6 +143,8 @@ mod sync_workers;
 #[cfg(windows)]
 mod exception_stats;
 pub mod object;
+// mac: a sleep that makes no timer (`VICTORY_SLEEP_PLAIN=1`).
+pub mod pause;
 pub mod pipeline;
 #[cfg(windows)]
 mod placement;

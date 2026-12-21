@@ -460,7 +460,7 @@ pub(super) mod player {
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             loop {
-                std::thread::sleep(Duration::from_millis(3));
+                victory_gpu::pause::sleep(Duration::from_millis(3));
                 let open = ACTIVE.load(Ordering::Acquire);
                 if until.map_or(!open, |t| Instant::now() >= t) {
                     break;

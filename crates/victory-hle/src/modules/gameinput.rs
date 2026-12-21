@@ -524,7 +524,7 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                victory_gpu::pause::sleep(POLL);
                 hub.poll();
             }
         });

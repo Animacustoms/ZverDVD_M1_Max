@@ -1808,7 +1808,7 @@ fn write_scattered(
     let mut rereads = 0;
     while pages.contains(&0) && rereads < LATE_LIST_TRIES {
         rereads += 1;
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        victory_gpu::pause::sleep(std::time::Duration::from_millis(1));
         pages = list();
         if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, data) {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;

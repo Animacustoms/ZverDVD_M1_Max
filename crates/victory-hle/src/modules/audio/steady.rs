@@ -310,7 +310,7 @@ fn retry_full(enabled: bool, budget: Duration, mut begin: impl FnMut() -> Result
     FULL.fetch_add(1, Relaxed);
     let start = Instant::now();
     while enabled && start.elapsed() < budget {
-        std::thread::sleep(Duration::from_millis(1));
+        victory_gpu::pause::sleep(Duration::from_millis(1));
         result = begin();
         if !is_full(&result) {
             WAITED.fetch_add(1, Relaxed);

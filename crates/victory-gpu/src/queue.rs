@@ -379,7 +379,7 @@ fn pump(held: &mut Holding, why: Why) {
     static TIMER: std::sync::Once = std::sync::Once::new();
     TIMER.call_once(|| {
         let _ = std::thread::Builder::new().name("victory held work".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            crate::pause::sleep(std::time::Duration::from_millis(2));
             pump_held_if_free(Why::Timer);
         });
     });

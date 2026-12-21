@@ -901,7 +901,7 @@ fn metal_physical_readers_gone() {
         if turns < 64 {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            crate::pause::sleep(std::time::Duration::from_micros(200));
         }
         turns += 1;
     }
