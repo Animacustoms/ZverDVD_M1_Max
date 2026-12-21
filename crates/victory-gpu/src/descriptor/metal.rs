@@ -122,7 +122,13 @@ struct SlotMeta {
 pub(crate) fn kept_line(frames: f64) -> Option<String> {
     made::on().then(|| {
         let line = made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked));
-        if made::by_thread() { line + &made::thread_line(frames.max(1.0), made::take_thread()) } else { line }
+        if made::by_thread2() {
+            line + &made::thread2_line(frames.max(1.0), made::take_thread2())
+        } else if made::by_thread() {
+            line + &made::thread_line(frames.max(1.0), made::take_thread())
+        } else {
+            line
+        }
     })
 }
 
@@ -509,6 +515,17 @@ mod made {
     /// What the view record `key` was made, if it is kept and still good;
     /// one no longer good is taken out (`stale` then counts it).
     pub(super) fn get(key: u64, stale: &mut u64) -> Option<Made> {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): the thread's own, by the wraps released.
+        if by_thread2() {
+            let found = RING_THREAD.with_borrow_mut(|t| {
+                t.sync_now();
+                t.get(key)
+            });
+            if found.is_some() {
+                THREAD2_SAID[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return found;
+        }
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the thread's own.
         if by_thread() {
             let stamp = stamp();
@@ -679,6 +696,17 @@ mod made {
 
     /// Keeps `made` (in the place of whatever record was there).
     pub(super) fn put(made: Made) {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): in the thread's own.
+        if by_thread2() {
+            let replaced = RING_THREAD.with_borrow_mut(|t| {
+                t.sync_now();
+                t.put(made)
+            });
+            if replaced {
+                THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): in the thread's own.
         if by_thread() {
             let stamp = stamp();
@@ -733,6 +761,204 @@ mod made {
     /// Tests turn the threads' tables on for the process.
     #[cfg(test)]
     pub(super) static TEST_THREAD: AtomicBool = AtomicBool::new(false);
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE=thread2` (off by default; the
+    /// reviewer's specification of 21 December, N-532): the threads' tables
+    /// as `=thread`, but a table lets go only the records of wraps that
+    /// went, as the shared table does by the ring of wraps released
+    /// ([`wrap_gone`]), where `=thread` let everything go at any step of its
+    /// three counts: over a hundred times a frame in session 7, with 41 % of
+    /// the slots written from what was kept. A table knows up to which
+    /// release it is checked ([`ThreadRing::seen`]); at a finding or keeping
+    /// after more releases it takes their wraps from the ring and lets go
+    /// the records made from them, or everything if more went than the ring
+    /// remembers ([`RELEASED`]). It keeps how many of its records are of
+    /// each wrap, so a wrap none of them is of costs one lookup and no walk
+    /// (the specification's mask of 64 bits by the wrap's number would be
+    /// full with the thousands of records a table holds). A table has
+    /// [`RING_SLOTS`] places.
+    ///
+    /// The places of wraps (`MOVE_EPOCH`) are not looked at, as the shared
+    /// table does not: it steps when a wrap or span that was used goes,
+    /// which the ring tells of by the wrap, and when a new wrap lands beside
+    /// a used one, which changes what a range across the two is made of and
+    /// nothing of a record made wholly inside one wrap, the only kind kept.
+    /// A view record spent ([`FORGOTTEN`]) still lets everything go: it is
+    /// rare (under one a frame).
+    pub(super) fn by_thread2() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_THREAD2.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_HEAP_SYNC_CACHE").is_ok_and(|v| v.trim() == "thread2");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE=thread2: what view records were made is kept by each thread; a wrap that goes takes                      only its own records with it (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    /// Whether the records are kept by thread, either way.
+    #[cfg(test)]
+    pub(super) fn by_threads() -> bool {
+        by_thread() || by_thread2()
+    }
+
+    #[cfg(test)]
+    pub(super) static TEST_THREAD2: AtomicBool = AtomicBool::new(false);
+
+    /// Places in a thread's table with `=thread2`.
+    pub(super) const RING_SLOTS: usize = 16384;
+
+    /// The wraps released since a table was last checked.
+    pub(super) enum Gone {
+        /// These (at most [`RELEASED`]).
+        Wraps(Vec<u64>),
+        /// More than are remembered.
+        TooMany,
+    }
+
+    /// The wraps released from `seen` on, and the count they are told up to.
+    fn gone_since(seen: u64) -> (Gone, u64) {
+        let now = released();
+        if now.wrapping_sub(seen) > RELEASED as u64 {
+            return (Gone::TooMany, now);
+        }
+        let wraps: Vec<u64> = (seen..now).map(|seq| RING[seq as usize % RELEASED].load(Ordering::Acquire)).collect();
+        // More released meanwhile may have taken the places just read.
+        if released().wrapping_sub(seen) > RELEASED as u64 { (Gone::TooMany, released()) } else { (Gone::Wraps(wraps), now) }
+    }
+
+    /// A thread's kept records with `=thread2` ([`by_thread2`]).
+    pub(super) struct ThreadRing {
+        /// [`released`] up to which the table is checked, and [`FORGOTTEN`] then.
+        seen: u64,
+        forgotten: u64,
+        /// By place: the record's wrap (0: none kept there), and the record.
+        wraps: Vec<u64>,
+        records: Vec<Made>,
+        /// How many of the records are of each wrap.
+        of_wrap: std::collections::HashMap<u64, u32, crate::fast_keys::Keys>,
+    }
+
+    impl ThreadRing {
+        pub(super) fn new() -> Self {
+            Self { seen: 0, forgotten: 0, wraps: Vec::new(), records: Vec::new(), of_wrap: Default::default() }
+        }
+
+        fn place(key: u64) -> usize {
+            (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (RING_SLOTS - 1)
+        }
+
+        fn clear(&mut self) {
+            self.wraps.fill(0);
+            self.of_wrap.clear();
+        }
+
+        /// Brings the table up to the releases and spent records of now.
+        fn sync_now(&mut self) {
+            let forgotten = FORGOTTEN.load(Ordering::Acquire);
+            if released() == self.seen && forgotten == self.forgotten {
+                return;
+            }
+            let (gone, now) = gone_since(self.seen);
+            let [all, removed] = self.sync(forgotten, gone, now);
+            THREAD2_SAID[1].fetch_add(all, Ordering::Relaxed);
+            THREAD2_SAID[2].fetch_add(removed, Ordering::Relaxed);
+            THREAD2_SAID[3].fetch_add(u64::from(removed != 0), Ordering::Relaxed);
+        }
+
+        /// At `forgotten` records spent and `gone` wraps released up to
+        /// `now`: whether everything kept went (1) and how many records
+        /// went with their wraps.
+        pub(super) fn sync(&mut self, forgotten: u64, gone: Gone, now: u64) -> [u64; 2] {
+            let kept = !self.of_wrap.is_empty();
+            let spent = std::mem::replace(&mut self.forgotten, forgotten) != forgotten;
+            self.seen = now;
+            let wraps = match gone {
+                Gone::Wraps(wraps) if !spent => wraps,
+                _ => {
+                    self.clear();
+                    return [u64::from(kept), 0];
+                }
+            };
+            // The wraps this table has records of, taken out of the count: the walk lets their records go.
+            let ours: Vec<u64> = wraps.into_iter().filter(|w| self.of_wrap.remove(w).is_some()).collect();
+            if ours.is_empty() {
+                return [0, 0];
+            }
+            let mut removed = 0;
+            for wrap in self.wraps.iter_mut().filter(|w| **w != 0) {
+                if ours.contains(wrap) {
+                    *wrap = 0;
+                    removed += 1;
+                }
+            }
+            [0, removed]
+        }
+
+        /// What record `key` was made, if this thread keeps it.
+        pub(super) fn get(&self, key: u64) -> Option<Made> {
+            let at = Self::place(key);
+            (*self.wraps.get(at)? != 0).then(|| self.records[at]).filter(|m| m.key == key)
+        }
+
+        /// Keeps `made`; whether another record's place was taken.
+        pub(super) fn put(&mut self, made: Made) -> bool {
+            if self.wraps.is_empty() {
+                self.wraps = vec![0; RING_SLOTS];
+                self.records = vec![made; RING_SLOTS];
+            }
+            let at = Self::place(made.key);
+            let was = std::mem::replace(&mut self.wraps[at], made.wrap_id);
+            let replaced = was != 0 && self.records[at].key != made.key;
+            if was != 0 && was != made.wrap_id {
+                if let Some(n) = self.of_wrap.get_mut(&was) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.of_wrap.remove(&was);
+                    }
+                }
+            }
+            if was != made.wrap_id {
+                *self.of_wrap.entry(made.wrap_id).or_insert(0) += 1;
+            }
+            self.records[at] = made;
+            replaced
+        }
+    }
+
+    thread_local! {
+        static RING_THREAD: std::cell::RefCell<ThreadRing> = std::cell::RefCell::new(ThreadRing::new());
+    }
+
+    /// `=thread2`, all threads, since the last [`take_thread2`]: records
+    /// found; times a thread let everything go; records let go with their
+    /// wraps, and the walks that did it; records that took another's place.
+    static THREAD2_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub(super) fn take_thread2() -> [u64; 5] {
+        std::array::from_fn(|i| THREAD2_SAID[i].swap(0, Ordering::Relaxed))
+    }
+
+    /// What [`super::kept_line`] ends with for `=thread2`.
+    pub(super) fn thread2_line(frames: f64, [found, all, removed, walks, replaced]: [u64; 5]) -> String {
+        let a = |n: u64| n as f64 / frames;
+        format!(
+            "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread2): {:.0} records a frame found; a thread let all its records go {:.2} times a frame \
+             (a view's resource released, or more wraps gone than are remembered); {:.0} records a frame went with their wrap in {:.1} walks; \
+             {:.0} records a frame took another's place",
+            a(found),
+            a(all),
+            a(removed),
+            a(walks),
+            a(replaced)
+        )
+    }
 
     /// View records spent so far ([`forget`]).
     static FORGOTTEN: AtomicU64 = AtomicU64::new(1);
@@ -902,7 +1128,7 @@ mod made {
         fn a_record_kept_is_found_until_its_resource_or_its_wrap_is_released() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
-            if by_thread() {
+            if by_threads() {
                 println!("SKIPPED a_record_kept_is_found_until_its_resource_or_its_wrap_is_released: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
                 return;
             }
@@ -982,6 +1208,84 @@ mod made {
             put(made(e, wrap_e));
             assert!(get(e, &mut stale).is_some(), "made after it went: another wrap of that id is not the one released");
             forget(e);
+        }
+
+        /// `VICTORY_HEAP_SYNC_CACHE=thread2`: a wrap that goes takes its own
+        /// records with it and no other's; more wraps gone than are
+        /// remembered, or a view record spent, take everything; a record
+        /// that comes to a place taken takes it, and the count of its wrap's
+        /// records follows.
+        #[test]
+        fn a_threads_records_go_with_their_own_wrap_alone() {
+            let mut t = ThreadRing::new();
+            let (a, b, c) = (0xfff5_0000_0000_0011u64, 0xfff5_0000_0000_0012u64, 0xfff5_0000_0000_0013u64);
+            assert_eq!(t.get(a), None);
+            assert_eq!(t.sync(1, Gone::Wraps(vec![]), 10), [0, 0], "nothing kept, nothing let go");
+            assert!(!t.put(made(a, 0xa0)));
+            assert!(!t.put(made(b, 0xb0)));
+            assert!(!t.put(made(c, 0xa0)));
+            // Another's wrap goes: nothing of this table's, and no walk.
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xd0, 0xd1]), 12), [0, 0]);
+            assert_eq!((t.get(a).map(|m| m.wrap_id), t.get(b).map(|m| m.wrap_id), t.get(c).map(|m| m.wrap_id)), (Some(0xa0), Some(0xb0), Some(0xa0)));
+            // Its own: both its records, and the other wrap's stays.
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xd2, 0xa0]), 14), [0, 2]);
+            assert_eq!((t.get(a), t.get(c), t.get(b).map(|m| m.key)), (None, None, Some(b)));
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xa0]), 15), [0, 0], "gone already");
+            // Kept again from the wrap that came.
+            assert!(!t.put(made(a, 0xa1)));
+            assert_eq!(t.get(a).map(|m| m.wrap_id), Some(0xa1));
+            // Two records of one place: the later has it, and the first's wrap has no record here any more.
+            let other = (1u64..).map(|i| 0xfff5_0001_0000_0000 + i).find(|&k| ThreadRing::place(k) == ThreadRing::place(b)).unwrap();
+            assert!(t.put(made(other, 0xc0)));
+            assert_eq!((t.get(b), t.get(other).map(|m| m.key)), (None, Some(other)));
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xb0]), 16), [0, 0], "no record of the wrap is left to walk for");
+            assert!(!t.put(made(other, 0xc0)), "the same record again takes no other's place");
+            // More gone than are remembered: everything.
+            assert_eq!(t.sync(1, Gone::TooMany, 400), [1, 0]);
+            assert_eq!((t.get(a), t.get(other)), (None, None));
+            assert_eq!(t.sync(1, Gone::TooMany, 800), [0, 0], "nothing was kept");
+            // A view record spent: everything.
+            assert!(!t.put(made(a, 0xa1)));
+            assert_eq!(t.sync(2, Gone::Wraps(vec![]), 800), [1, 0]);
+            assert_eq!(t.get(a), None);
+            assert_eq!(
+                thread2_line(10.0, [400_000, 5, 640, 30, 20]),
+                "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread2): 40000 records a frame found; a thread let all its records go 0.50 times a frame \
+                 (a view's resource released, or more wraps gone than are remembered); 64 records a frame went with their wrap in 3.0 walks; \
+                 2 records a frame took another's place"
+            );
+        }
+
+        /// `=thread2` by the ring itself: a record this thread keeps is found
+        /// while other wraps are released, goes when its own is, and goes
+        /// when more are released than the ring remembers.
+        #[test]
+        fn a_threads_records_follow_the_ring_of_wraps_released() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if checking() || by_thread() {
+                println!("SKIPPED a_threads_records_follow_the_ring_of_wraps_released: another mode of VICTORY_HEAP_SYNC_CACHE is on for the process");
+                return;
+            }
+            // (A thread of its own: the table is the thread's.)
+            std::thread::spawn(|| {
+                TEST_THREAD2.store(true, Ordering::Relaxed);
+                let (a, b) = (0xfff6_0000_0000_0011u64, 0xfff6_0000_0000_0012u64);
+                let (wrap_a, wrap_b) = (0xfff6_0000_0000_00a0u64, 0xfff6_0000_0000_00b0u64);
+                let mut stale = 0;
+                put(made(a, wrap_a));
+                put(made(b, wrap_b));
+                wrap_gone(0xfff6_0000_0000_00c0);
+                assert!(get(a, &mut stale).is_some() && get(b, &mut stale).is_some());
+                wrap_gone(wrap_a);
+                assert_eq!((get(a, &mut stale), get(b, &mut stale).map(|m| m.key)), (None, Some(b)));
+                for i in 0..=RELEASED as u64 {
+                    wrap_gone(0xfff6_0000_0001_0000 + i);
+                }
+                assert_eq!(get(b, &mut stale), None, "more wraps went than are remembered");
+                TEST_THREAD2.store(false, Ordering::Relaxed);
+            })
+            .join()
+            .unwrap();
         }
 
         #[test]
@@ -5521,7 +5825,7 @@ mod tests {
             return;
         }
         // (And with the threads' tables on for the process its first parts, which are the shared table's.)
-        if made::by_thread() {
+        if made::by_threads() {
             println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
             return;
         }
@@ -5638,17 +5942,46 @@ mod tests {
         // (The wrap that came after the first was released.)
         let wrap_now = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
         assert_eq!((by_thread.entry, by_thread.wrap_handle), (again, wrap_now));
-        let marked = Entry { metadata: 32, ..again };
-        made::put(made::Made { entry: marked, ..by_thread });
-        record(6);
-        sync();
-        assert_eq!(entry_at(6), marked, "not written from what the thread kept");
+        // (Another test's wrap released or resource freed between the keeping and the sync lets go
+        // all this thread keeps, by the switch's own rule: tried again then, in a heap of its own.)
+        let made_in_a_new_heap = || {
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            heap.sync_ranges(&[(0, 8)], records, 16);
+            // SAFETY: inside the heap's entries, its first slot.
+            unsafe { heap.entries.read() }
+        };
+        let written_marked = |mark: u64| {
+            (0..8).any(|_| {
+                let mut stale = 0;
+                let Some(kept) = made::get(key, &mut stale) else {
+                    made_in_a_new_heap();
+                    return false;
+                };
+                let marked = Entry { metadata: mark, ..kept.entry };
+                made::put(made::Made { entry: marked, ..kept });
+                made_in_a_new_heap() == marked
+            })
+        };
+        assert!(written_marked(32), "not written from what the thread kept");
         crate::metal::memory::unwrap(data as usize, 0);
         crate::metal::memory::wrap(data as usize, 1 << 16);
         record(7);
         sync();
         assert_eq!((entry_at(7).gpu, entry_at(7).metadata), (gpu_now(), 256), "written from what the thread kept of a wrap released");
         made::TEST_THREAD.store(false, Ordering::Relaxed);
+
+        // `VICTORY_HEAP_SYNC_CACHE=thread2`: the same by the ring of wraps released: kept when the slot
+        // is made, written from what is kept (the mark), and made anew once its own wrap has gone.
+        made::TEST_THREAD2.store(true, Ordering::Relaxed);
+        let usual = made_in_a_new_heap();
+        assert_eq!((usual.gpu, usual.metadata), (gpu_now(), 256));
+        assert!(written_marked(48), "not written from what the thread kept");
+        crate::metal::memory::unwrap(data as usize, 0);
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        assert_eq!(made::get(key, &mut stale), None, "kept after its wrap was released");
+        let anew = made_in_a_new_heap();
+        assert_eq!((anew.gpu, anew.metadata), (gpu_now(), 256), "written from what the thread kept of a wrap released");
+        made::TEST_THREAD2.store(false, Ordering::Relaxed);
 
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
