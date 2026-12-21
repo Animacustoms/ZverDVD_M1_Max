@@ -62,6 +62,71 @@ cat <<'OBJC'
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 
+// VICTORY_ENV_READS=1 (log only, off by default; victory-hle's env_reads.rs is the program's side): which variables the
+// library asks for. Every getenv below goes through env_read: without the switch one load of a flag and the real
+// getenv. With it a name of ours (VICTORY_*, WINE*) is noted the first time with whether it was set, and counted; a
+// summary is written 240 s after the first read (a run is often ended by killing the process), with the names set and
+// not read by the library, and a name first read after it is said at once.
+extern char **environ;
+static struct { char name[56]; char value[40]; int set; long reads; } env_names[512];
+static int env_count, env_summed;
+static os_unfair_lock env_lock = OS_UNFAIR_LOCK_INIT;
+static void *env_summary(void *unused)
+{
+    (void)unused;
+    sleep(240);
+    os_unfair_lock_lock(&env_lock);
+    env_summed = 1;
+    fprintf(stderr, "victory_metal: env reads (VICTORY_ENV_READS): bridge read %d names\n", env_count);
+    for (int i = 0; i < env_count; i++) {
+        if (env_names[i].set) fprintf(stderr, "victory_metal: env read: %s set=\"%s\" reads=%ld by=bridge\n", env_names[i].name, env_names[i].value, env_names[i].reads);
+        else fprintf(stderr, "victory_metal: env read: %s unset reads=%ld by=bridge\n", env_names[i].name, env_names[i].reads);
+    }
+    for (char **e = environ; e && *e; e++) {
+        if (strncmp(*e, "VICTORY_", 8) != 0 && strncmp(*e, "WINE", 4) != 0) continue;
+        const char *eq = strchr(*e, '=');
+        size_t n = eq ? (size_t)(eq - *e) : strlen(*e);
+        int read = 0;
+        for (int i = 0; i < env_count && !read; i++) read = strlen(env_names[i].name) == n && strncmp(env_names[i].name, *e, n) == 0;
+        if (!read) fprintf(stderr, "victory_metal: env set but not read by the bridge: %.120s\n", *e);
+    }
+    os_unfair_lock_unlock(&env_lock);
+    return NULL;
+}
+static char *env_read(const char *name)
+{
+    static _Atomic int on = -1;
+    char *value = getenv(name);
+    int now = atomic_load(&on);
+    if (now < 0) {
+        const char *v = getenv("VICTORY_ENV_READS");
+        now = v && strcmp(v, "1") == 0;
+        int unknown = -1;
+        if (atomic_compare_exchange_strong(&on, &unknown, now) && now) {
+            pthread_t t;
+            fprintf(stderr, "victory_metal: VICTORY_ENV_READS=1: the variables the library reads are noted; a summary in 240 s\n");
+            if (pthread_create(&t, NULL, env_summary, NULL) == 0) pthread_detach(t);
+        }
+    }
+    if (!now || (strncmp(name, "VICTORY_", 8) != 0 && strncmp(name, "WINE", 4) != 0)) return value;
+    os_unfair_lock_lock(&env_lock);
+    int i = 0;
+    while (i < env_count && strcmp(env_names[i].name, name) != 0) i++;
+    if (i < env_count) {
+        env_names[i].reads++;
+    } else if (env_count < 512 && strlen(name) < sizeof env_names[0].name) {
+        strcpy(env_names[i].name, name);
+        env_names[i].set = value != NULL;
+        snprintf(env_names[i].value, sizeof env_names[i].value, "%s", value ? value : "");
+        env_names[i].reads = 1;
+        env_count++;
+        if (env_summed) fprintf(stderr, "victory_metal: env read after the summary: %s %s by=bridge\n", name, value ? "set" : "unset");
+    }
+    os_unfair_lock_unlock(&env_lock);
+    return value;
+}
+#define getenv env_read
+
 // VICTORY_METAL_QOS=1: a thread that submits or presents is raised to the user-interactive class once, so macOS
 // keeps it on the performance cores (Wine gives the title's threads Mach priorities that let them drift to the
 // efficiency cores). Off by default.

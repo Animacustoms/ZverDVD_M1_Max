@@ -167,6 +167,8 @@ static ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    // mac (`VICTORY_ENV_READS=1`, log only; nothing without it): which variables the program reads from here on.
+    victory_hle::env_reads::install();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -246,6 +248,8 @@ fn main() -> Result<()> {
         } => {
             let code = run::run(&exe, unimplemented, strict, execute, console)?;
             if code != 0 {
+                // mac (`VICTORY_ENV_READS=1`): the summary of the variables read, at the run's end.
+                victory_hle::env_reads::summary();
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);
             }
