@@ -42,22 +42,18 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # its counters and instruments left out). First here, so that a value of the set wins over the common defaults below
 # (the output size, the mip drop, the pipeline wait); any switch set from outside still wins over these. The first run
 # after a change of build translates every shader again (minutes of stutter): see README.md.
+# A pad's and the controls' switches are not in the set (README.md: "For a DualSense add").
 if [ "$profile" = recomendado ]; then
     d VICTORY_AMBIENT_FLOOR '0.3'
     d VICTORY_AMBIENT_SKY '0.36,0.05,0.4'
     d VICTORY_AUDIO_STEADY '1'
-    d VICTORY_AUTO_DRIVE '0'
     d VICTORY_BCPACK_FAST '1'
     d VICTORY_BUILDING_SHORT '1'
     d VICTORY_CONSERVATIVE_HIZ '1'
-    d VICTORY_DS_HAPTICS '1'
-    d VICTORY_DS_RUMBLE '1'
-    d VICTORY_DS_TRIGGERS '1'
     d VICTORY_DSTORAGE_BATCH '1'
     d VICTORY_DSTORAGE_BCPACK_DIRECT '1'
     d VICTORY_DSTORAGE_INFLATE_CACHE '0'
     d VICTORY_DSTORAGE_INFLATE 'libdeflate'
-    d VICTORY_DUALSENSE '1'
     d VICTORY_F16_HOST '1'
     d VICTORY_FAST_KEYS '1'
     d VICTORY_FAST_MINMAX '1'
@@ -115,14 +111,11 @@ if [ "$profile" = recomendado ]; then
     d VICTORY_METAL_VIEWED_FAST '1'
     d VICTORY_MIPS_ON_CARD '1'
     d VICTORY_MIRROR_PUT_OFF '1'
-    d VICTORY_MOUSE '0'
     d VICTORY_MSC_COMPUTE_UNORM '1'
     d VICTORY_MSC_STAGE_FLAGS '1'
     d VICTORY_NOFENCE '1'
     d VICTORY_OUTPUT '1920x1080'
-    d VICTORY_PAD_REARM '1'
     d VICTORY_PIPELINE_WAIT_MS '5'
-    d VICTORY_PROMPTS 'auto'
     d VICTORY_PUT_OFF_CLOSE_LEAVES '1'
     d VICTORY_RANGE_ALLOCATOR_FIX '1'
     d VICTORY_RCP_FAST '1'

@@ -526,7 +526,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 fn load_at(c: &[u8]) -> Option<usize> {
     let rex = c[1];
     let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-    // shortcut: a byte match, not a decode. In Grand Theft Auto VI all
+    // shortcut: a byte match, not a decode. In the title all
     // 53,246 hits are instruction starts and none is missed (checked
     // against a full disassembly); decode .text if a title shows one.
     (c[0] == 0x65 && (rex == 0x48 || rex == 0x4C) && c[2] == 0x8B && c[3] & 0xC7 == 0x04 && c[4..] == [0x25, 0x58, 0, 0, 0] && reg != 4)
