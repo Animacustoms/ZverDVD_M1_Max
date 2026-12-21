@@ -731,9 +731,10 @@ mod tests {
             });
             emptied.wait();
             let (wrote, left) = victory_loader::tls_direct_fill_other_threads();
-            assert!(wrote >= 1, "{name}: no thread's value written ({left} left)");
             println!("{name}: written for {wrote} threads from this one, {left} left");
+            // (The other thread goes on first: it fails by itself if nothing was written for it.)
             written.wait();
+            assert!(wrote >= 1, "{name}: no thread's value written ({left} left)");
         });
     }
 

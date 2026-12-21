@@ -160,7 +160,9 @@ const TEB_GS_BASE: usize = 0x16B8;
 /// value of the key is written from here, at the key's place from the
 /// thread's own `gs` base as its block names it ([`TEB_GS_BASE`]). The
 /// threads written, and those left (no base named, or not one that holds
-/// the thread's block where `gs:[0x30]` does): on those the key reads as it
+/// the thread's block where `gs:[0x30]` does; the base is read on trust
+/// before that: the system's own query of memory does not know a pthread's
+/// values, which are not Wine's to map, so it cannot be asked first): on those the key reads as it
 /// did, which `=check` counts. The calling thread is not among either.
 #[doc(hidden)]
 pub fn fill_other_threads() -> (usize, usize) {
