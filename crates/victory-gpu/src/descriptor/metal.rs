@@ -274,6 +274,86 @@ type Written = (
     Option<(u64, u32)>,
 );
 
+/// How a view's pin comes to a slot's writing. Owned: by value, moved from
+/// function to function and into the list of what to drop (the pin with
+/// its view is 128 to 144 bytes, copied at each move). Lent (mac,
+/// `VICTORY_SLOT_MOVES_LEAN=1`): by reference, and taken out of its place
+/// once, where it goes into that list: only a pin that holds references,
+/// whose drop must wait until the locks are let go. What is left in the
+/// lender's place holds none, and is dropped where the lender drops it.
+enum Pin<'a> {
+    Owned(Option<super::ViewPin>),
+    Lent(&'a mut Option<super::ViewPin>),
+}
+
+impl Pin<'_> {
+    fn get(&self) -> Option<&super::ViewPin> {
+        match self {
+            Pin::Owned(pin) => pin.as_ref(),
+            Pin::Lent(pin) => pin.as_ref(),
+        }
+    }
+
+    /// The pin itself, out of its place.
+    fn take(self) -> Option<super::ViewPin> {
+        match self {
+            Pin::Owned(pin) => pin,
+            Pin::Lent(pin) => pin.take(),
+        }
+    }
+}
+
+/// mac: `VICTORY_SLOT_MOVES_LEAN=1` (off by default; the reviewer's
+/// specification of 21 December for the copies in our code, with Lada's
+/// rule for lists that hold destructors): on the way of a slot made from
+/// its view, the view's pin is lent to the functions that write the slot
+/// and not moved through them ([`Pin`]), and a heap sync's lists of plain
+/// data (the keys of a stripe's batch, its slots, the wraps to note) are
+/// the thread's own, kept between syncs with the room they grew to, where
+/// each sync made them anew and grew them again. The lists that hold pins
+/// (the views of a batch, what to drop once the locks are free) stay where
+/// they were, made and dropped as before: a pin's drop lets go of the
+/// title's resources, which takes locks of its own. What is written is the
+/// same either way. In a profile of 20 December the moves were 0.9 ms a
+/// frame over the recording threads and the lists' growth 0.8.
+fn moves_lean() -> bool {
+    #[cfg(test)]
+    if TEST_MOVES_LEAN.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SLOT_MOVES_LEAN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_SLOT_MOVES_LEAN=1: a view's pin is lent to its slot's writing, and a heap sync's lists of plain data are the thread's own");
+        }
+        on
+    })
+}
+
+/// Tests turn `VICTORY_SLOT_MOVES_LEAN` on for the process.
+#[cfg(test)]
+static TEST_MOVES_LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: called once, when the thread named next makes a slot from its
+/// view, after the view's entry is made and before the slot is written.
+#[cfg(test)]
+static AT_ENTRY: Mutex<Option<(std::thread::ThreadId, Box<dyn FnOnce() + Send>)>> = Mutex::new(None);
+
+/// A heap sync's lists of plain data, the thread's own between syncs
+/// (`VICTORY_SLOT_MOVES_LEAN=1`): taken whole for a sync and given back
+/// empty, so that a sync inside a sync finds none and makes its own.
+#[derive(Default)]
+struct SyncLists {
+    noted: Vec<(u64, u32)>,
+    stripe_live: Vec<(u32, u64)>,
+    batch_keys: Vec<(u32, u32)>,
+}
+
+thread_local! {
+    static SYNC_LISTS: std::cell::Cell<SyncLists> = const { std::cell::Cell::new(SyncLists { noted: Vec::new(), stripe_live: Vec::new(), batch_keys: Vec::new() }) };
+}
+
 /// What [`MetalHeap::direct`] did of a slot (`VICTORY_SLOT_DIRECT`).
 enum Direct {
     No,
@@ -2528,8 +2608,15 @@ impl MetalHeap {
                                     found += 1;
                                     made::expect(kept);
                                 }
-                                let view = view_at(i, generation);
-                                let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
+                                // mac (`VICTORY_SLOT_MOVES_LEAN=1`): the pin lent, not moved; what is left
+                                // of it here holds no reference (one that does went to be dropped later).
+                                let mut view = view_at(i, generation);
+                                let written = if moves_lean() {
+                                    self.write_view_in_stripe(&mut stripe, idx, key, Pin::Lent(&mut view), &mut kinds)
+                                } else {
+                                    self.write_view_in_stripe(&mut stripe, idx, key, Pin::Owned(view.take()), &mut kinds)
+                                };
+                                debug_assert!(!view.as_ref().is_some_and(|v| v.has_held()));
                                 made::all_made();
                                 written
                             }
@@ -2556,9 +2643,10 @@ impl MetalHeap {
         // the uses of the slots made so far noted first; one hold otherwise.
         let chunk = if held.is_none() && building_short() { SHORT_CHUNK } else { usize::MAX };
         let mut held = held;
-        let mut noted: Vec<(u64, u32)> = Vec::new();
-        let mut stripe_live: Vec<(u32, u64)> = Vec::new();
-        let mut batch_keys: Vec<(u32, u32)> = Vec::new();
+        // mac (`VICTORY_SLOT_MOVES_LEAN=1`): the thread's own lists, taken whole and given back empty at
+        // the end; new ones for each sync without the switch.
+        let lean_lists = moves_lean();
+        let SyncLists { mut noted, mut stripe_live, mut batch_keys } = if lean_lists { SYNC_LISTS.take() } else { SyncLists::default() };
         let mut pos = 0usize;
         while pos < changed.len() {
             if pos > 0 {
@@ -2640,8 +2728,12 @@ impl MetalHeap {
                     }
                 }
                 if !batch_keys.is_empty() {
-                    let pins = super::views_at_batch(&batch_keys);
-                    for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
+                    // mac (`VICTORY_SLOT_MOVES_LEAN=1`): each pin lent from the batch's list, not moved out of
+                    // it; the list, made and dropped here as before, is then left with pins that hold nothing.
+                    let lean = moves_lean();
+                    let mut pins = super::views_at_batch(&batch_keys);
+                    for ((idx, key), pin) in stripe_live.iter().copied().zip(pins.iter_mut()) {
+                        let pin = if lean { Pin::Lent(pin) } else { Pin::Owned(pin.take()) };
                         let (drop_item, use_item) = self.write_view_in_stripe(&mut stripe, idx, key, pin, &mut kinds);
                         if let Some(d) = drop_item {
                             drops.push(d);
@@ -2662,6 +2754,12 @@ impl MetalHeap {
                 self.note_uses_batch(&mut noted);
                 noted.clear();
             }
+        }
+        if lean_lists {
+            noted.clear();
+            stripe_live.clear();
+            batch_keys.clear();
+            SYNC_LISTS.set(SyncLists { noted, stripe_live, batch_keys });
         }
         drop(drops);
         stats::add_kinds(&kinds);
@@ -2841,7 +2939,7 @@ impl MetalHeap {
         stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
         key: u64,
-        view: Option<super::ViewPin>,
+        view: Pin,
         kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
     ) -> (
         Option<(
@@ -2855,6 +2953,8 @@ impl MetalHeap {
         // made (`crate::metal::upload_stats`, the heap sync split's line).
         let timer = crate::metal::upload_stats::kind_timer();
         let mut meta = SlotMeta::default();
+        // (The view itself, by reference, however its pin came.)
+        let the_view: Option<&View> = view.get().map(|pin| &**pin);
         let epoch_before = crate::metal::memory::wrap_epoch();
         // mac (`VICTORY_HEAP_SYNC_CACHE=1`): the wraps released so far, read
         // before the entry is made from one.
@@ -2864,32 +2964,42 @@ impl MetalHeap {
         // entry is made, under the stripe's lock: an exchange of the handle's
         // texture that runs meanwhile finds the slot and writes it again when
         // this is done ([`remake_mip`]).
-        if let Some(View::Placed(_, resource, desc)) = view.as_deref()
+        if let Some(View::Placed(_, resource, desc)) = the_view
             && resource[0] != 1
             && crate::mips::is_handle(u64::from(desc[11]) << 32)
         {
             let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, resource, desc);
         }
-        let entry = match view.as_deref() {
+        let entry = match the_view {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
         #[cfg(test)]
         stall_point();
+        #[cfg(test)]
+        {
+            let mut hook = AT_ENTRY.lock().unwrap_or_else(|e| e.into_inner());
+            if hook.as_ref().is_some_and(|h| h.0 == std::thread::current().id())
+                && let Some((_, call)) = hook.take()
+            {
+                drop(hook);
+                call();
+            }
+        }
         // mac: a timed making's parts (log only): the entry made, then its words, then its writing.
         let entry_made = timer.map(|_| std::time::Instant::now());
         let words = if self.memory.is_some() {
-            super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
+            super::host::address_words(the_view, crate::shader_cache::descriptor_as_data())
         } else {
             [0; 4]
         };
         let stride = if self.strides.is_some() {
-            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
+            the_view.map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
         } else {
             0
         };
-        let has_view = view.is_some();
+        let has_view = the_view.is_some();
         let words_made = timer.map(|_| std::time::Instant::now());
         if keeping {
             // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`; one load without it): against what was found kept.
@@ -2967,7 +3077,7 @@ impl MetalHeap {
             }
             Ok(slot) => {
                 direct::made(slot.meta.kind);
-                Direct::Written(self.write_made_in_stripe(stripe, index, key, None, slot, kinds))
+                Direct::Written(self.write_made_in_stripe(stripe, index, key, Pin::Owned(None), slot, kinds))
             }
         }
     }
@@ -3010,7 +3120,7 @@ impl MetalHeap {
         pages::name_holding(kept.named.0, kept.named.1);
         let meta = SlotMeta { wrap_id: kept.wrap_id, null_view: kept.null_view, kind: kept.kind, ..SlotMeta::default() };
         let slot = MadeSlot { entry: kept.entry, meta, words: kept.words, stride: kept.stride, has_view: true, epoch_before: 0 };
-        self.write_made_in_stripe(stripe, index, key, None, slot, kinds)
+        self.write_made_in_stripe(stripe, index, key, Pin::Owned(None), slot, kinds)
     }
 
     /// Writes what slot `index` was made (`made`, from the view `view` of
@@ -3022,7 +3132,7 @@ impl MetalHeap {
         stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
         key: u64,
-        view: Option<super::ViewPin>,
+        view: Pin,
         slot: MadeSlot,
         kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
     ) -> (
@@ -3073,7 +3183,7 @@ impl MetalHeap {
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
-        let defer_view = view.as_ref().is_some_and(|v| v.has_held());
+        let defer_view = view.get().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
         if let Some(roots) = &self.slot_tex_root {
@@ -3178,7 +3288,7 @@ impl MetalHeap {
             self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
         }
         let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
-            if defer_view { view } else { None },
+            if defer_view { view.take() } else { None },
             old_tex,
             old_depth,
         ));
@@ -3248,7 +3358,7 @@ impl MetalHeap {
             } else {
                 let view = view_at(i, generation);
                 // (mac: a slot made outside a heap sync is not in its counts by kind.)
-                self.write_view_in_stripe(&mut stripe, index, key, view, &mut [0; crate::metal::upload_stats::kind::COUNT])
+                self.write_view_in_stripe(&mut stripe, index, key, Pin::Owned(view), &mut [0; crate::metal::upload_stats::kind::COUNT])
             };
             drop(stripe);
             if let Some((wrap, chunk)) = noted {
@@ -6581,6 +6691,82 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// mac (`VICTORY_SLOT_MOVES_LEAN=1`): a slot whose view's pin holds the
+    /// last reference to the title's resource (the title let go of it while
+    /// the slot was being made) is written, and the pin is dropped, which
+    /// frees the resource and makes its views stale, once the sync is over:
+    /// with the pin lent as with the pin moved, for a slot synced alone and
+    /// for one of a batch, whose other slots are written as ever.
+    #[test]
+    fn a_pin_that_holds_the_last_reference_frees_it_after_the_slot_is_written() {
+        let name = "a_pin_that_holds_the_last_reference_frees_it_after_the_slot_is_written";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // (The hook and the switch are the process's while this runs.)
+        let _alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                TEST_MOVES_LEAN.store(false, Ordering::Relaxed);
+                *AT_ENTRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _off = Off;
+        // SAFETY: a fresh allocation of ours.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let constants = records + 0x8000;
+        for lean in [false, true] {
+            TEST_MOVES_LEAN.store(lean, Ordering::Relaxed);
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            // Slot 0 alone, then slots 1 to 3 together (the first and last of them views of resources,
+            // the middle one a constant buffer view).
+            for range in [(0u32, 1u32), (1, 4)] {
+                let resources: Vec<usize> = (range.0..range.1).filter(|slot| *slot != 2).map(|_| crate::resource::test_buffer(1 << 12) as usize).collect();
+                let mut of_resources = resources.iter();
+                let mut keys = Vec::new();
+                for slot in range.0..range.1 {
+                    let at = records + u64::from(slot) * 16;
+                    if slot == 2 {
+                        let [i, generation] = super::super::inline::words(&View::Constant(constants, 256), true).expect("named whole");
+                        // SAFETY: inside `records`, 16 bytes a record.
+                        unsafe { (at as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+                    } else {
+                        super::super::create_srv(std::ptr::null(), *of_resources.next().unwrap() as This, std::ptr::null(), at);
+                    }
+                    // SAFETY: the record just written.
+                    let [tag, i, generation] = unsafe { (at as *const [u32; 3]).read() };
+                    assert_eq!(tag, VIEW_TAG);
+                    keys.push((i, generation));
+                }
+                // The title lets go of every one of the resources while the first slot is being made:
+                // from then on the pins hold the last references.
+                let let_go = resources.clone();
+                *AT_ENTRY.lock().unwrap() = Some((
+                    std::thread::current().id(),
+                    Box::new(move || {
+                        for r in let_go {
+                            crate::object::release_ref(r as This);
+                        }
+                    }),
+                ));
+                heap.sync_ranges(&[(range.0, range.1)], records, 16);
+                assert!(AT_ENTRY.lock().unwrap().is_none(), "{name}: lean {lean}, slots {range:?}: no slot was made from its view on this thread");
+                for (slot, (i, generation)) in (range.0..range.1).zip(keys) {
+                    let key = u64::from(generation) << 32 | u64::from(i);
+                    assert_eq!(heap.keys[slot as usize].load(Ordering::Acquire), key, "{name}: lean {lean}: slot {slot} is not written");
+                    if slot != 2 {
+                        assert!(super::super::view_at(i, generation).is_none(), "{name}: lean {lean}: slot {slot}'s resource is not freed by its pin");
+                    }
+                }
+            }
+            drop(heap);
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(records as *mut _, 0, MEM_RELEASE) };
     }
 
     /// mac (`VICTORY_SLOT_DIRECT`): a slot made from its record's words is
