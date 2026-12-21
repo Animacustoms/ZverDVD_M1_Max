@@ -1207,7 +1207,7 @@ fn pull_lean_pairs_of(dir: &std::path::Path, pairs: &str) {
     let mut alone = [0u64; 4];
     let mut forms: HashSet<String> = HashSet::new();
     let mut total = 0u64;
-    // `half` (`VICTORY_METAL_PULL_LEAN=f16`, MM2; Eva's review of 18
+    // `half` (`VICTORY_METAL_PULL_LEAN=f16`, MM2; the review of 18
     // December, test 4): the lean forms that have a 16-bit float to pack
     // (`emit::pull_packs`), made with it: packed, a vertex's bytes with
     // `reads` alone and packed, not translated with it.

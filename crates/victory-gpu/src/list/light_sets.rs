@@ -1,5 +1,5 @@
 //! mac: `VICTORY_LIGHT_SETS=<hash>,<hash>` (log only, off by default; the
-//! reviewer's spec_light_sets.md of 21 December): what the chains of compute
+//! specification of 21 December for the light's sets): what the chains of compute
 //! dispatches that begin with the title programs named read and write, and
 //! where the two meet, to tell whether the second chain (the volumetric
 //! light) could run beside the first (the clustered light and the shadows
@@ -191,9 +191,9 @@ impl Dispatch {
                     Load::Heap { .. } | Load::Stride { .. } => None,
                 });
                 match index {
-                    // As the shader clamps it: past the heap, the last slot (the reviewer's (a)).
+                    // As the shader clamps it: past the heap, the last slot (a review's note).
                     Some(index) => self.slot(slot(index.min(victory_shader::emit::HEAP_VIEWS - 1)), access),
-                    // Counted, not left out unsaid (the reviewer's N-557).
+                    // Counted, not left out unsaid (a review's note).
                     None if memory => {
                         self.memory_unread += 1;
                         self.not_of_form += 1;
@@ -259,7 +259,7 @@ struct Snap {
     /// not taken yet).
     opened: u64,
     target: u64,
-    /// The word the GPU sets after the copy after (the reviewer's flag): at
+    /// The word the GPU sets after the copy after (a review's flag): at
     /// 0 the CPU's zero, at 8 the word copied in (1), at 16 the one it sets
     /// after the copy at chain B's start (state 3), W's. Read only once it
     /// is set, whenever the list was submitted.
@@ -519,7 +519,7 @@ impl Chain {
         self.other_open = false;
         if !compute {
             self.end(Some(stream));
-            // W's draws, what they read too (the reviewer's N-560).
+            // W's draws, what they read too (a review's note).
             return self.other(hash, true);
         }
         if let Some(k) = chain_of(hash) {
@@ -960,7 +960,7 @@ fn words(w: &Window, dispatches: [u64; 4]) -> String {
     line
 }
 
-/// W's words for the line (the reviewer's spec_light_parallel.md): its sets,
+/// W's words for the line (the specification for running the chains side by side): its sets,
 /// its pages by address, its meetings with B both ways, and its places that
 /// meet B, those that do only on may-write marked.
 fn w_words(w: &Window) -> String {

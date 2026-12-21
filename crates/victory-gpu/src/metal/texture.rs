@@ -4761,7 +4761,7 @@ mod tests {
     }
 
     /// mac (`VICTORY_METAL_ALIAS_SHARE=1` in the shell's environment: the
-    /// switch is read once; skipped without it; Timur's review of c83590db,
+    /// switch is read once; skipped without it; the review of c83590db,
     /// Z1, Z2 and Z6). The title gives its pool of render targets back and
     /// reserves it again: a texture placed for the placement before is found
     /// by neither path, one asked for again is made in the new layout, one

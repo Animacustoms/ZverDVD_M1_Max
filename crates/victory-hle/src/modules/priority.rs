@@ -15,7 +15,7 @@
 //!   the same base, ~/larp-ref-1219 79a3a467, `LARP_OPT_RECORD_PRIORITY`'s
 //!   `ab`; GPL-3.0-or-later, no code of theirs) only in every other 64
 //!   frames, turned as `idle`'s are below; a lift the macbox port kept on
-//!   ended in a lower frame rate (N-253), so it is measured by halves.
+//!   ended in a lower frame rate, so it is measured by halves.
 //! - `title_ds`: that, and the DirectStorage workers run above normal too
 //!   (31 -> 36), level with those threads, so the lift takes no core from
 //!   streaming.
@@ -37,7 +37,7 @@
 //!   the base one and the one it runs at ("mac 27/27"): what Wine's server
 //!   made of the Windows one is then read, not taken from the formula above.
 //!
-//! - mac: `idle` (series 5; report_lada_directions2.md, section 1): a thread
+//! - mac: `idle` (series 5; the directions report, section 1): a thread
 //!   the title sets to -15 (idle: 0 on macOS, the last to get a core) runs
 //!   at -2 (lowest: 22 on macOS, still under the title's recording threads
 //!   at 27 and ours at 31); `GetThreadPriority` still answers -15 for it.
@@ -47,7 +47,7 @@
 //!   frames (a thread of ours turns them when the halves turn), and the
 //!   line has each thread's orders, submits and processor time by half.
 //!
-//! - mac: `record` (Timur's specification of 21 December, N-529): a thread
+//! - mac: `record` (the specification of 21 December): a thread
 //!   of the title's at normal that starts a command list's recording runs
 //!   above normal from then on (31 -> 36 on macOS); `GetThreadPriority`
 //!   still answers normal for it. In a profile of 20 December the title's
@@ -60,7 +60,7 @@
 //!   has it. Our own threads at normal (streaming's workers, the XMA
 //!   decoder, rayon's) are then under those threads.
 //!
-//! - mac: `record_frame`, `record_feed`, `record_all` (Lada's report of 21
+//! - mac: `record_frame`, `record_feed`, `record_all` (the report of 21
 //!   December on what `record` cost in session 8a): `record`, and with it
 //!   those it pushed down. `record_frame` (her V1): the title's frame thread
 //!   (the one that presents), which the title sets above normal and which
@@ -334,7 +334,7 @@ pub(crate) fn dstorage_worker() {
 
 /// A thread of ours raised under `record_feed` at work (a read done, a
 /// decoder round): every 64th time it reads its priority as macOS has it
-/// again, for the line (Lada's P.2). One load without the switch.
+/// again, for the line (a review's note). One load without the switch.
 pub(crate) fn feed_tick() {
     if mode().feed {
         host::note_ours();
@@ -393,7 +393,7 @@ mod host {
         /// the priority through it, never by the thread's number: while a
         /// handle is open the number is not given to another thread, so a
         /// thread that ended is never mistaken for one made after it
-        /// (Timur's review of 18 December).
+        /// (the review of 18 December).
         handle: usize,
         /// What it is listed for: an ask of the title's, or a lift of
         /// `record`'s family from what the title asked (`asked`). The latter
@@ -435,7 +435,7 @@ mod host {
     /// By thread, the count of asks at the title's last ask of it (`lift_from_ask`
     /// sets a thread outside the list's lock and keeps its lift only if the
     /// title asked nothing of that thread meanwhile).
-    /// With it, what the title's ask gave the thread (Lada's P.4: what a lift
+    /// With it, what the title's ask gave the thread (a review's note: what a lift
     /// undone goes back to).
     fn ask_of() -> std::sync::MutexGuard<'static, HashMap<u32, (u64, i32)>> {
         static ASK_OF: std::sync::OnceLock<Mutex<HashMap<u32, (u64, i32)>>> = std::sync::OnceLock::new();
@@ -648,7 +648,7 @@ mod host {
             note_mac(id, part);
             return;
         }
-        // Calls to the system outside the list's lock (Lada's P.1): what it has, read first.
+        // Calls to the system outside the list's lock (a review's note): what it has, read first.
         let mine = ask_of().get(&id).copied();
         // SAFETY: as above.
         let has = unsafe { get(me) };
@@ -668,7 +668,7 @@ mod host {
             return;
         }
         let handle = handle_of(id);
-        // With no handle of ours its number could go to another thread while listed (N-340): not kept (Lada's P.5).
+        // With no handle of ours its number could go to another thread while listed: not kept (a review's note).
         if handle == 0 {
             // SAFETY: as above.
             unsafe { set(me, asked) };
@@ -819,7 +819,7 @@ mod host {
                     // A thread of `record`'s family that ended goes (its handle is closed with it).
                     // SAFETY: handles of ours, open while listed; a wait of no time.
                     list.retain(|t| t.part == Part::Asked || t.handle == 0 || unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } != WAIT_OBJECT_0);
-                    // One listed with no handle of ours (OpenThread refused): it goes when its number names no thread (Lada's P.3).
+                    // One listed with no handle of ours (OpenThread refused): it goes when its number names no thread (a review's note).
                     // SAFETY: a thread's number; null if there is none; closed once.
                     list.retain(|t| {
                         t.part == Part::Asked || t.handle != 0 || {

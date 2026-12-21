@@ -300,7 +300,7 @@ static NTSTATUS thread_cpu(void *p)
     struct thread_cpu_args *a = p;
     // (Not clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta it answered in the processor's ticks, 41.67 ns each.)
     // The thread's port is kept for it (one right a thread, never given back): with VICTORY_METAL_CORE_WAIT=1 this is
-    // asked at every Reset and Close, some 180 lists a frame, and then a call is one thread_info (Timur's review of
+    // asked at every Reset and Close, some 180 lists a frame, and then a call is one thread_info (the review of
     // 19 December).
     static __thread mach_port_t me;
     if (!me) me = mach_thread_self();
@@ -312,7 +312,7 @@ static NTSTATUS thread_cpu(void *p)
     return 0;
 }
 
-// mac (VICTORY_METAL_CORE_WAIT=1, log only; Lada's ask of 19 December, report_lada_qos.md section 4): how 0, the core
+// mac (VICTORY_METAL_CORE_WAIT=1, log only; an ask of 19 December, the QoS report section 4): how 0, the core
 // the calling thread is on now (pthread_cpu_number_np, plus 1; 0 not known: under Rosetta it may not be the core's
 // [unverified until the first run]) and the machine's cores of each performance level (hw.perflevel0/1.logicalcpu:
 // 0 the fast ones). How 1, the process's times so far from proc_pid_rusage(RUSAGE_INFO_V6), in the kernel's units

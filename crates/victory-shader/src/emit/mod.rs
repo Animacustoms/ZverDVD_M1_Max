@@ -1557,7 +1557,7 @@ pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
 /// element to hold as its 16 bits: one the console declares a 16-bit float,
 /// with a channel kept. A form without one is the same program with `half`
 /// or without, so it is asked for without (under the shader cache key of
-/// `reads` alone: Eva's review of 18 December). Read from the container's
+/// `reads` alone: the review of 18 December). Read from the container's
 /// output signature, in its order, as the translation reads it.
 pub fn pull_packs(container: &[u8], keep: &PullKeep) -> bool {
     let Some(outputs) = Container::parse(container).ok().and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok()) else {

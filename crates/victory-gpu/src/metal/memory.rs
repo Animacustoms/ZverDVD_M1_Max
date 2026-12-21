@@ -281,7 +281,7 @@ impl WrapsTable {
                                 // (Not for a wrap still to be made resident: its mark is set at
                                 // once and its buffer is resident only when the lookup that set
                                 // it is over, so the next lookup through this page must ask it
-                                // too, as in `holding`. Timur's review of 20 December.)
+                                // too, as in `holding`. the review of 20 December.)
                                 let waits = w.lazy.as_ref().is_some_and(|l| !l.resident());
                                 let touched = AtomicBool::new(w.touched.load(Ordering::Acquire) && !waits);
                                 *slot = DirSlot { wraps: DirWraps::One, touched, held: Held::of(s, w) };
@@ -1381,7 +1381,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 
 /// mac (`VICTORY_LIGHT_SETS`, log only): the GPU address of `va` and the
 /// bytes of its wrap from there, if a wrap holds it; nothing pinned, cached,
-/// counted or made resident (the reviewer's W.1).
+/// counted or made resident (a review's note).
 pub(crate) fn peek(va: u64) -> Option<(u64, u64)> {
     let map = wraps_read_counted(false);
     find(&map, va as usize).map(|p| (p.gpu, p.left as u64))

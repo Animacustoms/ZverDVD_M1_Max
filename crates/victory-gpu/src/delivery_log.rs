@@ -26,7 +26,7 @@
 //!   for the lock, or only those around it. Of the others, the threads that
 //!   closed a command list in this frame or the one before (the title's
 //!   recording threads: [`closed_list`]) are counted apart (series 5,
-//!   report_eva_delivery.md, instruments 1 and 3), and so are the takes that
+//!   the delivery report, instruments 1 and 3), and so are the takes that
 //!   were "other": a view's memory mapped anew (with how many found nothing
 //!   of the guards' in its range, looked at for every 8th), a tracker made,
 //!   a tracker gone, two addresses linked.
@@ -165,8 +165,8 @@ const ROW_NAMES: [&str; FAULT_ROWS] = ["other threads", "submitting", "presentin
 const ROW_ORDER: [usize; FAULT_ROWS] = [Role::Presents as usize, Role::Submits as usize, CLOSING, Role::Other as usize];
 /// Per row: write faults that took the lock, ns waited, longest wait (ns).
 static FAULT_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
-/// The same for the holds of writes said beforehand (`watch::writing`; Lada's
-/// ask of 19 December, report_lada_qos.md section 4: whose are their 11.5 ms
+/// The same for the holds of writes said beforehand (`watch::writing`; an
+/// ask of 19 December, the QoS report section 4: whose are their 11.5 ms
 /// a frame).
 static WRITING_BY: [[AtomicU64; 3]; FAULT_ROWS] = [const { [const { AtomicU64::new(0) }; 3] }; FAULT_ROWS];
 /// Remaps of a view's memory looked at ([`remap_looked`]: every
@@ -216,7 +216,7 @@ fn fault_row(now: u64) -> usize {
 /// Whether this remap of a view's memory is one to look at: every
 /// [`REMAP_LOOK_EVERY`]th with the switch on. The look is some lookups made
 /// while the guard lock is held exclusively, the very lock this line
-/// measures, up to 160 times a frame in a dip (Timur's review of 18
+/// measures, up to 160 times a frame in a dip (the review of 18
 /// December): at every 8th it adds well under a microsecond to 20 holds a
 /// frame. Called under that lock, so the count is not contended.
 pub(crate) fn remap_looked() -> bool {

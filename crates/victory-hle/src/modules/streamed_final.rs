@@ -194,7 +194,7 @@ fn maybe_report() {
         *last = Some(Instant::now());
     }
     // The views only at the first line and when the windows change (a walk
-    // of every view of both windows, on the title's thread: Eva's review
+    // of every view of both windows, on the title's thread: the review
     // I2), timed.
     static VIEWS_FOR: Mutex<Option<Windows>> = Mutex::new(None);
     let w = streamed::seen_windows();

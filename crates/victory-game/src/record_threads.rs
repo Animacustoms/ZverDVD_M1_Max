@@ -1,7 +1,7 @@
 //! More recording threads than the build has: what the layer changes in the
 //! title for it, for one exact executable.
 //!
-//! mac (`VICTORY_RECORD_THREADS`, spec_l6.md): the table and its types from
+//! mac (`VICTORY_RECORD_THREADS`): the table and its types from
 //! the fork of the same base, larp (GPL-3.0-or-later,
 //! crates/larp-game/src/subrender.rs and subrender_table.rs at 317dda4c),
 //! for the same executable ([`BUILD`]); the mechanism and the order are in

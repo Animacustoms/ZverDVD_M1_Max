@@ -263,7 +263,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     Ok(())
 }
 
-// mac (`VICTORY_RECORD_THREADS=6..8`, spec_l6.md step 2): `call_site`,
+// mac (`VICTORY_RECORD_THREADS=6..8`, the plan's step 2): `call_site`,
 // `patch` and `call_stub` of the fork of the same base (larp 317dda4c,
 // GPL-3.0-or-later, crates/larp-loader/src/detour.rs), as they are there but
 // for the page's allocator (`crate::tls::near_image`) and the slot's name.

@@ -1,5 +1,5 @@
 //! mac, log only (`VICTORY_METAL_BARRIER_RUNS=1`): what the title's enhanced
-//! barrier calls say (spec_concurrent_timur.md, 7; the owner opened the
+//! barrier calls say (the plan for concurrent passes, 7; the owner opened the
 //! question of reading them again on 18 December, for a count alone).
 //!
 //! Nothing recorded changes: a call still makes the one barrier for

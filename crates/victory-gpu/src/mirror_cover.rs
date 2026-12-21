@@ -340,7 +340,7 @@ impl Drop for SharedHold {
 }
 
 /// The exclusive takes of the window by threads that close command lists
-/// (`crate::delivery_log::closing_now`; report_eva_delivery.md, instrument
+/// (`crate::delivery_log::closing_now`; the delivery report, instrument
 /// 2): takes, ns waited, the longest wait (ns).
 static W_X_CLOSERS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 

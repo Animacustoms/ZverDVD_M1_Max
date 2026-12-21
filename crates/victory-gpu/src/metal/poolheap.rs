@@ -1,4 +1,4 @@
-//! mac (`VICTORY_METAL_ALIAS_SHARE=1`, off by default; spec_memory_levers2.md,
+//! mac (`VICTORY_METAL_ALIAS_SHARE=1`, off by default; the memory levers' plan,
 //! lever C): the title's pool of render targets on Metal: its targets share
 //! GPU memory where the title has them share physical pages.
 //!

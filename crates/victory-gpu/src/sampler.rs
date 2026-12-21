@@ -127,7 +127,7 @@ pub(crate) fn has_second_bias(words: &[u32; 27]) -> bool {
 }
 
 /// mac: `VICTORY_SAMPLER_SECOND_BIAS=1` (off by default; the Metal path's
-/// heap samplers alone; report_lada_directions2.md, 3): a console sampler's
+/// heap samplers alone; the directions report, 3): a console sampler's
 /// second LOD bias is added to its first. The title gives four samplers a
 /// second bias of -1.585 (-log2 3) and a first of 0, which we left out, so
 /// with the switch what is sampled through them is 1.6 mips finer: the

@@ -158,7 +158,7 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    // mac (`VICTORY_RECORD_THREADS=6|7|8`, off unless set; spec_l6.md step 2):
+    // mac (`VICTORY_RECORD_THREADS=6|7|8`, off unless set; the plan's step 2):
     // more recording threads than the title's five, placed here, before any
     // other patch of the image. A refusal before the first write is said and
     // the title keeps its five; once the image may be changed, a failure

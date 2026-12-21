@@ -1,5 +1,5 @@
 //! mac: how often the mip handles' two locks are taken and how long their
-//! takers wait (series 5, report_eva_delivery.md, instrument 4), with
+//! takers wait (series 5, the delivery report, instrument 4), with
 //! `VICTORY_METAL_DELIVERY_LOG=1`; log only. A line beside "mip handles":
 //!
 //! `mip locks (per frame): handles 412 takes, 37 waited 0.84 ms, longest 2.1 ms; registry 6130 takes, 290 waited 1.9 ms, longest 0.7 ms`

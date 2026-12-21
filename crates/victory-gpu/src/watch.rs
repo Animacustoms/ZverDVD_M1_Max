@@ -449,7 +449,7 @@ thread_local! {
     /// then committed private memory, the host heap's, is never guarded
     /// (the check by `VirtualQuery` below), so that should not come again;
     /// what is left is a page vetted before the title freed it and the heap
-    /// took its address, which this still covers. Timur's note of 19
+    /// took its address, which this still covers. a note of 19
     /// December.)
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1454,7 +1454,7 @@ impl Tracked {
                 .copied()
                 .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
                 .collect();
-            // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it; Eva's review I4).
+            // mac (`VICTORY_STREAMED_FINAL`, log only; one load without it; the review I4).
             crate::streamed::guarded(&whole);
             asked.push((from, to, pages, whole));
         }
@@ -2109,7 +2109,7 @@ pub(crate) fn frame_done() {
     g.written_before = written;
 }
 
-/// mac (log only; the reviewer's specification of 21 December for a write's
+/// mac (log only; the specification of 21 December for a write's
 /// second pass): what may have changed between a [`Writing`]'s opening and
 /// its end so that its pages must be marked changed once more: the times a
 /// tracker took pages (their marks removed: [`Tracked::take`] and its
@@ -2147,7 +2147,7 @@ fn write_ended(opened: [u64; 3]) -> bool {
     same
 }
 
-/// mac (`VICTORY_GUARD_WRITING_LEAN`, off by default; the reviewer's
+/// mac (`VICTORY_GUARD_WRITING_LEAN`, off by default; the
 /// specification of 21 December): what a write's end does when the three
 /// counts are as at its opening ([`since_opening`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2595,7 +2595,7 @@ fn install() {
             // mac: who wrote a block of the title's view heap last
             // (`VICTORY_HEAP_REPORTS`; one load without it).
             crate::descriptor::reports::faulted(at, r.ExceptionAddress as usize);
-            // mac (`VICTORY_STREAMED_FINAL`, log only): with the guard lock let go (Eva's review B1).
+            // mac (`VICTORY_STREAMED_FINAL`, log only): with the guard lock let go (the review B1).
             drop(g);
             crate::streamed::faulted(at);
             return EXCEPTION_CONTINUE_EXECUTION;

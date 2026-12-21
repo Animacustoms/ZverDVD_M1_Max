@@ -16,13 +16,13 @@
 //!   every level too: the loading screen's five layers of art and the UI
 //!   atlas have it, the world's chains end at 4x4 (1024: 9 levels, 2048: 10;
 //!   0-3 shapes of the world have it, census of runs n1_B/n1_TD 15.12,
-//!   report_timur_mipcensus.md). Rule E: in the loading phase, the textures
+//!   the mip census report). Rule E: in the loading phase, the textures
 //!   made while those it would cut made so far in that phase come to less
 //!   than `VICTORY_METAL_TEX_MIP_KEEP_FIRST_MIB` (64 by default, 0 off; MiB
 //!   with every level) keep every level too: the first screen's art is a
 //!   material set of 1024² with 9 levels, shaped as the world's, made in the
 //!   first batch (19 textures, about 20 MiB, frames 73-92, then nothing till
-//!   frame ~685; report_timur_arts.md). Decided when the
+//!   frame ~685; the first screen's art report). Decided when the
 //!   texture is made, from its description: nothing made is rebound. (Making
 //!   a texture whole later, at its first draw into a screen-sized pass, would
 //!   need its descriptor slots rewritten to the new texture, and the promote

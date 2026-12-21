@@ -1895,7 +1895,7 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         // mac: timed by the kind of memory (`VICTORY_MEMORY_KINDS`).
         let timed = crate::memory_kinds::on().then(std::time::Instant::now);
-        // mac (`VICTORY_STREAMED_FINAL`): the registry's changes before the bytes (Eva's review I5).
+        // mac (`VICTORY_STREAMED_FINAL`): the registry's changes before the bytes (the review I5).
         let changes = crate::streamed::on().then(crate::streamed::changes);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         if let Some(t) = timed {

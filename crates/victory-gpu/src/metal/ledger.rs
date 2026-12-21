@@ -235,7 +235,7 @@ impl Section {
 
     /// Of its pieces of `per` pages (the last may be short): how many, and
     /// how many hold a page ever mapped (what a section made resident at its
-    /// first view, `spec_memory_levers.md` PHYS_LAZY `map`, would make so).
+    /// first view, the memory levers' plan PHYS_LAZY `map`, would make so).
     fn pieces(&self, per: usize) -> [u64; 2] {
         let pages = self.len / PAGE;
         let mut touched = 0u64;

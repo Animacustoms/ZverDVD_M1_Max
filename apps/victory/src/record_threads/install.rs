@@ -1,4 +1,4 @@
-//! mac (`VICTORY_RECORD_THREADS=6|7|8`, off unless set; spec_l6.md steps 2
+//! mac (`VICTORY_RECORD_THREADS=6|7|8`, off unless set; the plan's steps 2
 //! and 3): more recording threads than the title's build has. From the fork
 //! of the same base (larp 317dda4c, GPL-3.0-or-later,
 //! apps/larp/src/subrender.rs), as it is there but for: the switch (the fork

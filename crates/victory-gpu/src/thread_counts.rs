@@ -1,6 +1,6 @@
 //! mac: counts a thread keeps in cells of its own
 //! (`VICTORY_RECORDING_CHEAP=counts`, off by default; series 5,
-//! report_eva_cpu2.md P3). Log only: nothing recorded or drawn changes.
+//! the CPU report P3). Log only: nothing recorded or drawn changes.
 //!
 //! Six threads record lists at once, and each counts what it does: two
 //! counts a draw, four to six a batch of slots, one a barrier call — 70 to
@@ -17,7 +17,7 @@
 //! The cells are a pool made with the program ([`POOL`]): a thread's first
 //! count takes the next of them with one atomic step, with no lock and no
 //! memory asked for, so a count may be made anywhere the shared word's could
-//! (Timur's review of 18 December: a fault handler must not allocate). A
+//! (the review of 18 December: a fault handler must not allocate). A
 //! thread keeps its cells for good, and what an ended thread left in them is
 //! read like any other; a thread that comes when all are taken counts in the
 //! shared words.

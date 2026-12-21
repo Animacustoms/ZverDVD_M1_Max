@@ -1,5 +1,5 @@
 //! mac, log only: what a frame of 100 ms or more was made of
-//! (spec_series4_lada.md, 2). In every run, with no switch of its own: a
+//! (the plan of series 4, 2). In every run, with no switch of its own: a
 //! second line after `mirror_cover`'s "building slow frame N", about the same
 //! frame, under the same limit of lines a window.
 //!
@@ -215,7 +215,7 @@ pub(crate) fn presented(took: Duration) {
 }
 
 /// The mip handles' drain recorded `ops` operations: `bytes` uploaded,
-/// `made` textures Metal was asked for (report_eva_delivery.md, instrument 5).
+/// `made` textures Metal was asked for (the delivery report, instrument 5).
 pub(crate) fn drained(ops: u64, bytes: u64, made: u64) {
     if ops != 0 {
         with(|p| {
