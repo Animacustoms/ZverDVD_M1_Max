@@ -2394,6 +2394,9 @@ fn metal_lists() -> bool {
 
 #[cfg(windows)]
 pub(crate) mod metal;
+// mac: a draw's arguments counted and timed by part (`VICTORY_ARGS_STATS=1`, log only).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod arg_stats;
 
 #[cfg(all(test, windows))]
 pub(crate) fn has_newer_table(list: This) -> bool {

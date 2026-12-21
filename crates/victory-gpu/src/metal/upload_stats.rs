@@ -244,7 +244,7 @@ const MEMORY_KEY_EVERY: u32 = 64;
 /// 256 readings with nothing between them, taken once. (The mean and not
 /// the least: the clock steps by 100 ns here, and the calls timed are of
 /// that order.)
-fn clock_ns() -> u64 {
+pub(crate) fn clock_ns() -> u64 {
     static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *NS.get_or_init(|| {
         let sum: u128 = (0..256).map(|_| std::time::Instant::now().elapsed().as_nanos()).sum();

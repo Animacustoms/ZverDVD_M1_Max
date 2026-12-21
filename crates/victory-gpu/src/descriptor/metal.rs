@@ -2742,6 +2742,8 @@ impl MetalHeap {
                             noted.push(u);
                         }
                     }
+                    // (What is left of the batch's pins, dropped here, holds no reference.)
+                    debug_assert!(!pins.iter().flatten().any(|v| v.has_held()));
                 }
                 made::all_made();
                 direct::all_made();

@@ -878,6 +878,10 @@ impl Metal {
             if let Some(line) = crate::watch::take_lean(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_ARGS_STATS=1`, log only): what the draws' arguments took, by part.
+            if let Some(line) = crate::list::arg_stats::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
             if let Some(line) = crate::descriptor::metal::direct_line(frames) {
                 tracing::info!("metal: {line}");
