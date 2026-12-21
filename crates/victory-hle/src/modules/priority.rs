@@ -130,7 +130,7 @@ pub(crate) const IDLE: i32 = -15;
 pub(crate) const LOWEST: i32 = -2;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false }
+    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false }
 }
 
 /// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle`, `record`,
