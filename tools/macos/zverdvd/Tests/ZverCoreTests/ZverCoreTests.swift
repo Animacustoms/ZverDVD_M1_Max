@@ -339,13 +339,80 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertEqual(with, want)
     }
 
-    /// The switches the script's dry run prints for the recommended profile, given `extra` from outside.
-    private func dryRun(_ extra: [String: String]) -> [String: String]? {
+    /// The instruments: switches that only log, count, dump or check (each without its VICTORY_ prefix), as
+    /// the inventory of 21 December 2026 lists them; and what an instrument's name ends or begins with.
+    private static let instruments: Set<String> = Set([
+        "AB", "ALIAS_VERIFY_CHECKS", "AMBIENT_PROBE", "ARGS_STATS", "BVH_MISS", "COPY_BACK_RACE_COUNT",
+        "COPY_BACK_SPANS", "CPU_LOAD", "D3D12_DEBUG", "DEBUG_DELAY_US", "DEPTH_TOUCH_LOG", "DSTORAGE_STATS",
+        "DSTORAGE_STORE_CHECK", "DUMP_REGISTRY", "DUMP_TARGETS", "DUMP_WRITERS", "EMIT_DUMP", "EXCEPTION_STATS",
+        "FLICKER_WATCH", "FLIGHTS", "FRAME_SLEEP_TIMES", "FRAMEGEN_PACE", "HEAP_REPORTS", "HEAP_REPORTS_COPIES",
+        "HEAP_REPORTS_EVERY", "HEAP_SYNC_CACHE_CHECK", "HEAP_SYNC_REPORT", "HEAP_SYNC_STATS", "HLE_PROBE",
+        "INPUT_WATCH", "KEPT_CHECK", "LIGHT_SETS", "LOG", "MAPDATA_WATCH", "MASK_COUNT", "MEMORY_LEDGER",
+        "MESH_PROBE_DRAW", "MESH_PROBE_LOG", "MESH_PROBE_OUT", "MESH_PROBE_SIGS", "MESH_PROBE_WAIT_MS",
+        "MESH_SIZE_LOG", "METAL_AB", "METAL_BARRIER_FREE_CHECK", "METAL_BARRIER_RUNS", "METAL_BARRIER_RUNS_OF",
+        "METAL_CENSUS", "METAL_CORE_WAIT", "METAL_CPU_TIMES", "METAL_DELIVERY_LOG", "METAL_DIRTY_WHY", "METAL_DUMP",
+        "METAL_ERROR_DETAIL", "METAL_EVICT_WATCH", "METAL_FRAME_THREAD", "METAL_GPU_TIMES", "METAL_MEMLOG",
+        "METAL_MSC_COHERENT", "METAL_N00_COUNT", "METAL_QUEUE_STATS", "METAL_SEND_REPORT", "METAL_TEX_MIP_CENSUS",
+        "METAL_UPLOAD_REPEATS", "METAL_VIEW_LOG", "METAL_WAVE_DRY_RUN", "METAL_WIRED_WATCH", "METAL_WRAP_CHECK",
+        "MIRROR_COVER", "NMT_COPIES", "NO_HANG_WATCHDOG", "PIPELINE_LOG", "PRESENT_GAPS", "PROFILE", "PROFILE_AFTER",
+        "PROFILE_DEPTH", "PROFILE_FOR", "PROFILE_IDLE", "PROFILE_MACH", "PROFILE_MS", "PROFILE_QUIET_MS",
+        "PROFILE_RISK", "PROFILE_STACK_KB", "PROFILE_THREADS", "PROFILE_TOP", "PROFILE_WRITE", "READ_STATS",
+        "RENDER_SIZE_LOG", "SCREEN_PASS_WAIT", "SEMANTICS_REPORT", "SKIP_CPU_CHECK", "STREAM_WATCH",
+        "STREAMED_FINAL", "SYNC_CENSUS", "TEST_CRASH_LOG", "TEST_DUMP_DIR", "TEST_DUMP_LIST", "TEST_DUMP_SKIP",
+        "TEST_DUMP_STAGE", "TEST_DUMP_WHICH", "TRACE_READS", "TRACE_SHADERS", "TRAP_LOG", "WAIT_PROBE", "WATCH",
+        "XG_REPORT", "XMA_DUMP",
+    ].map { "VICTORY_" + $0 })
+    private static let instrumentEndings = ["_STATS", "_TIMES", "_LOG", "_WATCH", "_REPORT", "_CENSUS", "_CHECK", "_MEMLOG", "_CORE_WAIT", "_ENV_READS"]
+
+    static func isInstrument(_ name: String) -> Bool {
+        instruments.contains(name) || name.hasPrefix("VICTORY_PROFILE") || instrumentEndings.contains { name.hasSuffix($0) }
+    }
+
+    /// No instrument is on in what Play runs: the launch scripts' own defaults for the recommended profile, on
+    /// a Mac of 16, 24, 32 and 64 GB (the scripts branch by the memory), hold none; nor does what the launcher
+    /// adds with the DualSense switch or 720p. Skipped where the script cannot run dry.
+    func testNoInstrumentIsOnByDefault() throws {
+        XCTAssertTrue(Self.isInstrument("VICTORY_METAL_MEMLOG") && Self.isInstrument("VICTORY_INPUT_WATCH") && Self.isInstrument("VICTORY_PROFILE_TOP"))
+        XCTAssertFalse(Self.isInstrument("VICTORY_WATCH_RUNS") || Self.isInstrument("VICTORY_CENSUS_FAST") || Self.isInstrument("VICTORY_METAL_INIT_PROBE_RAYS"))
+        var s = Settings()
+        s.dualSense = true
+        s.output = "1280x720"
+        s.uiSize = "1280x720"
+        let passed = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
+        XCTAssertEqual(passed.keys.filter(Self.isInstrument), [])
+        // A sysctl of the test's own answers the scripts' question about the memory.
+        let bin = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-sysctl-\(getpid())")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let fake = bin.appendingPathComponent("sysctl")
+        let script = """
+        #!/bin/sh
+        if [ "$1 $2" = "-n hw.memsize" ]; then echo "$ZVERDVD_TEST_MEM"; else exec /usr/sbin/sysctl "$@"; fi
+
+        """
+        try script.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        defer { try? FileManager.default.removeItem(at: bin) }
+        var budgets: [String] = []
+        for gib in [16, 24, 32, 64] {
+            var extra = passed
+            extra["ZVERDVD_TEST_MEM"] = String(gib * 1_073_741_824)
+            guard let env = dryRun(extra, pathFirst: bin.path) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+            XCTAssertEqual(env.keys.filter(Self.isInstrument).sorted(), [], "\(gib) GB")
+            budgets.append(env["VICTORY_METAL_BUDGET_GB"] ?? "-")
+        }
+        // (The memory asked was the test's: the budget is 45 % of it up to 32 GB, none above.)
+        XCTAssertEqual(budgets, ["7.2", "10.8", "14.4", "-"])
+    }
+
+    /// The switches the script's dry run prints for the recommended profile, given `extra` from outside
+    /// (`pathFirst`: a folder put first in its PATH).
+    private func dryRun(_ extra: [String: String], pathFirst: String? = nil) -> [String: String]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [scriptURL.path, "recomendado", "C:\\dry.exe"]
         p.currentDirectoryURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]
+        let path = (pathFirst.map { $0 + ":" } ?? "") + "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+        var env = ["HOME": NSHomeDirectory(), "PATH": path, "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]
         env.merge(extra) { _, new in new }
         p.environment = env
         let pipe = Pipe()

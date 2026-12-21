@@ -178,7 +178,7 @@ tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'
 | `VICTORY_POSTFX_AIM_VIGNETTE=0` | Leaves out the darker vignette when aiming or moving fast | optional | not measured |
 | **Diagnostics** | | | |
 | `VICTORY_METAL_MEMLOG=1` | Every 5 s: device memory allocated and memory by kind | in the command (the peak above is read from it) | — |
-| `VICTORY_INPUT_WATCH=0` | Turns off the once-a-second log line about a pad that is off rest | in the command | — |
+| `VICTORY_INPUT_WATCH=1` | A log line a second about a pad that is off rest (off by default since 21 December; the scripts set it before) | — | — |
 | `VICTORY_METAL_CPU_TIMES=1`, `VICTORY_METAL_GPU_TIMES=1`, `VICTORY_METAL_QUEUE_STATS=1`, `VICTORY_METAL_SEND_REPORT=1` | Timing and queue lines in the log | optional (the 17 December numbers were measured with them) | — |
 | `VICTORY_CPU_LOAD=1` | The Mac's load by process, a line a minute into `<log>.cpu.txt` | optional | — |
 | `VICTORY_METAL_DELIVERY_LOG=1` | Texture delivery by step and the guard lock's waits by thread, a line beside the streaming split | optional | — |

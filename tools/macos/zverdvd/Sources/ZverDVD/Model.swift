@@ -148,7 +148,6 @@ final class LauncherModel {
         if let v = scriptValues[f.name] { return v }
         guard profileSetsIt(f), let v = f.scriptDefault else { return nil }
         if f.name == "VICTORY_METAL_BUDGET_GB" { return EnvBuilder.scriptBudget(memoryBytes: mac.memoryBytes) }
-        if f.name == "VICTORY_METAL_MEMLOG", mac.memoryBytes > 34_359_738_368 { return nil }
         return v
     }
 

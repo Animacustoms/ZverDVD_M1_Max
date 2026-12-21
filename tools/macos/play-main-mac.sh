@@ -39,7 +39,10 @@ d VICTORY_HEAP_SYNC_FAST 1;       d VICTORY_EXPOSURE_REALTIME 1
 d VICTORY_VIEW_INLINE all
 d VICTORY_HALVES_LDS_ROUNDS 1;     d VICTORY_PLACED_AT_ONCE keep
 d VICTORY_INPUT_LATCH 1;           d VICTORY_INPUT_REFOCUS 1
-d VICTORY_INPUT_WATCH 1;           d VICTORY_STICK_DEADZONE 0.15
+# No instrument is on by default (a switch that only logs or counts: VICTORY_INPUT_WATCH's line a second and
+# VICTORY_METAL_MEMLOG's memory line every 5 s were set here until 21 December 2026): set those you want yourself.
+# tools/macos/zverdvd's tests run the launch scripts dry for 16, 24, 32 and 64 GB and look for any.
+d VICTORY_STICK_DEADZONE 0.15
 # VICTORY_TIME_STEP_MAX is not set: the title keeps its own limit, 1/15 s a frame, and its clamped timers fall
 # behind the clock below 15 fps (since 12 December 2026; before, 0.25 here: they kept up down to 4 fps). Set it
 # (0.1 up to 2, e.g. 0.25) to make the step longer; 1/15 or less is the title's own limit (victory-loader time_step.rs).
@@ -53,14 +56,13 @@ d VICTORY_KEYS 20:Enter,30:Enter,40:Enter
 case " $* " in *series-s*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1;; esac
 # Faster, lower resolution: VICTORY_OUTPUT=1920x1080
 # Native Metal (VICTORY_GPU=metal) on Macs with 32 GB or less: empty Metal heaps go back once the device holds
-# more than 45% of the Mac's memory, and memory is logged every 5 s. On 24 GB or less the 2 finest mip levels
+# more than 45% of the Mac's memory. On 24 GB or less the 2 finest mip levels
 # of large sampled textures are left out (the world's textures otherwise fill the GPU working set).
 if [ "${VICTORY_GPU:-}" = metal ]; then
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
     # LC_ALL=C: in a locale with a decimal comma awk wrote "14,4", which the bridge's atof read as 14.
     d VICTORY_METAL_BUDGET_GB "$(LC_ALL=C awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
-    d VICTORY_METAL_MEMLOG 1
     [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
   fi
   # Runs of 256 or more compute dispatches go to a concurrent encoder (the lowest 5 s windows of a run rose from about 10 to 16 fps on a 24 GB M5 Pro); 0 turns it off.

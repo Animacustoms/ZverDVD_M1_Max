@@ -2669,7 +2669,6 @@
    "on": "1",
    "off": null,
    "default": "0",
-   "script_default": "1",
    "category": "diag",
    "status": "diag",
    "ru": {
