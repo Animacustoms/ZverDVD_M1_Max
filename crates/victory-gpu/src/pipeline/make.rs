@@ -270,6 +270,38 @@ fn parse_wait_ms(v: Option<&str>) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(500, |ms| ms.min(500))
 }
 
+/// mac (from WinMac #456, ae923b5 by munder6, and its 5a3113f: 100 ms;
+/// GPL-3.0): `VICTORY_COMPUTE_WAIT_MS` (100; 0 to 1000), the waiting a
+/// frame is allowed for compute pipelines still being made, apart from the
+/// allowance of the others ([`budget`]). A dispatch left out because its
+/// pipeline is not made yet feeds passes that come later (skinning, the
+/// faces' blend shapes): with a cold cache and the short
+/// `VICTORY_PIPELINE_WAIT_MS` of the measured set, heads and faces were
+/// missing until the pipelines were made. `0`: one allowance for all, as
+/// before. A compute pipeline never gets less than the others: where this
+/// is no more than their allowance (the 500 ms without the other switch),
+/// it waits with them as before.
+fn compute_budget(p: &Pending) -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = parse_compute_wait_ms(std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().as_deref());
+        tracing::info!(ms, "VICTORY_COMPUTE_WAIT_MS: waiting allowed per frame for compute pipelines still being made (0: with the others)");
+        ms
+    });
+    compute_allowance(p.graphics.is_some(), p.screen, crate::metal::on(), budget().as_millis() as u64, ms).map(Duration::from_millis)
+}
+
+fn parse_compute_wait_ms(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(100, |ms| ms.min(1000))
+}
+
+/// The allowance of its own a pipeline has (ms), if any: a compute pipeline
+/// that is no pass over the screen, on Metal, where `compute_ms` is more
+/// than the allowance of the others (`general_ms`).
+fn compute_allowance(graphics: bool, screen: bool, metal: bool, general_ms: u64, compute_ms: u64) -> Option<u64> {
+    (!graphics && !screen && metal && compute_ms > general_ms).then_some(compute_ms)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -356,10 +388,97 @@ static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// reason).
 pub(crate) fn note_left_out(p: &Pending) {
     match state(p) {
-        None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
-        Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
-        Some(true) => return,
+        None => {
+            LEFT_OUT[0].fetch_add(1, Ordering::Relaxed);
+            unmade::note(p);
+        }
+        Some(false) => {
+            LEFT_OUT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(true) => {}
     };
+}
+
+/// mac (log only): which pipelines the draws and dispatches left out for
+/// one not made yet were of (the frame line's `skipped_unmade` gives their
+/// number alone). A pipeline is named by its programs' hashes as the
+/// `shader translated` lines print them. The first [`unmade::SAID`]
+/// of a run (a pipeline new to its window) are said as they come; [`unmade::line`] gives those
+/// of the window for a line beside the frame summary.
+pub(crate) mod unmade {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::Pending;
+
+    /// Pipelines said at their first draw left out.
+    pub(super) const SAID: u32 = 16;
+    /// Pipelines a window's line names (those with the most draws left out).
+    const NAMED: usize = 8;
+    /// Pipelines a window keeps apart; the draws of others are counted together.
+    const KEPT: usize = 256;
+
+    /// The window's pipelines by the address of their state, with their
+    /// name and draws left out; and the draws of those past [`KEPT`].
+    static WINDOW: Mutex<Option<(HashMap<usize, (String, u64)>, u64)>> = Mutex::new(None);
+    static FIRST: AtomicU32 = AtomicU32::new(0);
+
+    /// `p`'s programs: `<stage> <hash>` of each, in the title's order.
+    pub(super) fn name(p: &Pending) -> String {
+        let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        if names.is_empty() { "no program".into() } else { names.join(", ") }
+    }
+
+    /// A draw or dispatch was left out for `p`, not made yet.
+    pub(super) fn note(p: &Pending) {
+        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let (seen, others) = window.get_or_insert_with(Default::default);
+        let at = std::ptr::from_ref(p) as usize;
+        if let Some(entry) = seen.get_mut(&at) {
+            entry.1 += 1;
+            return;
+        }
+        if seen.len() >= KEPT {
+            *others += 1;
+            return;
+        }
+        let name = name(p);
+        if FIRST.load(Ordering::Relaxed) < SAID {
+            let n = FIRST.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                n,
+                queued = p.queued.load(Ordering::Relaxed),
+                taken = p.taken.load(Ordering::Relaxed),
+                "metal: a draw or dispatch left out, its pipeline not made yet (said {SAID} times in a run): {name}"
+            );
+        }
+        seen.insert(at, (name, 1));
+    }
+
+    /// The window's line and a new window: the pipelines with the most
+    /// draws and dispatches left out, `None` if none was.
+    pub(crate) fn line() -> Option<String> {
+        let (seen, others) = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        text(seen.into_values().collect(), others)
+    }
+
+    pub(super) fn text(mut seen: Vec<(String, u64)>, others: u64) -> Option<String> {
+        if seen.is_empty() {
+            return None;
+        }
+        let all: u64 = seen.iter().map(|(_, n)| n).sum::<u64>() + others;
+        let pipelines = seen.len();
+        seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let named: Vec<String> = seen.iter().take(NAMED).map(|(name, n)| format!("{n} [{name}]")).collect();
+        let rest = if pipelines > NAMED || others > 0 { "; the rest not named" } else { "" };
+        Some(format!(
+            "draws and dispatches left out since the last line, their pipeline not made yet: {all} of {pipelines} pipelines{}; \
+             the most: {}{rest}",
+            if others > 0 { format!(" and of others past {KEPT}") } else { String::new() },
+            named.join(", ")
+        ))
+    }
 }
 
 /// The draws and dispatches [`note_left_out`] counted since the last call:
@@ -402,6 +521,12 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     if p.screen && wait_long(p) {
+        return;
+    }
+    // mac (`VICTORY_COMPUTE_WAIT_MS`): a compute pipeline's own allowance, counted apart.
+    if let Some(allowed) = compute_budget(p) {
+        static COMPUTE: FrameWait = FrameWait::new();
+        wait_within(p, frame, allowed, &COMPUTE);
         return;
     }
     static FRAME: FrameWait = FrameWait::new();
@@ -741,6 +866,23 @@ mod tests {
         assert_eq!(take_left_out(), [0, 0], "taken");
     }
 
+    #[test]
+    fn the_unmade_line_names_the_pipelines_with_the_most_left_out() {
+        assert_eq!(unmade::text(Vec::new(), 0), None);
+        let seen = vec![("pixel aa".to_string(), 2), ("compute cc".to_string(), 7), ("pixel bb".to_string(), 2)];
+        assert_eq!(
+            unmade::text(seen, 0).as_deref(),
+            Some(
+                "draws and dispatches left out since the last line, their pipeline not made yet: 11 of 3 pipelines; \
+                 the most: 7 [compute cc], 2 [pixel aa], 2 [pixel bb]"
+            )
+        );
+        let many: Vec<(String, u64)> = (0..9).map(|i| (format!("pixel {i}"), 1)).collect();
+        let line = unmade::text(many, 3).unwrap();
+        assert!(line.contains(": 12 of 9 pipelines and of others past 256; the most: 1 [pixel 0], "), "{line}");
+        assert!(line.ends_with("1 [pixel 7]; the rest not named"), "{line}");
+    }
+
     /// A pipeline made while a draw waits for it ends the wait, and what
     /// the frame did not use is left for the next wait in it.
     #[test]
@@ -828,6 +970,25 @@ mod tests {
 
 #[cfg(test)]
 mod wait_ms_tests {
+    #[test]
+    fn a_compute_pipeline_has_an_allowance_of_its_own_only_where_it_is_more() {
+        use super::{compute_allowance, parse_compute_wait_ms};
+        assert_eq!(parse_compute_wait_ms(None), 100);
+        assert_eq!(parse_compute_wait_ms(Some(" 250 ")), 250);
+        assert_eq!(parse_compute_wait_ms(Some("0")), 0);
+        assert_eq!(parse_compute_wait_ms(Some("9000")), 1000);
+        assert_eq!(parse_compute_wait_ms(Some("x")), 100);
+        // The measured set's 5 ms for the others: a compute pipeline waits up to 100.
+        assert_eq!(compute_allowance(false, false, true, 5, 100), Some(100));
+        // Without the other switch (500 ms for all) and with 0: with the others, as before.
+        assert_eq!(compute_allowance(false, false, true, 500, 100), None);
+        assert_eq!(compute_allowance(false, false, true, 5, 0), None);
+        // A draw's pipeline, a pass over the screen, and the D3D12 host: as before.
+        assert_eq!(compute_allowance(true, false, true, 5, 100), None);
+        assert_eq!(compute_allowance(false, true, true, 5, 100), None);
+        assert_eq!(compute_allowance(false, false, false, 5, 100), None);
+    }
+
     #[test]
     fn parse_wait_ms() {
         assert_eq!(super::parse_wait_ms(None), 500);

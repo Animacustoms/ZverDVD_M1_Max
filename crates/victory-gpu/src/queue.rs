@@ -379,7 +379,7 @@ fn pump(held: &mut Holding, why: Why) {
     static TIMER: std::sync::Once = std::sync::Once::new();
     TIMER.call_once(|| {
         let _ = std::thread::Builder::new().name("victory held work".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            crate::pause::sleep(std::time::Duration::from_millis(2));
             pump_held_if_free(Why::Timer);
         });
     });
@@ -826,6 +826,8 @@ extern "system" fn present(
     let _time = crate::metal::frame_thread::presenting();
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
+    // mac (`VICTORY_THREAD_PRIORITY=record_frame`): the frame's thread is told of; nothing without the switch.
+    crate::title_present();
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.

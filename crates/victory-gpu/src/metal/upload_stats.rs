@@ -102,7 +102,8 @@ pub(crate) enum C {
     KindConstants,
     KindSampler,
     /// A texture's memory key asked for a slot ([`timed_memory_key`]): the
-    /// calls (counted by [`MEMORY_KEY_EVERY`]), those timed and their time.
+    /// calls that had a texture, those of them timed and their time (the
+    /// clock's own time in it is [`C::MemoryKeyClockNs`]).
     MemoryKeyCalls,
     MemoryKeyTimed,
     MemoryKeyTimedNs,
@@ -140,9 +141,12 @@ pub(crate) enum C {
     PartEntryNs,
     PartWordsNs,
     PartWriteNs,
+    /// What the clock itself took of [`C::MemoryKeyTimedNs`] ([`clock_ns`]
+    /// for every timed call).
+    MemoryKeyClockNs,
 }
 
-pub(crate) const COUNTERS: usize = C::PartWriteNs as usize + 1;
+pub(crate) const COUNTERS: usize = C::MemoryKeyClockNs as usize + 1;
 
 /// A timed making took `entry` to make its entry, `words` for its address
 /// words and stride, and `write` to write the slot.
@@ -236,14 +240,30 @@ pub(crate) fn add_kinds(tally: &[u64; kind::COUNT]) {
 /// A call in this many is timed by [`timed_memory_key`].
 const MEMORY_KEY_EVERY: u32 = 64;
 
+/// What a timing takes of the time it reads, in nanoseconds: the mean of
+/// 256 readings with nothing between them, taken once. (The mean and not
+/// the least: the clock steps by 100 ns here, and the calls timed are of
+/// that order.)
+pub(crate) fn clock_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        let sum: u128 = (0..256).map(|_| std::time::Instant::now().elapsed().as_nanos()).sum();
+        (sum / 256) as u64
+    })
+}
+
 /// `f` (a texture's memory key asked for a slot), every
 /// [`MEMORY_KEY_EVERY`]th call of a thread timed: a clock read costs about
-/// what the key does, so timing each would double what it measures. The
-/// counts are added with the timed call, so up to that many calls a thread
-/// are not counted yet.
-pub(crate) fn timed_memory_key<T>(f: impl FnOnce() -> T) -> T {
+/// what the key does, so timing each would double what it measures. Only
+/// the calls `with_a_texture` says yes to are counted (the others asked of
+/// no texture or of a buffer and did no key's work), and only those of
+/// them that were timed give the time. The counts are added with a
+/// thread's timed call, so up to that many calls a thread are not counted
+/// yet.
+pub(crate) fn timed_memory_key<T>(with_a_texture: impl FnOnce(&T) -> bool, f: impl FnOnce() -> T) -> T {
     thread_local! {
         static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static TEXTURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     let n = CALLS.with(|c| {
         let n = c.get().wrapping_add(1);
@@ -251,13 +271,25 @@ pub(crate) fn timed_memory_key<T>(f: impl FnOnce() -> T) -> T {
         n
     });
     if !n.is_multiple_of(MEMORY_KEY_EVERY) {
-        return f();
+        let out = f();
+        if with_a_texture(&out) {
+            TEXTURES.with(|c| c.set(c.get() + 1));
+        }
+        return out;
     }
     let started = std::time::Instant::now();
     let out = f();
-    since(C::MemoryKeyTimedNs, started);
-    add(C::MemoryKeyTimed, 1);
-    add(C::MemoryKeyCalls, u64::from(MEMORY_KEY_EVERY));
+    let took = started.elapsed().as_nanos() as u64;
+    let mut textures = TEXTURES.with(|c| c.replace(0));
+    if with_a_texture(&out) {
+        textures += 1;
+        add(C::MemoryKeyTimedNs, took);
+        add(C::MemoryKeyClockNs, clock_ns());
+        add(C::MemoryKeyTimed, 1);
+    }
+    if textures != 0 {
+        add(C::MemoryKeyCalls, u64::from(textures));
+    }
     out
 }
 
@@ -495,7 +527,7 @@ fn lines(t: &[u64; COUNTERS], frames: f64, detail: bool) -> (String, String) {
         "takings {:.1}, told {:.0}, changed {:.0} (to no view {:.0}, to a view {:.0}); take {:.2} ms, ranges {:.2} ms, compare and \
          write {:.2} ms (the changed ones {:.2} ms over the workers); to a view whose record was made before {:.0} (counted with \
          VICTORY_HEAP_SYNC_REPORT=1); slots made, by kind: texture {:.0}, buffer {:.0}, constants {:.0}, sampler {:.0}, empty or \
-         null {:.0}; memory key {:.0} calls, about {:.3} ms (every 64th timed, the clock's own time in it); {sampled}written from what was kept \
+         null {:.0}; memory key {:.0} calls with a texture, about {:.3} ms (every 64th call timed, the clock's own time taken off); {sampled}written from what was kept \
          (VICTORY_HEAP_SYNC_CACHE=1) {:.0} of {:.0} asked, {:.1} kept ones dropped for a wrap released; {by_kind}buffer and constant \
          views made and not kept: typed {:.0}, in part of a wrap {:.0}, in no wrap {:.0}{parts}",
         n(C::Takings),
@@ -514,8 +546,9 @@ fn lines(t: &[u64; COUNTERS], frames: f64, detail: bool) -> (String, String) {
         n(C::KindSampler),
         n(C::KindEmpty),
         n(C::MemoryKeyCalls),
-        // The timed calls' mean over all the calls.
-        ms(C::MemoryKeyTimedNs) * t[C::MemoryKeyCalls as usize] as f64 / t[C::MemoryKeyTimed as usize].max(1) as f64,
+        // The timed calls' mean, less the clock's, over all the calls with a texture.
+        (ms(C::MemoryKeyTimedNs) - ms(C::MemoryKeyClockNs)).max(0.0) * t[C::MemoryKeyCalls as usize] as f64
+            / t[C::MemoryKeyTimed as usize].max(1) as f64,
         n(C::MadeFound),
         n(C::MadeAsked),
         n(C::MadeStale),
@@ -582,11 +615,12 @@ mod tests {
         t[C::KindSampler as usize] = 2;
         t[C::MemoryKeyCalls as usize] = 640;
         t[C::MemoryKeyTimed as usize] = 10;
-        t[C::MemoryKeyTimedNs as usize] = 5_000;
+        t[C::MemoryKeyTimedNs as usize] = 6_000;
+        t[C::MemoryKeyClockNs as usize] = 1_000;
         t[C::RecentSampled as usize] = 8;
         t[C::RecentSeen as usize] = 6;
         let heap = lines(&t, 2.0, true).1;
-        assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls, about 0.160 ms "), "{heap}");
+        assert!(heap.contains("by kind: texture 15, buffer 0, constants 0, sampler 1, empty or null 2; memory key 320 calls with a texture, about 0.160 ms "), "{heap}");
         assert!(heap.contains("75% were made into a slot in the last 8 frames (3 of 4); "), "{heap}");
         assert!(heap.contains("written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 0 of 0 asked, 0.0 kept ones dropped for a wrap released; "), "{heap}");
         t[C::MadeAsked as usize] = 100;
@@ -614,7 +648,7 @@ mod tests {
         // Without `VICTORY_HEAP_SYNC_STATS=1` what is neither counted nor timed is not said.
         let plain = lines(&t, 2.0, false).1;
         assert!(!plain.contains("sampled") && !plain.contains("by kind, about ms") && !plain.contains("the makings' time"), "{plain}");
-        assert!(plain.contains("the clock's own time in it); written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked"), "{plain}");
+        assert!(plain.contains("the clock's own time taken off); written from what was kept (VICTORY_HEAP_SYNC_CACHE=1) 40 of 50 asked"), "{plain}");
         assert!(plain.ends_with("released; buffer and constant views made and not kept: typed 3, in part of a wrap 0, in no wrap 1"), "{plain}");
     }
 
@@ -661,16 +695,37 @@ mod tests {
         assert!(seen_recently(a, 120));
     }
 
-    /// Every 64th call of a thread is timed, and the calls are counted with it.
+    /// Every 64th call of a thread is timed, and the calls with a texture
+    /// are counted with it; the others are neither counted nor give a time.
     #[test]
     fn a_memory_key_call_in_sixty_four_is_timed() {
         std::thread::spawn(|| {
-            let before = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed));
-            let sum: u32 = (0..200).map(|i| timed_memory_key(|| i)).sum();
+            let before = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed), held(C::MemoryKeyClockNs));
+            let sum: u32 = (0..200).map(|i| timed_memory_key(|_| true, || i)).sum();
             assert_eq!(sum, 199 * 200 / 2, "each call's own result");
-            let after = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed));
+            let after = (held(C::MemoryKeyCalls), held(C::MemoryKeyTimed), held(C::MemoryKeyClockNs));
             // (Other tests' threads may add theirs meanwhile.)
             assert!(after.0 >= before.0 + 192 && after.1 >= before.1 + 3, "{before:?} {after:?}");
+            assert!(after.2 >= before.2 + 3 * clock_ns(), "the clock's own time with each timed call: {before:?} {after:?}");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Of a thread's calls only those with a texture are counted, the ones
+    /// before a timed call with it, whether or not the timed one had one.
+    #[test]
+    fn a_memory_key_call_with_no_texture_is_not_counted() {
+        std::thread::spawn(|| {
+            // The 64th and the 128th calls are timed; the 128th has no texture and still adds those before it.
+            let before = held(C::MemoryKeyCalls);
+            for i in 0..128u32 {
+                let _ = timed_memory_key(|i: &u32| i % 2 == 1 && *i < 100, || i);
+            }
+            let added = held(C::MemoryKeyCalls) - before;
+            // (The other test's thread may add its calls meanwhile, 64 at a time; were the calls
+            // with no texture counted, this thread's would be 128.)
+            assert!(added >= 50 && (added - 50) % 64 == 0, "the 50 odd calls under 100: {added}");
         })
         .join()
         .unwrap();

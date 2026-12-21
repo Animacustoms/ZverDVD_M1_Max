@@ -315,6 +315,9 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// The resources taken from the resource heap are listed with programs
+    /// of their indices (`emit::Options::light_sets`, `HostShader::heap_uses`).
+    pub light_sets: bool,
     /// The host reads 32-bit denormals as zeros in compares, minimums,
     /// maximums and arithmetic, and its arithmetic gives none (Apple GPUs):
     /// the flush is a compare with zero, a minimum or maximum flushes its

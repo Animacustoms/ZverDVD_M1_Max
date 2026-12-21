@@ -122,6 +122,8 @@ pub(crate) struct Lowered {
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`).
     pub host_reads: Vec<Vec<u32>>,
+    /// Mac (`light_sets`): `HostShader::heap_uses`.
+    pub heap_uses: Vec<super::HeapUse>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -889,6 +891,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.light_sets = x.mac.light_sets;
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         if let Some(keep) = keep {
@@ -1978,6 +1981,8 @@ impl<'a> Lower<'a> {
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
+        // mac (`light_sets`): before the parts the lowering is taken apart into.
+        let heap_uses = self.heap_uses();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -2037,6 +2042,7 @@ impl<'a> Lower<'a> {
             uav_writes: self.uav_handle,
             view_marks: self.s.view_writes.is_some(),
             host_reads: std::mem::take(&mut self.s.host_reads),
+            heap_uses,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6807,6 +6813,25 @@ impl<'a> Lower<'a> {
         let root = self.x.native.layout.get(a.param)?.root;
         let heap = matches!(root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap);
         (fixed && heap).then_some((a.param, a.offset))
+    }
+
+    /// Mac (`light_sets`): the resources taken from the resource heap, each
+    /// with programs of its index over the user data (none: not of a form
+    /// the host can work out), whether it is opened for unordered access,
+    /// whether a store or an atomic goes through it (or through a value
+    /// chosen among it and others), and whether it is a texture.
+    fn heap_uses(&self) -> Vec<super::HeapUse> {
+        let written: Vec<V> = self.s.handles_written.iter().flat_map(|&h| self.s.m.chosen_among(h)).collect();
+        self.s
+            .heap_handles_made
+            .iter()
+            .map(|&(h, index, props)| super::HeapUse {
+                programs: self.s.m.slot_programs(index, self.user_data, &self.s.root_cbvs).unwrap_or_default(),
+                unordered: props & 0x1000 != 0,
+                written: written.contains(&h),
+                texture: (1..=9).contains(&(props & 0xff)),
+            })
+            .collect()
     }
 
     /// [`Lower::heap_index`] of a descriptor at a fixed address

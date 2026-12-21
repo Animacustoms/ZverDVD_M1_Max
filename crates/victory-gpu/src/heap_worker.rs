@@ -491,7 +491,7 @@ fn worker() {
             }
         };
         if READY_BYTES.load(Relaxed) >= MAX_READY_BYTES {
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            crate::pause::sleep(std::time::Duration::from_millis(4));
             let mut heaps = lock(&job.heaps);
             if !heaps.iter().any(|h| h.ptr() == heap.ptr()) {
                 heaps.push(heap);

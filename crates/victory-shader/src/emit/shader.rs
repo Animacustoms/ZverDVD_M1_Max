@@ -346,6 +346,13 @@ pub(crate) struct Shader {
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`), each program once.
     pub host_reads: Vec<Vec<u32>>,
+    /// Mac (`light_sets`, `HostShader::heap_uses`): with it, every resource
+    /// heap handle made (the handle, its index before the clamp to the
+    /// heap, its properties' first word), and the handles the stores and
+    /// atomics go through.
+    pub light_sets: bool,
+    pub heap_handles_made: Vec<(V, V, u32)>,
+    pub handles_written: Vec<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -419,6 +426,9 @@ impl Shader {
             texture_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
             host_reads: Default::default(),
+            light_sets: false,
+            heap_handles_made: Vec::new(),
+            handles_written: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -460,6 +470,13 @@ impl Shader {
         let f = self
             .m
             .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        // mac (`light_sets`): the handle a store or an atomic goes through (its first argument).
+        if self.light_sets
+            && ["textureStore", "bufferStore", "rawBufferStore", "atomicBinOp", "atomicCompareExchange"].iter().any(|op| name.starts_with(op))
+            && let Some(&h) = args.first()
+        {
+            self.handles_written.push(h);
+        }
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         let choice = self
@@ -771,6 +788,7 @@ impl Shader {
         self.nonuniform_handles += u32::from(nonuniform);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
+        let index_asked = index;
         let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
         let over = self.m.cmp(block, pred::IUGT, index, last);
         let index = self.m.select(block, over, last, index);
@@ -784,6 +802,10 @@ impl Shader {
             &[index, s, n],
         );
         let h = self.annotate(block, h, props.0, props.1);
+        // mac (`light_sets`): listed with its index for `HostShader::heap_uses`.
+        if self.light_sets && !sampler {
+            self.heap_handles_made.push((h, index_asked, props.0));
+        }
         // Unordered typed, raw and structured buffers (kinds 10-12), and
         // typed buffers read (their format kind, `Lower::view_word`).
         let kind = props.0 & 0xFF;

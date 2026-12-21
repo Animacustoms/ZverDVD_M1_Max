@@ -445,8 +445,54 @@ static WRAPS_READS: [[[AtomicU64; 4]; 2]; reads_from::COUNT] =
 /// The writers' long waits: how many, ns.
 static WRAPS_WRITES_LONG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// [`WRAPS`] to write, the wait counted.
-fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
+/// The writers' holds of [`WRAPS`]: how many, ns, the long ones
+/// ([`WRAPS_LONG_NS`]) and their ns; since the line before.
+static WRAPS_HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [`MOVE_EPOCH`] and [`UNMAP_EPOCH`] at the line before.
+static EPOCHS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
+
+/// [`WRAPS`] held to write; with `VICTORY_METAL_CORE_WAIT=1` the time it
+/// is held is counted when it is let go (log only).
+struct WrapsWriting {
+    map: std::sync::RwLockWriteGuard<'static, WrapsTable>,
+    /// When it was taken, if the holds are counted.
+    since: Option<std::time::Instant>,
+}
+
+impl std::ops::Deref for WrapsWriting {
+    type Target = WrapsTable;
+    fn deref(&self) -> &WrapsTable {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for WrapsWriting {
+    fn deref_mut(&mut self) -> &mut WrapsTable {
+        &mut self.map
+    }
+}
+
+impl Drop for WrapsWriting {
+    fn drop(&mut self) {
+        // (Counted with the lock still held: the fields go after this.)
+        if let Some(since) = self.since {
+            wraps_held(since.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
+/// A writer held [`WRAPS`] for `ns`.
+fn wraps_held(ns: u64) {
+    WRAPS_HELD[0].fetch_add(1, Ordering::Relaxed);
+    WRAPS_HELD[1].fetch_add(ns, Ordering::Relaxed);
+    if ns >= WRAPS_LONG_NS {
+        WRAPS_HELD[2].fetch_add(1, Ordering::Relaxed);
+        WRAPS_HELD[3].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// [`WRAPS`] to write, the wait counted, and then the hold.
+fn wraps_write() -> WrapsWriting {
     let since = wraps_counting();
     let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
     let ns = wraps_waited(WrapsWait::Write, since);
@@ -454,7 +500,7 @@ fn wraps_write() -> std::sync::RwLockWriteGuard<'static, WrapsTable> {
         WRAPS_WRITES_LONG[0].fetch_add(1, Ordering::Relaxed);
         WRAPS_WRITES_LONG[1].fetch_add(ns, Ordering::Relaxed);
     }
-    map
+    WrapsWriting { map, since: wraps_counting() }
 }
 
 /// [`WRAPS`] to read, the wait counted: for a root view's lookup (`root`)
@@ -481,13 +527,40 @@ fn wraps_read_counted(root: bool) -> std::sync::RwLockReadGuard<'static, WrapsTa
 pub(crate) fn wraps_reads_line(frames: u64) -> String {
     let reads = std::array::from_fn(|s| std::array::from_fn(|r| std::array::from_fn(|i| WRAPS_READS[s][r][i].swap(0, Ordering::Relaxed))));
     let writes = std::array::from_fn(|i| WRAPS_WRITES_LONG[i].swap(0, Ordering::Relaxed));
-    wraps_reads_text(frames, reads, writes)
+    let held = std::array::from_fn(|i| WRAPS_HELD[i].swap(0, Ordering::Relaxed));
+    let now = [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)];
+    let epochs = std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)));
+    let keep = root_keep();
+    let kept = (keep != RootKeep::Off).then(|| {
+        let buffers = [crate::shadow::lookup_epoch(), crate::shadow::bounds_epoch()];
+        std::array::from_fn(|i| match i.checked_sub(4) {
+            Some(b) => buffers[b].saturating_sub(BUFFERS_SAID[b].swap(buffers[b], Ordering::Relaxed)),
+            None => ROOTS_KEPT_SAID[i].swap(0, Ordering::Relaxed),
+        })
+    });
+    let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts));
+    wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
 
 /// The second line from the counts: by source and by lookup (a range, a
 /// root view) how many, ns waited, the long ones and their ns; the
-/// writers' long waits and their ns.
-fn wraps_reads_text(frames: u64, reads: [[[u64; 4]; 2]; reads_from::COUNT], writes: [u64; 2]) -> String {
+/// writers' long waits and their ns; the writers' holds (`held`: how many,
+/// ns, the long ones, their ns); how many times the places of what lists
+/// name may have changed and a wrap or span went (`epochs`: the steps of
+/// [`MOVE_EPOCH`] and of [`UNMAP_EPOCH`]), which is how often a cache of
+/// places kept between lists would have been emptied; with
+/// `VICTORY_METAL_ROOT_KEEP=1` what became of the root views a list being
+/// recorded asked for (`kept`: the switch's value, the counts by
+/// [`kept_said`], and then the steps of the
+/// title's buffers' two epochs).
+fn wraps_reads_text(
+    frames: u64,
+    reads: [[[u64; 4]; 2]; reads_from::COUNT],
+    writes: [u64; 2],
+    held: [u64; 4],
+    epochs: [u64; 2],
+    kept: Option<(u8, [u64; 6])>,
+) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let part = |[n, ns, long, long_ns]: [u64; 4]| {
@@ -498,12 +571,34 @@ fn wraps_reads_text(frames: u64, reads: [[[u64; 4]; 2]; reads_from::COUNT], writ
         .zip(&reads)
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
+    let kept = kept.map_or_else(String::new, |(value, k)| {
+        format!(
+            "; root views kept between lists (VICTORY_METAL_ROOT_KEEP={value}): found {:.0} a frame, looked up {:.0} a frame, \
+             found and looked up after all (the places moved meanwhile) {} in all, the kept ones let go {:.1} times a frame \
+             (the title's buffers changed {:.1} times a frame, of them one came or went {:.1} times a frame)",
+            k[kept_said::FOUND] as f64 / frames,
+            k[kept_said::ASKED] as f64 / frames,
+            k[kept_said::LATE],
+            k[kept_said::EMPTIED] as f64 / frames,
+            k[4] as f64 / frames,
+            k[5] as f64 / frames,
+        )
+    });
     format!(
-        "wraps lock reads by source ({frames:.0} frames; ms a frame, summed over the threads): {}; writers' waits from {} us on {} in all, {:.3} ms",
+        "wraps lock reads by source ({frames:.0} frames; ms a frame, summed over the threads): {}; writers' waits from {} us on {} in all, {:.3} ms; \
+         writers held it {:.1} times a frame, {:.3} ms, of them from {} us on {} in all, {:.3} ms; \
+         places may have moved {:.1} times a frame, wraps or spans went {:.1} times a frame{kept}",
         sources.join("; "),
         WRAPS_LONG_NS / 1000,
         writes[0],
         ms(writes[1]),
+        held[0] as f64 / frames,
+        ms(held[1]),
+        WRAPS_LONG_NS / 1000,
+        held[2],
+        ms(held[3]),
+        epochs[0] as f64 / frames,
+        epochs[1] as f64 / frames,
     )
 }
 
@@ -545,6 +640,13 @@ static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// wrap lands immediately adjacent to a touched wrap (so an existing segment's
 /// resolved addresses or root-view spans could change).
 static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// mac (log only): [`MOVE_EPOCH`] and [`UNMAP_EPOCH`] now, for who counts
+/// their steps a frame (`crate::descriptor::metal`'s line of the heap sync
+/// cache: how often a cache stamped with them would be emptied).
+pub(crate) fn epochs() -> [u64; 2] {
+    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)]
+}
 
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
@@ -646,13 +748,197 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    // mac (`VICTORY_METAL_ROOT_KEEP=1`, [`root_keep`]): a list being
+    // recorded asks the thread's kept places first, the wraps' lock not
+    // taken.
+    let keep = root_keep();
+    let stamp = (keep != RootKeep::Off && READS_FROM.with(std::cell::Cell::get) == reads_from::RECORDING).then(|| root_stamp(keep));
+    if let Some(stamp) = stamp {
+        let (kept, emptied) = ROOTS_KEPT.with_borrow_mut(|k| k.find(va, stamp));
+        let counting = super::frame_thread::core_wait();
+        if emptied && counting {
+            ROOTS_KEPT_SAID[kept_said::EMPTIED].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(p) = kept {
+            // Pinned as the lookup pins it, and then the epochs looked at
+            // again: a release steps them under the wraps' lock before it
+            // buries anything, so with them as they were the pin was there
+            // first. Else the lookup, as without the switch (the pin of
+            // what went is let go with the list's others).
+            collect(p.handle);
+            if root_stamp(keep) == stamp {
+                if counting {
+                    ROOTS_KEPT_SAID[kept_said::FOUND].fetch_add(1, Ordering::Relaxed);
+                }
+                lazy_sections::settle();
+                return Some(p);
+            }
+            if counting {
+                ROOTS_KEPT_SAID[kept_said::LATE].fetch_add(1, Ordering::Relaxed);
+            }
+        } else if counting {
+            ROOTS_KEPT_SAID[kept_said::ASKED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let found = root_view_place(va);
     // mac (`VICTORY_METAL_LAZY_WRAPS`): what the lookup found still out of
     // the residency set is resident before the place goes to GPU work, the
     // wraps' lock let go (one load without the switch).
     lazy_sections::settle();
+    if let (Some(stamp), Some(p)) = (stamp, found) {
+        // (Kept once resident; under another stamp by now, it counts for nothing.)
+        ROOTS_KEPT.with_borrow_mut(|k| k.keep(va, stamp, p));
+    }
     found
 }
+
+/// mac: `VICTORY_METAL_ROOT_KEEP=1` (off by default): a thread keeps the
+/// places of the root views its lists asked for, between lists, and a list
+/// being recorded that asks for one of them again takes no lock of the
+/// wraps ([`translate_root_view`]). A list's own sixteen go with its
+/// segment, so each new one asked again: 3,327 reads of [`WRAPS`] a frame,
+/// of which 15 met a writer and slept, 189 us each (session 6, run w, 20
+/// Dec 2026). What is kept counts while [`MOVE_EPOCH`], [`UNMAP_EPOCH`] and
+/// the frame are what they were ([`root_stamp`]): the rule a list's own
+/// cache and a submission's second resolution stand on. A submission and
+/// the heaps' sync look up as before.
+///
+/// `=2`: the same, and of the title's buffers only those that came or went
+/// let the kept places go (`crate::shadow::bounds_epoch`), not every copy
+/// and window made (`=1`: `crate::shadow::lookup_epoch`).
+fn root_keep() -> RootKeep {
+    static ON: std::sync::OnceLock<RootKeep> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = root_keep_rule(std::env::var("VICTORY_METAL_ROOT_KEEP").ok().as_deref());
+        if set != RootKeep::Off {
+            tracing::info!(
+                "VICTORY_METAL_ROOT_KEEP={}: a thread keeps the places of root views between its lists, until {} \
+                 (with VICTORY_METAL_CORE_WAIT=1 the \"wraps lock reads by source\" line counts them)",
+                if set == RootKeep::Bounds { 2 } else { 1 },
+                if set == RootKeep::Bounds { "a title buffer comes or goes" } else { "anything of the title's buffers changes" },
+            );
+        }
+        set
+    })
+}
+
+/// What `VICTORY_METAL_ROOT_KEEP` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootKeep {
+    Off,
+    /// `=1`: kept until anything of the title's buffers changes.
+    Lookups,
+    /// `=2`: kept until a title buffer comes or goes.
+    Bounds,
+}
+
+/// The setting for the switch's value: `2`, or on as any switch is (set,
+/// and not `0`: `crate::switch`).
+fn root_keep_rule(value: Option<&str>) -> RootKeep {
+    match value.map(str::trim) {
+        Some("2") => RootKeep::Bounds,
+        None | Some("0") => RootKeep::Off,
+        Some(_) => RootKeep::Lookups,
+    }
+}
+
+/// What a kept place of a root view counts under: the epochs and the frame.
+///
+/// And the epoch of the title's buffers (`crate::shadow::lookup_epoch`): a
+/// root view's span runs to the end of the title buffer holding its address
+/// ([`root_view_place`]), and a buffer that comes or goes there steps
+/// neither of ours. Kept past that, a place found under a shorter buffer
+/// would leave a shader that reads the longer one with too few bytes.
+fn root_stamp(keep: RootKeep) -> [u64; 4] {
+    let buffers = if keep == RootKeep::Bounds { crate::shadow::bounds_epoch() } else { crate::shadow::lookup_epoch() };
+    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current(), buffers]
+}
+
+/// The title's buffers' two epochs at the line before (`lookup_epoch`,
+/// `bounds_epoch`).
+static BUFFERS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
+
+/// Sets of two in a thread's [`RootsKept`].
+const ROOTS_KEPT_SETS: usize = 256;
+
+/// A thread's kept places of root views, by address: [`ROOTS_KEPT_SETS`]
+/// sets of two, the one found or kept later first. An entry counts while
+/// its turn is the cache's, which moves on when the stamp asked with is
+/// another ([`root_stamp`]).
+struct RootsKept {
+    stamp: [u64; 4],
+    turn: u64,
+    sets: Box<[[(u64, u64, Option<Place>); 2]]>,
+}
+
+impl RootsKept {
+    fn new() -> Self {
+        Self { stamp: [0; 4], turn: 0, sets: Vec::new().into_boxed_slice() }
+    }
+
+    fn set(va: u64) -> usize {
+        ((va >> 4) ^ (va >> 16)) as usize & (ROOTS_KEPT_SETS - 1)
+    }
+
+    /// The place kept for `va` under `stamp`, and whether what was kept
+    /// under another stamp went just now.
+    fn find(&mut self, va: u64, stamp: [u64; 4]) -> (Option<Place>, bool) {
+        if self.sets.is_empty() {
+            self.sets = vec![[(0, 0, None); 2]; ROOTS_KEPT_SETS].into_boxed_slice();
+        }
+        if self.turn == 0 || self.stamp != stamp {
+            let emptied = self.turn != 0;
+            self.stamp = stamp;
+            self.turn += 1;
+            return (None, emptied);
+        }
+        let turn = self.turn;
+        let set = &mut self.sets[Self::set(va)];
+        if set[0].0 == turn && set[0].1 == va {
+            return (set[0].2, false);
+        }
+        if set[1].0 == turn && set[1].1 == va {
+            set.swap(0, 1);
+            return (set[0].2, false);
+        }
+        (None, false)
+    }
+
+    /// Keeps `place`, found for `va` by a lookup begun under `stamp`
+    /// (nothing if the cache has gone on to another since).
+    fn keep(&mut self, va: u64, stamp: [u64; 4], place: Place) {
+        if self.turn == 0 || self.stamp != stamp || self.sets.is_empty() {
+            return;
+        }
+        let turn = self.turn;
+        let set = &mut self.sets[Self::set(va)];
+        if !(set[0].0 == turn && set[0].1 == va) {
+            set[1] = set[0];
+        }
+        set[0] = (turn, va, Some(place));
+    }
+}
+
+thread_local! {
+    /// `VICTORY_METAL_ROOT_KEEP=1`: this thread's kept places of root views.
+    static ROOTS_KEPT: std::cell::RefCell<RootsKept> = std::cell::RefCell::new(RootsKept::new());
+}
+
+/// The counts of [`ROOTS_KEPT_SAID`].
+mod kept_said {
+    /// Found kept, the lock not taken.
+    pub(super) const FOUND: usize = 0;
+    /// Not kept: looked up.
+    pub(super) const ASKED: usize = 1;
+    /// Found kept, and the epochs moved before it was pinned: looked up.
+    pub(super) const LATE: usize = 2;
+    /// Times a thread's kept places went, the stamp another.
+    pub(super) const EMPTIED: usize = 3;
+}
+
+/// With `VICTORY_METAL_ROOT_KEEP=1` and `VICTORY_METAL_CORE_WAIT=1`: the
+/// kept places' counts ([`kept_said`]), all threads, since the line before.
+static ROOTS_KEPT_SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn root_view_place(va: u64) -> Option<Place> {
     const CHUNK: u64 = 16 << 20;
@@ -1091,6 +1377,14 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     // mac (`VICTORY_METAL_LAZY_WRAPS`): as in [`translate_root_view`].
     lazy_sections::settle();
     found
+}
+
+/// mac (`VICTORY_LIGHT_SETS`, log only): the GPU address of `va` and the
+/// bytes of its wrap from there, if a wrap holds it; nothing pinned, cached,
+/// counted or made resident (the reviewer's W.1).
+pub(crate) fn peek(va: u64) -> Option<(u64, u64)> {
+    let map = wraps_read_counted(false);
+    find(&map, va as usize).map(|p| (p.gpu, p.left as u64))
 }
 
 fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
@@ -1752,6 +2046,12 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    /// Tests: whether the wrap or span `handle` is pinned here.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, handle: super::Handle) -> bool {
+        self.handles.contains(&handle)
+    }
+
     /// Merges pins already acquired in `other` into `self`, releasing
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
@@ -1847,7 +2147,7 @@ fn note_miss() {
     });
 }
 
-fn collect(handle: super::Handle) {
+fn collect(handle: super::Handle) -> bool {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut()
             && pins.handles.insert(handle)
@@ -1855,8 +2155,20 @@ fn collect(handle: super::Handle) {
             let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let state = state.get_or_insert_with(PinState::default);
             *state.counts.entry(handle).or_default() += 1;
+            return true;
         }
-    });
+        false
+    })
+}
+
+/// mac (`VICTORY_HEAP_SYNC_CACHE`, `crate::descriptor::metal`'s `made`):
+/// pins the wrap or span `handle` for what this thread records or resolves
+/// now, as a lookup that finds it does ([`translate`]); for a slot written
+/// from what was kept of an earlier lookup, which asks no lookup. The
+/// caller holds `BUILDING`'s read lock and knows the wrap is there. Whether
+/// it was not pinned already (nothing where nothing is being collected).
+pub(crate) fn pin(handle: super::Handle) -> bool {
+    collect(handle)
 }
 
 /// Each present's frame and the serial submitted by then, oldest first.
@@ -2028,7 +2340,7 @@ fn wait_until(
             return Ended::Failed;
         }
         if before > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::pause::sleep(std::time::Duration::from_millis(1));
             if started.elapsed() > give_up {
                 return Ended::GaveUp;
             }
@@ -2378,15 +2690,76 @@ mod tests {
         let mut reads = [[[0u64; 4]; 2]; reads_from::COUNT];
         reads[usize::from(reads_from::SUBMISSION)][0] = [1000, 5_000_000, 3, 2_000_000];
         reads[usize::from(reads_from::HEAPS)][1] = [20, 10_000, 0, 0];
-        let line = wraps_reads_text(10, reads, [2, 4_000_000]);
+        let line = wraps_reads_text(10, reads, [2, 4_000_000], [1410, 26_000_000, 5, 9_000_000], [125, 640], None);
         assert_eq!(
             line,
             "wraps lock reads by source (10 frames; ms a frame, summed over the threads): recording: ranges 0 a frame, 0.000 ms, of \
              them from 50 us on 0 in all, 0.000 ms; root views 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
              submission: ranges 100 a frame, 0.500 ms, of them from 50 us on 3 in all, 0.200 ms; root views 0 a frame, 0.000 ms, of \
              them from 50 us on 0 in all, 0.000 ms; heap sync: ranges 0 a frame, 0.000 ms, of them from 50 us on 0 in all, 0.000 ms; \
-             root views 2 a frame, 0.001 ms, of them from 50 us on 0 in all, 0.000 ms; writers' waits from 50 us on 2 in all, 0.400 ms"
+             root views 2 a frame, 0.001 ms, of them from 50 us on 0 in all, 0.000 ms; writers' waits from 50 us on 2 in all, 0.400 ms; \
+             writers held it 141.0 times a frame, 2.600 ms, of them from 50 us on 5 in all, 0.900 ms; places may have moved 12.5 times \
+             a frame, wraps or spans went 64.0 times a frame"
         );
+    }
+
+    #[test]
+    fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
+        let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15])));
+        assert!(
+            line.ends_with(
+                "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
+                 frame, looked up 300 a frame, found and looked up after all (the places moved meanwhile) 7 in all, the kept ones let \
+                 go 12.5 times a frame (the title's buffers changed 4.0 times a frame, of them \
+                 one came or went 1.5 times a frame)"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_root_views_are_kept_only_when_asked_and_by_the_buffers_bounds_with_two() {
+        assert_eq!(root_keep_rule(None), RootKeep::Off);
+        assert_eq!(root_keep_rule(Some("0")), RootKeep::Off);
+        assert_eq!(root_keep_rule(Some("3")), RootKeep::Lookups);
+        assert_eq!(root_keep_rule(Some("1")), RootKeep::Lookups);
+        assert_eq!(root_keep_rule(Some(" 2 ")), RootKeep::Bounds);
+    }
+
+    #[test]
+    fn a_kept_root_view_counts_until_the_stamp_is_another() {
+        let place = |n: u64| Place { handle: n, offset: n, wrap_offset: 0, gpu: n, left: 16, id: None, wrap_id: n };
+        let mut kept = RootsKept::new();
+        let (a, b) = ([1, 1, 5, 1], [2, 1, 5, 1]);
+        // Nothing yet, and nothing went.
+        assert_eq!(kept.find(0x1000, a), (None, false));
+        kept.keep(0x1000, a, place(1));
+        assert_eq!(kept.find(0x1000, a), (Some(place(1)), false));
+        assert_eq!(kept.find(0x1010, a), (None, false));
+        // Found under a stamp that is the cache's no longer: not kept.
+        kept.keep(0x1010, b, place(2));
+        assert_eq!(kept.find(0x1010, a), (None, false));
+        // Another stamp (an epoch, the frame): all of it goes, once.
+        assert_eq!(kept.find(0x1000, b), (None, true));
+        assert_eq!(kept.find(0x1000, b), (None, false));
+        kept.keep(0x1000, b, place(3));
+        assert_eq!(kept.find(0x1000, b), (Some(place(3)), false));
+        // (The title's buffers' epoch.)
+        assert_eq!(kept.find(0x1000, [2, 1, 5, 2]), (None, true));
+        assert_eq!(kept.find(0x1000, [2, 1, 6, 2]), (None, true));
+        // Three addresses of one set: the two asked for last stay.
+        let c = [2, 1, 6, 2];
+        let same = |i: u64| 0x2000 + (i << 24);
+        assert_eq!(RootsKept::set(same(0)), RootsKept::set(same(1)));
+        assert_eq!(RootsKept::set(same(0)), RootsKept::set(same(2)));
+        kept.keep(same(0), c, place(10));
+        kept.keep(same(1), c, place(11));
+        assert_eq!(kept.find(same(0), c), (Some(place(10)), false));
+        kept.keep(same(2), c, place(12));
+        assert_eq!(kept.find(same(1), c), (None, false));
+        assert_eq!(kept.find(same(0), c), (Some(place(10)), false));
+        assert_eq!(kept.find(same(2), c), (Some(place(12)), false));
     }
 
     #[test]

@@ -55,6 +55,9 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+/// The highest serial submitted so far.
+static LAST_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -521,7 +524,16 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.ok != 0 {
+            // mac (`VICTORY_LIGHT_SETS`): what the snapshots of the bitmap wait for.
+            LAST_SUBMITTED.fetch_max(a.serial, Ordering::Relaxed);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
+    /// The last serial submitted (`crate::list::light_sets`).
+    pub(crate) fn last_submitted(&self) -> u64 {
+        LAST_SUBMITTED.load(Ordering::Relaxed)
     }
 
     /// The last serial the GPU finished (one atomic load).
@@ -862,6 +874,51 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (log only): which pipelines the draws and dispatches of `skipped_unmade` were of.
+            if let Some(line) = crate::pipeline::unmade_line() {
+                tracing::info!("metal: {line}");
+            }
+            // mac (log only): the writes the guards do not see, and those whose second marking had nothing to mark again.
+            let [ended, unchanged] = crate::watch::take_writes_ended();
+            tracing::info!(
+                a_frame = format_args!("{:.1}", ended as f64 / frames),
+                with_nothing_changed_since_they_opened = format_args!("{:.1}", unchanged as f64 / frames),
+                share = format_args!("{:.0}%", if ended > 0 { unchanged as f64 * 100.0 / ended as f64 } else { 0.0 }),
+                "metal: guard writes ended (no tracker took pages, no alias link made, no tracker added meanwhile)"
+            );
+            // mac (`VICTORY_GUARD_WRITING_LEAN`): the ends not marked once more, or (`=check`) those that should not have been.
+            if let Some(line) = crate::watch::take_lean(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.
+            if let Some(line) = crate::list::light_sets::line() {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_ARGS_STATS=1`, log only): what the draws' arguments took, by part.
+            if let Some(line) = crate::list::arg_stats::line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
+            if let Some(line) = crate::descriptor::metal::direct_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
+            if let Some(line) = crate::descriptor::metal::kept_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (log only): dispatches recorded with no groups, which still end a pass and take an encoder.
+            let [empty, ended] = crate::list::metal::take_empty_dispatches();
+            tracing::info!(
+                a_frame = format_args!("{:.1}", empty as f64 / frames),
+                ending_a_pass = format_args!("{:.1}", ended as f64 / frames),
+                "metal: direct dispatches of no groups recorded (each takes a compute encoder)"
+            );
+            // mac: submissions of texture uploads that failed, in a line of their own (the summary's
+            // fields stay as the tools that read them know them); none, no line.
+            let failed = queue::upload_errors();
+            if failed > 0 {
+                tracing::warn!(failed, "metal: submissions of texture uploads failed since the start (their textures were not updated)");
+            }
             if crate::pipeline::mesh_pull() {
                 // (made, compute pipeline refused, render pipeline refused), and the
                 // mesh pipelines without a variant by reason.

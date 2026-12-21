@@ -186,7 +186,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let (mut written, mut first) = (0u64, None);
         let mut patched = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(10));
+            victory_gpu::pause::sleep(Duration::from_millis(10));
             let ended = WaitForSingleObject(target, 0) == WAIT_OBJECT_0;
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);

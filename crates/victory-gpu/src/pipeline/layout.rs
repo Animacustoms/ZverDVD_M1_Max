@@ -120,6 +120,7 @@ mod tests {
             uav_writes: false,
             view_marks: false,
             host_reads: Default::default(),
+            heap_uses: Default::default(),
         }
     }
 

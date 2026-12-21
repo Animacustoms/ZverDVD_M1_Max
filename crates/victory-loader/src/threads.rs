@@ -243,6 +243,12 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
     }
+    // mac (`VICTORY_TLS_DIRECT`): the new thread's word and its value of the key, before any title code
+    // runs on it; nothing without a key. (A thread made while the process exits has them too: title
+    // code that runs on it reads through the key all the same.)
+    if reason == DLL_THREAD_ATTACH {
+        crate::tls::thread_started();
+    }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
@@ -269,6 +275,8 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         notify.iter().for_each(notify_one);
     } else {
         notify.iter().rev().for_each(notify_one);
+        // mac (`VICTORY_TLS_DIRECT`): after the title's own code for the thread's end.
+        crate::tls::thread_ended();
     }
     if let Some(saved) = saved {
         saved.restore();

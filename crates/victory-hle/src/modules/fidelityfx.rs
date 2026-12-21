@@ -321,6 +321,7 @@ fn metal_dispatch(probe: &Probe, dispatch: &DispatchUpscale) -> u32 {
         output: object(6),
         constants: metal_constants(probe, dispatch, sharpen, signs),
     };
+    note_pre_exposure(f32::from_bits(dispatch.rest[11]));
     match victory_gpu::external::metal_upscale(dispatch.list.cast::<Object>().cast_const(), &asked) {
         Ok(textures) => {
             once!(
@@ -340,6 +341,57 @@ fn metal_dispatch(probe: &Probe, dispatch: &DispatchUpscale) -> u32 {
             }
             PARAMETER
         }
+    }
+}
+
+/// mac (log only): the pre-exposure the title gave its upscalings over a
+/// window, as the title gave it (what [`metal_constants`] reads as 1 is
+/// counted apart). It follows the scene's light, so the line tells the time
+/// of day of a run's stretch.
+#[derive(Default)]
+struct PreExposure {
+    n: u64,
+    sum: f64,
+    least: f32,
+    most: f32,
+    read_as_one: u64,
+}
+
+impl PreExposure {
+    fn add(&mut self, given: f32) {
+        if !(given.is_finite() && given > 0.0) {
+            self.read_as_one += 1;
+            return;
+        }
+        if self.n == 0 {
+            (self.least, self.most) = (given, given);
+        }
+        self.n += 1;
+        self.sum += f64::from(given);
+        self.least = self.least.min(given);
+        self.most = self.most.max(given);
+    }
+
+    fn line(&self) -> String {
+        let mean = if self.n > 0 { self.sum / self.n as f64 } else { 0.0 };
+        format!(
+            "FidelityFX: pre-exposure of the upscalings asked since the last line: mean {mean:.4}, least {:.4}, most {:.4} over {}; \
+             not finite or not above 0 (read as 1) {}",
+            self.least, self.most, self.n, self.read_as_one
+        )
+    }
+}
+
+/// Adds an upscaling's pre-exposure to the window's; a line every 5 s.
+fn note_pre_exposure(given: f32) {
+    static WINDOW: Mutex<Option<(std::time::Instant, PreExposure)>> = Mutex::new(None);
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let (since, seen) = window.get_or_insert_with(|| (now, PreExposure::default()));
+    seen.add(given);
+    if now.duration_since(*since) >= std::time::Duration::from_secs(5) {
+        tracing::info!("{}", seen.line());
+        *window = Some((now, PreExposure::default()));
     }
 }
 
@@ -1010,6 +1062,19 @@ mod tests {
     }
 
     /// The title's chain: upscaler, console backend, version.
+    #[test]
+    fn the_pre_exposure_line_gives_the_mean_of_what_the_title_gave() {
+        let mut seen = PreExposure::default();
+        for given in [0.5, 0.25, f32::NAN, 0.0, 0.75] {
+            seen.add(given);
+        }
+        assert_eq!(
+            seen.line(),
+            "FidelityFX: pre-exposure of the upscalings asked since the last line: mean 0.5000, least 0.2500, most 0.7500 over 3; \
+             not finite or not above 0 (read as 1) 2"
+        );
+    }
+
     #[test]
     fn the_console_backend_becomes_the_hosts() {
         let mut version = header(0x1_000b, null_mut());

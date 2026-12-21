@@ -171,14 +171,17 @@ fn wait_trampoline(wait: u64, site: u64, at: u64) -> Option<Vec<u8>> {
     Some(c)
 }
 
-/// Waits made, nanoseconds in them, and those the fence's value ended.
+/// Waits made, nanoseconds in them, and those the fence's value ended
+/// (counted with [`counting`]).
 #[cfg(windows)]
 static WAITED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last call: fence waits made in place of `mwaitx`, the
 /// nanoseconds they took, and how many the fence's value ended (the rest
-/// ran out their time); for a report line of whoever reports frames.
+/// ran out their time); for a report line of whoever reports frames (none
+/// does: the tests read it). Zeros unless the waits are counted
+/// ([`counting`]).
 #[cfg(windows)]
 pub fn take_waits() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -224,16 +227,31 @@ pub fn thread_waits(id: u32) -> u64 {
     waited_by(id, false).map_or(0, |ns| ns.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Counts a wait of the calling thread's.
+/// Whether the waits are counted: with `VICTORY_METAL_FRAME_THREAD=1`, the
+/// instrument that reads them by thread ([`thread_waits`]), and in tests
+/// ([`take_waits`]). They were counted in every run, three shared counters
+/// and two more readings of the clock a wait, and nothing outside the tests
+/// reads the sums.
 #[cfg(windows)]
-fn count_wait(took: std::time::Duration) {
+fn counting() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAME_THREAD").is_ok_and(|v| v.trim() == "1")) {
-        // SAFETY: no arguments, no failure.
-        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        if let Some(ns) = waited_by(id, true) {
-            ns.fetch_add(took.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
+    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAME_THREAD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Counts a wait of the calling thread's that began at `started` (`None`:
+/// not counted, [`counting`]) and whether the fence's value ended it.
+#[cfg(windows)]
+fn count_wait(started: Option<std::time::Instant>, woken: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(started) = started else { return };
+    let ns = started.elapsed().as_nanos() as u64;
+    WAITED[0].fetch_add(1, Relaxed);
+    WAITED[1].fetch_add(ns, Relaxed);
+    WAITED[2].fetch_add(woken, Relaxed);
+    // SAFETY: no arguments, no failure.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if let Some(by) = waited_by(id, true) {
+        by.fetch_add(ns, Relaxed);
     }
 }
 
@@ -248,7 +266,6 @@ fn count_wait(took: std::time::Duration) {
 #[cfg(windows)]
 extern "system" fn wait(line: *const u64) {
     use std::sync::OnceLock;
-    use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     type Delay = unsafe extern "system" fn(u8, *const i64) -> i32;
     static HOW: OnceLock<(std::time::Duration, Option<(Delay, i64)>)> = OnceLock::new();
@@ -294,10 +311,7 @@ extern "system" fn wait(line: *const u64) {
             }
         }
     }
-    WAITED[0].fetch_add(1, Relaxed);
-    WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    count_wait(started.elapsed());
-    WAITED[2].fetch_add(woken, Relaxed);
+    count_wait(counting().then_some(started), woken);
 }
 
 /// What a patched site calls: [`wait`], or with `VICTORY_MWAITX_WAKE=1`
@@ -377,7 +391,7 @@ pub fn fence_moved() {
 /// value again after it, as after any return of `mwaitx`.
 #[cfg(windows)]
 fn wake_wait(line: *const u64, target: u64) {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::atomic::Ordering::SeqCst;
     static LIMIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let us: i64 = std::env::var("VICTORY_MWAITX_US")
@@ -386,7 +400,7 @@ fn wake_wait(line: *const u64, target: u64) {
             .unwrap_or(1000);
         -10 * us.max(1)
     });
-    let started = std::time::Instant::now();
+    let started = counting().then(std::time::Instant::now);
     let reached = |v: u64| v.wrapping_sub(target) & (1 << 55) == 0;
     FENCE_WAITERS.fetch_add(1, SeqCst);
     let epoch = FENCE_EPOCH.load(SeqCst);
@@ -405,10 +419,7 @@ fn wake_wait(line: *const u64, target: u64) {
         0
     };
     FENCE_WAITERS.fetch_sub(1, SeqCst);
-    WAITED[0].fetch_add(1, Relaxed);
-    WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    count_wait(started.elapsed());
-    WAITED[2].fetch_add(woken, Relaxed);
+    count_wait(started, woken);
 }
 
 /// `insertq dst, src, length, index` (`f2 [rex] 0f 78 /r ib ib`).

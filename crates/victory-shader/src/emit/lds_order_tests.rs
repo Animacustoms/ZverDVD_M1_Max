@@ -62,6 +62,7 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    light_sets: false,
     host_daz: false,
     fast_minmax: false,
     gather_clamp: false,
@@ -713,6 +714,7 @@ mod gpu {
             uav_writes: l.uav_writes,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            heap_uses: Default::default(),
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),

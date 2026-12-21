@@ -368,6 +368,30 @@ fn options_key(
     *h.finalize().as_bytes()
 }
 
+/// `VICTORY_LIGHT_SETS` names a program (`crate::list::light_sets`).
+fn light_sets_on() -> bool {
+    #[cfg(windows)]
+    {
+        crate::list::light_sets::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// [`translation_build`]'s part for `VICTORY_LIGHT_SETS`: with it, its own
+/// word over `key`; without, `key` itself, byte for byte.
+fn light_sets_key(key: [u8; 32], on: bool) -> [u8; 32] {
+    if !on {
+        return key;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&key);
+    h.update(b"light sets");
+    *h.finalize().as_bytes()
+}
+
 /// What the translations made with `options` are keyed by: [`build`], or
 /// with host workarounds [`options_build`], and over either the Mac line's
 /// settings (`crate::mac_switches::key`). Also what the pre-build's list of
@@ -452,6 +476,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the heap resources listed for the light sets' count (`VICTORY_LIGHT_SETS`, log only):
+    // the list is in what is kept, so the entries made with it are apart; off, nothing.
+    let key = light_sets_key(key, options.light_sets);
     // And the BVH tests that all miss (`VICTORY_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -990,6 +1017,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
+        // mac: `VICTORY_LIGHT_SETS` (log only; keyed).
+        light_sets: light_sets_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         // mac: `VICTORY_HOST_DAZ`.
         host_daz: crate::mac_switches::host_daz(),
@@ -1361,6 +1390,7 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         uav_writes,
         view_marks,
         host_reads,
+        heap_uses,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -1426,8 +1456,27 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             word(&mut out, w);
         }
     }
+    // mac (`VICTORY_LIGHT_SETS`): the heap resources, after a word of their own; none (without the
+    // switch), nothing: an entry is then what it was, byte for byte.
+    if !heap_uses.is_empty() {
+        out.extend(HEAP_USES);
+        word(&mut out, heap_uses.len() as u32);
+        for u in heap_uses.iter() {
+            word(&mut out, u32::from(u.unordered) | u32::from(u.written) << 1 | u32::from(u.texture) << 2);
+            word(&mut out, u.programs.len() as u32);
+            for program in &u.programs {
+                word(&mut out, program.len() as u32);
+                for &w in program {
+                    word(&mut out, w);
+                }
+            }
+        }
+    }
     out
 }
+
+/// What the heap resources of `VICTORY_LIGHT_SETS` follow in an entry.
+const HEAP_USES: &[u8; 4] = b"VSHU";
 
 fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     struct Reader<'a>(&'a [u8]);
@@ -1498,6 +1547,21 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         let len = r.word()? as usize;
         host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
     }
+    let mut heap_uses = Vec::new();
+    if r.0.starts_with(HEAP_USES) {
+        r.take(4)?;
+        let n = r.word()? as usize;
+        for _ in 0..n.min(1 << 16) {
+            let bits = r.word()?;
+            let m = r.word()? as usize;
+            let mut programs = Vec::with_capacity(m.min(64));
+            for _ in 0..m {
+                let len = r.word()? as usize;
+                programs.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
+            }
+            heap_uses.push(victory_shader::emit::HeapUse { programs, unordered: bits & 1 != 0, written: bits & 2 != 0, texture: bits & 4 != 0 });
+        }
+    }
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -1516,6 +1580,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         view_marks: memory & 32 != 0,
         uav_writes: memory & 64 != 0,
         host_reads: std::sync::Arc::new(host_reads),
+        heap_uses: std::sync::Arc::new(heap_uses),
     }))
 }
 
@@ -1592,6 +1657,64 @@ mod tests {
             std::fs::write(std::path::Path::new(&to).join(format!("{hash}.bc")), &host.dxil[at..]).expect("written");
             std::fs::write(std::path::Path::new(&to).join(format!("{hash}.dxil")), &host.dxil).expect("written");
         }
+    }
+
+    /// Writes the translations (this run's settings) of every program of
+    /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
+    /// to `VICTORY_TEST_DUMP_OUT`, as [`dump_translations`] does those of a
+    /// list (`<hash>.dxil`, `<hash>.bc`), on nine threads. A program whose
+    /// files are there already is left (a run cut short goes on); the ones
+    /// not translated are listed with why in `failed.<stage>.txt` there.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_DIR, _OUT"]
+    fn dump_all_translations() {
+        let stage = std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into());
+        let ending = format!(".{stage}.cdxil");
+        let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let to = std::path::Path::new(&to);
+        let files: Vec<_> = std::fs::read_dir(&from).expect("the folder").flatten().map(|f| f.path()).filter(|p| p.to_string_lossy().ends_with(&ending)).collect();
+        let (next, written, there) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let failed = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..9 {
+                let work = || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let name = path.file_name().unwrap().to_string_lossy()[..16].to_owned();
+                        if to.join(format!("{name}.dxil")).exists() {
+                            there.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let c = std::fs::read(path).expect("read");
+                        if blake3::hash(&c).to_hex()[..16] != name {
+                            failed.lock().unwrap().push(format!("{name}: the file is not of this hash"));
+                            continue;
+                        }
+                        match host_shader_with(&c, runtime_options()).0 {
+                            Ok(host) => {
+                                if let Some(at) = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE") {
+                                    std::fs::write(to.join(format!("{name}.bc")), &host.dxil[at..]).expect("written");
+                                }
+                                std::fs::write(to.join(format!("{name}.dxil")), &host.dxil).expect("written");
+                                written.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(why) => failed.lock().unwrap().push(format!("{name}: {why:?}")),
+                        }
+                    }
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).expect("a thread");
+            }
+        });
+        let mut failed = failed.into_inner().unwrap();
+        failed.sort();
+        std::fs::write(to.join(format!("failed.{stage}.txt")), failed.join("\n") + "\n").expect("written");
+        println!(
+            "dump_all_translations: of {} {stage} programs {} written, {} were there, {} not translated",
+            files.len(),
+            written.into_inner(),
+            there.into_inner(),
+            failed.len()
+        );
     }
 
     /// Writes the translations (this run's settings) of every program of
@@ -2032,6 +2155,38 @@ mod tests {
         assert_eq!(translation_build(lone_verify), translation_build(marks), "verify alone is nothing");
     }
 
+    /// `VICTORY_LIGHT_SETS`: the translations made with it are keyed apart;
+    /// without it the key is the one before the switch, byte for byte, and
+    /// an entry with no heap resources is the bytes it was (nothing after
+    /// the host read marks), while one with them comes back with them.
+    #[test]
+    fn the_cache_keeps_the_light_sets_apart_and_the_rest_as_it_was() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { light_sets: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(light_sets_key([5; 32], false), [5; 32], "without the switch, the key it was given");
+        assert_ne!(light_sets_key([5; 32], true), [5; 32]);
+        // An entry without heap resources ends where the host read marks do.
+        let plain = encode_host(&shader());
+        let marks: usize = shader().host_reads.iter().map(|p| 4 + 4 * p.len()).sum::<usize>() + 4;
+        assert!(!plain.windows(4).any(|w| w == HEAP_USES), "no heap resources' word in an entry without them");
+        let tail = &plain[plain.len() - marks..];
+        assert_eq!(&tail[..4], &(shader().host_reads.len() as u32).to_le_bytes(), "the host read marks are last");
+        assert_eq!(decode(&plain), Some(Ok(shader())));
+        // With them: after their word, and back as they went.
+        let uses = vec![
+            victory_shader::emit::HeapUse { programs: vec![vec![1, 0, 0, 64, 2, 0, 5, 10]], unordered: true, written: true, texture: false },
+            victory_shader::emit::HeapUse { programs: Vec::new(), unordered: false, written: false, texture: true },
+        ];
+        let with = HostShader { heap_uses: std::sync::Arc::new(uses), ..shader() };
+        let bytes = encode_host(&with);
+        assert_eq!(&bytes[..plain.len()], plain.as_slice(), "the rest of the entry as it was");
+        assert_eq!(&bytes[plain.len()..plain.len() + 4], HEAP_USES);
+        assert_eq!(decode(&bytes), Some(Ok(with)));
+        // Cut short, it is no entry.
+        assert_eq!(decode(&bytes[..bytes.len() - 2]), None);
+    }
+
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
@@ -2062,6 +2217,7 @@ mod tests {
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),
+            heap_uses: Default::default(),
         }
     }
 

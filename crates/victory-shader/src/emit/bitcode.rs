@@ -928,6 +928,28 @@ impl Module {
         Some(out)
     }
 
+    /// Mac (`light_sets`): the values `v` may be through selects and phis
+    /// (itself where it is neither), each once.
+    pub fn chosen_among(&self, v: V) -> Vec<V> {
+        let (mut out, mut todo, mut seen) = (Vec::new(), vec![v], Vec::new());
+        while let Some(x) = todo.pop() {
+            if seen.contains(&x) {
+                continue;
+            }
+            seen.push(x);
+            let op = match x {
+                V::Inst(i) => self.insts.get(i as usize).map(|inst| &inst.op),
+                _ => None,
+            };
+            match op {
+                Some(Op::Select(_, t, f)) => todo.extend([*t, *f]),
+                Some(Op::Phi(ins)) => todo.extend(ins.iter().map(|(x, _)| *x)),
+                _ => out.push(x),
+            }
+        }
+        out
+    }
+
     /// Whether handle `h` is the host's view-stride table (root SRV
     /// `t`[`super::VIEW_STRIDES`] in [`super::ROOT_CBV_SPACE`]).
     fn is_stride_table(&self, h: V) -> bool {

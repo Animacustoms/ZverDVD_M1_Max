@@ -695,6 +695,28 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+    /// Mac ([`Options::light_sets`], `VICTORY_LIGHT_SETS`; empty without
+    /// it): every resource the program takes from the resource heap, with
+    /// what the host needs to tell which slot that is at a dispatch.
+    pub heap_uses: std::sync::Arc<Vec<HeapUse>>,
+}
+
+/// Mac ([`Options::light_sets`]): a resource a program takes from the
+/// resource heap.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeapUse {
+    /// [`host_slot`] programs that give its heap index from the dispatch's
+    /// user data (and the title memory its views name), one for each value
+    /// the index may take (`Module::slot_programs`); empty where the index
+    /// is made of anything else: the resource is not counted then.
+    pub programs: Vec<Vec<u32>>,
+    /// Opened for unordered access (it may be written).
+    pub unordered: bool,
+    /// A store or an atomic of the program goes through it (or through a
+    /// value chosen among it and others): it is written.
+    pub written: bool,
+    /// A texture (else a buffer).
+    pub texture: bool,
 }
 
 impl HostShader {
@@ -1198,6 +1220,12 @@ pub struct Options {
     /// since is left out (exact). The others stay in the shader. The
     /// shader cache keys on it.
     pub host_read_marks: bool,
+    /// `VICTORY_LIGHT_SETS` (mac, log only): the program says which
+    /// resources it takes from the resource heap, by programs of their
+    /// indices ([`HostShader::heap_uses`]). The translation itself is the
+    /// same; the shader cache keys on it, so that the list is in what is
+    /// kept.
+    pub light_sets: bool,
     /// With [`Options::host_read_marks`] (mac, prep115): the marks left to
     /// the host are set by the shader as well, in their own bits from
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
@@ -1997,6 +2025,7 @@ fn emit_form_with(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
+            light_sets: options.light_sets,
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
@@ -2091,6 +2120,7 @@ fn emit_form_with(
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
+        heap_uses: std::sync::Arc::new(l.heap_uses),
     })
 }
 
@@ -2744,6 +2774,7 @@ mod tests {
             uav_writes: false,
             view_marks: false,
             host_reads: Default::default(),
+            heap_uses: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2764,6 +2795,7 @@ mod tests {
                 uav_writes: false,
                 view_marks: false,
                 host_reads: Default::default(),
+                heap_uses: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 34;
+pub(crate) const ABI: u64 = 37;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +63,50 @@ pub(crate) enum Call {
     Placed = 30,
     #[cfg(test)]
     FgPaceTest = 31,
+    #[cfg(test)]
+    SkipTest = 32,
+    TlsKey = 33,
+    #[cfg(test)]
+    PresentTest = 34,
+}
+
+/// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
+/// `VICTORY_METAL_UPSCALER_PACK`): a picture of `w` x `h` shown on a target
+/// of `tw` x `th`. Out: `one`, the largest difference of a channel (of 255)
+/// between the overlay drawn in a second pass and in the picture's own;
+/// for a target of the picture's size `exact`, between the picture sampled
+/// and read, and `one_exact`, between one pass sampled and one pass read;
+/// `pack_n` colours packed both ways, of which `pack_differ` words differ,
+/// by at most `pack_ppm` millionths of a colour's largest channel.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PresentTestArgs {
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) tw: u64,
+    pub(crate) th: u64,
+    pub(crate) ok: u64,
+    pub(crate) one: u64,
+    pub(crate) exact: u64,
+    pub(crate) one_exact: u64,
+    pub(crate) pack_n: u64,
+    pub(crate) pack_differ: u64,
+    pub(crate) pack_ppm: u64,
+    /// The overlay's size; 0: the target's.
+    pub(crate) ow: u64,
+    pub(crate) oh: u64,
+}
+
+/// `tls_key` (`VICTORY_TLS_DIRECT`): `op` 0, the pthread key of the
+/// process's own the bridge made, plus one (0: none); tests: 1 sets the
+/// calling thread's value of it the system's way, 2 reads it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TlsKeyArgs {
+    pub(crate) op: u64,
+    pub(crate) key: u64,
+    pub(crate) value: u64,
 }
 
 /// `placed` (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): by `op`, 0 the
@@ -144,6 +188,21 @@ pub(crate) struct FgPaceTestArgs {
     pub(crate) steps: u64,
     pub(crate) d: [f64; 3],
     pub(crate) mid: f64,
+}
+
+/// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
+/// lists `handle` among the pipelines whose dispatches are left out, 1 lets
+/// it go, 2 neither; out, whether the table read without the lock (`fast`)
+/// and the list walked under it (`listed`) hold it, and the list's count.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SkipTestArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) fast: u64,
+    pub(crate) listed: u64,
+    pub(crate) n: u64,
 }
 
 /// `resident` (`VICTORY_METAL_PHYS_LAZY`): a buffer made without residency
@@ -757,6 +816,18 @@ impl Bridge {
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
         // SAFETY: the caller passes the entry's struct.
         unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+    }
+
+    /// mac (`VICTORY_TLS_DIRECT`): the bridge's pthread key ([`TlsKeyArgs`]),
+    /// asked without making the device; `op` and `value` for tests.
+    pub(crate) fn tls_key(&self, op: u64, value: u64) -> Option<(u32, u64)> {
+        if self.library_abi() != ABI {
+            return None;
+        }
+        let mut args = TlsKeyArgs { op, key: 0, value };
+        // SAFETY: the entry's struct.
+        let status = unsafe { self.call(Call::TlsKey, &mut args) };
+        (status == 0 && args.key != 0).then(|| ((args.key - 1) as u32, args.value))
     }
 
     /// mac: the library's ABI, asked without making the device ([`Call::Init`]

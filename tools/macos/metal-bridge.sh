@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 34
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1150,7 +1150,31 @@ static u64 now_ns(void)
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
-static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// Log only: the Metal objects handed out and not yet let go, by kind, for say_memory's "live objects" line (a few
+// protocol checks and an atomic add where an object is made and where it goes). What the device holds beyond the
+// wraps, buffers and heaps of the "by kind" line is looked for among these: textures outside heaps are counted there
+// in bytes (allocatedSize), here in number, as are views, which have no bytes of their own, and the states.
+enum { LO_TEX, LO_TEX_HEAP, LO_TEX_VIEW, LO_BUF, LO_BUF_HEAP, LO_HEAP, LO_RENDER, LO_COMPUTE, LO_DEPTH, LO_SAMPLER, LO_OTHER, LO_N };
+static _Atomic long long lo_v[LO_N];
+static int lo_kind(id object)
+{
+    if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = object;
+        return (t.parentTexture != nil || t.buffer != nil) ? LO_TEX_VIEW : t.heap != nil ? LO_TEX_HEAP : LO_TEX;
+    }
+    if ([object conformsToProtocol:@protocol(MTLBuffer)]) return ((id<MTLBuffer>)object).heap != nil ? LO_BUF_HEAP : LO_BUF;
+    if ([object conformsToProtocol:@protocol(MTLHeap)]) return LO_HEAP;
+    if ([object conformsToProtocol:@protocol(MTLRenderPipelineState)]) return LO_RENDER;
+    if ([object conformsToProtocol:@protocol(MTLComputePipelineState)]) return LO_COMPUTE;
+    if ([object conformsToProtocol:@protocol(MTLDepthStencilState)]) return LO_DEPTH;
+    if ([object conformsToProtocol:@protocol(MTLSamplerState)]) return LO_SAMPLER;
+    return LO_OTHER;
+}
+static u64 hand_out(id object)
+{
+    if (object) atomic_fetch_add_explicit(&lo_v[lo_kind(object)], 1, memory_order_relaxed);
+    return (u64)(uintptr_t)(__bridge_retained void *)object;
+}
 
 // Textures promoted to one with more usage (`promote_texture`): the old texture's handle and each of its
 // views' handles name the new texture or its view of the same place wherever a stream or a present names
@@ -1228,6 +1252,13 @@ static void say_memory(const char *when)
     os_unfair_lock_unlock(&buf_heap_lock);
     fprintf(stderr, "victory_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
+    // Log only: what is handed out and not let go yet (those held for the GPU after their release are among them
+    // until they go). "textures outside heaps" are the ones whose bytes the line above gives as "textures".
+    fprintf(stderr, "victory_metal: live objects: textures outside heaps %lld, in heaps %lld, views %lld; buffers and wraps %lld, buffers in heaps %lld; "
+            "heaps handed out %lld; render pipelines %lld, compute pipelines %lld, depth states %lld, samplers %lld; other %lld\n",
+            atomic_load(&lo_v[LO_TEX]), atomic_load(&lo_v[LO_TEX_HEAP]), atomic_load(&lo_v[LO_TEX_VIEW]), atomic_load(&lo_v[LO_BUF]),
+            atomic_load(&lo_v[LO_BUF_HEAP]), atomic_load(&lo_v[LO_HEAP]), atomic_load(&lo_v[LO_RENDER]), atomic_load(&lo_v[LO_COMPUTE]),
+            atomic_load(&lo_v[LO_DEPTH]), atomic_load(&lo_v[LO_SAMPLER]), atomic_load(&lo_v[LO_OTHER]));
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
@@ -1539,12 +1570,44 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 
+// VICTORY_PRESENT_SCALE=screen (off by default): the layer is given the screen's scale (the pixels of the main
+// display's mode over its points: 2 on a Retina panel at its default mode), so the drawable is in the screen's
+// pixels. Without it the layer has the scale winemac gave it, 1: the drawable is the window's size in points
+// (1720x938 for the fitted 1080p window), the picture is scaled down to that by our filter, and the system then
+// doubles it to the panel, so of the 2.07 Mpx the title put out 1.61 reach the screen, enlarged. With it the picture
+// is scaled once, to the panel's own pixels (3440x1876 there). The present pass then fills four times the pixels;
+// its price is not measured. The main display's scale: a window on another display gets that one's.
+static double present_scale(void)
+{
+    static double scale = -1.0;
+    if (scale < 0.0) {
+        const char *v = getenv("VICTORY_PRESENT_SCALE");
+        double s = 0.0;
+        if (v && strcmp(v, "screen") == 0) {
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            const size_t points = mode ? CGDisplayModeGetWidth(mode) : 0, pixels = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
+            if (mode) CGDisplayModeRelease(mode);
+            s = points ? (double)pixels / (double)points : 0.0;
+            if (!(s >= 1.0 && s <= 4.0)) s = 0.0;
+            fprintf(stderr, s > 0.0 ? "victory_metal: VICTORY_PRESENT_SCALE=screen: the layer's scale is the main display's, %.2f (%zu pixels over %zu points); the drawable is in the screen's pixels\n"
+                                    : "victory_metal: VICTORY_PRESENT_SCALE=screen: the main display's mode gives no scale (%.2f, %zu pixels over %zu points); the layer keeps its own\n",
+                    s > 0.0 ? s : (points ? (double)pixels / (double)points : 0.0), pixels, points);
+        } else if (v && *v && strcmp(v, "0") != 0) {
+            fprintf(stderr, "victory_metal: VICTORY_PRESENT_SCALE=%s: expected screen; the layer keeps its own scale\n", v);
+        }
+        scale = s;
+    }
+    return scale;
+}
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
 static CGSize fit_layer(void)
 {
     __block CGSize size;
+    const double asked = present_scale();
     macdrv->on_main_thread(^{
+        // (Set again whenever it is not what was asked: winemac may give the layer its own scale back.)
+        if (asked > 0.0 && fabs(layer.contentsScale - asked) > 0.01) layer.contentsScale = asked;
         CGSize points = layer.bounds.size;
         CGFloat scale = layer.contentsScale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
@@ -1606,6 +1669,31 @@ static NTSTATUS make_layer(void *p)
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline, blend_pipeline;
+// VICTORY_METAL_PRESENT_ONE_PASS=1: the picture with the overlay in one pass (one), that for a drawable of the
+// picture's size (one_exact), and the picture alone for such a drawable (sharp_exact). nil without the switch, and
+// with VICTORY_METAL_PRESENT_SHARP=0, whose picture is read already.
+static id<MTLRenderPipelineState> one_pipeline, one_exact_pipeline, sharp_exact_pipeline;
+static int present_one_pass(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_PRESENT_ONE_PASS");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PRESENT_ONE_PASS=1: the picture and the overlay over it are drawn in one pass, "
+                        "and a drawable of the picture's size reads its texels (with VICTORY_METAL_PRESENT_SHARP on)\n");
+    }
+    return on;
+}
+// The pipeline that shows `shown` on `target`, with the overlay in the same pass (*with_overlay 1) when there is one
+// and the switch is on; `plain` (the usual one) otherwise.
+static id<MTLRenderPipelineState> present_pick(id<MTLRenderPipelineState> plain, id<MTLTexture> shown, id<MTLTexture> target, int overlay, int *with_overlay)
+{
+    *with_overlay = 0;
+    if (!one_pipeline || !shown) return plain;
+    const int exact = shown.width == target.width && shown.height == target.height;
+    if (overlay) { *with_overlay = 1; return exact ? one_exact_pipeline : one_pipeline; }
+    return exact ? sharp_exact_pipeline : plain;
+}
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1641,6 +1729,42 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    return plane.sample(lin, v.uv);\n"
+    "}\n"
+    // VICTORY_METAL_PRESENT_ONE_PASS=1 (off by default; the reviewer's N-540): present_sharp_fragment's picture and
+    // the overlay over it in one pass, lerped by the overlay's alpha as the overlay's blending does (`one`); and
+    // for a drawable of the picture's own size the five taps as reads of the texels the samples land on (`exact`:
+    // the same values, a sample at a texel's centre being that texel).
+    "static inline float3 sharp5(float3 c, float3 n, float3 s, float3 w, float3 e) {\n"
+    "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
+    "    return clamp(c + 0.4 * (4.0 * c - n - s - w - e) * 0.25, lo, hi);\n"
+    "}\n"
+    "static inline float3 sharp_sampled(texture2d<float> plane, float2 uv) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    float2 t = 1.0 / float2(plane.get_width(), plane.get_height());\n"
+    "    float3 c = plane.sample(lin, uv).rgb;\n"
+    "    float3 n = plane.sample(lin, uv + float2(0, -t.y)).rgb, s = plane.sample(lin, uv + float2(0, t.y)).rgb;\n"
+    "    float3 w = plane.sample(lin, uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, uv + float2(t.x, 0)).rgb;\n"
+    "    return sharp5(c, n, s, w, e);\n"
+    "}\n"
+    "static inline float3 sharp_read(texture2d<float> plane, float4 position) {\n"
+    "    int2 hi = int2(plane.get_width(), plane.get_height()) - 1, p = min(int2(position.xy), hi);\n"
+    "    float3 c = plane.read(uint2(p)).rgb;\n"
+    "    float3 n = plane.read(uint2(max(p + int2(0, -1), int2(0)))).rgb, s = plane.read(uint2(min(p + int2(0, 1), hi))).rgb;\n"
+    "    float3 w = plane.read(uint2(max(p + int2(-1, 0), int2(0)))).rgb, e = plane.read(uint2(min(p + int2(1, 0), hi))).rgb;\n"
+    "    return sharp5(c, n, s, w, e);\n"
+    "}\n"
+    "fragment float4 present_sharp_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    return float4(sharp_read(plane, v.position), 1);\n"
+    "}\n"
+    "fragment float4 present_one_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    float4 o = over.sample(lin, v.uv);\n"
+    "    return float4(mix(sharp_sampled(plane, v.uv), o.rgb, o.a), 1);\n"
+    "}\n"
+    "fragment float4 present_one_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    float4 o = over.sample(lin, v.uv);\n"
+    "    return float4(mix(sharp_read(plane, v.position), o.rgb, o.a), 1);\n"
     "}\n"
     "fragment float4 blend_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
     "    uint2 size = uint2(a.get_width(), a.get_height());\n"
@@ -1824,6 +1948,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 }
 
+// Tests (`present_test`): the one-pass pipelines are made whatever the switch says, and kept here.
+static int present_test_pipes;
+static id<MTLRenderPipelineState> test_one_pipeline, test_one_exact_pipeline, test_sharp_exact_pipeline;
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
@@ -1851,6 +1978,20 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"blend_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     blend_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (sharp && (present_one_pass() || present_test_pipes)) {
+        d.fragmentFunction = [library newFunctionWithName:@"present_one_fragment"];
+        id<MTLRenderPipelineState> one = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"present_one_exact_fragment"];
+        id<MTLRenderPipelineState> one_exact = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"present_sharp_exact_fragment"];
+        id<MTLRenderPipelineState> sharp_exact = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        if (one && one_exact && sharp_exact) {
+            test_one_pipeline = one; test_one_exact_pipeline = one_exact; test_sharp_exact_pipeline = sharp_exact;
+            if (present_one_pass()) { one_pipeline = one; one_exact_pipeline = one_exact; sharp_exact_pipeline = sharp_exact; }
+        } else {
+            fprintf(stderr, "victory_metal: VICTORY_METAL_PRESENT_ONE_PASS: its passes did not build (%s); the picture is shown as without it\n", e.localizedDescription.UTF8String ?: "?");
+        }
+    }
     d.colorAttachments[0].blendingEnabled = YES;
     // Live FPS HUD overlay (drawn on top of game & UI overlay).
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
@@ -2161,8 +2302,10 @@ static void fg_presented(int generated, double at)
 // VICTORY_FRAMEGEN_PACE=<0.1-1>, with a generator. Off without it.
 // - The generated picture of a pair is given to the display to hold before the title's frame takes its place
 //   (presentDrawable:afterMinimumDuration:), so the two are not shown one right after the other: for a whole number of
-//   the display's refreshes, the most that fit in that share of half the title's frame time (fg_hold; the time is
-//   fg_dt_pace). The generated picture itself is held back by nothing. (Until 20 December every picture asked for the
+//   the display's refreshes, the number nearest to that share of half the title's frame time (fg_hold; the time is
+//   fg_dt_pace). (Before the owner's session 6 the most that fit in it: three of 8.33 ms only from a frame of 50.0 ms on, and
+//   the title's frames of 48 to 52 ms held two and three by turns, the title's frame 8 ms before the middle of its
+//   pair with two: the owner's session 6, run gmp.) The generated picture itself is held back by nothing. (Until 20 December every picture asked for the
 //   share of half the frame as it was; the display rounds that up to its refresh, 27.5 ms to 33.3 at 120 Hz, a pair
 //   took longer than the title's frame, the pictures queued and four title's frames of five were shown late.)
 // - When the title's next frame came before a pair was shown, the frame is shown at once as before, and the picture
@@ -2186,12 +2329,15 @@ static double fg_refresh(void)
     }
     return step;
 }
-// The refreshes a generated picture is held for: the most whose time is no more than `share` of half of `dt`, the
-// title's frame time, on a display refreshed every `step` seconds (none where not one fits).
+// The refreshes a generated picture is held for: the number whose time is nearest to `share` of half of `dt`, the
+// title's frame time, on a display refreshed every `step` seconds (none where that is less than half a refresh).
+// So the title's frame comes no more than half a refresh off the place asked, before it or after; rounded down it
+// came up to a whole one before, and a frame time at a multiple of two refreshes changed the count with every
+// small step of it.
 static u64 fg_hold_steps(double dt, double step, double share)
 {
     if (!(dt > 0.0) || !(step > 0.0) || !(share > 0.0)) return 0;
-    double n = floor(dt * 0.5 * share / step + 1e-6);
+    double n = floor(dt * 0.5 * share / step + 0.5 + 1e-6);
     return n < 1.0 ? 0 : n > 64.0 ? 64 : (u64)n;
 }
 // That as the least time (s) asked of the display: half a refresh short of it, since the display takes the picture
@@ -2933,6 +3079,13 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
     return NO;
 }
 // Every 300 frames of the title's: what became of them since the start.
+// (Log only.) The frame generator's thread asks the layer for a drawable twice a title's frame, and the layer has
+// three (the system's limit; maximumDrawableCount is not set): one is held from here until it is shown, which is the
+// GPU's lag (the pass waits for the fence) and the hold of VICTORY_FRAMEGEN_PACE. With no drawable free the call
+// waits, and nothing said how long: counted in fg_show, with the waits of FG_DW_LONG_MS (a refresh at 120 Hz) or longer,
+// for the "framegen: shown" line.
+#define FG_DW_LONG_MS 8
+static _Atomic u64 fg_dw_n, fg_dw_ns, fg_dw_long, fg_dw_worst;
 static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
@@ -2954,6 +3107,10 @@ static void fg_report(void)
         fprintf(stderr, "; a generated picture held %llu refreshes of %.2f ms (the title's frame taken as %.1f ms), %llu generated ones not shown "
                 "since the start (the title's next frame was there first)", fg_hold_steps(fg_dt_pace, fg_refresh(), fg_pace()), fg_refresh() * 1e3,
                 fg_dt_pace * 1e3, atomic_load(&fg_n_dropped));
+    // The waits for a drawable (fg_show): the layer has three, and the fourth asking waits for one to come back.
+    const u64 dw_n = atomic_exchange(&fg_dw_n, 0), dw_ns = atomic_exchange(&fg_dw_ns, 0), dw_long = atomic_exchange(&fg_dw_long, 0), dw_worst = atomic_exchange(&fg_dw_worst, 0);
+    fprintf(stderr, "; a drawable asked for %llu times, %.2f ms on average, %.1f at worst, %llu of them %d ms or longer", dw_n,
+            dw_n ? (double)dw_ns * 1e-6 / (double)dw_n : 0.0, (double)dw_worst * 1e-6, dw_long, FG_DW_LONG_MS);
     fprintf(stderr, "\n");
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
@@ -2961,7 +3118,12 @@ static void fg_report(void)
 static void fg_show(int p, int l, double hold)
 {
     @autoreleasepool {
+        const u64 asked = now_ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        const u64 waited = now_ns() - asked;
+        atomic_fetch_add(&fg_dw_n, 1); atomic_fetch_add(&fg_dw_ns, waited);
+        if (waited >= (u64)FG_DW_LONG_MS * 1000000ull) atomic_fetch_add(&fg_dw_long, 1);
+        if (waited > atomic_load(&fg_dw_worst)) atomic_store(&fg_dw_worst, waited); // (one thread shows)
         if (!drawable) return;
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2973,11 +3135,15 @@ static void fg_show(int p, int l, double hold)
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
         [e waitForFence:fence beforeStages:MTLRenderStageFragment];
-        [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pipeline];
-        [e setFragmentTexture:p == -2 ? fg_gen[l] : fg_ring[p >= 0 ? p : l] atIndex:0];
+        // VICTORY_METAL_PRESENT_ONE_PASS=1: the overlay in the picture's own pass (not the mix of two pictures').
+        int with_overlay = 0;
+        id<MTLTexture> fg_shown = p == -2 ? fg_gen[l] : fg_ring[p >= 0 ? p : l];
+        [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pick(present_pipeline, fg_shown, target, fg_ohas[l] && overlay_pipeline, &with_overlay)];
+        [e setFragmentTexture:fg_shown atIndex:0];
         if (p >= 0) [e setFragmentTexture:fg_ring[l] atIndex:1];
+        if (with_overlay) [e setFragmentTexture:fg_oring[l] atIndex:1];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        if (fg_ohas[l] && overlay_pipeline) {
+        if (!with_overlay && fg_ohas[l] && overlay_pipeline) {
             [e setRenderPipelineState:overlay_pipeline];
             [e setFragmentTexture:fg_oring[l] atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3224,10 +3390,13 @@ static NTSTATUS present(void *p)
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (pipeline) {
-            [encoder setRenderPipelineState:pipeline];
+            // VICTORY_METAL_PRESENT_ONE_PASS=1: the overlay in the picture's own pass.
+            int with_overlay = 0;
+            [encoder setRenderPipelineState:present_pick(pipeline, shown, target, a->overlay && overlay_pipeline, &with_overlay)];
             [encoder setFragmentTexture:shown atIndex:0];
+            if (with_overlay) [encoder setFragmentTexture:TOBJ(a->overlay) atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            if (a->overlay && overlay_pipeline) {
+            if (!with_overlay && a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:TOBJ(a->overlay) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3443,13 +3612,14 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
-// VICTORY_METAL_HOLD_RELEASE=1: command buffers are made without retained references, so a released
+// VICTORY_METAL_HOLD_RELEASE (on unless 0): command buffers are made without retained references, so a released
 // buffer or texture (a wrap of title memory, a texture of a heap) is held (and one not in a heap kept in the residency set) until the GPU has
 // finished every command buffer committed up to the next serial after its release, then let go at a
 // later submit. Without it, an object leaves at once (or at the next half-second batch) even while a
 // command buffer still in flight reads it: a GPU address fault (kIOGPUCommandBufferCallbackErrorPageFault)
-// after long play with much memory churn. Off by default.
-static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = v && strcmp(v, "1") == 0; if (on) fprintf(stderr, "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE)\n"); } return on; }
+// after long play with much memory churn. It was off unless set to 1 until 20 December, and set in the README's
+// command only: a profile started without that command let objects go under the GPU. `=0` is that, as it was.
+static int hold_release(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_HOLD_RELEASE"); on = !(v && strcmp(v, "0") == 0); fprintf(stderr, on ? "victory_metal: released objects held until the GPU is past them (VICTORY_METAL_HOLD_RELEASE, on unless 0)\n" : "victory_metal: VICTORY_METAL_HOLD_RELEASE=0: a released object leaves at once, also under a command buffer in flight\n"); } return on; }
 static NSMutableArray *held_objects;     // released objects, oldest first
 static NSMutableArray *held_serials;     // NSNumber: the serial each must see completed
 static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
@@ -3567,6 +3737,14 @@ static NTSTATUS release_now(void *raw)
 {
     @autoreleasepool {
         id object = (__bridge_transfer id)raw;
+        // Log only: of the live objects no more (hand_out counted it).
+        if (object) {
+            const int kind = lo_kind(object);
+            // (An object let go that was never handed out by hand_out would take a count under 0: said, the first eight.)
+            static _Atomic int said;
+            if (atomic_fetch_sub_explicit(&lo_v[kind], 1, memory_order_relaxed) <= 0 && atomic_fetch_add(&said, 1) < 8)
+                fprintf(stderr, "victory_metal: live objects: one of kind %d let go that was not counted handed out (%s)\n", kind, object_getClassName(object));
+        }
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -4421,21 +4599,41 @@ static void br_say(void)
 // it names (victory-gpu tells each when it is made: `make_pipeline`, kind 0x600), whose dispatches, direct and from a
 // buffer, are not encoded, nor the clamp of their groups: the ray chain's, whose light we make ourselves. The barriers
 // around them stay. With VICTORY_METAL_AB=skip, in every other AB_FRAMES presents.
+//
+// Whether a pipeline is one of them is asked at every dispatch, four times at one from a buffer: some 4,500 times a
+// frame on the submitting thread, and each took the lock and walked the whole list (61 pipelines in the README's
+// set), all of it for a pipeline not listed. The list is kept as it was, under its lock, for who is in and how many
+// (skip_add, skip_drop, at a pipeline's making and release); beside it a table by the handle's hash that skip_has
+// reads without the lock: a slot holds 0 (never used), 1 (a handle that went) or a handle, and a lookup walks from
+// the handle's slot to the first 0. A slot changes by one atomic store under the lock, so a reader sees a handle
+// either in or out, as it did when it took the lock just before or just after the change.
 #define SKIP_MAX 1024
+#define SKIP_SLOTS 4096 // a power of two, four times the list
+#define SKIP_GONE 1ull
 static u64 skip_handles[SKIP_MAX];
+static _Atomic u64 skip_table[SKIP_SLOTS];
+static int skip_used; // slots of the table not 0 (under the lock)
 static _Atomic int skip_n;
 static _Atomic u64 skip_done; // dispatches left out, since the mesh pull line before
 static os_unfair_lock skip_lock = OS_UNFAIR_LOCK_INIT;
-static void skip_add(u64 handle)
+static unsigned skip_slot(u64 handle) { return (unsigned)(((handle >> 4) * 0x9E3779B97F4A7C15ull) >> 52) & (SKIP_SLOTS - 1); }
+// The slot of the table that holds `handle`, or -1; `*free_at`: the first slot on its way a handle may take (one
+// that went, else the 0 the walk ended at), or -1. Under the lock.
+static int skip_find(u64 handle, int *free_at)
 {
-    os_unfair_lock_lock(&skip_lock);
-    const int n = atomic_load(&skip_n);
-    if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
-    os_unfair_lock_unlock(&skip_lock);
-    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
-    if (n == SKIP_MAX) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines; the rest run\n", SKIP_MAX);
+    int gone = -1;
+    for (unsigned i = skip_slot(handle), k = 0; k < SKIP_SLOTS; i = (i + 1) & (SKIP_SLOTS - 1), k++) {
+        const u64 at = atomic_load_explicit(&skip_table[i], memory_order_relaxed);
+        if (at == handle) { if (free_at) *free_at = gone; return (int)i; }
+        if (at == SKIP_GONE && gone < 0) gone = (int)i;
+        if (at == 0) { if (free_at) *free_at = gone >= 0 ? gone : (int)i; return -1; }
+    }
+    if (free_at) *free_at = gone;
+    return -1;
 }
-static int skip_has(u64 handle)
+// Whether the list holds `handle`, as skip_has found it until 20 December: the lock, and the whole list walked. For
+// a handle the table cannot hold (0, 1), and for the test that the table says the same.
+static int skip_listed(u64 handle)
 {
     int found = 0;
     os_unfair_lock_lock(&skip_lock);
@@ -4444,14 +4642,228 @@ static int skip_has(u64 handle)
     os_unfair_lock_unlock(&skip_lock);
     return found;
 }
+static void skip_add(u64 handle)
+{
+    os_unfair_lock_lock(&skip_lock);
+    int n = atomic_load(&skip_n), table_full = 0;
+    if (n < SKIP_MAX) {
+        int free_at = -1;
+        // (In the table once, however many times in the list. A new slot only while three quarters of them are
+        // not used up, so that a walk always ends at a 0.)
+        if (handle > SKIP_GONE && skip_find(handle, &free_at) < 0) {
+            const int fresh = free_at >= 0 && atomic_load_explicit(&skip_table[free_at], memory_order_relaxed) == 0;
+            if (free_at < 0 || (fresh && skip_used >= SKIP_SLOTS / 4 * 3)) { n = SKIP_MAX; table_full = 1; }
+            else { skip_used += fresh; atomic_store_explicit(&skip_table[free_at], handle, memory_order_release); }
+        }
+        if (n < SKIP_MAX) { skip_handles[n] = handle; atomic_store(&skip_n, n + 1); }
+    }
+    os_unfair_lock_unlock(&skip_lock);
+    if (n == 0) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: dispatches of the programs it names are left out\n");
+    // (Two limits: the pipelines listed at once, and the table's slots ever taken, those of pipelines that went among them.)
+    if (n == SKIP_MAX && !table_full) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: more than %d pipelines listed at once; the rest run\n", SKIP_MAX);
+    if (table_full) fprintf(stderr, "victory_metal: VICTORY_METAL_SKIP_DISPATCH: %d slots of its table taken by pipelines listed since the start; the rest run\n", SKIP_SLOTS / 4 * 3);
+}
+static int skip_has(u64 handle)
+{
+    if (handle <= SKIP_GONE) return skip_listed(handle);
+    for (unsigned i = skip_slot(handle), k = 0; k < SKIP_SLOTS; i = (i + 1) & (SKIP_SLOTS - 1), k++) {
+        const u64 at = atomic_load_explicit(&skip_table[i], memory_order_acquire);
+        if (at == handle) return 1;
+        if (at == 0) return 0;
+    }
+    return 0;
+}
 static void skip_drop(u64 handle)
 {
     if (!atomic_load(&skip_n)) return;
     os_unfair_lock_lock(&skip_lock);
-    int n = atomic_load(&skip_n);
+    int n = atomic_load(&skip_n), still = 0;
     for (int i = 0; i < n; i++) if (skip_handles[i] == handle) { skip_handles[i] = skip_handles[--n]; break; }
     atomic_store(&skip_n, n);
+    // (Out of the table when the list holds it no more: the list let one of two go, as it always did.)
+    for (int i = 0; i < n && !still; i++) still = skip_handles[i] == handle;
+    const int at = still || handle <= SKIP_GONE ? -1 : skip_find(handle, NULL);
+    if (at >= 0) atomic_store_explicit(&skip_table[at], SKIP_GONE, memory_order_release);
     os_unfair_lock_unlock(&skip_lock);
+}
+// Tests: `op` 0 lists `handle`, 1 lets it go, 2 neither; then what the table (`fast`) and the list (`listed`) say of
+// it, and how many the list holds.
+struct skip_test_args { u64 op, handle, fast, listed, n; };
+static NTSTATUS skip_test(void *p)
+{
+    struct skip_test_args *a = p;
+    if (a->op == 0) skip_add(a->handle);
+    if (a->op == 1) skip_drop(a->handle);
+    a->fast = (u64)skip_has(a->handle);
+    a->listed = (u64)skip_listed(a->handle);
+    a->n = (u64)atomic_load(&skip_n);
+    return 0;
+}
+// Tests of VICTORY_METAL_PRESENT_ONE_PASS and VICTORY_METAL_UPSCALER_PACK, with no window: a picture of `w` x `h`
+// noise and an overlay of noise with every alpha (of the target's size, or `ow` x `oh`) are shown on a target of `tw` x `th` in two passes (as without the
+// switch) and in one, and read back: `one` is the largest difference of a channel between the two, of 255. For a
+// target of the picture's size: `exact`, the largest difference between the picture alone sampled and read (0: the
+// same bits), and `one_exact`, between one pass sampled and one pass read. `pack_n` colours (around every power of
+// two the word holds, and noise) are packed both ways on the GPU: `pack_differ` words differ, and of the colours
+// they unpack to the largest difference is `pack_ppm` millionths of the colour's largest channel.
+struct present_test_args { u64 w, h, tw, th, ok, one, exact, one_exact, pack_n, pack_differ, pack_ppm, ow, oh; };
+static const char *UPSCALE_SOURCE; // (the upscaler's passes, below)
+static uint32_t pt_noise(uint32_t *state) { *state ^= *state << 13; *state ^= *state >> 17; *state ^= *state << 5; return *state; }
+static id<MTLTexture> pt_texture(NSUInteger w, NSUInteger h, MTLPixelFormat format, uint32_t *noise, int target)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    d.usage = target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead : MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
+    if (t && noise) {
+        uint32_t *px = malloc(w * h * 4);
+        for (NSUInteger i = 0; i < w * h; i++) px[i] = pt_noise(noise);
+        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
+        free(px);
+    }
+    return t;
+}
+// `first` over the whole target, then `second` (if any) over it, as a present draws them; the target's bytes.
+static uint8_t *pt_draw(id<MTLRenderPipelineState> first, id<MTLRenderPipelineState> second, id<MTLTexture> plane, id<MTLTexture> over,
+                        NSUInteger tw, NSUInteger th)
+{
+    id<MTLTexture> target = pt_texture(tw, th, MTLPixelFormatBGRA8Unorm, NULL, 1);
+    if (!target || !first) return NULL;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:first];
+    [e setFragmentTexture:plane atIndex:0];
+    if (!second) [e setFragmentTexture:over atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (second) {
+        [e setRenderPipelineState:second];
+        [e setFragmentTexture:over atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [e endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    uint8_t *bytes = malloc(tw * th * 4);
+    [target getBytes:bytes bytesPerRow:tw * 4 fromRegion:MTLRegionMake2D(0, 0, tw, th) mipmapLevel:0];
+    return bytes;
+}
+static u64 pt_differ(const uint8_t *a, const uint8_t *b, NSUInteger n)
+{
+    u64 most = 0;
+    for (NSUInteger i = 0; a && b && i < n; i++) { const u64 d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]; if (d > most) most = d; }
+    return a && b ? most : 255;
+}
+static void pt_unpack(uint32_t v, double out[3])
+{
+    const double scale = exp2((double)(v >> 27) - 24.0);
+    out[0] = (v & 511) * scale; out[1] = ((v >> 9) & 511) * scale; out[2] = ((v >> 18) & 511) * scale;
+}
+static NTSTATUS present_test(void *p)
+{
+    struct present_test_args *a = p;
+    a->ok = 0;
+    @autoreleasepool {
+        present_test_pipes = 1;
+        present_pipeline = nil; // made again, with the one-pass ones
+        id<MTLRenderPipelineState> sharp = make_present_pipeline();
+        const char *sharp_env = getenv("VICTORY_METAL_PRESENT_SHARP");
+        if (!sharp || !overlay_pipeline || !test_one_pipeline || (sharp_env && strcmp(sharp_env, "0") == 0)) return 0;
+        uint32_t noise = 0x9e3779b9u;
+        id<MTLTexture> plane = pt_texture(a->w, a->h, MTLPixelFormatRGBA8Unorm, &noise, 0);
+        // (The overlay of the target's size, or of `ow` x `oh` if given: it is sampled by its own size either way.)
+        id<MTLTexture> over = pt_texture(a->ow ? a->ow : a->tw, a->oh ? a->oh : a->th, MTLPixelFormatRGBA8Unorm, &noise, 0);
+        if (!plane || !over) return 0;
+        const NSUInteger n = a->tw * a->th * 4;
+        uint8_t *two = pt_draw(sharp, overlay_pipeline, plane, over, a->tw, a->th);
+        uint8_t *one = pt_draw(test_one_pipeline, nil, plane, over, a->tw, a->th);
+        a->one = pt_differ(two, one, n);
+        a->exact = a->one_exact = 255;
+        if (a->w == a->tw && a->h == a->th) {
+            // (The picture alone: the overlay's place holds the picture, which the pass does not read.)
+            uint8_t *sampled = pt_draw(sharp, nil, plane, plane, a->tw, a->th);
+            uint8_t *read = pt_draw(test_sharp_exact_pipeline, nil, plane, plane, a->tw, a->th);
+            uint8_t *one_read = pt_draw(test_one_exact_pipeline, nil, plane, over, a->tw, a->th);
+            a->exact = pt_differ(sampled, read, n);
+            a->one_exact = pt_differ(one, one_read, n);
+            free(sampled); free(read); free(one_read);
+        }
+        free(two); free(one);
+        // The two packings.
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"pack_test"];
+        id<MTLComputePipelineState> pack = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!pack) return 0;
+        enum { PT_COLOURS = 1 << 16 };
+        id<MTLBuffer> in = [device newBufferWithLength:PT_COLOURS * 12 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [device newBufferWithLength:PT_COLOURS * 8 options:MTLResourceStorageModeShared];
+        float *c = in.contents;
+        uint32_t count = 0;
+        // Around every power of two from 2^-20 to 2^17: the power, its neighbours by a step and by a few, as the
+        // largest channel, with the others noise under it.
+        for (int power = -20; power <= 17; power++) {
+            union { float f; uint32_t u; } top = { .f = ldexpf(1.0f, power) };
+            for (int step = -4; step <= 4; step++) {
+                union { float f; uint32_t u; } t = { .u = top.u + step };
+                for (int which = 0; which < 3; which++, count++) {
+                    for (int k = 0; k < 3; k++) c[3 * count + k] = t.f * (float)(pt_noise(&noise) >> 8) / 16777216.0f;
+                    c[3 * count + which] = t.f;
+                }
+            }
+        }
+        // Noise over the whole range, and under it and over it.
+        for (; count < PT_COLOURS; count++)
+            for (int k = 0; k < 3; k++) c[3 * count + k] = ldexpf((float)(pt_noise(&noise) >> 8) / 16777216.0f, (int)(pt_noise(&noise) % 44) - 24);
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [commands computeCommandEncoder];
+        [ce setComputePipelineState:pack];
+        [ce setBuffer:in offset:0 atIndex:0];
+        [ce setBuffer:out offset:0 atIndex:1];
+        [ce setBytes:&count length:4 atIndex:2];
+        [ce dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        const uint32_t *w = out.contents;
+        double most = 0.0;
+        a->pack_n = count; a->pack_differ = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            if (w[2 * i] == w[2 * i + 1]) continue;
+            a->pack_differ++;
+            double x[3], y[3], top = 0.0, d = 0.0;
+            pt_unpack(w[2 * i], x); pt_unpack(w[2 * i + 1], y);
+            for (int k = 0; k < 3; k++) { if (x[k] > top) top = x[k]; if (fabs(x[k] - y[k]) > d) d = fabs(x[k] - y[k]); }
+            if (top > 0.0 && d / top > most) most = d / top;
+            else if (top == 0.0 && d > 0.0) most = 1.0;
+        }
+        a->pack_ppm = (u64)(most * 1e6 + 0.5);
+        a->ok = 1;
+    }
+    return 0;
+}
+// VICTORY_TLS_DIRECT (victory-loader `tls`): a pthread key of the process's own for the title's thread-local reads.
+// Under this Wine a thread's gs is the base of its pthread keys' values, so the title's code reads key k's value on
+// its thread as gs:[8 * k]; the 64 slots Windows keeps in the thread block lie among the keys (0x1480 is key 656),
+// which is why Wine gives none of them out, and a key made here is one nothing else can be given. `op` 0: the key,
+// made at the first call with no destructor, plus one (0: none could be made). Tests: `op` 1 sets the calling
+// thread's value of it to `value` the system's way, 2 reads it.
+struct tls_key_args { u64 op, key, value; };
+static pthread_key_t tls_key_made;
+static int tls_key_ok;
+static void tls_key_make(void) { tls_key_ok = pthread_key_create(&tls_key_made, NULL) == 0; }
+static NTSTATUS tls_key(void *p)
+{
+    struct tls_key_args *a = p;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tls_key_make);
+    a->key = tls_key_ok ? (u64)tls_key_made + 1 : 0;
+    if (tls_key_ok && a->op == 1) pthread_setspecific(tls_key_made, (void *)(uintptr_t)a->value);
+    if (tls_key_ok && a->op == 2) a->value = (u64)(uintptr_t)pthread_getspecific(tls_key_made);
+    return 0;
 }
 // VICTORY_METAL_BARRIER_FREE=<groups> (none by default; the plan for concurrent passes 2; the owner lifted the ban on the
 // group clamp and the barriers for this test on 18 December): the compute pipelines of programs the list declares
@@ -6304,7 +6716,7 @@ static const char *UPSCALE_SOURCE =
     "    m = min(m, max_linear * 1.25f + 0.25f);\n"
     "    return t * (m / tm);\n"
     "}\n"
-    "static inline uint pack9995(float3 c) {\n"
+    "static inline uint pack9995_log(float3 c) {\n"
     "    c = clamp(c, 0.0f, 65408.0f);\n"
     "    float top = max(c.x, max(c.y, c.z));\n"
     "    int e = clamp(int(floor(log2(max(top, 1e-9f)))) + 16, 0, 31);\n"
@@ -6312,6 +6724,33 @@ static const char *UPSCALE_SOURCE =
     "    if (top * scale >= 511.5f) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }\n"
     "    uint3 m = min(uint3(c * scale + 0.5f), uint3(511u));\n"
     "    return m.x | (m.y << 9u) | (m.z << 18u) | (uint(e) << 27u);\n"
+    "}\n"
+    // VICTORY_METAL_UPSCALER_PACK=bits (off by default; the reviewer's N-540): the same word with the exponent read
+    // from the number's own bits and the scale made of bits, where pack9995_log takes a logarithm and two powers for
+    // every pixel. (max(top, 1e-9) is a normal number, so its exponent field less 127 is floor(log2) of it; the
+    // scale's exponent, 24 - e, is -7 to 24.) The words differ only where the logarithm's rounding put a power of
+    // two under the exponent below its own.
+    "static inline uint pack9995_bits(float3 c) {\n"
+    "    c = clamp(c, 0.0f, 65408.0f);\n"
+    "    float top = max(c.x, max(c.y, c.z));\n"
+    "    int e = clamp(int((as_type<uint>(max(top, 1e-9f)) >> 23u) & 255u) - 127 + 16, 0, 31);\n"
+    "    float scale = as_type<float>(uint(127 + 24 - e) << 23u);\n"
+    "    if (top * scale >= 511.5f) { e = min(e + 1, 31); scale = as_type<float>(uint(127 + 24 - e) << 23u); }\n"
+    "    uint3 m = min(uint3(c * scale + 0.5f), uint3(511u));\n"
+    "    return m.x | (m.y << 9u) | (m.z << 18u) | (uint(e) << 27u);\n"
+    "}\n"
+    "#ifdef PACK_BITS\n"
+    "static inline uint pack9995(float3 c) { return pack9995_bits(c); }\n"
+    "#else\n"
+    "static inline uint pack9995(float3 c) { return pack9995_log(c); }\n"
+    "#endif\n"
+    // Tests (`present_test`): both words for each of `n` colours.
+    "kernel void pack_test(const device packed_float3 *in [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                      constant uint &n [[buffer(2)]], uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= n) return;\n"
+    "    out[2 * tid] = pack9995_log(float3(in[tid]));\n"
+    "    out[2 * tid + 1] = pack9995_bits(float3(in[tid]));\n"
     "}\n"
     "static float4 sharpened(texture2d<float, access::read> src, K k, uint2 tid)\n"
     "{\n"
@@ -6391,7 +6830,14 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_SOURCE] options:nil error:&e];
+        // VICTORY_METAL_UPSCALER_PACK=bits: the packed passes' words made from the number's bits (pack9995_bits).
+        const char *pack = getenv("VICTORY_METAL_UPSCALER_PACK");
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        if (pack && strcmp(pack, "bits") == 0) {
+            options.preprocessorMacros = @{@"PACK_BITS": @1};
+            fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALER_PACK=bits: the upscaler's packed passes take the exponent from the number's bits, with no logarithm\n");
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_SOURCE] options:options error:&e];
         static NSString *names[4] = {@"upscale_sharpen", @"upscale_sharpen_packed", @"upscale_plain", @"upscale_plain_packed"};
         for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
@@ -11863,6 +12309,9 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     core_wait,
     placed,
     fg_pace_test,
+    skip_test,
+    tls_key,
+    present_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

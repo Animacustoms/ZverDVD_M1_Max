@@ -85,6 +85,16 @@ pub fn run(
             victory_hle::modules::xmem::low_guards::install();
         }
     }
+    // mac (`VICTORY_TLS_DIRECT`, off by default; `victory_loader`'s `tls`): the title's thread-local
+    // reads go by a pthread key of the Metal bridge's, given here, before the image is loaded and
+    // before the threads that run its code start.
+    if victory_loader::tls_direct_asked() {
+        match victory_gpu::metal_tls_key().map(|key| (key, victory_loader::set_tls_direct_key(key))) {
+            Some((key, Ok(()))) => tracing::info!(key, "VICTORY_TLS_DIRECT: the Metal bridge's key is given to the loader"),
+            Some((key, Err(why))) => tracing::warn!(key, "VICTORY_TLS_DIRECT: the key is not used ({why}); the reads keep their thunks"),
+            None => tracing::warn!("VICTORY_TLS_DIRECT: no key (it is the Metal bridge's: VICTORY_GPU=metal, and its library of this build); the reads keep their thunks"),
+        }
+    }
     let cfg = victory_core::Config::load()?;
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.

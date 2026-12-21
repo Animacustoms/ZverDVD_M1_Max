@@ -391,6 +391,8 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only): the compute waves a planner
     /// would form ([`Recording::wave_dry_dispatch`]).
     wave_dry: crate::metal::barrier_stats::DryRun,
+    /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
+    light: super::light_sets::Chain,
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -616,6 +618,15 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
 }
 
 /// The list's segments to submit: those it closed, in order.
+/// mac (`VICTORY_LIGHT_SETS`, log only): the list's pieces of sampled
+/// frames, taken for the submission (`crate::metal::queue::execute`).
+pub(crate) fn light_log(this: This) -> Option<super::light_sets::Log> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_mut().and_then(|r| r.light.take_log())
+}
+
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     // SAFETY: the queue passes lists the title submits.
     let list = unsafe { &*this.cast::<List>() };
@@ -1570,6 +1581,19 @@ impl Recording {
         let t = &translated.host;
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
+        // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): a dispatch of a chain of the light, read.
+        let mut light =
+            if super::light_sets::on() { self.light.dispatch(compute, shader.hash.as_str(), &mut self.current.stream) } else { None };
+        // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
+        let mut probe = super::arg_stats::begin(
+            compute,
+            stage,
+            std::sync::Arc::as_ptr(shader) as usize,
+            self.roots[roots_i].iter().enumerate().filter_map(|(at, root)| match root {
+                Root::Table(handle) => Some((at, *handle)),
+                _ => None,
+            }),
+        );
         if out.capacity() < 192 {
             out.reserve(192 - out.len());
         }
@@ -1582,6 +1606,8 @@ impl Recording {
                 continue;
             }
             let index = index as u32;
+            let part_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
+            let part_kind = if matches!(param.kind, ParamKind::Constants { .. }) { super::arg_stats::CONSTANTS } else { super::arg_stats::VIEWS };
             match param.kind {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
@@ -1661,6 +1687,11 @@ impl Recording {
                             }
                         }
                     }
+                    if let Some(d) = &mut light
+                        && binding.user_data.is_some_and(|(at, _)| at == index)
+                    {
+                        d.user = values.to_vec();
+                    }
                     out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
                 }
                 _ => {
@@ -1690,6 +1721,9 @@ impl Recording {
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
                             let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 256 << 20 };
+                            if let Some(probe) = &mut probe {
+                                probe.root_view();
+                            }
                             let len = crate::shadow::buffer_holding(address, 1)
                                 .map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
                             crate::metal::pages::name_holding(address, len);
@@ -1697,6 +1731,11 @@ impl Recording {
                             fix = Some((address, len));
                             match self.translate_cached(address, len) {
                                 Some(p) => {
+                                    if let Some(d) = &mut light {
+                                        use super::light_sets::{Access, Domain};
+                                        let access = if matches!(param.kind, ParamKind::Uav) { Access::MayWrite } else { Access::Read };
+                                        d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64));
+                                    }
                                     if (p.left as u64) < len {
                                         root_view_note(&shader.hash, 1, address, len, p.left as u64);
                                     }
@@ -1743,7 +1782,11 @@ impl Recording {
                     out.extend(gpu.to_le_bytes());
                 }
             }
+            if let Some(probe) = &mut probe {
+                probe.part(part_kind, part_started);
+            }
         }
+        let tables_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
         // The stage's static samplers' table, after its parameters
         // (`descriptor::metal::static_sampler_table`).
         if p.layout.root.samplers.iter().any(|s| seen(s.visibility)) {
@@ -1781,14 +1824,26 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if twin.needs_mirror(index, at) {
+                    if let Some(d) = &mut light {
+                        use super::light_sets::Access;
+                        d.slot(twin.slot_resource(index), if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
+                    }
+                    let dirty = twin.needs_mirror(index, at);
+                    if let Some(probe) = &mut probe {
+                        probe.checked(dirty);
+                    }
+                    if dirty {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
+                            let mirror_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
                             if !dirty_heap.is_empty() {
                                 self.mirror_slots(prev, &mut dirty_heap);
                                 dirty_heap.clear();
                             } else {
                                 self.mirror_slots(prev, &mut dirty_stack[..dirty_len]);
+                            }
+                            if let Some(probe) = &mut probe {
+                                probe.part(super::arg_stats::MIRROR, mirror_started);
                             }
                             dirty_len = 0;
                         }
@@ -1814,11 +1869,34 @@ impl Recording {
             }
         }
         if let Some(twin) = dirty_twin {
+            let mirror_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
             if !dirty_heap.is_empty() {
                 self.mirror_slots(twin, &mut dirty_heap);
             } else if dirty_len > 0 {
                 self.mirror_slots(twin, &mut dirty_stack[..dirty_len]);
             }
+            if let Some(probe) = &mut probe {
+                probe.part(super::arg_stats::MIRROR, mirror_started);
+            }
+        }
+        if let Some(probe) = &mut probe {
+            probe.part(super::arg_stats::TABLES, tables_started);
+        }
+        if let Some(mut d) = light {
+            let roots = &self.roots[roots_i];
+            let heap = self.view_twin();
+            d.heap_uses(
+                &t.heap_uses,
+                &mut |param, offset| match roots.get(param as usize) {
+                    Some(Root::View(address)) if *address != 0 => {
+                        let mut word = [0u8; 4];
+                        crate::host::read_into((address + u64::from(offset)) as *const u8, &mut word).then(|| u32::from_le_bytes(word))
+                    }
+                    _ => None,
+                },
+                &mut |index| heap.map_or(crate::descriptor::metal::SlotResource::Unknown, |h| h.slot_resource(index)),
+            );
+            self.light.done(d);
         }
         true
     }
@@ -1910,6 +1988,13 @@ impl Recording {
 
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
+        // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): W's pass targets, written.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            let targets: Vec<(u64, Access)> =
+                self.colors.iter().flatten().map(|r| r.resource).chain(self.depth.map(|r| r.resource)).map(|r| (r as usize as u64, Access::Written)).collect();
+            self.light.wrote("pass", &targets, &[]);
+        }
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -2494,6 +2579,10 @@ impl Recording {
         stream.fix_place(0, 1, va, size);
         stream.barrier();
         self.current.gpu_writes.push((va as usize, size as usize));
+        // mac (`VICTORY_LIGHT_SETS`, log only): our own clear in W.
+        if super::light_sets::on() {
+            self.light.wrote("clear", &[], &[(va, size, super::light_sets::Access::Written)]);
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
     }
@@ -2672,6 +2761,10 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         put_off = std::mem::take(&mut r.put_off_any);
         reset_at = r.reset_at.take();
         reset_cpu = r.reset_cpu.take();
+        // mac (`VICTORY_LIGHT_SETS`, log only): a chain of the light under way ends with the list.
+        if crate::list::light_sets::on() {
+            r.light.list_closed(&mut r.current.stream);
+        }
         r.close_with(uploads);
     });
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time inside the list.
@@ -2709,6 +2802,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac (`VICTORY_THREAD_PRIORITY=record`): the thread starts a recording; nothing without the switch.
+    crate::title_recording();
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
     let reset_cpu = crate::metal::frame_thread::recording_processor();
     with_state(this, |r| {
@@ -3134,6 +3229,14 @@ impl Recording {
             crate::pipeline::note_left_out(r.pipeline as This);
             return;
         };
+        // mac (log only): a dispatch of no groups is recorded as any other; counted, and whether a
+        // pass was open that it ends ([`take_empty_dispatches`]).
+        if groups.contains(&0) {
+            EMPTY_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+            if r.pass.is_some() {
+                EMPTY_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         r.flush_pending_clears(ClearWhy::Dispatch);
         r.end_pass();
         r.thread_counts = threads;
@@ -3182,6 +3285,21 @@ impl Recording {
         r.ambient(p);
         r.alpha_light(p);
     }
+}
+
+/// mac (log only): direct dispatches recorded with a group count of 0 in
+/// some dimension, which run nothing, and those of them that found a pass
+/// open: each still flushes the clears put off, ends the pass and has the
+/// bridge take a compute encoder, and an encoder's boundary costs the GPU
+/// some 17 to 27 us of idle. (WinMac's 852a73c leaves such a dispatch out;
+/// how many there are a frame was not known. A dispatch from a buffer has
+/// its counts on the GPU and is not seen here.)
+static EMPTY_DISPATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The dispatches of no groups recorded since the last call, and those of
+/// them that ended an open pass.
+pub(crate) fn take_empty_dispatches() -> [u64; 2] {
+    std::array::from_fn(|i| EMPTY_DISPATCHES[i].swap(0, Ordering::Relaxed))
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
@@ -3314,7 +3432,13 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    with_state(this, |r| r.clear_target(&record, colour, rects));
+    with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
+        r.clear_target(&record, colour, rects)
+    });
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
@@ -3322,6 +3446,10 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             if !rects.is_empty()
@@ -3399,6 +3527,11 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's copies.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            r.light.wrote("copy", &[], &[(dst, bytes, Access::Written), (src, bytes, Access::Read)]);
+        }
     });
 }
 
@@ -4011,6 +4144,10 @@ impl Recording {
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
+                    // mac (`VICTORY_LIGHT_SETS`, log only): W's copies into title memory.
+                    if super::light_sets::on() {
+                        self.light.wrote("copy", &[], &[(base as u64 + offset, bytes, super::light_sets::Access::Written)]);
+                    }
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_from(alloc, crate::metal::buffer_sources::Source::Temp)) else {
@@ -4080,6 +4217,11 @@ extern "system" fn copy_texture_region(
         return;
     };
     with(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's copies, by title resource.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            r.light.wrote("copy", &[(dst.resource as usize as u64, Access::Written), (src.resource as usize as u64, Access::Read)], &[]);
+        }
         if !r.copy_region(dst, [x, y, z], src, b) {
             // A copy the GPU path cannot make is dropped: counted, and named
             // for the first 16 and every 1024th after.
@@ -4109,6 +4251,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
+            // mac (`VICTORY_LIGHT_SETS`, log only): W's copies, by title resource.
+            if super::light_sets::on() {
+                use super::light_sets::Access;
+                r.light.wrote("copy", &[(dst as usize as u64, Access::Written), (src as usize as u64, Access::Read)], &[]);
+            }
             let _ = r.copy_whole(dst, src);
         }),
     }
@@ -4129,6 +4276,10 @@ extern "system" fn clear_unordered_uint(
     count: u32,
     rects: *const RECT,
 ) {
+    // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
+    if super::light_sets::on() {
+        with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
+    }
     clear_unordered(this, cpu, values, false, count, rects);
 }
 
@@ -4141,6 +4292,10 @@ extern "system" fn clear_unordered_float(
     count: u32,
     rects: *const RECT,
 ) {
+    // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
+    if super::light_sets::on() {
+        with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
+    }
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
@@ -4240,6 +4395,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 }
             }
             r.current.gpu_writes.push((va as usize, avail as usize));
+            // mac (`VICTORY_LIGHT_SETS`, log only): W's clears.
+            if super::light_sets::on() {
+                r.light.wrote("clear", &[], &[(va, avail, super::light_sets::Access::Written)]);
+            }
             return;
         }
         let Some((resource, desc)) = tex_target else { return };

@@ -897,6 +897,7 @@ mod gpu {
             uav_writes: l.uav_writes,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            heap_uses: Default::default(),
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
