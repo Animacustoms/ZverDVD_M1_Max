@@ -25,10 +25,13 @@
 //! and the key's value set as a thread starts, before any title code runs
 //! on it (`crate::threads`, the thread callback: whatever the value was, it
 //! is written), and for the thread that gives the key; the words are
-//! filled when the image is redirected, each from its thread's array. A
-//! thread that was there before the key reads 0 through it: the key is to
-//! be given before any thread that runs title code starts. Only the first
-//! image redirected reads so; another with static TLS keeps its thunks.
+//! filled when the image is redirected, each from its thread's array. The
+//! threads that were there before the key get their word and value when
+//! the key is given, written from the giving thread at the key's place
+//! from each thread's own `gs` base, which this Wine keeps in the thread's
+//! block ([`fill_other_threads`]); one whose base cannot be read so keeps
+//! an empty value and reads 0. Only the first image redirected reads so;
+//! another with static TLS keeps its thunks.
 //!
 //! `=check` keeps the thunks and has each compare the block's address it
 //! leads to with the one the key leads to: a line every 5 s with the
@@ -124,7 +127,13 @@ unsafe fn block_of(teb: usize, index: usize) -> usize {
 /// any title code runs on it. Nothing without a key.
 pub(crate) fn thread_started() {
     let Some(key) = direct_key() else { return };
-    let teb = teb();
+    let word = word_of(teb());
+    set_key_value(key, word);
+}
+
+/// The word of the thread whose block is `teb`, made if it has none, and
+/// filled if an image reads through the key already.
+fn word_of(teb: usize) -> usize {
     let mut words = words();
     let word = match words.iter().find(|w| w.0 == teb) {
         Some(w) => w.1,
@@ -135,11 +144,69 @@ pub(crate) fn thread_started() {
         }
     };
     if let Some(index) = DIRECT_INDEX.load(std::sync::atomic::Ordering::Acquire).checked_sub(1) {
-        // SAFETY: this thread's own block; a word of ours.
+        // SAFETY: a living thread's block; a word of ours.
         unsafe { (word as *mut usize).write_volatile(block_of(teb, index as usize)) };
     }
-    drop(words);
-    set_key_value(key, word);
+    word
+}
+
+/// `TEB.Instrumentation[0]`: where this Wine keeps a thread's `gs` base
+/// (the base of its pthread keys' values), for its own use from another
+/// thread. Believed for a thread only if the word at `0x30` from it is that
+/// thread's block, as `gs:[0x30]` is.
+const TEB_GS_BASE: usize = 0x16B8;
+
+/// The threads that were there before the key: each gets its word, and its
+/// value of the key is written from here, at the key's place from the
+/// thread's own `gs` base as its block names it ([`TEB_GS_BASE`]). The
+/// threads written, and those left (no base named, or not one that holds
+/// the thread's block where `gs:[0x30]` does): on those the key reads as it
+/// did, which `=check` counts. The calling thread is not among either.
+#[doc(hidden)]
+pub fn fill_other_threads() -> (usize, usize) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(thread: *mut c_void, class: u32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    let Some(key) = direct_key() else { return (0, 0) };
+    let (mut written, mut left) = (0, 0);
+    // SAFETY: a snapshot of threads, walked and closed; each thread's basic information (class 0: exit
+    // status, TEB, ids, affinity, priorities: 48 bytes) read through a handle of ours, closed once; the
+    // thread's block and the words its gs base names are read, and our key's value there written.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return (0, 0);
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId() {
+                let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    let mut basic = [0usize; 6];
+                    if NtQueryInformationThread(thread, 0, basic.as_mut_ptr().cast(), 48, std::ptr::null_mut()) >= 0 && basic[1] != 0 {
+                        let teb = basic[1];
+                        let base = ((teb + TEB_GS_BASE) as *const usize).read_volatile();
+                        if base != 0 && base % 8 == 0 && ((base + 0x30) as *const usize).read_volatile() == teb {
+                            ((base + 8 * key as usize) as *mut usize).write_volatile(word_of(teb));
+                            written += 1;
+                        } else {
+                            left += 1;
+                        }
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    (written, left)
 }
 
 /// The calling thread ends: its word is filled no more.
@@ -174,6 +241,9 @@ pub fn set_direct_key(key: u32) -> Result<(), String> {
     }
     DIRECT_KEY.store(key + 1, std::sync::atomic::Ordering::Release);
     thread_started();
+    // The threads there are already (ours, some of which run the title's callbacks later).
+    let (written, left) = fill_other_threads();
+    tracing::info!(key, written, left, "VICTORY_TLS_DIRECT: the key's value written for the threads that were there before it (left: no gs base read for them; =check counts their reads as empty)");
     Ok(())
 }
 

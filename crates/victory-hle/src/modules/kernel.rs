@@ -714,6 +714,27 @@ mod tests {
         })
         .join()
         .unwrap();
+        // A thread whose value is empty (as one that was there before the key) has it written from
+        // another thread, through the gs base its block names.
+        let (emptied, written) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(victory_gpu::metal_tls_key_value(Some(0)), Some(0));
+                emptied.wait();
+                written.wait();
+                let (yielded, counts) = victory_loader::tls_direct_selftest(0).unwrap();
+                assert_ne!(yielded, 0, "{name}: the value was not written from the other thread");
+                assert_eq!(victory_gpu::metal_tls_key_value(None), Some(yielded as u64));
+                // SAFETY: the word the key's value points to.
+                assert_eq!(unsafe { (yielded as *const usize).read() }, block(), "{name}: the thread's own block");
+                assert_eq!(counts, [1, 0, 0]);
+            });
+            emptied.wait();
+            let (wrote, left) = victory_loader::tls_direct_fill_other_threads();
+            assert!(wrote >= 1, "{name}: no thread's value written ({left} left)");
+            println!("{name}: written for {wrote} threads from this one, {left} left");
+            written.wait();
+        });
     }
 
     use super::*;
