@@ -169,7 +169,7 @@ fn value_name(mode: Mode) -> &'static str {
 /// The switch, read once.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let mode = *MODE.get_or_init(|| {
         let mode = parse(std::env::var("VICTORY_THREAD_PRIORITY").ok().as_deref());
         if mode != Mode::default() {
             tracing::info!(
@@ -190,10 +190,6 @@ pub(crate) fn mode() -> Mode {
             );
         }
         #[cfg(windows)]
-        if mode.pool {
-            host::raise_pool();
-        }
-        #[cfg(windows)]
         if mode.record {
             victory_gpu::on_title_recording(host::recording);
         }
@@ -202,7 +198,17 @@ pub(crate) fn mode() -> Mode {
             victory_gpu::on_title_present(host::presenting);
         }
         mode
-    })
+    });
+    // The pool is lifted outside the reading above (a review's note): the broadcast waits for every thread
+    // of the pool, and a thread that asks the mode meanwhile does not wait on it (it finds the flag set and goes on).
+    #[cfg(windows)]
+    if mode.pool {
+        static LIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LIFTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            host::raise_pool();
+        }
+    }
+    mode
 }
 
 /// Whose lift `ab` (`VICTORY_METAL_AB`) asks for by halves with `mode`: the
