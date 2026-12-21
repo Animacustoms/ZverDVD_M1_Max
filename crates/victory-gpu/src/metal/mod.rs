@@ -878,6 +878,10 @@ impl Metal {
             if let Some(line) = crate::watch::take_lean(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
+            if let Some(line) = crate::descriptor::metal::direct_line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
                 tracing::info!("metal: {line}");

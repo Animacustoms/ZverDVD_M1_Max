@@ -263,6 +263,24 @@ fn missed_stop(step: u8) {
 
 /// What a slot is made: its entry and what is written with it
 /// ([`MetalHeap::write_made_in_stripe`]).
+/// What writing a slot gives back ([`MetalHeap::write_made_in_stripe`]):
+/// what to drop outside the locks, and the wrap to note for the slot's chunk.
+type Written = (
+    Option<(
+        Option<super::ViewPin>,
+        Option<Arc<crate::metal::texture::MetalTexture>>,
+        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    )>,
+    Option<(u64, u32)>,
+);
+
+/// What [`MetalHeap::direct`] did of a slot (`VICTORY_SLOT_DIRECT`).
+enum Direct {
+    No,
+    Checked,
+    Written(Written),
+}
+
 struct MadeSlot {
     entry: Entry,
     meta: SlotMeta,
@@ -417,6 +435,340 @@ mod slot_textures_tests {
 /// - its view's resource is released (`super::forget`): the record's
 ///   generation is spent, and the entry is taken out by its key;
 /// - another record takes its place in the table.
+/// mac: `VICTORY_SLOT_DIRECT=1` (off by default; `spec_gpu_views.md` of 21
+/// December, read by both reviewers, N-545): a slot whose record names a
+/// constant buffer view or a placed buffer view that is not typed is made
+/// from the record's two words, without the view being built from them and
+/// an entry made of the view (`View`, [`entry`], the address words and the
+/// stride from the view): the address is in the record, and what the view's
+/// shape gives (its range for the entry, its stand-in, its address words'
+/// offset and record count, its stride and kind) is worked out once a shape
+/// by the functions the usual way calls ([`direct::Short`], kept by the
+/// thread). The wrap is looked up as ever ([`crate::metal::memory::translate`]:
+/// the thread's kept wraps, the pin for the segment, a lazy wrap made
+/// resident), the memory is named for the page table, and the slot is
+/// written with the same book-keeping ([`MetalHeap::write_made_in_stripe`]:
+/// its wrap, so that the wrap's release finds it). Only a view all of which
+/// one wrap holds goes this way, as only such a one is kept by its record
+/// ([`made`]); anything else (no wrap, part of a wrap, a typed view, a
+/// texture, a mip handle, a view of a resource object) is made the usual
+/// way. The view is not held for the slot, as with what is kept.
+///
+/// `=check`: every slot that would go this way is worked out so and then
+/// made the usual way; the two are compared whole and the differences
+/// counted, with the slots given to the usual way (so that no difference
+/// with nothing compared does not read as good). The line after the frame
+/// summary says them. A run with `=1` is for after one with `=check`.
+mod direct {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+    use super::{Entry, MadeSlot, SlotMeta};
+    use crate::descriptor::{View, inline};
+    use crate::metal::upload_stats::kind;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Off,
+        On,
+        Check,
+    }
+
+    pub(super) fn mode_of(value: Option<&str>) -> Mode {
+        match value.map(str::trim) {
+            Some("1") => Mode::On,
+            Some("check") => Mode::Check,
+            _ => Mode::Off,
+        }
+    }
+
+    /// Tests set the mode for the process (0: the environment's).
+    pub(super) static TEST_MODE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn mode() -> Mode {
+        if cfg!(test) {
+            match TEST_MODE.load(Ordering::Relaxed) {
+                1 => return Mode::On,
+                2 => return Mode::Check,
+                _ => {}
+            }
+        }
+        static MODE: OnceLock<Mode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = mode_of(std::env::var("VICTORY_SLOT_DIRECT").ok().as_deref());
+            match mode {
+                Mode::On => tracing::info!(
+                    "VICTORY_SLOT_DIRECT=1: slots of constant buffer views and of placed buffer views that are not typed are made from \
+                     their records' words (the \"slots made direct\" line after the frame summary)"
+                ),
+                Mode::Check => tracing::info!(
+                    "VICTORY_SLOT_DIRECT=check: such slots are worked out from their records' words, made the usual way and compared \
+                     (the \"slots made direct\" line after the frame summary)"
+                ),
+                Mode::Off => {}
+            }
+            mode
+        })
+    }
+
+    /// What a placed buffer view's shape gives a slot, whatever the address.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Short {
+        /// The view's range in its resource for the entry ([`super::buffer_range`]).
+        offset: u64,
+        size: u64,
+        /// The stand-in of its format's kind.
+        stand: u64,
+        /// The address words at address 0 of the resource, and whether
+        /// words 0 and 1 move with the address (`host::buffer_range` gives
+        /// the view a range; else they are as here whatever the address).
+        words: [u32; 4],
+        moves: bool,
+        /// The stride and kind word.
+        stride: u32,
+    }
+
+    /// Two addresses a placed view's words are made at to see how they go by the address.
+    const PROBES: [u64; 2] = [0x12_3456_0000, 0x65_4321_0000];
+
+    fn address_of(words: [u32; 4]) -> u64 {
+        u64::from(words[0]) | u64::from(words[1]) << 32
+    }
+
+    /// The short form of shape `number`: `None` if a view of the shape does
+    /// not go the direct way (no buffer, a typed view) or if its address
+    /// words and stride are not what an address and the shape alone give
+    /// (made at two addresses by the usual functions and compared).
+    pub(super) fn short_of(number: usize, records: bool) -> Option<Short> {
+        let made = PROBES.map(|base| {
+            let view = inline::placed_view(number, base)?;
+            let stride = crate::descriptor::host::view_stride(&view) | crate::descriptor::host::view_kind(&view);
+            let words = crate::descriptor::host::address_words(Some(&view), records);
+            Some((view, words, stride))
+        });
+        let [Some((View::Placed(unordered, resource, desc), words_a, stride_a)), Some((_, words_b, stride_b))] = made else { return None };
+        if resource[0] != 1 {
+            return None;
+        }
+        let d: [u32; 10] = desc[..10].try_into().ok()?;
+        // (As `buffer_view` tells a typed view.)
+        let at = if unordered { 2 } else { 4 };
+        if d[1] == 1 && d[0] != 0 && d[8] & 1 == 0 && d[at + 3] == 0 {
+            return None;
+        }
+        let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+        let (offset, size) = super::buffer_range(&d, unordered, len);
+        if stride_a != stride_b || words_a[2..] != words_b[2..] {
+            return None;
+        }
+        let (a, b) = (address_of(words_a), address_of(words_b));
+        let moves = if a == b {
+            false
+        } else if a.wrapping_sub(PROBES[0]) == b.wrapping_sub(PROBES[1]) && a >= PROBES[0] {
+            true
+        } else {
+            return None;
+        };
+        let at_zero = if moves { a - PROBES[0] } else { a };
+        // (Word 1 keeps 16 bits of the address: a view whose words at address 0 already pass them is left.)
+        if at_zero >> 48 != 0 {
+            return None;
+        }
+        let words = [at_zero as u32, (at_zero >> 32) as u32, words_a[2], words_a[3]];
+        Some(Short { offset, size, stand: super::stand_in(d[0]).unwrap_or(0), words, moves, stride: stride_a })
+    }
+
+    thread_local! {
+        /// The short forms this thread has worked out, by shape number
+        /// (`None`: not yet; a number is never given to another shape).
+        static SHORTS: std::cell::RefCell<Vec<Option<Option<Short>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn short(number: usize, records: bool) -> Option<Short> {
+        SHORTS.with_borrow_mut(|shorts| {
+            if let Some(Some(known)) = shorts.get(number) {
+                return *known;
+            }
+            // (A shape not in the table yet is asked for again next time.)
+            inline::placed_view(number, 0)?;
+            let made = short_of(number, records);
+            if shorts.len() <= number {
+                shorts.resize(number + 1, None);
+            }
+            shorts[number] = Some(made);
+            made
+        })
+    }
+
+    /// Why a slot is given to the usual way.
+    pub(super) const NO_WRAP: usize = 0;
+    pub(super) const PART: usize = 1;
+    pub(super) const SHAPE: usize = 2;
+    pub(super) const OTHER: usize = 3;
+
+    /// Since the last [`take`]: slots made direct (constant buffer views,
+    /// buffer views); slots given to the usual way, by why (no wrap holds
+    /// the view, a wrap holds part of it, its shape does not go this way,
+    /// its record is of no kind that does); with the check, slots compared
+    /// and those that differed.
+    static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static GIVEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// The slot of record words `i`, `generation` as the direct way makes
+    /// it, for a heap with or without its address and stride tables; or why
+    /// it is given to the usual way. `BUILDING` is held shared, as for
+    /// [`super::entry`].
+    pub(super) fn slot(i: u32, generation: u32, addresses: bool, strides: bool) -> Result<MadeSlot, usize> {
+        let records = crate::shader_cache::descriptor_as_data();
+        let (address, size, stand, slot_kind, words, stride) = if let Some((address, size)) = inline::constant(i, generation) {
+            // (A constant buffer view: no range for its address words, read as a raw buffer: `host`.)
+            let view = View::Constant(address, size);
+            let words = if addresses { crate::descriptor::host::address_words(Some(&view), records) } else { [0; 4] };
+            let stride = if strides { crate::descriptor::host::view_stride(&view) | crate::descriptor::host::view_kind(&view) } else { 0 };
+            (address, u64::from(size), super::stand_in(0).unwrap_or(0), kind::CONSTANTS, words, stride)
+        } else if let Some((base, number)) = inline::placed(i, generation) {
+            let Some(short) = short(number, records) else { return Err(SHAPE) };
+            let words = if !addresses {
+                [0; 4]
+            } else if short.moves {
+                let at = base + address_of(short.words);
+                if at >> 48 != 0 {
+                    return Err(SHAPE);
+                }
+                [at as u32, (at >> 32) as u32, short.words[2], short.words[3]]
+            } else {
+                short.words
+            };
+            (base + short.offset, short.size, short.stand, kind::BUFFER, words, if strides { short.stride } else { 0 })
+        } else {
+            return Err(OTHER);
+        };
+        if size == 0 {
+            return Err(PART);
+        }
+        let epoch_before = crate::metal::memory::wrap_epoch();
+        // Shaders may reach it at computed addresses too (`crate::metal::pages`).
+        crate::metal::pages::name_holding(address, size);
+        let Some(p) = crate::metal::memory::translate(address, size) else { return Err(NO_WRAP) };
+        if p.wrap_id == 0 || size > p.left as u64 {
+            return Err(PART);
+        }
+        let meta = SlotMeta {
+            wrap_id: p.wrap_id,
+            wrap_handle: p.handle,
+            null_view: stand,
+            kind: slot_kind,
+            named: Some((address, size)),
+            ..SlotMeta::default()
+        };
+        Ok(MadeSlot { entry: Entry { gpu: p.gpu, view: stand, metadata: size & 0xffff_ffff }, meta, words, stride, has_view: true, epoch_before })
+    }
+
+    /// A slot was made direct, of this kind.
+    pub(super) fn made(slot_kind: u8) {
+        MADE[usize::from(slot_kind == kind::BUFFER)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A slot was given to the usual way.
+    pub(super) fn given(why: usize) {
+        GIVEN[why].fetch_add(1, Ordering::Relaxed);
+    }
+
+    thread_local! {
+        /// The check: what the direct way worked out for the slots this thread is about to make the usual way.
+        static EXPECTED: std::cell::RefCell<Vec<(u64, MadeSlot)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The check: the slot of record `key` is made the usual way next, on this thread.
+    pub(super) fn expect(key: u64, slot: MadeSlot) {
+        EXPECTED.with_borrow_mut(|e| e.push((key, slot)));
+    }
+
+    /// Whether two slots are the same in all that is written and kept of a
+    /// slot (not when they were made).
+    pub(super) fn same(a: &MadeSlot, b: &MadeSlot) -> bool {
+        let meta = |m: &SlotMeta| {
+            (
+                (m.wrap_id, m.wrap_handle, m.null_view, m.missed_va),
+                (m.texture.is_some(), m.depth.is_some(), m.texback, m.tex_root),
+                (m.kind, m.named, m.unkept),
+                (m.mip, m.mip_ident, m.mip_null),
+            )
+        };
+        (a.entry, a.words, a.stride, a.has_view) == (b.entry, b.words, b.stride, b.has_view) && meta(&a.meta) == meta(&b.meta)
+    }
+
+    /// The check: the slot of record `key` was just made the usual way as
+    /// `usual`; compared with what the direct way worked out for it, if
+    /// this thread expects it.
+    pub(super) fn check(key: u64, usual: &MadeSlot) {
+        let Some((_, direct)) = EXPECTED.with_borrow_mut(|e| e.iter().position(|x| x.0 == key).map(|i| e.swap_remove(i))) else { return };
+        CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        if !same(&direct, usual) {
+            CHECKED[1].fetch_add(1, Ordering::Relaxed);
+            if CHECKED[2].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    key = format_args!("{key:#x}"),
+                    direct = ?(direct.entry, direct.words, direct.stride, direct.meta.wrap_id, direct.meta.null_view, direct.meta.kind, direct.meta.named, direct.meta.unkept),
+                    usual = ?(usual.entry, usual.words, usual.stride, usual.meta.wrap_id, usual.meta.null_view, usual.meta.kind, usual.meta.named, usual.meta.unkept, usual.meta.missed_va),
+                    "VICTORY_SLOT_DIRECT=check: a slot made the usual way is not what its record's words gave"
+                );
+            }
+        }
+    }
+
+    /// The check: the slots this thread expected are all made (one the
+    /// usual way did not come to make is forgotten: it was not written).
+    pub(super) fn all_made() {
+        EXPECTED.with_borrow_mut(Vec::clear);
+    }
+
+    /// The line's counts since the last call: made (constants, buffers),
+    /// given (by why), checked and differed, and differed since the start.
+    pub(super) fn take() -> ([u64; 2], [u64; 4], [u64; 3]) {
+        (
+            std::array::from_fn(|i| MADE[i].swap(0, Ordering::Relaxed)),
+            std::array::from_fn(|i| GIVEN[i].swap(0, Ordering::Relaxed)),
+            [CHECKED[0].swap(0, Ordering::Relaxed), CHECKED[1].swap(0, Ordering::Relaxed), CHECKED[2].load(Ordering::Relaxed)],
+        )
+    }
+
+    /// The line for `frames` frames of these counts.
+    pub(super) fn line(mode: Mode, frames: f64, (made, given, checked): ([u64; 2], [u64; 4], [u64; 3])) -> String {
+        let a = |n: u64| n as f64 / frames;
+        let check = if mode == Mode::Check {
+            format!(
+                "; check: {:.0} slots a frame worked out from their words and made the usual way, {} of them not the same ({} since the start)",
+                a(checked[0]),
+                checked[1],
+                checked[2]
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "slots made direct (VICTORY_SLOT_DIRECT={}): {:.0} a frame of constant buffer views, {:.0} of buffer views; given to the usual way: \
+             {:.0} with no wrap, {:.0} with part of a wrap or no bytes, {:.0} whose shape does not go this way (a texture, a typed view), \
+             {:.0} whose record is of another kind{check}",
+            if mode == Mode::Check { "check" } else { "1" },
+            a(made[0]),
+            a(made[1]),
+            a(given[NO_WRAP]),
+            a(given[PART]),
+            a(given[SHAPE]),
+            a(given[OTHER]),
+        )
+    }
+}
+
+/// mac (`VICTORY_SLOT_DIRECT`, log only): its line for every frame summary,
+/// `None` without the switch.
+pub(crate) fn direct_line(frames: f64) -> Option<String> {
+    let mode = direct::mode();
+    (mode != direct::Mode::Off).then(|| direct::line(mode, frames.max(1.0), direct::take()))
+}
+
 mod made {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -2010,33 +2362,41 @@ impl MetalHeap {
                     kinds[usize::from(kind::EMPTY)] += 1;
                     None
                 } else {
-                    // mac: every 64th asking of a thread is timed (log only).
-                    let timer = if keeping { stats::kind_timer() } else { None };
-                    let kept = if keeping {
-                        asked += 1;
-                        made::get(key, &mut stale)
+                    // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
+                    let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                    let (d, n) = if let Direct::Written(written) = direct {
+                        written
                     } else {
-                        None
-                    };
-                    let (d, n) = match kept {
-                        Some(kept) if !made::checking() => {
-                            found += 1;
-                            let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
-                            if let Some(started) = timer {
-                                stats::kept_timed(started);
-                            }
-                            written
-                        }
-                        kept => {
-                            // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way and compared.
-                            if let Some(kept) = kept {
+                        // mac: every 64th asking of a thread is timed (log only).
+                        let timer = if keeping { stats::kind_timer() } else { None };
+                        // (A slot the direct way's check compares is made the usual way, not from what is kept.)
+                        let kept = if keeping && !matches!(direct, Direct::Checked) {
+                            asked += 1;
+                            made::get(key, &mut stale)
+                        } else {
+                            None
+                        };
+                        match kept {
+                            Some(kept) if !made::checking() => {
                                 found += 1;
-                                made::expect(kept);
+                                let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
+                                if let Some(started) = timer {
+                                    stats::kept_timed(started);
+                                }
+                                written
                             }
-                            let view = view_at(i, generation);
-                            let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
-                            made::all_made();
-                            written
+                            kept => {
+                                // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way and compared.
+                                if let Some(kept) = kept {
+                                    found += 1;
+                                    made::expect(kept);
+                                }
+                                let view = view_at(i, generation);
+                                let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
+                                made::all_made();
+                                direct::all_made();
+                                written
+                            }
                         }
                     };
                     drop_item = d;
@@ -2098,7 +2458,19 @@ impl MetalHeap {
                         }
                         kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
-                        if keeping {
+                        // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
+                        let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                        if let Direct::Written((drop_item, use_item)) = direct {
+                            if let Some(d) = drop_item {
+                                drops.push(d);
+                            }
+                            if let Some(u) = use_item {
+                                noted.push(u);
+                            }
+                            continue;
+                        }
+                        // (A slot the direct way's check compares is made the usual way, not from what is kept.)
+                        if keeping && !matches!(direct, Direct::Checked) {
                             asked += 1;
                             // mac: every 64th asking of a thread is timed (log only).
                             let timer = stats::kind_timer();
@@ -2142,6 +2514,7 @@ impl MetalHeap {
                     }
                 }
                 made::all_made();
+                direct::all_made();
                 pos = end_pos;
             }
             #[cfg(test)]
@@ -2410,12 +2783,55 @@ impl MetalHeap {
             crate::metal::upload_stats::add_unkept(meta.unkept);
         }
         let kind = meta.kind;
-        let written = self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds);
+        let slot = MadeSlot { entry, meta, words, stride, has_view, epoch_before };
+        // mac (`VICTORY_SLOT_DIRECT=check`; one load without it): against what the record's words gave.
+        if direct::mode() == direct::Mode::Check {
+            direct::check(key, &slot);
+        }
+        let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
             crate::metal::upload_stats::parts_timed(entry_made - started, words_made - entry_made, words_made.elapsed());
         }
         written
+    }
+
+    /// mac (`VICTORY_SLOT_DIRECT`, [`direct`]): slot `index` of record `key`
+    /// (words `i`, `generation`) from the record's words, while holding
+    /// `BUILDING.read()` and its stripe lock: written so with `=1`
+    /// ([`Direct::Written`], with what [`Self::write_made_in_stripe`] gives
+    /// back: the wrap to note for the slots' chunk before the lock is let
+    /// go, as for a slot made the usual way); with `=check` worked out and
+    /// left for the usual way to make and compare ([`Direct::Checked`]).
+    /// [`Direct::No`]: the usual way makes it (the switch is off, the heap
+    /// is no view heap, or the slot is given to the usual way, counted).
+    fn direct(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        i: u32,
+        generation: u32,
+        kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+    ) -> Direct {
+        let mode = direct::mode();
+        if mode == direct::Mode::Off || self.sampler {
+            return Direct::No;
+        }
+        match direct::slot(i, generation, self.memory.is_some(), self.strides.is_some()) {
+            Err(why) => {
+                direct::given(why);
+                Direct::No
+            }
+            Ok(slot) if mode == direct::Mode::Check => {
+                direct::expect(key, slot);
+                Direct::Checked
+            }
+            Ok(slot) => {
+                direct::made(slot.meta.kind);
+                Direct::Written(self.write_made_in_stripe(stripe, index, key, None, slot, kinds))
+            }
+        }
     }
 
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): whether this heap's slots
@@ -5848,6 +6264,11 @@ mod tests {
             println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
             return;
         }
+        // (And with the direct way on for the process its slots are not kept by their records at all.)
+        if direct::mode() != direct::Mode::Off {
+            println!("SKIPPED {name}: VICTORY_SLOT_DIRECT makes such slots from their records' words");
+            return;
+        }
         made::TEST_ON.store(true, Ordering::Relaxed);
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -6017,6 +6438,161 @@ mod tests {
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, records] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// mac (`VICTORY_SLOT_DIRECT`): a slot made from its record's words is
+    /// the slot the usual way makes, in all that is written and kept of it
+    /// (the entry, the address words, the stride, the key, the wrap and the
+    /// stand-in), for a constant buffer view, a structured buffer view and
+    /// a raw unordered one of placed memory; a typed view, a view a wrap
+    /// holds part of and one no wrap holds are given to the usual way, and
+    /// are as it makes them. The wrap a slot made direct lies in is pinned
+    /// and, once released, takes the slot with it as it does a slot made
+    /// the usual way. `=check` compares every slot that would go direct and
+    /// finds none that differs, and tells one that does.
+    #[test]
+    fn a_slot_made_direct_is_the_slot_the_usual_way_makes() {
+        let name = "a_slot_made_direct_is_the_slot_the_usual_way_makes";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // (The switch is the process's while this runs: not beside the tests that look for records kept.)
+        let _alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if direct::mode() != direct::Mode::Off || made::on() {
+            println!("SKIPPED {name}: VICTORY_SLOT_DIRECT or VICTORY_HEAP_SYNC_CACHE is on for the process");
+            return;
+        }
+        /// The switch off again for the process, whatever the test's end.
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                direct::TEST_MODE.store(0, Ordering::Relaxed);
+            }
+        }
+        let _off = Off;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records, bare) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        // A placed buffer of `len` bytes at `at`: a shader view (structured: 32 records of 16 bytes from
+        // the fourth; typed: 32 texels of a four-float format) or a raw unordered one (100 dwords from the second).
+        let placed = |at: u64, unordered: bool, format: u32, stride: u32, flags: u32| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, 1);
+            if unordered {
+                (desc[2], desc[4], desc[5], desc[8]) = (2, 100, stride, flags);
+            } else {
+                (desc[2], desc[4], desc[6], desc[7], desc[8]) = (0x1688, 4, 32, stride, flags);
+            }
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(unordered, resource, desc)
+        };
+        let views = [
+            View::Constant(data + 0x100, 256),
+            placed(data + 0x1000, false, 0, 16, 0),
+            placed(data + 0x2000, true, 39, 0, 1),
+            // Typed: given to the usual way for its shape.
+            placed(data + 0x3000, false, 2, 0, 0),
+            // The wrap ends inside it, and no wrap holds it: given to the usual way.
+            placed(data + 0xff00, false, 0, 16, 0),
+            placed(bare + 0x1000, false, 0, 16, 0),
+            View::Constant(bare + 0x100, 256),
+        ];
+        for (slot, view) in views.iter().enumerate() {
+            let [i, generation] = super::super::inline::words(view, true).expect("named whole in its record");
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((records + slot as u64 * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        }
+        // What is written and kept of each slot of a heap made in this mode.
+        let made_in = |mode: u8| {
+            direct::TEST_MODE.store(mode, Ordering::Relaxed);
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            let wrap = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
+            let ((), pins) = crate::metal::memory::collecting(|| heap.sync_ranges(&[(0, 8)], records, 16));
+            assert!(pins.holds(wrap), "{name}: mode {mode}: the wrap of the slots is not pinned");
+            drop(pins);
+            direct::TEST_MODE.store(0, Ordering::Relaxed);
+            let slots: Vec<_> = (0..views.len())
+                .map(|slot| {
+                    // SAFETY: inside the heap's entries and tables, a slot of the eight.
+                    unsafe {
+                        (
+                            heap.entries.add(slot).read(),
+                            heap.memory.as_ref().expect("tables").1.at.cast::<[u32; 4]>().add(slot).read(),
+                            heap.strides.as_ref().expect("strides").at.cast::<u32>().add(slot).read(),
+                            heap.keys[slot].load(Ordering::Acquire),
+                            heap.slot_wraps[slot].load(Ordering::Relaxed),
+                            heap.slot_nulls[slot].load(Ordering::Relaxed),
+                        )
+                    }
+                })
+                .collect();
+            (heap, slots)
+        };
+        let _ = direct::take();
+        let (usual_heap, usual) = made_in(0);
+        assert_eq!(direct::take().0, [0, 0], "{name}: made direct without the switch");
+        let gpu = crate::metal::memory::translate(data, 1).expect("wrapped").gpu;
+        assert_eq!((usual[0].0.gpu, usual[0].0.metadata), (gpu + 0x100, 256));
+        assert_eq!((usual[1].0.gpu, usual[1].0.metadata), (gpu + 0x1000 + 64, 512), "a structured view's range");
+        assert_eq!((usual[2].0.gpu, usual[2].0.metadata), (gpu + 0x2000 + 8, 400), "a raw view's range");
+        assert_ne!(usual[1].4, 0);
+        let (direct_heap, direct_slots) = made_in(1);
+        for slot in 0..views.len() {
+            assert_eq!(direct_slots[slot], usual[slot], "{name}: slot {slot} ({:?})", views[slot]);
+        }
+        // (Other tests' heaps make slots meanwhile, direct while the switch is on: at least this heap's.)
+        let (made_direct, given, _) = direct::take();
+        assert!(made_direct[0] >= 1 && made_direct[1] >= 2, "{name}: made direct {made_direct:?}");
+        assert!(given[direct::SHAPE] >= 1 && given[direct::PART] >= 1 && given[direct::NO_WRAP] >= 2, "{name}: given {given:?}");
+        // The check: the same slots worked out, made the usual way and compared.
+        let (check_heap, checked_slots) = made_in(2);
+        assert_eq!(checked_slots, usual, "{name}: with the check the slots are the usual way's");
+        let (made_direct, given, checked) = direct::take();
+        assert_eq!(made_direct, [0, 0], "{name}: the check writes no slot direct");
+        assert!(checked[0] >= 3 && given[direct::SHAPE] >= 1, "{name}: checked {checked:?}, given {given:?}");
+        assert_eq!((checked[1], checked[2]), (0, 0), "{name}: the check found slots that differ");
+        // A slot that does differ is told: in its entry, its words, its stride, what it is counted as, why it is not kept.
+        let [i, generation] = super::super::inline::words(&views[0], true).expect("named whole");
+        let worked = || direct::slot(i, generation, true, true).ok().expect("goes direct");
+        assert!(direct::same(&worked(), &worked()));
+        let differ: [fn(&mut MadeSlot); 6] = [
+            |s| s.entry.metadata += 1,
+            |s| s.words[2] += 1,
+            |s| s.stride += 1,
+            |s| s.meta.kind = crate::metal::upload_stats::kind::BUFFER,
+            |s| s.meta.unkept = unkept::PART,
+            |s| s.meta.null_view += 1,
+        ];
+        for (n, change) in differ.iter().enumerate() {
+            let mut other = worked();
+            change(&mut other);
+            assert!(!direct::same(&worked(), &other), "{name}: difference {n} is not told");
+            direct::expect(0x5107 + n as u64, worked());
+            direct::check(0x5107 + n as u64, &other);
+        }
+        let (_, _, checked) = direct::take();
+        assert!(checked[1] >= 6, "{name}: the differences were not counted: {checked:?}");
+
+        // The wrap is released: the slots made direct from it are null, as those made the usual way.
+        let before = unsafe { direct_heap.entries.read() };
+        crate::metal::memory::unwrap(data as usize, 0);
+        for slot in 0..3 {
+            // SAFETY: inside the heaps' entries.
+            let (d, u) = unsafe { (direct_heap.entries.add(slot).read(), usual_heap.entries.add(slot).read()) };
+            assert_eq!(d, u, "{name}: slot {slot} after its wrap's release");
+            assert_eq!(direct_heap.keys[slot].load(Ordering::Acquire), FORGOTTEN_KEY, "{name}: slot {slot} still names the wrap released");
+        }
+        // SAFETY: as above.
+        assert_ne!(unsafe { direct_heap.entries.read() }, before);
+        drop((usual_heap, direct_heap, check_heap));
+        for at in [data, records, bare] {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
