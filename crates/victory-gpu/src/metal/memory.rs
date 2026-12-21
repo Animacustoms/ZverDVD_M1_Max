@@ -676,7 +676,9 @@ pub(crate) fn wrap_epoch() -> u64 {
 /// Epoch bumped only when an active mapping/span could change out from under a
 /// recorded segment (letting `queue::pump` skip `stream.resolved` otherwise).
 pub(crate) fn move_epoch() -> u64 {
-    MOVE_EPOCH.load(Ordering::Acquire)
+    // (`SeqCst`: a submission counts itself and then reads this; a view that goes steps it and then reads
+    // the count, `VICTORY_UNWRAP_BATCH=1`. One of the two sees the other.)
+    MOVE_EPOCH.load(Ordering::SeqCst)
 }
 
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
@@ -2019,6 +2021,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // Not a section of the render targets' pool (`VICTORY_METAL_ALIAS_LAZY`):
     // that one waits for the GPU (`insert_slice`).
     super::lazy_sections::resident_by_handle(handle);
+    // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): a view that left these addresses and is not
+    // let go whole yet is, before another enters there (a slot of the old one would else not be made anew).
+    if leaving_over(at, len) {
+        leave_now(leave::ENTERING);
+    }
     // mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`, [`view_nolock`]): a view that
     // takes no wrap's place enters under the wraps' lock alone.
     if view_nolock() {
@@ -2041,8 +2048,12 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         // A wrap or span lies there: it is taken out first, the exclusive way.
     }
     loop {
+        // (Declared before the lock: buried after it is let go.)
+        let _left;
         // mac: its wait and its hold counted by reason (`crate::mirror_cover`, log only), here and below.
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::WrapSlice);
+        // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views still leaving go whole under this hold.
+        _left = leave_locked(leave::ENTERING);
         let mut map = wraps_write();
         if map
             .get(&at)
@@ -2259,7 +2270,11 @@ pub(crate) fn wrap_committed_as(at: usize, len: usize, cpu_only: bool, (cpu, lar
 /// set until the GPU can reach it, as that kind.
 fn wrap_range(m: &super::Metal, at: usize, len: usize, lazy: Option<lazy_sections::Kind>) {
     loop {
+        // (Declared before the lock: buried after it is let go.)
+        let _left;
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Wrap);
+        // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views still leaving go whole under this hold.
+        _left = leave_locked(leave::ENTERING);
         let mut map = wraps_write();
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
@@ -2835,8 +2850,12 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
     }
+    // (Declared before the lock: buried after it is let go.)
+    let _left;
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
+        // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views still leaving go whole under this hold.
+        _left = leave_locked(leave::ENTERING);
         let mut map = wraps_write();
         // mac (`VICTORY_METAL_LAZY_WRAPS`): a commit wrapped as steps goes whole.
         let wrapped = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)) } else { Some(len) };
@@ -2867,8 +2886,16 @@ pub(crate) fn unwrap(at: usize, len: usize) {
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
+    // mac (`VICTORY_UNWRAP_BATCH=1`, [`unwrap_batch`]): in two steps, `BUILDING` not taken here.
+    if unwrap_batch() {
+        return unwrap_deferred_in_two(at, len);
+    }
+    // (Declared before the lock: buried after it is let go.)
+    let _left;
     let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
+        // mac (`VICTORY_UNWRAP_BATCH`): views still leaving (the switch went off by its self-check) go whole first.
+        _left = leave_locked(leave::ENTERING);
         let mut map = wraps_write();
         let len = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)).unwrap_or(1) } else { len };
         split_gone(at, len);
@@ -2925,7 +2952,7 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                removed.views.extend(gone_or_put_off(w.wrap_id).0);
                 if w.owned {
                     removed.wraps.push(w);
                 }
@@ -2950,9 +2977,9 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
                 }
                 exposed = was_exposed;
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+            let (views, has_views) = gone_or_put_off(w.wrap_id);
             let touched = w.touched.load(Ordering::Acquire);
-            if touched || exposed || !views.is_empty() {
+            if touched || exposed || has_views {
                 removed.needs_wait = true;
             }
             removed.views.extend(views);
@@ -2964,13 +2991,344 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
         }
     }
     if removed.needs_wait {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        // (`SeqCst`: see [`move_epoch`].)
+        MOVE_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     if removed.any_unmapped {
         // mac (`VICTORY_METAL_WRAP_CACHE=1`): the threads' kept caches may hold what went.
         UNMAP_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     removed
+}
+
+/// A wrap or span leaves the map in [`remove_in`]: what a slot or a typed
+/// view holds of it goes now (`descriptor::metal::wrap_gone`: the views to
+/// bury, and whether there were any), or, while a thread puts that off
+/// (`VICTORY_UNWRAP_BATCH=1`, [`PUT_OFF`]), its number is kept for
+/// [`leave_locked`] and only whether it has typed views is asked.
+fn gone_or_put_off(wrap_id: u64) -> (Vec<Handle>, bool) {
+    let put_off = PUT_OFF.with(|p| match p.borrow_mut().as_mut() {
+        Some(ids) => {
+            ids.push(wrap_id);
+            true
+        }
+        None => false,
+    });
+    if put_off {
+        return (Vec::new(), crate::descriptor::metal::wrap_has_views(wrap_id));
+    }
+    let views = crate::descriptor::metal::wrap_gone(wrap_id);
+    let any = !views.is_empty();
+    (views, any)
+}
+
+thread_local! {
+    /// `VICTORY_UNWRAP_BATCH=1`: while set, [`remove_in`] on this thread keeps the numbers of what it
+    /// takes out here and calls no `wrap_gone` for them.
+    static PUT_OFF: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// mac: `VICTORY_UNWRAP_BATCH=1` (off by default; the specification of 21
+/// December for `BUILDING` taken alone, its last section): a mapped view of
+/// physical pages goes in two steps, and `BUILDING` is taken alone once for
+/// many of them, not once each (54 to 78 a frame, each waiting for the heap
+/// sync's batches to let go and queueing every shared take behind it).
+///
+/// Step 1 ([`unwrap_deferred`], under the wraps' lock, no `BUILDING`): the
+/// view leaves the wraps' map, its pages lose their names in the page
+/// tables and the epochs step, as ever; no lookup finds it from then on.
+/// Then the count of submissions under way is read
+/// (`super::queue::submitting`). None: the unpaid writes and the number to
+/// wait for are taken there, under the wraps' lock. One: the lock is let
+/// go, the submission waited for (it may have looked at the epoch before
+/// the step, and is queued by then), and they are taken after it. What a
+/// slot holds of the view is not touched yet: its number goes into a list.
+///
+/// Step 2 ([`leave_now`], `BUILDING` taken alone, once for the whole list):
+/// `descriptor::metal::wrap_gone` for each (its slots emptied, the ring of
+/// released wraps written, its typed views taken out), then the wraps and
+/// views buried. A slot made from a view between its two steps noted
+/// itself at the view before it let `BUILDING` go, so step 2 empties it.
+/// Step 2 runs before a submission (in `queue::pump`'s `submit_chunk`,
+/// after the submission is counted and before it looks at the epoch; and
+/// before a submission's heap sync), under the exclusive hold of any wrap that
+/// enters or goes the old way (a view over a leaving one's addresses among
+/// them), before a view that enters without `BUILDING`
+/// (`VICTORY_MIRROR_VIEW_NOLOCK=1`) over a leaving one's addresses, when
+/// the list holds 256, and at a frame's end.
+///
+/// What it stands on: `MOVE_EPOCH` steps when a wrap that was used goes
+/// (`needs_wait`), which is enough (no recorded segment names one never
+/// used); should that rule be loosened, this is no longer right.
+///
+/// A check on itself: at the first step 2 of every 512th frame the live
+/// heaps are gone through for a slot that still names a wrap just let go
+/// (none should); if one does, it is said and the switch is off from then
+/// on. An "unwrap batch" line after the frame summary counts it all.
+fn unwrap_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_UNWRAP_BATCH").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_UNWRAP_BATCH=1: a mapped view that goes leaves the wraps at once and its slots are emptied later, \
+                 BUILDING taken alone once for many (the \"unwrap batch\" line counts them)"
+            );
+        }
+        on
+    });
+    (on || (cfg!(test) && UNWRAP_BATCH_TEST.load(Ordering::Relaxed))) && !BATCH_BROKEN.load(Ordering::Relaxed)
+}
+
+/// Tests turn the switch on and off for the process.
+pub(crate) static UNWRAP_BATCH_TEST: AtomicBool = AtomicBool::new(false);
+
+/// Tests: the views between their two steps now, and the times step 2 ran for a full list so far.
+#[cfg(test)]
+pub(crate) fn leaving_now() -> (usize, u64) {
+    (LEAVING_N.load(Ordering::Acquire), FULL_STEPS.load(Ordering::Relaxed))
+}
+
+/// Step 2 runs for a full list, so far (tests; the line's own count is taken away by each line).
+static FULL_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// The self-check found a slot naming a wrap let go: the switch is off from then on.
+static BATCH_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// Why [`leave_now`] runs, for its line.
+pub(crate) mod leave {
+    /// Before a submission (its heap sync, its look at the epoch).
+    pub(crate) const SUBMISSION: usize = 0;
+    /// A wrap or view enters or goes under `BUILDING` taken alone, or a view enters without it over a leaving one's addresses.
+    pub(crate) const ENTERING: usize = 1;
+    /// The list is full.
+    pub(crate) const FULL: usize = 2;
+    /// A frame ends.
+    pub(crate) const FRAME: usize = 3;
+    pub(crate) const COUNT: usize = 4;
+}
+
+/// A view between its two steps: the numbers of what [`remove_in`] took out for it (its wrap, spans
+/// over it), its addresses, and the wraps of our own to bury.
+struct Leaving {
+    ids: Vec<u64>,
+    at: usize,
+    end: usize,
+    wraps: Vec<Wrap>,
+}
+
+static LEAVING: Mutex<Vec<Leaving>> = Mutex::new(Vec::new());
+/// How many views are in [`LEAVING`] (one load where nothing leaves).
+static LEAVING_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const LEAVING_MOST: usize = 256;
+
+/// The line's counts: views gone in two steps; of them, those that waited for a submission under way;
+/// step 2 by why ([`leave`]); the wraps and spans it let go; self-checks made, and slots they found.
+static BATCH_SAID: [AtomicU64; 4 + leave::COUNT] = [const { AtomicU64::new(0) }; 4 + leave::COUNT];
+mod batch_said {
+    pub(super) const VIEWS: usize = 0;
+    pub(super) const WAITED: usize = 1;
+    pub(super) const LET_GO: usize = 2;
+    pub(super) const CHECKS: usize = 3;
+    pub(super) const STEPS: usize = 4;
+}
+static BATCH_BAD_SLOTS: AtomicU64 = AtomicU64::new(0);
+/// The waits for `BUILDING` of [`leave_now`], by why ([`leave`]), ns, since the last line.
+static BATCH_WAIT_NS: [AtomicU64; leave::COUNT] = [const { AtomicU64::new(0) }; leave::COUNT];
+
+/// What step 2 took out of the slots' side, buried when this is dropped: after `BUILDING` is let go
+/// (declare it before the lock's guard).
+#[derive(Default)]
+pub(crate) struct Left {
+    views: Vec<Handle>,
+    wraps: Vec<Wrap>,
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        for v in self.views.drain(..) {
+            bury_view(v);
+        }
+        for w in &self.wraps {
+            bury_wrap(w);
+        }
+    }
+}
+
+/// Step 2, for a caller that holds `BUILDING` alone: every leaving view is let go whole. Nothing where
+/// none leaves (one load).
+fn leave_locked(why: usize) -> Left {
+    let mut left = Left::default();
+    if LEAVING_N.load(Ordering::Acquire) == 0 {
+        return left;
+    }
+    let leaving = {
+        let mut list = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+        LEAVING_N.store(0, Ordering::Release);
+        std::mem::take(&mut *list)
+    };
+    if leaving.is_empty() {
+        return left;
+    }
+    let mut ids = Vec::new();
+    for l in leaving {
+        for &id in &l.ids {
+            left.views.extend(crate::descriptor::metal::wrap_gone(id));
+        }
+        ids.extend(l.ids);
+        left.wraps.extend(l.wraps);
+    }
+    BATCH_SAID[batch_said::STEPS + why].fetch_add(1, Ordering::Relaxed);
+    BATCH_SAID[batch_said::LET_GO].fetch_add(ids.len() as u64, Ordering::Relaxed);
+    // The check on itself: the first step 2 of every 512th frame.
+    static CHECKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if frame % 512 == 0 && CHECKED.swap(frame, Ordering::Relaxed) != frame {
+        BATCH_SAID[batch_said::CHECKS].fetch_add(1, Ordering::Relaxed);
+        let bad = crate::descriptor::metal::slots_naming(&ids);
+        if bad != 0 {
+            BATCH_BAD_SLOTS.fetch_add(bad, Ordering::Relaxed);
+            BATCH_BROKEN.store(true, Ordering::Relaxed);
+            tracing::warn!(slots = bad, wraps = ids.len(), "VICTORY_UNWRAP_BATCH=1: slots still name a wrap that was let go; the switch is off from here on");
+        }
+    }
+    left
+}
+
+/// Step 2: `BUILDING` taken alone, every leaving view let go whole, what was taken out buried once the
+/// lock is let go. Nothing where none leaves (one load; so without the switch).
+pub(crate) fn leave_now(why: usize) {
+    if LEAVING_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let left;
+    {
+        let waiting = std::time::Instant::now();
+        let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
+        // (The wait for the lock, by why: before a submission it is the submitting thread's, under the queue's lock.)
+        BATCH_WAIT_NS[why].fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        left = leave_locked(why);
+    }
+    drop(left);
+}
+
+/// Whether a leaving view lies over any of `[at, at + len)`.
+fn leaving_over(at: usize, len: usize) -> bool {
+    if LEAVING_N.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    LEAVING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.at < end && at < l.end)
+}
+
+/// [`unwrap_deferred`] in two steps (`VICTORY_UNWRAP_BATCH=1`, [`unwrap_batch`]): step 1.
+fn unwrap_deferred_in_two(at: usize, len: usize) -> Option<u64> {
+    let (removed, full, range, taken) = {
+        let mut map = wraps_write();
+        let len = if len == 0 { split_len(at, map.get(&at).map(|w| w.len)).unwrap_or(1) } else { len };
+        split_gone(at, len);
+        PUT_OFF.with(|p| *p.borrow_mut() = Some(Vec::new()));
+        // The view leaves the map and the epochs step; and only then the submission's count is read.
+        let mut removed = remove_in(&mut map, at, len);
+        let ids = PUT_OFF.with(|p| p.borrow_mut().take()).unwrap_or_default();
+        let range = (at, at.saturating_add(len));
+        // Step 2 is owed from here on: into the list under this lock, before the submissions' count is read
+        // (a review's finding: put in later, a submission that began meanwhile found the list empty and went
+        // with slots of a view already out, past the number taken for its pages). The list's lock is a leaf.
+        let mut full = false;
+        if !ids.is_empty() {
+            BATCH_SAID[batch_said::VIEWS].fetch_add(1, Ordering::Relaxed);
+            let mut list = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+            list.push(Leaving { ids, at: range.0, end: range.1, wraps: std::mem::take(&mut removed.wraps) });
+            LEAVING_N.store(list.len(), Ordering::Release);
+            full = list.len() >= LEAVING_MOST;
+        }
+        // No submission under way: none stands between its addresses and its list of writes, and one that
+        // begins now sees the epoch stepped. The unpaid writes and the number are taken under this lock.
+        let taken = (super::queue::submitting() == 0).then(|| (super::queue::unpaid_to(range.0, range.1), super::queue::pending_token()));
+        (removed, full, range, taken)
+    };
+    let (unpaid, token) = match taken {
+        Some(taken) => taken,
+        None => {
+            // One is under way and may have looked at the epoch before the step: it is waited for with the
+            // wraps' lock let go (it may ask for that lock), and is queued by then, its number not above
+            // the one taken now.
+            BATCH_SAID[batch_said::WAITED].fetch_add(1, Ordering::Relaxed);
+            while super::queue::submitting() != 0 {
+                crate::pause::sleep(std::time::Duration::from_micros(50));
+            }
+            (super::queue::unpaid_to(range.0, range.1), super::queue::pending_token())
+        }
+    };
+    // Our writes by this address, still to come, before another page is there (as ever).
+    if let Some(unpaid) = unpaid {
+        unpaid.wait();
+    }
+    // The list was full: step 2 by itself (after the unpaid writes, the wraps' lock long let go).
+    if full {
+        FULL_STEPS.fetch_add(1, Ordering::Relaxed);
+        leave_now(leave::FULL);
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    let Removed { needs_wait, ids: pairs, views, .. } = removed;
+    debug_assert!(views.is_empty(), "the views are taken in step 2");
+    let wait_token = if needs_wait {
+        if super::queue::token_finished(token) {
+            super::pages::free_ids(&pairs);
+            None
+        } else {
+            if !pairs.is_empty() {
+                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, pairs));
+            }
+            Some(token)
+        }
+    } else {
+        super::pages::free_ids(&pairs);
+        None
+    };
+    wait_token
+}
+
+/// The line after the frame summary, `None` without the switch.
+pub(crate) fn unwrap_batch_line(frames: f64) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_UNWRAP_BATCH").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    let c: [u64; 4 + leave::COUNT] = std::array::from_fn(|i| BATCH_SAID[i].swap(0, Ordering::Relaxed));
+    let waits: [u64; leave::COUNT] = std::array::from_fn(|i| BATCH_WAIT_NS[i].swap(0, Ordering::Relaxed));
+    Some(unwrap_batch_words(frames.max(1.0), c, waits, BATCH_BAD_SLOTS.load(Ordering::Relaxed), BATCH_BROKEN.load(Ordering::Relaxed)))
+}
+
+fn unwrap_batch_words(frames: f64, c: [u64; 4 + leave::COUNT], waits: [u64; leave::COUNT], bad: u64, broken: bool) -> String {
+    let a = |n: u64| n as f64 / frames;
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let steps: u64 = c[batch_said::STEPS..].iter().sum();
+    format!(
+        "unwrap batch (VICTORY_UNWRAP_BATCH=1{}): mapped views gone in two steps {:.1} a frame, of them after a submission under way {:.2}; \
+         BUILDING taken alone for them {:.1} times a frame (before a submission {:.1}, with a wrap entering or going {:.1}, the list full {:.2}, \
+         a frame's end {:.2}), waiting for it {:.3} ms a frame (before a submission {:.3}, with a wrap entering {:.3}, the list full {:.3}, \
+         a frame's end {:.3}), wraps and spans let go {:.1} a frame; self-checks {} in all, slots found still naming a wrap let go {}",
+        if broken { ", OFF since its self-check failed" } else { "" },
+        a(c[batch_said::VIEWS]),
+        a(c[batch_said::WAITED]),
+        a(steps),
+        a(c[batch_said::STEPS + leave::SUBMISSION]),
+        a(c[batch_said::STEPS + leave::ENTERING]),
+        a(c[batch_said::STEPS + leave::FULL]),
+        a(c[batch_said::STEPS + leave::FRAME]),
+        ms(waits.iter().sum()),
+        ms(waits[leave::SUBMISSION]),
+        ms(waits[leave::ENTERING]),
+        ms(waits[leave::FULL]),
+        ms(waits[leave::FRAME]),
+        a(c[batch_said::LET_GO]),
+        c[batch_said::CHECKS],
+        bad,
+    )
 }
 
 /// The wrap holding most of `[lo, hi)`: its page-table id and the bytes it

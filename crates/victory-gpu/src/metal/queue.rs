@@ -365,6 +365,8 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): none is left over a frame's end.
+    super::memory::leave_now(super::memory::leave::FRAME);
     super::memory::reap(frame, last);
 }
 
@@ -522,6 +524,35 @@ fn pay(owed: &mut Owed) {
     finish_pending(&owed.pending_ids);
 }
 
+/// mac (`VICTORY_UNWRAP_BATCH=1`, `super::memory`): submissions between their
+/// look at the places' epoch and their queueing (0 or 1: `pump` runs under
+/// the queue's lock). A mapped view that goes without `BUILDING` taken alone
+/// steps the epoch and then reads this: a submission counted before that
+/// step may have looked at the epoch as it was, and the view's number to
+/// wait for and its unpaid writes are taken once it is queued; one counted
+/// after sees the epoch stepped and resolves its addresses anew, without
+/// the view. Both sides in one order of all (`SeqCst`).
+static SUBMITTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn submitting() -> u32 {
+    SUBMITTING.load(Ordering::SeqCst)
+}
+
+struct Submitting;
+
+impl Submitting {
+    fn begin() -> Self {
+        SUBMITTING.fetch_add(1, Ordering::SeqCst);
+        Submitting
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Runs what may run, queueing ready batches to the async Metal submit worker.
 fn pump(s: &mut State) {
     if super::metal().is_none() {
@@ -539,6 +570,13 @@ fn pump(s: &mut State) {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
+        // mac (`VICTORY_UNWRAP_BATCH=1`): counted from before the look at the epoch until after the
+        // queueing (declared first: let go last).
+        let _submitting = Submitting::begin();
+        // And the views that went before the count are let go whole (their slots emptied) now: one that
+        // goes from here on sees this submission counted and takes its number after it (a review's finding:
+        // done before the count, a view could go between the two and its slots go with this submission).
+        super::memory::leave_now(super::memory::leave::SUBMISSION);
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         // mac: how long it is held shared here (`crate::mirror_cover`, log only).
         let _held = crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::Submission);
@@ -726,6 +764,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // nothing of ours to run while this submission is prepared.
     let gpu_idle = || token_finished(pending_token());
     let mut report = super::send_report::begin(gpu_idle);
+    // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views that went since are let go whole
+    // before the heaps are synced for this submission.
+    super::memory::leave_now(super::memory::leave::SUBMISSION);
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();

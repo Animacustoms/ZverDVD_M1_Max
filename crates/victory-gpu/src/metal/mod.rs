@@ -894,6 +894,10 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_UNWRAP_BATCH=1`): mapped views gone in two steps, and the exclusive takes for them.
+            if let Some(line) = memory::unwrap_batch_line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.
             if let Some(line) = crate::list::light_sets::line() {
                 tracing::info!("metal: {line}");
