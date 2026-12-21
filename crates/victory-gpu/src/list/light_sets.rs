@@ -41,8 +41,9 @@
 //! submission takes from the bitmap meanwhile (`pages::drain_bitmap`) are
 //! kept for the snapshot while it is open and counted in (and those found
 //! only so counted apart: drained before the first copy ran, they may be
-//! older). The copies are read when the GPU has finished what was submitted
-//! 4 frames after the run (given up 600 frames on); a snapshot left open
+//! older). The copies are read once the GPU has set a flag word of ours,
+//! copied in after them, and has finished what was submitted by then
+//! (given up 600 frames on); a snapshot left open
 //! (its list reset in the middle of chain A) is dropped after 600 frames
 //! and counted. The pages, by title address, are met with chain B's ranges
 //! through their wraps' GPU addresses; those with no wrap now are counted.
@@ -224,10 +225,22 @@ struct Snap {
     /// not taken yet).
     opened: u64,
     target: u64,
+    /// The word the GPU sets after the copy after (the reviewer's flag): at
+    /// 0 the CPU's zero, at 8 the word copied in (1). Read only once it is
+    /// set, whenever the list was submitted.
+    flag: Option<crate::metal::pages::Ours>,
 }
 
 static SNAP: Mutex<Snap> =
-    Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new(), opened: 0, target: 0 });
+    Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new(), opened: 0, target: 0, flag: None });
+
+impl Snap {
+    /// The flag word as the GPU left it (false with no flag buffer).
+    fn flagged(&self) -> bool {
+        // SAFETY: our flag buffer's first word, written by the GPU's copy.
+        self.flag.as_ref().is_some_and(|f| unsafe { std::ptr::read_volatile(f.at.cast::<u64>()) } != 0)
+    }
+}
 static SNAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn snap() -> std::sync::MutexGuard<'static, Snap> {
@@ -288,7 +301,9 @@ fn poll(s: &mut Snap) {
         }
         2 => {
             let Some(m) = crate::metal::metal() else { return };
-            if s.target == 0 && now >= s.frame + 4 {
+            // The GPU has run the copy of the flag (after the copy after): what was submitted by
+            // then is waited for, which holds the command buffer of both copies.
+            if s.target == 0 && s.flagged() {
                 s.target = m.last_submitted();
             }
             if s.target != 0 && m.completed() >= s.target {
@@ -313,6 +328,15 @@ fn snap_before(stream: &mut crate::metal::stream::Stream) -> bool {
         return false;
     }
     let Some((bitmap, words)) = crate::metal::pages::bitmap_in_use() else { return false };
+    if s.flag.is_none() {
+        s.flag = crate::metal::pages::Ours::new(1 << 16);
+    }
+    let Some(flag) = &s.flag else { return false };
+    // SAFETY: our flag buffer: the CPU's zero, and the word the GPU copies in.
+    unsafe {
+        std::ptr::write_volatile(flag.at.cast::<u64>(), 0);
+        std::ptr::write_volatile(flag.at.cast::<u64>().add(1), 1);
+    }
     if s.buffers.is_none() {
         let bytes = (words * 8).next_multiple_of(1 << 16).max(1 << 20);
         s.buffers = crate::metal::pages::Ours::new(bytes).zip(crate::metal::pages::Ours::new(bytes));
@@ -340,8 +364,10 @@ fn snap_after(stream: Option<&mut crate::metal::stream::Stream>) {
         return;
     }
     match (stream, crate::metal::pages::bitmap_in_use(), &s.buffers) {
-        (Some(stream), Some((bitmap, _)), Some((_, after))) => {
+        (Some(stream), Some((bitmap, _)), Some((_, after))) if s.flag.is_some() => {
             stream.copy((bitmap, 0), (after.handle(), 0), (s.words * 8) as u64);
+            let flag = s.flag.as_ref().map(|f| f.handle()).expect("checked above");
+            stream.copy((flag, 8), (flag, 0), 8);
             s.state = 2;
             s.frame = crate::frame::current();
         }
@@ -730,7 +756,7 @@ mod tests {
             a.add(10).write(0b1000_0000);
         }
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12], opened: 0, target: 0 };
+        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12], opened: 0, target: 0, flag: None };
         s.drained[11] = 1 << 5;
         let was = std::mem::take(&mut *seen());
         read_snapshot(&mut s);
@@ -769,9 +795,11 @@ mod tests {
         drained(word, 1 << 11);
         let mut s = crate::metal::stream::Stream::default();
         snap_after(Some(&mut s));
+        assert!(!snap().flagged(), "{name}: the flag before the copy after ran");
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
         assert_eq!(m.errors(), 0);
+        assert!(snap().flagged(), "{name}: the GPU set the flag after the copy after");
         let was = std::mem::take(&mut *seen());
         read_snapshot(&mut snap());
         let got = std::mem::replace(&mut *seen(), was);

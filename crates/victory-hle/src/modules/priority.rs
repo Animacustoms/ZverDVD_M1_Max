@@ -435,8 +435,10 @@ mod host {
     /// By thread, the count of asks at the title's last ask of it (`lift_from_ask`
     /// sets a thread outside the list's lock and keeps its lift only if the
     /// title asked nothing of that thread meanwhile).
-    fn ask_of() -> std::sync::MutexGuard<'static, HashMap<u32, u64>> {
-        static ASK_OF: std::sync::OnceLock<Mutex<HashMap<u32, u64>>> = std::sync::OnceLock::new();
+    /// With it, what the title's ask gave the thread (Lada's P.4: what a lift
+    /// undone goes back to).
+    fn ask_of() -> std::sync::MutexGuard<'static, HashMap<u32, (u64, i32)>> {
+        static ASK_OF: std::sync::OnceLock<Mutex<HashMap<u32, (u64, i32)>>> = std::sync::OnceLock::new();
         ASK_OF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -541,7 +543,7 @@ mod host {
         // SAFETY: as above; 0 for a handle that is not a thread's.
         let id = unsafe { GetThreadId(thread) };
         if id != 0 {
-            ask_of().insert(id, n);
+            ask_of().insert(id, (n, given));
         }
         if ok != 0 && id != 0 {
             list.retain(|t| t.id != id);
@@ -666,22 +668,24 @@ mod host {
             return;
         }
         let handle = handle_of(id);
+        // With no handle of ours its number could go to another thread while listed (N-340): not kept (Lada's P.5).
+        if handle == 0 {
+            // SAFETY: as above.
+            unsafe { set(me, asked) };
+            tracing::warn!(thread = id, ?part, "VICTORY_THREAD_PRIORITY: no handle to the thread; its lift is undone");
+            return;
+        }
         let mac = victory_gpu::metal_thread_mac_priority();
         let mut list = lifted();
         // (The title may have set it between: what it asks is what it has, and its entry stays out.)
-        if ask_of().get(&id).copied() != mine {
+        let latest = ask_of().get(&id).copied();
+        if latest.map(|l| l.0) != mine.map(|m| m.0) {
             drop(list);
-            // SAFETY: as above; the thread has what the title asked last.
-            let again = unsafe { get(me) };
-            if again == to {
-                // SAFETY: as above: back to what the title asked when looked at (it asks again: looked at again).
-                unsafe { set(me, asked) };
-            }
+            // SAFETY: as above: what the title's last ask gave it (it is looked at again at its next call).
+            unsafe { set(me, latest.map_or(asked, |l| l.1)) };
             seen.set(0);
-            if handle != 0 {
-                // SAFETY: ours, unlisted.
-                unsafe { CloseHandle(handle as *mut c_void) };
-            }
+            // SAFETY: ours, unlisted.
+            unsafe { CloseHandle(handle as *mut c_void) };
             return;
         }
         list.retain(|t| t.id != id);
