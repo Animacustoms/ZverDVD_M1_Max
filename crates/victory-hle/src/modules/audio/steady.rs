@@ -240,7 +240,7 @@ impl ISpatialAudioClient_Impl for SteadyClient_Impl {
             *out = std::ptr::null_mut();
             let stream: ISpatialAudioObjectRenderStream = self.host.ActivateSpatialAudioStream(params)?;
             STREAMS.fetch_add(1, Relaxed);
-            let wrapped: ISpatialAudioObjectRenderStream = SteadyStream { host: stream }.into();
+            let wrapped: ISpatialAudioObjectRenderStream = SteadyStream { host: stream, updated: Mutex::new(None) }.into();
             *out = wrapped.into_raw();
             Ok(())
         }
@@ -250,6 +250,72 @@ impl ISpatialAudioClient_Impl for SteadyClient_Impl {
 #[implement(ISpatialAudioObjectRenderStream)]
 struct SteadyStream {
     host: ISpatialAudioObjectRenderStream,
+    /// When the title last began an update of it that went through (none
+    /// since it was stopped or reset): for [`Updates`].
+    updated: Mutex<Option<Instant>>,
+}
+
+/// mac (log only): the title's updates of its spatial streams by when they
+/// came. The host's stream does not say when it ran dry, so the sign of an
+/// output left without sound is an update that began late: more than one
+/// and a half of the buffer's length (the frames the update is given, at
+/// the spatial streams' 48 kHz) after the one before, and more than three.
+#[derive(Default)]
+struct Updates {
+    n: u64,
+    late: u64,
+    very_late: u64,
+    longest: Duration,
+    /// The last update's buffer, frames.
+    frames: u32,
+}
+
+/// The spatial streams' sample rate.
+const SPATIAL_RATE: u64 = 48_000;
+
+impl Updates {
+    /// An update given `frames` began `gap` after the stream's one before.
+    fn add(&mut self, gap: Option<Duration>, frames: u32) {
+        self.n += 1;
+        self.frames = frames;
+        let Some(gap) = gap else { return };
+        let period = Duration::from_nanos(u64::from(frames) * 1_000_000_000 / SPATIAL_RATE);
+        self.longest = self.longest.max(gap);
+        if !period.is_zero() {
+            self.late += u64::from(gap > period.mul_f64(1.5));
+            self.very_late += u64::from(gap > period * 3);
+        }
+    }
+
+    fn line(&self, [takes, behind]: [u64; 2]) -> String {
+        format!(
+            "audio (5 s): spatial stream updates {}, begun more than 1.5 buffers after the one before {}, more than 3 buffers {}, \
+             the longest gap {:.1} ms (a buffer {:.1} ms); XMA output takes {takes}, of them {behind} took all the decoder had ready \
+             with input left to decode",
+            self.n,
+            self.late,
+            self.very_late,
+            self.longest.as_secs_f64() * 1e3,
+            f64::from(self.frames) * 1e3 / SPATIAL_RATE as f64,
+        )
+    }
+}
+
+/// Counts an update of a stream that went through ([`Updates`]); every 5 s
+/// the line, with the XMA decoder's takes (`super::take_xma_takes`). Said
+/// while the title updates a stream: a title that stops asking for sound
+/// says nothing here.
+fn update_line(updated: &Mutex<Option<Instant>>, frames: u32) {
+    static WINDOW: Mutex<Option<(Instant, Updates)>> = Mutex::new(None);
+    let now = Instant::now();
+    let before = updated.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, seen) = window.get_or_insert_with(|| (now, Updates::default()));
+    seen.add(before.map(|b| now.duration_since(b)), frames);
+    if now.duration_since(*since) >= Duration::from_secs(5) {
+        tracing::info!("{}", seen.line(super::take_xma_takes()));
+        *window = Some((now, Updates::default()));
+    }
 }
 
 impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
@@ -269,19 +335,27 @@ impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
         unsafe { self.host.Start() }
     }
     fn Stop(&self) -> Result<()> {
+        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // SAFETY: as above.
         unsafe { self.host.Stop() }
     }
     fn Reset(&self) -> Result<()> {
+        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // SAFETY: as above.
         unsafe { self.host.Reset() }
     }
     fn BeginUpdatingAudioObjects(&self, available: *mut u32, frames: *mut u32) -> Result<()> {
         maybe_report();
-        retry_full(mode() == Mode::Retry, RETRY_FOR, || {
+        let result = retry_full(mode() == Mode::Retry, RETRY_FOR, || {
             // SAFETY: the title's output pointers stay live for the synchronous call.
             unsafe { self.host.BeginUpdatingAudioObjects(available, frames) }
-        })
+        });
+        // mac (log only): the updates by when they came.
+        if result.is_ok() && !frames.is_null() {
+            // SAFETY: the title's pointer, written by the call that went through.
+            update_line(&self.updated, unsafe { frames.read_unaligned() });
+        }
+        result
     }
     fn EndUpdatingAudioObjects(&self) -> Result<()> {
         // SAFETY: a plain call on the host's live stream.
@@ -333,6 +407,23 @@ mod tests {
         assert_eq!(parse(Some("0")), Mode::Off);
         assert_eq!(parse(Some("1")), Mode::Retry);
         assert_eq!(parse(Some("count")), Mode::Count);
+    }
+
+    #[test]
+    fn late_updates_are_counted_by_the_buffers_length() {
+        let mut seen = Updates::default();
+        let ms = Duration::from_millis;
+        // A buffer of 480 frames is 10 ms.
+        for gap in [None, Some(ms(10)), Some(ms(15)), Some(ms(16)), Some(ms(30)), Some(ms(31))] {
+            seen.add(gap, 480);
+        }
+        assert_eq!((seen.n, seen.late, seen.very_late, seen.longest), (6, 3, 1, ms(31)));
+        assert_eq!(
+            seen.line([40, 2]),
+            "audio (5 s): spatial stream updates 6, begun more than 1.5 buffers after the one before 3, more than 3 buffers 1, \
+             the longest gap 31.0 ms (a buffer 10.0 ms); XMA output takes 40, of them 2 took all the decoder had ready \
+             with input left to decode"
+        );
     }
 
     #[test]

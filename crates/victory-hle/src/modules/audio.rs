@@ -391,6 +391,18 @@ struct Voice {
     trace: Trace,
 }
 
+/// mac (log only): the title's takes of XMA output that moved its read
+/// block, and of them those that found the decoder behind
+/// ([`Xma::advance_read`]); since the last [`take_xma_takes`].
+static XMA_TAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`XMA_TAKES`] since the last call, for the audio line
+/// (`steady::update_line`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_xma_takes() -> [u64; 2] {
+    std::array::from_fn(|i| XMA_TAKES[i].swap(0, Ordering::Relaxed))
+}
+
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Instant,
@@ -539,6 +551,10 @@ impl Xma {
     }
 
     /// Moves the title's read block on, which frees output space.
+    ///
+    /// mac (log only, [`XMA_TAKES`]): a take that leaves the ring empty
+    /// when the ring was not full before it and the voice has input left
+    /// took all the decoder had ready, so the decoder was behind the title.
     fn advance_read(&self, index: u32, blocks: u32) {
         let Some(context) = self.context(index) else {
             return;
@@ -546,6 +562,7 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        let had_room = context.field(1, 31, 1) == 1;
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -553,6 +570,12 @@ impl Xma {
             context.set_field(1, 31, 1, 1);
         }
         if let Some(voice) = &mut *slot {
+            if blocks > 0 {
+                XMA_TAKES[0].fetch_add(1, Ordering::Relaxed);
+                if had_room && !voice.ended && read == context.field(0, 27, 5) % size {
+                    XMA_TAKES[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let t = &mut voice.trace;
             t.taken += blocks as usize;
             t.takes += 1;
