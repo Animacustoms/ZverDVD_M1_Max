@@ -125,10 +125,18 @@ pub(super) struct Dispatch {
     memory_unread: u64,
     choices: u64,
     unknown_slots: u64,
+    /// W's draws (the reviewer's spec_light_parallel.md): only what they may
+    /// write is kept; their reads counted.
+    writes_only: bool,
+    reads_not_taken: u64,
 }
 
 impl Dispatch {
     pub(super) fn touch(&mut self, domain: Domain, access: Access, start: u64, len: u64) {
+        if self.writes_only && access == Access::Read {
+            self.reads_not_taken += 1;
+            return;
+        }
         if len != 0 {
             self.ranges.push((domain, access, start, start.saturating_add(len)));
         }
@@ -208,6 +216,28 @@ pub(crate) struct Chain {
     /// A snapshot of the written-pages bitmap was taken before this run
     /// (chain A, sampled): the one after is taken at its end.
     snapping: bool,
+    /// W: what the list does in sampled frames, in its order, for the
+    /// submission to cut at the chains' ends and starts ([`executed`]); the
+    /// frame of its first piece; the dispatch handed out is not of a chain.
+    log: Vec<Piece>,
+    log_frame: u64,
+    other_open: bool,
+}
+
+/// A piece of a list's work in a sampled frame.
+pub(crate) enum Piece {
+    /// Work that is not of a chain: a compute dispatch or draw (by its
+    /// program), a pass's targets, a copy or a clear.
+    Other(Dispatch),
+    /// Chain `k`'s first dispatch, and its end.
+    Start(usize),
+    End(usize),
+}
+
+/// A list's pieces, given to [`executed`] in the order lists are submitted.
+pub(crate) struct Log {
+    frame: u64,
+    pieces: Vec<Piece>,
 }
 
 /// The snapshots of the written-pages bitmap around a sampled run of chain
@@ -226,19 +256,36 @@ struct Snap {
     opened: u64,
     target: u64,
     /// The word the GPU sets after the copy after (the reviewer's flag): at
-    /// 0 the CPU's zero, at 8 the word copied in (1). Read only once it is
-    /// set, whenever the list was submitted.
+    /// 0 the CPU's zero, at 8 the word copied in (1), at 16 the one it sets
+    /// after the copy at chain B's start (state 3), W's. Read only once it
+    /// is set, whenever the list was submitted.
     flag: Option<crate::metal::pages::Ours>,
+    /// W's: the bitmap at chain B's first dispatch of the frame (state 3),
+    /// and whether the submission put chain A's end before it ([`executed`]).
+    at_b: Option<crate::metal::pages::Ours>,
+    w_ordered: bool,
 }
 
 static SNAP: Mutex<Snap> =
-    Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new(), opened: 0, target: 0, flag: None });
+    Mutex::new(Snap {
+    buffers: None,
+    words: 0,
+    state: 0,
+    frame: 0,
+    drained: Vec::new(),
+    opened: 0,
+    target: 0,
+    flag: None,
+    at_b: None,
+    w_ordered: false,
+});
 
 impl Snap {
     /// The flag word as the GPU left it (false with no flag buffer).
     fn flagged(&self) -> bool {
-        // SAFETY: our flag buffer's first word, written by the GPU's copy.
-        self.flag.as_ref().is_some_and(|f| unsafe { std::ptr::read_volatile(f.at.cast::<u64>()) } != 0)
+        // SAFETY: our flag buffer's first word (W's third, in state 3), written by the GPU's copy.
+        let word = if self.state == 3 { 2 } else { 0 };
+        self.flag.as_ref().is_some_and(|f| unsafe { std::ptr::read_volatile(f.at.cast::<u64>().add(word)) } != 0)
     }
 }
 static SNAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -280,10 +327,16 @@ struct Seen {
     /// first copy ran); bitmap words past what is copied.
     drain_only: u64,
     not_copied: u64,
+    /// W's pages by address (with what the drain took while open: it may be
+    /// A's), the snapshots of W read, and those not taken (no copy at B, or
+    /// B's list submitted before A's end).
+    w_pages: Vec<u64>,
+    w_read: u64,
+    w_not_taken: u64,
 }
 
 static PAGES: Mutex<Seen> =
-    Mutex::new(Seen { pages: Vec::new(), read: 0, given_up: 0, dropped: 0, drain_only: 0, not_copied: 0 });
+    Mutex::new(Seen::new());
 
 fn seen() -> std::sync::MutexGuard<'static, Seen> {
     PAGES.lock().unwrap_or_else(|e| e.into_inner())
@@ -299,11 +352,12 @@ fn poll(s: &mut Snap) {
             SNAP_OPEN.store(false, Ordering::Release);
             seen().dropped += 1;
         }
-        2 => {
+        2 | 3 => {
             let Some(m) = crate::metal::metal() else { return };
             // The GPU has run the copy of the flag (after the copy after): what was submitted by
             // then is waited for, which holds the command buffer of both copies.
-            if s.target == 0 && s.flagged() {
+            // (Not in the frame of A's run while only A's copies are in: chain B, and W's copy, may come yet.)
+            if s.target == 0 && s.flagged() && (s.state == 3 || now > s.frame) {
                 s.target = m.last_submitted();
             }
             if s.target != 0 && m.completed() >= s.target {
@@ -336,7 +390,9 @@ fn snap_before(stream: &mut crate::metal::stream::Stream) -> bool {
     unsafe {
         std::ptr::write_volatile(flag.at.cast::<u64>(), 0);
         std::ptr::write_volatile(flag.at.cast::<u64>().add(1), 1);
+        std::ptr::write_volatile(flag.at.cast::<u64>().add(2), 0);
     }
+    s.w_ordered = false;
     if s.buffers.is_none() {
         let bytes = (words * 8).next_multiple_of(1 << 16).max(1 << 20);
         s.buffers = crate::metal::pages::Ours::new(bytes).zip(crate::metal::pages::Ours::new(bytes));
@@ -379,11 +435,53 @@ fn snap_after(stream: Option<&mut crate::metal::stream::Stream>) {
     }
 }
 
+/// W's copy: the bitmap at chain B's first dispatch, into `stream`, in the
+/// frame chain A's run was copied after (state 2 to 3).
+fn snap_at_b(stream: &mut crate::metal::stream::Stream) {
+    let mut s = snap();
+    if s.state != 2 || s.frame != crate::frame::current() {
+        return;
+    }
+    if s.at_b.is_none() {
+        s.at_b = crate::metal::pages::Ours::new((s.words * 8).next_multiple_of(1 << 16).max(1 << 20));
+    }
+    let (Some((bitmap, _)), Some(at_b), Some(flag)) = (crate::metal::pages::bitmap_in_use(), &s.at_b, &s.flag) else { return };
+    stream.copy((bitmap, 0), (at_b.handle(), 0), (s.words * 8) as u64);
+    stream.copy((flag.handle(), 8), (flag.handle(), 16), 8);
+    s.state = 3;
+}
+
 /// The pages marked after the run and not before (or taken by the drain
-/// meanwhile), by title address, into [`PAGES`]; the snapshot is done.
+/// meanwhile), by title address, into [`PAGES`]; W's, marked at chain B's
+/// start and not after A's end, if the copy at B was made and submitted
+/// after A's; the snapshot is done.
 fn read_snapshot(s: &mut Snap) {
     SNAP_OPEN.store(false, Ordering::Release);
+    let with_w = s.state == 3 && s.w_ordered;
+    if s.state == 3 && !with_w {
+        seen().w_not_taken += 1;
+    }
     s.state = 0;
+    if let (true, Some((_, after)), Some(at_b)) = (with_w, &s.buffers, &s.at_b) {
+        // SAFETY: buffers of ours of at least `words` words, which the GPU wrote frames ago.
+        let (a, w) = unsafe {
+            (std::slice::from_raw_parts(after.at.cast::<u64>(), s.words), std::slice::from_raw_parts(at_b.at.cast::<u64>(), s.words))
+        };
+        let mut seen = seen();
+        seen.w_read += 1;
+        for k in 0..s.words {
+            let drained = s.drained.get(k).copied().unwrap_or(0);
+            let mut bits = (w[k] | drained) & !a[k];
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let page = crate::metal::pages::bitmap_page(k, bit);
+                if !seen.w_pages.contains(&page) {
+                    seen.w_pages.push(page);
+                }
+            }
+        }
+    }
     let Some((before, after)) = &s.buffers else { return };
     // SAFETY: two buffers of ours of at least `words` words, which the GPU wrote frames ago.
     let (b, a) = unsafe {
@@ -407,25 +505,36 @@ fn read_snapshot(s: &mut Snap) {
 }
 
 impl Chain {
-    /// A dispatch of program `hash` (or a draw, `None`) is recorded: the
+    /// A dispatch of program `hash` (or a draw's stage, `!compute`) is recorded: the
     /// chain it is a place of, if it is one and its frame is sampled, with
     /// the dispatch to fill (given back by [`Chain::done`]).
-    pub(super) fn dispatch(&mut self, hash: Option<&str>, stream: &mut crate::metal::stream::Stream) -> Option<Dispatch> {
+    pub(super) fn dispatch(&mut self, compute: bool, hash: &str, stream: &mut crate::metal::stream::Stream) -> Option<Dispatch> {
         if !on() {
             return None;
         }
-        let Some(hash) = hash else {
+        self.other_open = false;
+        if !compute {
             self.end(Some(stream));
-            return None;
-        };
+            // W's draws: what they may write.
+            return self.other(hash, true);
+        }
         if let Some(k) = chain_of(hash) {
             self.end(Some(&mut *stream));
             self.which = Some(k);
             self.sampled = crate::frame::current().is_multiple_of(8);
             // Chain A's writes at computed addresses: the bitmap before its first dispatch.
             self.snapping = k == 0 && self.sampled && snap_before(stream);
+            if self.sampled {
+                // W's writes at computed addresses: the bitmap at B's first dispatch.
+                if k == 1 {
+                    snap_at_b(stream);
+                }
+                self.piece(Piece::Start(k));
+            }
         }
-        self.which?;
+        if self.which.is_none() {
+            return self.other(hash, false);
+        }
         let place = self.places;
         self.places += 1;
         DISPATCHES[self.which? * 2 + usize::from(self.sampled)].fetch_add(1, Ordering::Relaxed);
@@ -435,8 +544,56 @@ impl Chain {
 
     /// A sampled dispatch's reading, done.
     pub(super) fn done(&mut self, d: Dispatch) {
+        if std::mem::take(&mut self.other_open) {
+            self.piece(Piece::Other(d));
+            return;
+        }
         let place = self.places.saturating_sub(1);
         self.read.push((place, d));
+    }
+
+    /// In a sampled frame, work that is not of a chain (`what`: its
+    /// program, "draw ..."; `writes_only` for draws): a dispatch to fill.
+    fn other(&mut self, what: &str, writes_only: bool) -> Option<Dispatch> {
+        if !crate::frame::current().is_multiple_of(8) {
+            return None;
+        }
+        self.other_open = true;
+        let hash = if writes_only { format!("draw {what}") } else { what.to_owned() };
+        Some(Dispatch { hash, writes_only, ..Dispatch::default() })
+    }
+
+    fn piece(&mut self, p: Piece) {
+        if self.log.is_empty() {
+            self.log_frame = crate::frame::current();
+        }
+        self.log.push(p);
+    }
+
+    /// W's passes, copies and clears (`what`), in a sampled frame: their
+    /// title resources (textures) and title memory ranges written and read.
+    pub(super) fn wrote(&mut self, what: &'static str, textures: &[(u64, Access)], memory: &[(u64, u64, Access)]) {
+        if !on() || !crate::frame::current().is_multiple_of(8) {
+            return;
+        }
+        let mut d = Dispatch { hash: what.to_owned(), ..Dispatch::default() };
+        for &(resource, access) in textures {
+            if resource != 0 {
+                d.touch(Domain::Texture, access, resource, 1);
+            }
+        }
+        for &(va, len, access) in memory {
+            match crate::metal::memory::translate(va, len) {
+                Some(p) => d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64)),
+                None => d.unknown_slots += 1,
+            }
+        }
+        self.piece(Piece::Other(d));
+    }
+
+    /// The list's pieces of sampled frames, for the submission.
+    pub(super) fn take_log(&mut self) -> Option<Log> {
+        (!self.log.is_empty()).then(|| Log { frame: self.log_frame, pieces: std::mem::take(&mut self.log) })
     }
 
     /// The list closes: a chain under way ends with it.
@@ -452,6 +609,7 @@ impl Chain {
             let read = std::mem::take(&mut self.read);
             if self.sampled {
                 window().add(k, read);
+                self.piece(Piece::End(k));
             }
         }
         self.places = 0;
@@ -462,6 +620,49 @@ impl Chain {
 impl Drop for Chain {
     fn drop(&mut self) {
         self.end(None);
+    }
+}
+
+/// W of the submission under way: after chain A's last end, the pieces since
+/// (in the frame `frame`), until chain B starts.
+struct Between {
+    frame: u64,
+    after_a: bool,
+    pieces: Vec<Dispatch>,
+}
+
+static BETWEEN: Mutex<Between> = Mutex::new(Between { frame: 0, after_a: false, pieces: Vec::new() });
+
+/// The lists of a submission, in their order (`metal::queue::execute`): W is
+/// what lies between chain A's last end and chain B's first start of a
+/// frame, through any lists; a W whose frame ends without B is counted.
+pub(crate) fn executed(log: Log) {
+    let mut b = BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if b.after_a && b.frame != log.frame {
+        b.after_a = false;
+        b.pieces.clear();
+        window().w_without_b += 1;
+    }
+    for piece in log.pieces {
+        match piece {
+            Piece::End(0) => {
+                // After A's last end: W begins (again).
+                b.after_a = true;
+                b.frame = log.frame;
+                b.pieces.clear();
+            }
+            Piece::Other(d) if b.after_a => b.pieces.push(d),
+            Piece::Start(1) if b.after_a => {
+                b.after_a = false;
+                let w = std::mem::take(&mut b.pieces);
+                window().add_w(w);
+                let mut s = snap();
+                if s.state == 3 && s.frame == log.frame {
+                    s.w_ordered = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -485,6 +686,18 @@ struct Window {
     /// and given up, and those pages as GPU address ranges (through their
     /// wraps), for the line.
     pages: (Seen, u64, Vec<(Domain, u64, u64)>),
+    /// W: its runs, its places by what they are (program, "draw ...",
+    /// "pass", "copy", "clear"), their counts (computes, draws, others);
+    /// frames with W and no B; draws' reads not taken; pieces of no wrap or
+    /// slot known.
+    w_runs: u64,
+    w: Vec<Place>,
+    w_kinds: [u64; 3],
+    w_without_b: u64,
+    w_reads_not_taken: u64,
+    w_unknown: u64,
+    /// W's pages by address as GPU ranges, and those with no wrap now.
+    w_pages: (Vec<(Domain, u64, u64)>, u64),
 }
 
 impl Window {
@@ -511,15 +724,63 @@ impl Window {
     }
 }
 
+impl Window {
+    /// A run of W: its pieces, by what they are.
+    fn add_w(&mut self, pieces: Vec<Dispatch>) {
+        self.w_runs += 1;
+        for d in pieces {
+            let kind = if d.writes_only {
+                1
+            } else if matches!(d.hash.as_str(), "pass" | "copy" | "clear") {
+                2
+            } else {
+                0
+            };
+            self.w_kinds[kind] += 1;
+            self.w_reads_not_taken += d.reads_not_taken;
+            self.w_unknown += d.unknown_slots + d.not_of_form;
+            match self.w.iter_mut().find(|p| p.hash == d.hash) {
+                Some(p) => p.ranges.extend(d.ranges),
+                None => self.w.push(Place { hash: d.hash, ranges: d.ranges }),
+            }
+        }
+        for p in &mut self.w {
+            merge(&mut p.ranges);
+        }
+    }
+}
+
 impl Seen {
     const fn new() -> Self {
-        Seen { pages: Vec::new(), read: 0, given_up: 0, dropped: 0, drain_only: 0, not_copied: 0 }
+        Seen {
+            pages: Vec::new(),
+            read: 0,
+            given_up: 0,
+            dropped: 0,
+            drain_only: 0,
+            not_copied: 0,
+            w_pages: Vec::new(),
+            w_read: 0,
+            w_not_taken: 0,
+        }
     }
 }
 
 impl Window {
     const fn new() -> Self {
-        Window { runs: [0; 2], places: [Vec::new(), Vec::new()], counts: [0; 5], pages: (Seen::new(), 0, Vec::new()) }
+        Window {
+            runs: [0; 2],
+            places: [Vec::new(), Vec::new()],
+            counts: [0; 5],
+            pages: (Seen::new(), 0, Vec::new()),
+            w_runs: 0,
+            w: Vec::new(),
+            w_kinds: [0; 3],
+            w_without_b: 0,
+            w_reads_not_taken: 0,
+            w_unknown: 0,
+            w_pages: (Vec::new(), 0),
+        }
     }
 }
 
@@ -659,11 +920,78 @@ fn words(w: &Window, dispatches: [u64; 4]) -> String {
         meets.0,
         meets.1 as f64 / MIB
     );
+    line += &w_words(w);
     let [not_of_form, from_memory, memory_unread, choices, unknown] = w.counts;
     line += &format!(
         "; heap resources of no form worked out {not_of_form}, indices read from title memory {from_memory} (not read {memory_unread}), \
          with more than one choice {choices}; slots not known {unknown}; not seen: reads and writes at computed addresses, slots changed after the recording"
     );
+    line
+}
+
+/// W's words for the line (the reviewer's spec_light_parallel.md): its sets,
+/// its pages by address, its meetings with B both ways, and its places that
+/// meet B, those that do only on may-write marked.
+fn w_words(w: &Window) -> String {
+    use Access::{MayWrite, Read, Written};
+    let b = &w.places[1];
+    let say = |(n, bytes): (u64, u64)| format!("{n} ranges / {:.2} MiB", bytes as f64 / MIB);
+    let targets = bytes(&of(w.w.iter().filter(|p| p.hash == "pass").map(|p| Place { hash: String::new(), ranges: p.ranges.clone() }).collect::<Vec<_>>().as_slice(), &[Written])).0;
+    let writes = bytes(&of(&w.w, &[Written]));
+    let may = bytes(&of(&w.w, &[MayWrite]));
+    let reads = bytes(&of(&w.w, &[Read]));
+    let (w_pages, unwrapped) = &w.w_pages;
+    let mut line = format!(
+        "; W (between A and B, {} sampled runs): computes {}, draws {}, passes/copies/clears {}; writes {} ranges / {:.1} MiB (of it pass targets {} textures), may write {} / {:.1} MiB, reads {} / {:.1} MiB; \
+         pages W wrote by address {} ranges / {:.1} MiB (snapshots of W read {}, not taken {}, with no wrap now {unwrapped}); \
+         B reads ∩ W writes {} (with W's may-write {}); B writes ∩ W reads {}; B writes ∩ W writes {} (with may-write {}); B reads ∩ W's pages by address {}; \
+         W without B {}; draw reads not taken {}; W pieces not worked out {}",
+        w.w_runs,
+        w.w_kinds[0],
+        w.w_kinds[1],
+        w.w_kinds[2],
+        writes.0,
+        writes.1 as f64 / MIB,
+        targets,
+        may.0,
+        may.1 as f64 / MIB,
+        reads.0,
+        reads.1 as f64 / MIB,
+        w_pages.len(),
+        bytes(w_pages).1 as f64 / MIB,
+        w.pages.0.w_read,
+        w.pages.0.w_not_taken,
+        say(meet(&of(b, &[Read]), &of(&w.w, &[Written]))),
+        say(meet(&of(b, &[Read]), &of(&w.w, &[Written, MayWrite]))),
+        say(meet(&of(b, &[Written, MayWrite]), &of(&w.w, &[Read]))),
+        say(meet(&of(b, &[Written]), &of(&w.w, &[Written]))),
+        say(meet(&of(b, &[Written, MayWrite]), &of(&w.w, &[Written, MayWrite]))),
+        say(meet(&of(b, &[Read]), w_pages)),
+        w.w_without_b,
+        w.w_reads_not_taken,
+        w.w_unknown,
+    );
+    let b_reads = of(b, &[Read]);
+    let b_any = of(b, &[Read, Written, MayWrite]);
+    let b_writes = of(b, &[Written, MayWrite]);
+    let mut by_place: Vec<(u64, &str, bool)> = w
+        .w
+        .iter()
+        .filter_map(|p| {
+            let one = std::slice::from_ref(p);
+            let sure = meet(&of(one, &[Written]), &b_any).1 + meet(&of(one, &[Read]), &of(b, &[Written])).1;
+            let all = meet(&of(one, &[Written, MayWrite]), &b_any).1 + meet(&of(one, &[Read]), &b_writes).1;
+            let _ = &b_reads;
+            (all > 0).then_some((all, p.hash.as_str(), sure == 0))
+        })
+        .collect();
+    by_place.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(y.1)));
+    let shown: Vec<String> = by_place
+        .iter()
+        .take(12)
+        .map(|(bytes, hash, only_may)| format!("{hash} {:.2} MiB{}", *bytes as f64 / MIB, if *only_may { " (only on may-write)" } else { "" }))
+        .collect();
+    line += &format!("; places of W that meet B: {} ({})", by_place.len(), if shown.is_empty() { "none".to_owned() } else { shown.join(", ") });
     line
 }
 
@@ -676,7 +1004,7 @@ fn say_meetings(w: &Window) {
         return;
     }
     let [a, b] = &w.places;
-    for (pa, x) in a.iter().enumerate() {
+    for (pa, x) in a.iter().chain(w.w.iter()).enumerate() {
         for (pb, y) in b.iter().enumerate() {
             for &(da, aa, sa, ea) in &x.ranges {
                 for &(db, ab, sb, eb) in &y.ranges {
@@ -698,7 +1026,7 @@ fn say_meetings(w: &Window) {
                         b_place = pb,
                         b_program = y.hash.as_str(),
                         b_does = ?ab,
-                        "VICTORY_LIGHT_SETS: chains A and B meet here (buffers by GPU address, textures by title resource)"
+                        "VICTORY_LIGHT_SETS: chain A (places past A's count: W, by what they are) and chain B meet here (buffers by GPU address, textures by title resource)"
                     );
                 }
             }
@@ -727,6 +1055,18 @@ pub(crate) fn line() -> Option<String> {
         })
         .collect();
     merge(&mut by_gpu);
+    let mut w_unwrapped = 0;
+    let mut w_gpu: Vec<(Domain, Access, u64, u64)> = seen
+        .w_pages
+        .iter()
+        .filter_map(|&page| {
+            let p = crate::metal::memory::translate(page, 1 << 16);
+            w_unwrapped += u64::from(p.is_none());
+            p.map(|p| (Domain::Buffer, Access::Written, p.gpu, p.gpu + (p.left as u64).min(1 << 16)))
+        })
+        .collect();
+    merge(&mut w_gpu);
+    w.w_pages = (w_gpu.into_iter().map(|(d, _, s, e)| (d, s, e)).collect(), w_unwrapped);
     w.pages = (seen, unwrapped, by_gpu.into_iter().map(|(d, _, s, e)| (d, s, e)).collect());
     say_meetings(&w);
     let dispatches = std::array::from_fn(|i| DISPATCHES[i].swap(0, Ordering::Relaxed));
@@ -756,7 +1096,7 @@ mod tests {
             a.add(10).write(0b1000_0000);
         }
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12], opened: 0, target: 0, flag: None };
+        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12], opened: 0, target: 0, flag: None, at_b: None, w_ordered: false };
         s.drained[11] = 1 << 5;
         let was = std::mem::take(&mut *seen());
         read_snapshot(&mut s);
@@ -800,6 +1140,16 @@ mod tests {
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
         assert_eq!(m.errors(), 0);
         assert!(snap().flagged(), "{name}: the GPU set the flag after the copy after");
+        // W: a page marked between A's end and B's start, found by the copy at B (in the order of submission).
+        mark(13);
+        let mut s = crate::metal::stream::Stream::default();
+        snap_at_b(&mut s);
+        assert_eq!(snap().state, 3, "{name}: the copy at B");
+        assert!(!snap().flagged(), "{name}: W's flag before its copy ran");
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert!(snap().flagged(), "{name}: the GPU set W's flag");
+        snap().w_ordered = true;
         let was = std::mem::take(&mut *seen());
         read_snapshot(&mut snap());
         let got = std::mem::replace(&mut *seen(), was);
@@ -808,6 +1158,46 @@ mod tests {
         unsafe { std::ptr::write_volatile(bitmap.add(word), 0) };
         let want: Vec<u64> = [9u32, 11].iter().map(|&b| crate::metal::pages::bitmap_page(word, b)).collect();
         assert_eq!((pages, runs), (want, 1), "{name}");
+        // (W's pages: 13, and 11 taken by the drain while open: it may be A's, and is counted on the safe side.)
+        let want_w: Vec<u64> = [11u32, 13].iter().map(|&b| crate::metal::pages::bitmap_page(word, b)).collect();
+        assert_eq!((got.w_pages, got.w_read), (want_w, 1), "{name}: W's pages");
+    }
+
+    /// W is what the submission puts between chain A's last end and chain
+    /// B's first start of a frame, through lists; a frame whose W meets no B
+    /// is counted; the line says where B meets W, by W's places.
+    #[test]
+    fn w_lies_between_a_and_b_in_the_order_of_submission() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        use Access::{MayWrite, Read, Written};
+        use Domain::{Buffer, Texture};
+        let d = |hash: &str, ranges: Vec<(Domain, Access, u64, u64)>| Dispatch { hash: hash.into(), ranges, ..Dispatch::default() };
+        let was = std::mem::replace(&mut *window(), Window::new());
+        *BETWEEN.lock().unwrap() = Between { frame: 0, after_a: false, pieces: Vec::new() };
+        // Frame 8: before A (not W), A, then W over two lists, then B; another piece after B (not W).
+        executed(Log { frame: 8, pieces: vec![Piece::Other(d("before", vec![(Buffer, Written, 0, 10)])), Piece::Start(0), Piece::End(0), Piece::Other(d("3287", vec![(Texture, Written, 7, 8)]))] });
+        executed(Log {
+            frame: 8,
+            pieces: vec![
+                Piece::Other(d("pass", vec![(Texture, Written, 9, 10)])),
+                Piece::Other(Dispatch { hash: "draw ab".into(), writes_only: true, reads_not_taken: 3, ranges: vec![(Buffer, MayWrite, 100, 200)], ..Dispatch::default() }),
+                Piece::Start(1),
+                Piece::Other(d("after", vec![(Buffer, Written, 0, 10)])),
+            ],
+        });
+        // Frame 16: A ends and its frame ends with no B.
+        executed(Log { frame: 16, pieces: vec![Piece::Start(0), Piece::End(0), Piece::Other(d("x", vec![]))] });
+        executed(Log { frame: 24, pieces: vec![] });
+        let mut w = std::mem::replace(&mut *window(), was);
+        assert_eq!((w.w_runs, w.w_without_b, w.w_kinds, w.w_reads_not_taken), (1, 1, [1, 1, 1], 3));
+        let names: Vec<&str> = w.w.iter().map(|p| p.hash.as_str()).collect();
+        assert_eq!(names, ["3287", "pass", "draw ab"]);
+        w.places[1] = vec![Place { hash: "8bbc".into(), ranges: vec![(Texture, Read, 7, 8), (Buffer, Read, 150, 160)] }];
+        let line = w_words(&w);
+        assert!(line.contains("computes 1, draws 1, passes/copies/clears 1"), "{line}");
+        assert!(line.contains("B reads ∩ W writes 1 ranges / 0.00 MiB (with W's may-write 2 ranges / 0.00 MiB)"), "{line}");
+        assert!(line.contains("W without B 1; draw reads not taken 3"), "{line}");
+        assert!(line.contains("places of W that meet B: 2 (draw ab 0.00 MiB (only on may-write), 3287 0.00 MiB)"), "{line}");
     }
 
     #[test]
@@ -874,6 +1264,7 @@ mod tests {
             ],
             counts: [1, 2, 0, 3, 4],
             pages: (Seen { pages: vec![1 << 16, 2 << 16], read: 1, drain_only: 1, ..Seen::new() }, 0, vec![(Buffer, 5 << 20, 7 << 20)]),
+            ..Window::new()
         };
         let line = words(&w, [10, 2, 5, 1]);
         assert!(line.contains("A writes ∩ B reads 1 ranges / 1.00 MiB (with A's may-write 2 ranges / 2.00 MiB)"), "{line}");
