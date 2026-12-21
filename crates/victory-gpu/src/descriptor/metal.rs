@@ -795,7 +795,8 @@ mod made {
             let on = std::env::var("VICTORY_HEAP_SYNC_CACHE").is_ok_and(|v| v.trim() == "thread2");
             if on {
                 tracing::info!(
-                    "VICTORY_HEAP_SYNC_CACHE=thread2: what view records were made is kept by each thread; a wrap that goes takes                      only its own records with it (the \"heap sync cache\" line after the frame summary)"
+                    "VICTORY_HEAP_SYNC_CACHE=thread2: what view records were made is kept by each thread; a wrap that goes takes \
+                     only its own records with it (the \"heap sync cache\" line after the frame summary)"
                 );
             }
             on
