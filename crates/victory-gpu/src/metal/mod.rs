@@ -55,6 +55,9 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+/// The highest serial submitted so far.
+static LAST_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -521,7 +524,16 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.ok != 0 {
+            // mac (`VICTORY_LIGHT_SETS`): what the snapshots of the bitmap wait for.
+            LAST_SUBMITTED.fetch_max(a.serial, Ordering::Relaxed);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
+    /// The last serial submitted (`crate::list::light_sets`).
+    pub(crate) fn last_submitted(&self) -> u64 {
+        LAST_SUBMITTED.load(Ordering::Relaxed)
     }
 
     /// The last serial the GPU finished (one atomic load).

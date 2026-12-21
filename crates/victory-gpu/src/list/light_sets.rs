@@ -39,10 +39,13 @@
 //! order), and the pages marked in the second and not in the first are
 //! written by the chain (or by work that ran beside it). Marks the
 //! submission takes from the bitmap meanwhile (`pages::drain_bitmap`) are
-//! kept for the snapshot while it is open and counted in. The copies are
-//! read a few frames on, when the GPU is past them; the pages, by title
-//! address, are met with chain B's ranges through their wraps' GPU
-//! addresses.
+//! kept for the snapshot while it is open and counted in (and those found
+//! only so counted apart: drained before the first copy ran, they may be
+//! older). The copies are read when the GPU has finished what was submitted
+//! 4 frames after the run (given up 600 frames on); a snapshot left open
+//! (its list reset in the middle of chain A) is dropped after 600 frames
+//! and counted. The pages, by title address, are met with chain B's ranges
+//! through their wraps' GPU addresses; those with no wrap now are counted.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -177,7 +180,8 @@ impl Dispatch {
                     Load::Heap { .. } | Load::Stride { .. } => None,
                 });
                 match index {
-                    Some(index) => self.slot(slot(index), access),
+                    // As the shader clamps it: past the heap, the last slot (the reviewer's (a)).
+                    Some(index) => self.slot(slot(index.min(victory_shader::emit::HEAP_VIEWS - 1)), access),
                     // Counted, not left out unsaid (the reviewer's N-557).
                     None if memory => {
                         self.memory_unread += 1;
@@ -216,9 +220,14 @@ struct Snap {
     frame: u64,
     /// What `drain_bitmap` took from the bitmap while the snapshot was open.
     drained: Vec<u64>,
+    /// The frame of the copy before; the serial the copies wait for (0:
+    /// not taken yet).
+    opened: u64,
+    target: u64,
 }
 
-static SNAP: Mutex<Snap> = Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new() });
+static SNAP: Mutex<Snap> =
+    Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new(), opened: 0, target: 0 });
 static SNAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn snap() -> std::sync::MutexGuard<'static, Snap> {
@@ -243,23 +252,63 @@ pub(crate) fn drained(word: usize, bits: u64) {
     s.drained[word] |= bits;
 }
 
-/// The pages chain A was seen to write by address in a sampled run whose
-/// copies the GPU is past, by title address; the runs read so; snapshots
-/// given up (the list ended before the chain did, or the bitmap was not
-/// there).
-static PAGES: Mutex<(Vec<u64>, u64, u64)> = Mutex::new((Vec::new(), 0, 0));
+/// What the snapshots found since the last line.
+#[derive(Default)]
+struct Seen {
+    /// The pages chain A was seen to write by address, by title address.
+    pages: Vec<u64>,
+    /// Snapshots read; given up (the list ended before the chain did, the
+    /// bitmap was not there, or the GPU was not past it 600 frames on); left
+    /// open and dropped.
+    read: u64,
+    given_up: u64,
+    dropped: u64,
+    /// Pages found only in what the drain took (they may be from before the
+    /// first copy ran); bitmap words past what is copied.
+    drain_only: u64,
+    not_copied: u64,
+}
+
+static PAGES: Mutex<Seen> =
+    Mutex::new(Seen { pages: Vec::new(), read: 0, given_up: 0, dropped: 0, drain_only: 0, not_copied: 0 });
+
+fn seen() -> std::sync::MutexGuard<'static, Seen> {
+    PAGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A snapshot under way moves on: read when the GPU is past it, given up or
+/// dropped when too old.
+fn poll(s: &mut Snap) {
+    let now = crate::frame::current();
+    match s.state {
+        1 if now > s.opened + 600 => {
+            s.state = 0;
+            SNAP_OPEN.store(false, Ordering::Release);
+            seen().dropped += 1;
+        }
+        2 => {
+            let Some(m) = crate::metal::metal() else { return };
+            if s.target == 0 && now >= s.frame + 4 {
+                s.target = m.last_submitted();
+            }
+            if s.target != 0 && m.completed() >= s.target {
+                read_snapshot(s);
+            } else if now > s.frame + 600 {
+                s.state = 0;
+                SNAP_OPEN.store(false, Ordering::Release);
+                seen().given_up += 1;
+            }
+        }
+        _ => {}
+    }
+}
 
 /// The copy before a sampled run of chain A, into `stream`, if none is
 /// under way; what an earlier one found is read first, its GPU work being
 /// frames behind.
 fn snap_before(stream: &mut crate::metal::stream::Stream) -> bool {
     let mut s = snap();
-    if s.state == 2 {
-        if crate::frame::current() < s.frame + 4 {
-            return false;
-        }
-        read_snapshot(&mut s);
-    }
+    poll(&mut s);
     if s.state != 0 {
         return false;
     }
@@ -269,10 +318,15 @@ fn snap_before(stream: &mut crate::metal::stream::Stream) -> bool {
         s.buffers = crate::metal::pages::Ours::new(bytes).zip(crate::metal::pages::Ours::new(bytes));
     }
     let Some((before, _)) = &s.buffers else { return false };
-    let words = words.min(1 << 17);
-    stream.copy((bitmap, 0), (before.handle(), 0), (words * 8) as u64);
-    s.words = words;
+    let copied = words.min(1 << 17);
+    if words > copied {
+        seen().not_copied += (words - copied) as u64;
+    }
+    stream.copy((bitmap, 0), (before.handle(), 0), (copied * 8) as u64);
+    s.words = copied;
     s.state = 1;
+    s.opened = crate::frame::current();
+    s.target = 0;
     s.drained.clear();
     SNAP_OPEN.store(true, Ordering::Release);
     true
@@ -294,7 +348,7 @@ fn snap_after(stream: Option<&mut crate::metal::stream::Stream>) {
         _ => {
             s.state = 0;
             SNAP_OPEN.store(false, Ordering::Release);
-            PAGES.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
+            seen().given_up += 1;
         }
     }
 }
@@ -309,16 +363,18 @@ fn read_snapshot(s: &mut Snap) {
     let (b, a) = unsafe {
         (std::slice::from_raw_parts(before.at.cast::<u64>(), s.words), std::slice::from_raw_parts(after.at.cast::<u64>(), s.words))
     };
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    pages.1 += 1;
+    let mut seen = seen();
+    seen.read += 1;
     for w in 0..s.words {
-        let mut bits = (a[w] | s.drained.get(w).copied().unwrap_or(0)) & !b[w];
+        let drained = s.drained.get(w).copied().unwrap_or(0);
+        let mut bits = (a[w] | drained) & !b[w];
+        seen.drain_only += u64::from((drained & !a[w] & !b[w]).count_ones());
         while bits != 0 {
             let bit = bits.trailing_zeros();
             bits &= bits - 1;
             let page = crate::metal::pages::bitmap_page(w, bit);
-            if !pages.0.contains(&page) {
-                pages.0.push(page);
+            if !seen.pages.contains(&page) {
+                seen.pages.push(page);
             }
         }
     }
@@ -402,7 +458,7 @@ struct Window {
     /// Pages chain A wrote by address in the snapshots read, snapshots read
     /// and given up, and those pages as GPU address ranges (through their
     /// wraps), for the line.
-    pages: (u64, u64, u64, Vec<(Domain, u64, u64)>),
+    pages: (Seen, u64, Vec<(Domain, u64, u64)>),
 }
 
 impl Window {
@@ -429,9 +485,15 @@ impl Window {
     }
 }
 
+impl Seen {
+    const fn new() -> Self {
+        Seen { pages: Vec::new(), read: 0, given_up: 0, dropped: 0, drain_only: 0, not_copied: 0 }
+    }
+}
+
 impl Window {
     const fn new() -> Self {
-        Window { runs: [0; 2], places: [Vec::new(), Vec::new()], counts: [0; 5], pages: (0, 0, 0, Vec::new()) }
+        Window { runs: [0; 2], places: [Vec::new(), Vec::new()], counts: [0; 5], pages: (Seen::new(), 0, Vec::new()) }
     }
 }
 
@@ -554,13 +616,20 @@ fn words(w: &Window, dispatches: [u64; 4]) -> String {
         .map(|(bytes, n, hash, only_may)| format!("{n} {hash} {:.2} MiB{}", *bytes as f64 / MIB, if *only_may { " (only on may-write)" } else { "" }))
         .collect();
     line += &format!("; places of A that meet B: {} ({})", by_place.len(), if shown.is_empty() { "none".to_owned() } else { shown.join(", ") });
-    let (pages, runs, given_up, by_gpu) = &w.pages;
+    let (seen, unwrapped, by_gpu) = &w.pages;
     let b_reads_writes = of(b, &[Read, Written, MayWrite]);
     let meets = meet(by_gpu, &b_reads_writes);
+    let pages = seen.pages.len();
     line += &format!(
-        "; pages A wrote by address (bitmap snapshots, {runs} runs read, {given_up} given up) {} / {:.1} MiB, of them met by B {} ranges / {:.2} MiB",
+        "; pages A wrote by address (bitmap snapshots, {} runs read, {} given up, {} left open and dropped) {} / {:.1} MiB \
+         (only from what the drain took {}, with no wrap now {unwrapped}, bitmap words not copied {}), of them met by B {} ranges / {:.2} MiB",
+        seen.read,
+        seen.given_up,
+        seen.dropped,
         pages,
-        *pages as f64 * 65536.0 / MIB,
+        pages as f64 * 65536.0 / MIB,
+        seen.drain_only,
+        seen.not_copied,
         meets.0,
         meets.1 as f64 / MIB
     );
@@ -617,14 +686,22 @@ pub(crate) fn line() -> Option<String> {
         return None;
     }
     let mut w = std::mem::replace(&mut *window(), Window::new());
-    // The pages of the snapshots read: as GPU ranges through their wraps.
-    let (pages, runs, given_up) = std::mem::take(&mut *PAGES.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut by_gpu: Vec<(Domain, Access, u64, u64)> = pages
+    // A snapshot waiting is read here too (or given up), not only at the next run.
+    poll(&mut snap());
+    // The pages of the snapshots read: as GPU ranges through their wraps (those with none now counted).
+    let seen = std::mem::take(&mut *seen());
+    let mut unwrapped = 0;
+    let mut by_gpu: Vec<(Domain, Access, u64, u64)> = seen
+        .pages
         .iter()
-        .filter_map(|&page| crate::metal::memory::translate(page, 1 << 16).map(|p| (Domain::Buffer, Access::Written, p.gpu, p.gpu + (p.left as u64).min(1 << 16))))
+        .filter_map(|&page| {
+            let p = crate::metal::memory::translate(page, 1 << 16);
+            unwrapped += u64::from(p.is_none());
+            p.map(|p| (Domain::Buffer, Access::Written, p.gpu, p.gpu + (p.left as u64).min(1 << 16)))
+        })
         .collect();
     merge(&mut by_gpu);
-    w.pages = (pages.len() as u64, runs, given_up, by_gpu.into_iter().map(|(d, _, s, e)| (d, s, e)).collect());
+    w.pages = (seen, unwrapped, by_gpu.into_iter().map(|(d, _, s, e)| (d, s, e)).collect());
     say_meetings(&w);
     let dispatches = std::array::from_fn(|i| DISPATCHES[i].swap(0, Ordering::Relaxed));
     Some(words(&w, dispatches))
@@ -653,13 +730,13 @@ mod tests {
             a.add(10).write(0b1000_0000);
         }
         let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12] };
+        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12], opened: 0, target: 0 };
         s.drained[11] = 1 << 5;
-        let was = std::mem::take(&mut *PAGES.lock().unwrap());
+        let was = std::mem::take(&mut *seen());
         read_snapshot(&mut s);
-        let (pages, runs, _) = std::mem::replace(&mut *PAGES.lock().unwrap(), was);
+        let got = std::mem::replace(&mut *seen(), was);
         let want: Vec<u64> = [(9, 1), (10, 7), (11, 5)].iter().map(|&(w, b)| crate::metal::pages::bitmap_page(w, b)).collect();
-        assert_eq!((pages, runs, s.state), (want, 1, 0));
+        assert_eq!((got.pages, got.read, got.drain_only, s.state), (want, 1, 1, 0));
         assert!(!snap_open());
     }
 
@@ -695,9 +772,10 @@ mod tests {
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
         assert_eq!(m.errors(), 0);
-        let was = std::mem::take(&mut *PAGES.lock().unwrap());
+        let was = std::mem::take(&mut *seen());
         read_snapshot(&mut snap());
-        let (pages, runs, _) = std::mem::replace(&mut *PAGES.lock().unwrap(), was);
+        let got = std::mem::replace(&mut *seen(), was);
+        let (pages, runs) = (got.pages, got.read);
         // SAFETY: as above; the marks of this test taken out again.
         unsafe { std::ptr::write_volatile(bitmap.add(word), 0) };
         let want: Vec<u64> = [9u32, 11].iter().map(|&b| crate::metal::pages::bitmap_page(word, b)).collect();
@@ -767,14 +845,17 @@ mod tests {
                 vec![place("dddd", vec![r(Buffer, Read, 0, 2 << 20), r(Buffer, Read, 4 << 20, 6 << 20), r(Texture, Written, 7, 8)])],
             ],
             counts: [1, 2, 0, 3, 4],
-            pages: (2, 1, 0, vec![(Buffer, 5 << 20, 7 << 20)]),
+            pages: (Seen { pages: vec![1 << 16, 2 << 16], read: 1, drain_only: 1, ..Seen::new() }, 0, vec![(Buffer, 5 << 20, 7 << 20)]),
         };
         let line = words(&w, [10, 2, 5, 1]);
         assert!(line.contains("A writes ∩ B reads 1 ranges / 1.00 MiB (with A's may-write 2 ranges / 2.00 MiB)"), "{line}");
         assert!(line.contains("B writes ∩ A reads 1 ranges / 0.00 MiB"), "{line}");
         assert!(line.contains("places of A that meet B: 3 (0 aaaa 1.00 MiB, 1 bbbb 1.00 MiB (only on may-write), 2 cccc 0.00 MiB)"), "{line}");
         assert!(line.contains("dispatches 12 (sampled 2)"), "{line}");
-        assert!(line.contains("pages A wrote by address (bitmap snapshots, 1 runs read, 0 given up) 2 / 0.1 MiB, of them met by B 1 ranges / 1.00 MiB"), "{line}");
+        assert!(
+            line.contains("pages A wrote by address (bitmap snapshots, 1 runs read, 0 given up, 0 left open and dropped) 2 / 0.1 MiB (only from what the drain took 1, with no wrap now 0, bitmap words not copied 0), of them met by B 1 ranges / 1.00 MiB"),
+            "{line}"
+        );
         assert!(line.contains("heap resources of no form worked out 1, indices read from title memory 2 (not read 0), with more than one choice 3; slots not known 4"), "{line}");
         assert_eq!(meet(&[(Buffer, 0, 10)], &[(Texture, 0, 10)]), (0, 0), "domains apart");
     }
