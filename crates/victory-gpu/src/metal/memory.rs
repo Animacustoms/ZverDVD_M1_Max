@@ -2193,6 +2193,9 @@ pub(crate) struct Pins {
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
+    /// mac (`VICTORY_PIN_LAST=1`): the object pinned or found pinned last. It
+    /// is in `handles`, which only gains objects until it is dropped whole.
+    last: Option<super::Handle>,
 }
 
 impl Pins {
@@ -2297,15 +2300,45 @@ fn note_miss() {
     });
 }
 
+/// mac: `VICTORY_PIN_LAST=1` (off by default; an audit of the hot path of
+/// 21 December): a segment's pins remember the object pinned last, and a
+/// lookup that finds the same one again (about 53,000 hits of a thread's
+/// wrap cache a frame, slots in a row being of one wrap) is done at one
+/// comparison, the set of pins not asked. The pins are the same: the set
+/// took no object twice before either. The idea is WinMac's (#500, its third
+/// part: the pins' most recent one).
+fn pin_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PIN_LAST").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_PIN_LAST=1: a segment's pins remember the object pinned last; a lookup that finds it again does not ask the set");
+        }
+        on
+    })
+}
+
 fn collect(handle: super::Handle) -> bool {
+    collect_with(handle, pin_last())
+}
+
+/// [`collect`], remembering the last object (`VICTORY_PIN_LAST=1`) or not.
+fn collect_with(handle: super::Handle, last: bool) -> bool {
     SINK.with(|s| {
-        if let Some(pins) = s.borrow_mut().as_mut()
-            && pins.handles.insert(handle)
-        {
-            let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = state.get_or_insert_with(PinState::default);
-            *state.counts.entry(handle).or_default() += 1;
-            return true;
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            if last {
+                // In the set already (it holds what was pinned last): nothing to do, as the insert would find.
+                if pins.last == Some(handle) {
+                    return false;
+                }
+                pins.last = Some(handle);
+            }
+            if pins.handles.insert(handle) {
+                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+                return true;
+            }
         }
         false
     })
@@ -2825,6 +2858,35 @@ mod tests {
     /// `VICTORY_ARGS_LEAN=3`: a place worked out from a kept one is the kept one's object the distance on,
     /// only inside the wrap the kept one was found in, inside the object, and for the same title buffer
     /// (here none: then also in the same 16 MiB chunk); a range is kept once a wrap and found by its turn.
+    /// `VICTORY_PIN_LAST=1`: an object found again is pinned once, as without it; the counts of the pins
+    /// are the same, and they go when the pins are dropped. A set given to another keeps what it remembers
+    /// true: what it remembers is still in it.
+    #[test]
+    fn the_last_pinned_object_is_not_pinned_again() {
+        let count = |h: Handle| PIN_STATE.lock().unwrap().as_ref().and_then(|s| s.counts.get(&h).copied()).unwrap_or(0);
+        // (Handles no test's wrap has: nothing is buried under them.)
+        let (a, b) = (0x7e57_0000_0000_a001u64 as Handle, 0x7e57_0000_0000_a002u64 as Handle);
+        for last in [false, true] {
+            let (answers, pins) = collecting(|| [a, a, a, b, a, a, b].map(|h| collect_with(h, last)));
+            assert_eq!(answers, [true, false, false, true, false, false, false], "remembering the last: {last}");
+            assert!(pins.holds(a) && pins.holds(b));
+            assert_eq!((count(a), count(b)), (1, 1));
+            // Taken up again (a list's next method): the same object is still not pinned twice.
+            let mut pins = pins;
+            let again = collecting_into(&mut pins, || collect_with(b, last));
+            assert!(!again);
+            // Merged into another segment's pins that hold one of them: that one's second pin is let go.
+            let (_, mut other) = collecting(|| collect_with(a, last));
+            assert_eq!(count(a), 2);
+            other.extend_from(pins);
+            assert_eq!((count(a), count(b)), (1, 1));
+            let again = collecting_into(&mut other, || [collect_with(a, last), collect_with(b, last)]);
+            assert_eq!(again, [false, false]);
+            drop(other);
+            assert_eq!((count(a), count(b)), (0, 0));
+        }
+    }
+
     #[test]
     fn a_root_views_place_is_worked_out_inside_its_wrap() {
         let base = 0x7e00_4000_0000u64;
