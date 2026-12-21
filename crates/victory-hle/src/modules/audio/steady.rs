@@ -287,11 +287,10 @@ impl Updates {
         }
     }
 
-    fn line(&self, [takes, behind]: [u64; 2]) -> String {
+    fn line(&self) -> String {
         format!(
             "audio (5 s): spatial stream updates {}, begun more than 1.5 buffers after the one before {}, more than 3 buffers {}, \
-             the longest gap {:.1} ms (a buffer {:.1} ms); XMA output takes {takes}, of them {behind} took all the decoder had ready \
-             with input left to decode",
+             the longest gap {:.1} ms (a buffer {:.1} ms)",
             self.n,
             self.late,
             self.very_late,
@@ -302,7 +301,7 @@ impl Updates {
 }
 
 /// Counts an update of a stream that went through ([`Updates`]); every 5 s
-/// the line, with the XMA decoder's takes (`super::take_xma_takes`). Said
+/// the line (the XMA decoder has its own, `super::xma_line`). Said
 /// while the title updates a stream: a title that stops asking for sound
 /// says nothing here.
 fn update_line(updated: &Mutex<Option<Instant>>, frames: u32) {
@@ -313,7 +312,7 @@ fn update_line(updated: &Mutex<Option<Instant>>, frames: u32) {
     let (since, seen) = window.get_or_insert_with(|| (now, Updates::default()));
     seen.add(before.map(|b| now.duration_since(b)), frames);
     if now.duration_since(*since) >= Duration::from_secs(5) {
-        tracing::info!("{}", seen.line(super::take_xma_takes()));
+        tracing::info!("{}", seen.line());
         *window = Some((now, Updates::default()));
     }
 }
@@ -419,10 +418,9 @@ mod tests {
         }
         assert_eq!((seen.n, seen.late, seen.very_late, seen.longest), (6, 3, 1, ms(31)));
         assert_eq!(
-            seen.line([40, 2]),
+            seen.line(),
             "audio (5 s): spatial stream updates 6, begun more than 1.5 buffers after the one before 3, more than 3 buffers 1, \
-             the longest gap 31.0 ms (a buffer 10.0 ms); XMA output takes 40, of them 2 took all the decoder had ready \
-             with input left to decode"
+             the longest gap 31.0 ms (a buffer 10.0 ms)"
         );
     }
 

@@ -393,14 +393,75 @@ struct Voice {
 
 /// mac (log only): the title's takes of XMA output that moved its read
 /// block, and of them those that found the decoder behind
-/// ([`Xma::advance_read`]); since the last [`take_xma_takes`].
+/// ([`Xma::advance_read`]); since the last [`xma_line`].
 static XMA_TAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// [`XMA_TAKES`] since the last call, for the audio line
-/// (`steady::update_line`).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn take_xma_takes() -> [u64; 2] {
-    std::array::from_fn(|i| XMA_TAKES[i].swap(0, Ordering::Relaxed))
+/// mac (log only), since the last [`xma_line`]: audio frames decoded, those
+/// of them of a voice that loops, the decoder's passes over the voices and
+/// their time (ns), and the wakes it was sent ([`wake_decoder`]).
+static XMA_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const XMA_FRAMES: usize = 0;
+const XMA_LOOPED: usize = 1;
+const XMA_PASSES: usize = 2;
+const XMA_PASS_NS: usize = 3;
+const XMA_WAKES: usize = 4;
+
+/// mac: `VICTORY_XMA_FAST` (off by default; `victory_formats::xma`): `1`
+/// decodes three places of the XMA decoder another way that gives the same
+/// samples, `check` does both and counts the differences. Read and set
+/// once, at the decoder thread's start.
+fn xma_fast() -> u8 {
+    use victory_formats::xma::{FAST_CHECK, FAST_OFF, FAST_ON};
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_XMA_FAST").ok().as_deref().map(str::trim) {
+            Some("1") => FAST_ON,
+            Some("check") => FAST_CHECK,
+            _ => FAST_OFF,
+        };
+        if mode != FAST_OFF {
+            xma::set_fast(mode);
+            tracing::info!(check = mode == FAST_CHECK, "VICTORY_XMA_FAST: codes by a table of their first bits, samples rounded without roundf, quantisation steps from a table");
+        }
+        mode
+    })
+}
+
+/// The XMA decoder's words for `seconds` of `counts` ([`XMA_COUNTS`]) and
+/// `takes` ([`XMA_TAKES`]) with `voices` enabled now.
+fn xma_words(voices: usize, counts: [u64; 5], takes: [u64; 2], seconds: f64, differences: Option<u64>) -> String {
+    let per = |n: u64| n as f64 / seconds.max(1e-9);
+    let check = differences.map_or(String::new(), |d| format!("; VICTORY_XMA_FAST=check differences so far {d} (0 expected)"));
+    format!(
+        "XMA decoder (5 s): voices enabled {voices}, audio frames decoded {:.0} a second ({:.0} of looping voices), \
+         decoding {:.1} ms a second in {:.0} passes, {:.0} wakes a second; the title's takes {:.0} a second, \
+         {} in all took everything the decoder had ready with input left (the title caught up with the ring's writing){check}",
+        per(counts[XMA_FRAMES]),
+        per(counts[XMA_LOOPED]),
+        per(counts[XMA_PASS_NS]) / 1e6,
+        per(counts[XMA_PASSES]),
+        per(counts[XMA_WAKES]),
+        per(takes[0]),
+        takes[1],
+    )
+}
+
+/// mac (log only): the decoder thread's line every 5 s while a voice is
+/// enabled, with or without `VICTORY_XMA_FAST`.
+fn xma_line(voices: usize) {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut since = lock(&SINCE);
+    let now = Instant::now();
+    let from = *since.get_or_insert(now);
+    if now.duration_since(from).as_secs() < 5 {
+        return;
+    }
+    *since = Some(now);
+    drop(since);
+    let counts = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
+    let takes = std::array::from_fn(|i| XMA_TAKES[i].swap(0, Ordering::Relaxed));
+    let differences = (xma_fast() == victory_formats::xma::FAST_CHECK).then(xma::fast_differences);
+    tracing::info!("{}", xma_words(voices, counts, takes, now.duration_since(from).as_secs_f64(), differences));
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -617,6 +678,12 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        // mac (log only): the passes and their time, and the line.
+        XMA_COUNTS[XMA_PASSES].fetch_add(1, Ordering::Relaxed);
+        XMA_COUNTS[XMA_PASS_NS].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        if active > 0 {
+            xma_line(active);
+        }
         active > 0
     }
 }
@@ -733,6 +800,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
+    XMA_COUNTS[XMA_FRAMES].fetch_add(1, Ordering::Relaxed);
+    if context.field(0, 12, 8) > 0 {
+        XMA_COUNTS[XMA_LOOPED].fetch_add(1, Ordering::Relaxed);
+    }
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
@@ -815,8 +886,10 @@ fn dump_input(index: u32, context: Context) {
 /// sees the voice or is woken, and a wake-up is never missed.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
+    XMA_COUNTS[XMA_WAKES].fetch_add(1, Ordering::Relaxed);
     DECODER
         .get_or_init(|| {
+            xma_fast();
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
