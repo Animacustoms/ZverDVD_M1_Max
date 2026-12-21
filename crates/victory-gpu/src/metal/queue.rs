@@ -750,6 +750,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         r.uploaded();
     }
     complete();
+    // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): the lists' pieces, in their order (W).
+    if crate::list::light_sets::on() {
+        for &list in lists {
+            if let Some(log) = crate::list::metal::light_log(list) {
+                crate::list::light_sets::executed(log, queue as usize);
+            }
+        }
+    }
     let segments: Vec<Arc<Segment>> = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).collect();
     // mac (`VICTORY_METAL_QUEUE_STATS=1`): what each queue type executes.
     if super::queue_stats::on() {

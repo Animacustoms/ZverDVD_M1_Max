@@ -618,6 +618,15 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
 }
 
 /// The list's segments to submit: those it closed, in order.
+/// mac (`VICTORY_LIGHT_SETS`, log only): the list's pieces of sampled
+/// frames, taken for the submission (`crate::metal::queue::execute`).
+pub(crate) fn light_log(this: This) -> Option<super::light_sets::Log> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_mut().and_then(|r| r.light.take_log())
+}
+
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     // SAFETY: the queue passes lists the title submits.
     let list = unsafe { &*this.cast::<List>() };
@@ -1574,7 +1583,7 @@ impl Recording {
         let roots_i = usize::from(compute);
         // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): a dispatch of a chain of the light, read.
         let mut light =
-            if super::light_sets::on() { self.light.dispatch(compute.then_some(shader.hash.as_str()), &mut self.current.stream) } else { None };
+            if super::light_sets::on() { self.light.dispatch(compute, shader.hash.as_str(), &mut self.current.stream) } else { None };
         // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
         let mut probe = super::arg_stats::begin(
             compute,
@@ -1979,6 +1988,13 @@ impl Recording {
 
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
+        // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): W's pass targets, written.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            let targets: Vec<(u64, Access)> =
+                self.colors.iter().flatten().map(|r| r.resource).chain(self.depth.map(|r| r.resource)).map(|r| (r as usize as u64, Access::Written)).collect();
+            self.light.wrote("pass", &targets, &[]);
+        }
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -2563,6 +2579,10 @@ impl Recording {
         stream.fix_place(0, 1, va, size);
         stream.barrier();
         self.current.gpu_writes.push((va as usize, size as usize));
+        // mac (`VICTORY_LIGHT_SETS`, log only): our own clear in W.
+        if super::light_sets::on() {
+            self.light.wrote("clear", &[], &[(va, size, super::light_sets::Access::Written)]);
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
     }
@@ -3412,7 +3432,13 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    with_state(this, |r| r.clear_target(&record, colour, rects));
+    with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
+        r.clear_target(&record, colour, rects)
+    });
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
@@ -3420,6 +3446,10 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of targets out of a pass, written (N-560).
+        if super::light_sets::on() {
+            r.light.wrote("clear", &[(record.resource as usize as u64, super::light_sets::Access::Written)], &[]);
+        }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             if !rects.is_empty()
@@ -3497,6 +3527,11 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's copies.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            r.light.wrote("copy", &[], &[(dst, bytes, Access::Written), (src, bytes, Access::Read)]);
+        }
     });
 }
 
@@ -4109,6 +4144,10 @@ impl Recording {
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
+                    // mac (`VICTORY_LIGHT_SETS`, log only): W's copies into title memory.
+                    if super::light_sets::on() {
+                        self.light.wrote("copy", &[], &[(base as u64 + offset, bytes, super::light_sets::Access::Written)]);
+                    }
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_from(alloc, crate::metal::buffer_sources::Source::Temp)) else {
@@ -4178,6 +4217,11 @@ extern "system" fn copy_texture_region(
         return;
     };
     with(this, |r| {
+        // mac (`VICTORY_LIGHT_SETS`, log only): W's copies, by title resource.
+        if super::light_sets::on() {
+            use super::light_sets::Access;
+            r.light.wrote("copy", &[(dst.resource as usize as u64, Access::Written), (src.resource as usize as u64, Access::Read)], &[]);
+        }
         if !r.copy_region(dst, [x, y, z], src, b) {
             // A copy the GPU path cannot make is dropped: counted, and named
             // for the first 16 and every 1024th after.
@@ -4207,6 +4251,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
+            // mac (`VICTORY_LIGHT_SETS`, log only): W's copies, by title resource.
+            if super::light_sets::on() {
+                use super::light_sets::Access;
+                r.light.wrote("copy", &[(dst as usize as u64, Access::Written), (src as usize as u64, Access::Read)], &[]);
+            }
             let _ = r.copy_whole(dst, src);
         }),
     }
@@ -4227,6 +4276,10 @@ extern "system" fn clear_unordered_uint(
     count: u32,
     rects: *const RECT,
 ) {
+    // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
+    if super::light_sets::on() {
+        with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
+    }
     clear_unordered(this, cpu, values, false, count, rects);
 }
 
@@ -4239,6 +4292,10 @@ extern "system" fn clear_unordered_float(
     count: u32,
     rects: *const RECT,
 ) {
+    // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
+    if super::light_sets::on() {
+        with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
+    }
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
@@ -4338,6 +4395,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 }
             }
             r.current.gpu_writes.push((va as usize, avail as usize));
+            // mac (`VICTORY_LIGHT_SETS`, log only): W's clears.
+            if super::light_sets::on() {
+                r.light.wrote("clear", &[], &[(va, avail, super::light_sets::Access::Written)]);
+            }
             return;
         }
         let Some((resource, desc)) = tex_target else { return };
