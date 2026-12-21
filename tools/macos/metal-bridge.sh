@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 35
+#define ABI 36
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4612,6 +4612,26 @@ static NTSTATUS skip_test(void *p)
     a->fast = (u64)skip_has(a->handle);
     a->listed = (u64)skip_listed(a->handle);
     a->n = (u64)atomic_load(&skip_n);
+    return 0;
+}
+// VICTORY_TLS_DIRECT (victory-loader `tls`): a pthread key of the process's own for the title's thread-local reads.
+// Under this Wine a thread's gs is the base of its pthread keys' values, so the title's code reads key k's value on
+// its thread as gs:[8 * k]; the 64 slots Windows keeps in the thread block lie among the keys (0x1480 is key 656),
+// which is why Wine gives none of them out, and a key made here is one nothing else can be given. `op` 0: the key,
+// made at the first call with no destructor, plus one (0: none could be made). Tests: `op` 1 sets the calling
+// thread's value of it to `value` the system's way, 2 reads it.
+struct tls_key_args { u64 op, key, value; };
+static pthread_key_t tls_key_made;
+static int tls_key_ok;
+static void tls_key_make(void) { tls_key_ok = pthread_key_create(&tls_key_made, NULL) == 0; }
+static NTSTATUS tls_key(void *p)
+{
+    struct tls_key_args *a = p;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tls_key_make);
+    a->key = tls_key_ok ? (u64)tls_key_made + 1 : 0;
+    if (tls_key_ok && a->op == 1) pthread_setspecific(tls_key_made, (void *)(uintptr_t)a->value);
+    if (tls_key_ok && a->op == 2) a->value = (u64)(uintptr_t)pthread_getspecific(tls_key_made);
     return 0;
 }
 // VICTORY_METAL_BARRIER_FREE=<groups> (none by default; spec_concurrent_timur.md 2; the owner lifted the ban on the
@@ -12025,6 +12045,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     fg_pace_test,
     skip_test,
+    tls_key,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 35;
+pub(crate) const ABI: u64 = 36;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +65,18 @@ pub(crate) enum Call {
     FgPaceTest = 31,
     #[cfg(test)]
     SkipTest = 32,
+    TlsKey = 33,
+}
+
+/// `tls_key` (`VICTORY_TLS_DIRECT`): `op` 0, the pthread key of the
+/// process's own the bridge made, plus one (0: none); tests: 1 sets the
+/// calling thread's value of it the system's way, 2 reads it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TlsKeyArgs {
+    pub(crate) op: u64,
+    pub(crate) key: u64,
+    pub(crate) value: u64,
 }
 
 /// `placed` (`VICTORY_METAL_ALIAS_SHARE`, `super::poolheap`): by `op`, 0 the
@@ -774,6 +786,18 @@ impl Bridge {
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
         // SAFETY: the caller passes the entry's struct.
         unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+    }
+
+    /// mac (`VICTORY_TLS_DIRECT`): the bridge's pthread key ([`TlsKeyArgs`]),
+    /// asked without making the device; `op` and `value` for tests.
+    pub(crate) fn tls_key(&self, op: u64, value: u64) -> Option<(u32, u64)> {
+        if self.library_abi() != ABI {
+            return None;
+        }
+        let mut args = TlsKeyArgs { op, key: 0, value };
+        // SAFETY: the entry's struct.
+        let status = unsafe { self.call(Call::TlsKey, &mut args) };
+        (status == 0 && args.key != 0).then(|| ((args.key - 1) as u32, args.value))
     }
 
     /// mac: the library's ABI, asked without making the device ([`Call::Init`]

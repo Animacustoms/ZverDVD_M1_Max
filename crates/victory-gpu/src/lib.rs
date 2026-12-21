@@ -361,6 +361,32 @@ pub fn ab_half_b() -> bool {
     frame::half_b(frame::current())
 }
 
+/// mac (`VICTORY_TLS_DIRECT`, `victory_loader::tls`): a pthread key of the
+/// process's own, made by the Metal bridge: under this Wine the title's
+/// code reads the key's value on its thread as `gs:[8 * key]`. Asked before
+/// the title's image is loaded, so the bridge is loaded for it alone (no
+/// device is made); `None` without the Metal backend or its library.
+#[cfg(windows)]
+pub fn metal_tls_key() -> Option<u32> {
+    if !metal::on() {
+        return None;
+    }
+    static KEY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| metal::bridge::Bridge::load().ok()?.tls_key(0, 0).map(|(key, _)| key))
+}
+
+/// Tests of `VICTORY_TLS_DIRECT` outside this crate: the calling thread's
+/// value of [`metal_tls_key`] as the system has it, set first if `set`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn metal_tls_key_value(set: Option<u64>) -> Option<u64> {
+    let bridge = metal::bridge::Bridge::load().ok()?;
+    if let Some(value) = set {
+        bridge.tls_key(1, value)?;
+    }
+    bridge.tls_key(2, 0).map(|(_, value)| value)
+}
+
 /// mac: what [`on_title_recording`] was given.
 static TITLE_RECORDING: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 
