@@ -332,6 +332,15 @@ pub(crate) fn dstorage_worker() {
     }
 }
 
+/// A thread of ours raised under `record_feed` at work (a read done, a
+/// decoder round): every 64th time it reads its priority as macOS has it
+/// again, for the line (Lada's P.2). One load without the switch.
+pub(crate) fn feed_tick() {
+    if mode().feed {
+        host::note_ours();
+    }
+}
+
 /// A thread of ours that feeds the title starting (`part` names it for the
 /// line): raised under `record_feed` and `record_all`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -422,6 +431,14 @@ mod host {
     /// at what the title asked of it again when it has stepped since it last
     /// looked (`presenting`, `ordering`).
     static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// By thread, the count of asks at the title's last ask of it (`lift_from_ask`
+    /// sets a thread outside the list's lock and keeps its lift only if the
+    /// title asked nothing of that thread meanwhile).
+    fn ask_of() -> std::sync::MutexGuard<'static, HashMap<u32, u64>> {
+        static ASK_OF: std::sync::OnceLock<Mutex<HashMap<u32, u64>>> = std::sync::OnceLock::new();
+        ASK_OF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Our own threads lifted (`record_feed`): what they are, their number,
     /// their priority as macOS has it as read when lifted.
@@ -517,12 +534,15 @@ mod host {
         // the half is read under it, so that a turn of the halves is either
         // before this ask or sees its entry.
         let mut list = lifted();
-        ASKS.fetch_add(1, Ordering::Relaxed);
+        let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
         let given = given_in(mode, asked, lifted_now(asked));
         // SAFETY: the title's own handle and value, passed on.
         let ok = unsafe { set(thread, given) };
         // SAFETY: as above; 0 for a handle that is not a thread's.
         let id = unsafe { GetThreadId(thread) };
+        if id != 0 {
+            ask_of().insert(id, n);
+        }
         if ok != 0 && id != 0 {
             list.retain(|t| t.id != id);
             // By halves an idle (or below-normal) thread is listed in half A
@@ -626,17 +646,17 @@ mod host {
             note_mac(id, part);
             return;
         }
-        let mut list = lifted();
+        // Calls to the system outside the list's lock (Lada's P.1): what it has, read first.
+        let mine = ask_of().get(&id).copied();
+        // SAFETY: as above.
+        let has = unsafe { get(me) };
         // What the title asked of it: what it was listed with, else what it has.
-        let listed = list.iter().find(|t| t.id == id).map(|t| (t.part, t.asked));
+        let listed = lifted().iter().find(|t| t.id == id).map(|t| (t.part, t.asked));
         if listed.is_some_and(|(p, _)| p == part) {
             return;
         }
-        // SAFETY: as above.
-        let has = unsafe { get(me) };
         let asked = listed.map_or(has, |(_, asked)| asked);
         if listed.is_some() || asked != from {
-            drop(list);
             left(part, id, asked);
             return;
         }
@@ -646,10 +666,63 @@ mod host {
             return;
         }
         let handle = handle_of(id);
-        list.push(Lifted { id, asked, handle, part, mac: victory_gpu::metal_thread_mac_priority() });
+        let mac = victory_gpu::metal_thread_mac_priority();
+        let mut list = lifted();
+        // (The title may have set it between: what it asks is what it has, and its entry stays out.)
+        if ask_of().get(&id).copied() != mine {
+            drop(list);
+            // SAFETY: as above; the thread has what the title asked last.
+            let again = unsafe { get(me) };
+            if again == to {
+                // SAFETY: as above: back to what the title asked when looked at (it asks again: looked at again).
+                unsafe { set(me, asked) };
+            }
+            seen.set(0);
+            if handle != 0 {
+                // SAFETY: ours, unlisted.
+                unsafe { CloseHandle(handle as *mut c_void) };
+            }
+            return;
+        }
+        list.retain(|t| t.id != id);
+        list.push(Lifted { id, asked, handle, part, mac });
         drop(list);
+        let again = {
+            let mut ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
+            let again = ever.contains(&(part, id));
+            if !again {
+                ever.push((part, id));
+            }
+            again
+        };
+        if again {
+            AGAIN[usize::from(part == Part::Orderer)].fetch_add(1, Ordering::Relaxed);
+        }
         record_line();
-        tracing::info!(thread = id, ?part, asked, given = to, "VICTORY_THREAD_PRIORITY: a thread of the title's is lifted");
+        tracing::info!(thread = id, ?part, asked, given = to, again, "VICTORY_THREAD_PRIORITY: a thread of the title's is lifted");
+    }
+
+    /// Threads lifted for `record_frame` and `record_feed` so far, by part
+    /// and number; and lifts of a thread lifted before (the title had set it
+    /// again since), frame threads then orderers, since the last line.
+    static EVER: Mutex<Vec<(Part, u32)>> = Mutex::new(Vec::new());
+    static AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+    /// `feed_tick`: the calling thread, one of ours, reads its priority as
+    /// macOS has it every 64th call.
+    pub(super) fn note_ours() {
+        thread_local! {
+            static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        if N.with(|n| n.replace(n.get().wrapping_add(1))) % 64 != 63 {
+            return;
+        }
+        // SAFETY: a plain query.
+        let id = unsafe { GetCurrentThreadId() };
+        let mac = victory_gpu::metal_thread_mac_priority();
+        if let Some(t) = OURS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|t| t.1 == id) {
+            t.2 = mac;
+        }
     }
 
     /// `record_frame` (`victory_gpu::on_title_present`): the calling thread,
@@ -742,12 +815,25 @@ mod host {
                     // A thread of `record`'s family that ended goes (its handle is closed with it).
                     // SAFETY: handles of ours, open while listed; a wait of no time.
                     list.retain(|t| t.part == Part::Asked || t.handle == 0 || unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } != WAIT_OBJECT_0);
+                    // One listed with no handle of ours (OpenThread refused): it goes when its number names no thread (Lada's P.3).
+                    // SAFETY: a thread's number; null if there is none; closed once.
+                    list.retain(|t| {
+                        t.part == Part::Asked || t.handle != 0 || {
+                            let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, t.id) };
+                            !h.is_null() && unsafe { CloseHandle(h) } != 0
+                        }
+                    });
                     let threads: Vec<(u32, Option<[u32; 2]>)> = list.iter().filter(|t| t.part == Part::Record).map(|t| (t.id, t.mac)).collect();
                     let others: Vec<_> = list.iter().filter(|t| matches!(t.part, Part::Frame | Part::Orderer)).map(|t| (t.part, t.id, t.asked, t.given(true), t.mac)).collect();
                     drop(list);
                     let ours = OURS.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    tracing::info!("{}", record_words(value_name(mode()), threads, &others, &ours, &left));
+                    let again = AGAIN.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+                    let mut words = record_words(value_name(mode()), threads, &others, &ours, &left);
+                    if again != [0; 2] {
+                        words += &format!("; lifted again after the title set them since (5 s): frame threads {}, read orderers {}", again[0], again[1]);
+                    }
+                    tracing::info!("{words}");
                 }
             };
             if std::thread::Builder::new().name("victory record priorities".into()).spawn(line).is_err() {
@@ -902,6 +988,8 @@ mod host {
     pub(super) fn ordered(_: bool) {}
 
     pub(super) fn ordering() {}
+
+    pub(super) fn note_ours() {}
 
     #[allow(dead_code)]
     pub(super) fn raise_ours(_: &'static str) {}

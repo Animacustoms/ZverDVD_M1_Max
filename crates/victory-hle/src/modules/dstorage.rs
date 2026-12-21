@@ -623,6 +623,8 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = take_hold(&job.request) {
             victory_gpu::mips::landed(into, result.is_ok());
         }
+        // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): its priority as macOS has it, for the line.
+        super::priority::feed_tick();
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
