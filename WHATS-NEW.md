@@ -4,6 +4,14 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## The launcher's recommended profile carries the measured set (21 December 2026)
+
+- **Changed default:** `tools/macos/forjavi-play.sh recomendado` now sets the 98 switches the best runs of 21 December ran with (M1 Max, sessions 7 to 9), unless you set them yourself. Against the set of 20 December it adds `VICTORY_HEAP_SYNC_CACHE=thread2`, `VICTORY_SLOT_DIRECT=1`, `VICTORY_SLOT_MOVES_LEAN=1`, `VICTORY_FAST_KEYS=1`, `VICTORY_SLEEP_PLAIN=1`, `VICTORY_XMA_FAST=1`, `VICTORY_GUARD_WRITING_LEAN=1`, `VICTORY_METAL_PRESENT_ONE_PASS=1`, `VICTORY_METAL_UPSCALER_PACK=bits`, `VICTORY_DSTORAGE_BCPACK_DIRECT=1`, `VICTORY_METAL_ROOT_KEEP=2`, `VICTORY_THREAD_PRIORITY=record_all` and `VICTORY_TLS_DIRECT=1`, and turns the inflate cache off (`VICTORY_DSTORAGE_INFLATE_CACHE=0`). Each is described in `docs/macos.md`. The frame figures of a long play with the set are to come.
+- **The first run after this update translates every shader again:** the translator's sources changed, and the shader cache keys on them. Expect minutes of stutter once; the second run is the one to judge.
+- **New instruments, off by default, log only:** `VICTORY_LIGHT_SETS=<hash>,<hash>` (what two chains of compute dispatches and the work between them read and write, and where they meet), `VICTORY_ARGS_STATS=1` (a draw's arguments by part).
+- **New probe out of the game:** `tools/metal/gpu-overlap/probe.m` asks whether the GPU runs two compute workloads at once. On an M1 Max two narrow kernels do, on two command queues or in a concurrent encoder (3.0 ms together against 5.8 one after the other); in the order of one queue they never do.
+- **Checked and not taken:** Game Porting Toolkit 4.0 beta 4. Its Metal shader converter gives the same code as beta 3's for all 4,296 programs we have (only the version number in the metadata differs), so nothing was to be gained; the converter of beta 3 stays.
+
 ## Native Metal: the CPU side of streaming, five switches off by default (10 December 2026)
 
 - **Why:** in a 27-minute run of 10 December (M1 Max, fast driving) 17 to 25 textures a frame were uploaded for the first time; the uploads took 11 to 16 ms a frame on the submitting thread (detiling 6 to 8 ms of it) and the heap sync about 8 ms, so the CPU side of a frame was 4 to 8 ms longer than the GPU's.

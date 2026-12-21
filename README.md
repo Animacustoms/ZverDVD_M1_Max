@@ -75,6 +75,8 @@ VICTORY_METAL_CACHE="$HOME/zverdvd-cache" \
 tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'
 ```
 
+- **Since 21 December the `recomendado` profile sets its switches by itself:** `VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh recomendado 'Z:\path\to\the\game.exe'` runs the measured set of 21 December (98 switches: the set above with the changes of sessions 7 to 9, see WHATS-NEW.md; a DualSense's switches are among them). A switch you set yourself still wins. Its numbers from a long play are to come here; the table above is the 20 December set's.
+- **The first run after updating translates every shader again** (the translator changed): several minutes of stutter and a low frame rate, once. Judge the second run.
 - This is the exact set of the 20 December numbers above, 79 switches. None of them is a diagnostic switch except `VICTORY_METAL_MEMLOG=1`, which writes the memory line the peak is read from, every 5 s; `VICTORY_INPUT_WATCH=0` turns the pad's log line off. The timing and queue switches of the 17 December command are optional now (see Diagnostics below).
 - **`VICTORY_METAL_TEX_MIP_DROP=0` only together with `VICTORY_MIPS_ON_CARD=1`.** Without it, keeping every level runs out of memory (21.8 GiB on the device); leave `MIPS_ON_CARD` out only with `VICTORY_METAL_TEX_MIP_DROP=2`. If `MIPS_ON_CARD=1` is set but its patches do not apply to the build, `MIP_DROP` is raised to 2 by itself and the log says so.
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
