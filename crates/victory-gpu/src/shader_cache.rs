@@ -1596,6 +1596,64 @@ mod tests {
 
     /// Writes the translations (this run's settings) of every program of
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
+    /// to `VICTORY_TEST_DUMP_OUT`, as [`dump_translations`] does those of a
+    /// list (`<hash>.dxil`, `<hash>.bc`), on nine threads. A program whose
+    /// files are there already is left (a run cut short goes on); the ones
+    /// not translated are listed with why in `failed.<stage>.txt` there.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_DIR, _OUT"]
+    fn dump_all_translations() {
+        let stage = std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into());
+        let ending = format!(".{stage}.cdxil");
+        let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let to = std::path::Path::new(&to);
+        let files: Vec<_> = std::fs::read_dir(&from).expect("the folder").flatten().map(|f| f.path()).filter(|p| p.to_string_lossy().ends_with(&ending)).collect();
+        let (next, written, there) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let failed = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..9 {
+                let work = || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                        let name = path.file_name().unwrap().to_string_lossy()[..16].to_owned();
+                        if to.join(format!("{name}.dxil")).exists() {
+                            there.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let c = std::fs::read(path).expect("read");
+                        if blake3::hash(&c).to_hex()[..16] != name {
+                            failed.lock().unwrap().push(format!("{name}: the file is not of this hash"));
+                            continue;
+                        }
+                        match host_shader_with(&c, runtime_options()).0 {
+                            Ok(host) => {
+                                if let Some(at) = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE") {
+                                    std::fs::write(to.join(format!("{name}.bc")), &host.dxil[at..]).expect("written");
+                                }
+                                std::fs::write(to.join(format!("{name}.dxil")), &host.dxil).expect("written");
+                                written.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(why) => failed.lock().unwrap().push(format!("{name}: {why:?}")),
+                        }
+                    }
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).expect("a thread");
+            }
+        });
+        let mut failed = failed.into_inner().unwrap();
+        failed.sort();
+        std::fs::write(to.join(format!("failed.{stage}.txt")), failed.join("\n") + "\n").expect("written");
+        println!(
+            "dump_all_translations: of {} {stage} programs {} written, {} were there, {} not translated",
+            files.len(),
+            written.into_inner(),
+            there.into_inner(),
+            failed.len()
+        );
+    }
+
+    /// Writes the translations (this run's settings) of every program of
+    /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
     /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
     /// `slots`: `Options::halves_site_slots`; `med3`: `Options::med3_nan`;
