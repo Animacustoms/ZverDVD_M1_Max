@@ -1063,6 +1063,17 @@ mod made {
         SEQ.store(seq + 1, Ordering::Release);
     }
 
+    /// The wraps released from `since` up to `now` (a reading of [`released`]),
+    /// if all of them are still remembered: none if more than the ring holds
+    /// were released since, or the ring went on over them while it was read.
+    pub(super) fn released_between(since: u64, now: u64) -> Option<Vec<u64>> {
+        if now.wrapping_sub(since) > RELEASED as u64 {
+            return None;
+        }
+        let gone = (since..now).map(|seq| RING[seq as usize % RELEASED].load(Ordering::Acquire)).collect();
+        (released().wrapping_sub(since) <= RELEASED as u64).then_some(gone)
+    }
+
     /// Whether wrap `wrap_id`, there when [`released`] was `since`, is still
     /// there as far as is remembered: not among the wraps released from then
     /// on, all of which are still remembered; and the count now.
@@ -4924,6 +4935,24 @@ pub(crate) fn forget_made(index: u32, generation: u32) {
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
 /// returned to be buried once in-flight GPU work finishes.
+/// mac (`VICTORY_METAL_WRAP_CACHE=ring`, `crate::metal::memory`): how many
+/// wraps and spans were released so far, and those released from `since` up
+/// to `now` (none if the ring of the last 256 no longer holds them all).
+pub(crate) fn wraps_released() -> u64 {
+    made::released()
+}
+
+pub(crate) fn wraps_gone_since(since: u64, now: u64) -> Option<Vec<u64>> {
+    made::released_between(since, now)
+}
+
+/// mac: a wrap was put over another that started at the same address, with
+/// no release (`WrapsTable::insert`; not known to happen): the ring of
+/// released wraps is told, so that what was kept by the old one's number goes.
+pub(crate) fn wrap_replaced(wrap_id: u64) {
+    made::wrap_gone(wrap_id);
+}
+
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
     // longer good (remembered whether or not a slot still names the wrap).

@@ -201,6 +201,10 @@ impl WrapsTable {
         }
         if let Some(old) = self.map.remove(&at) {
             self.left(at, old.len);
+            // mac (`VICTORY_METAL_WRAP_CACHE=ring`): a wrap replaced with no release (not known to happen):
+            // counted for the ring's line, and its number put in the ring of released wraps.
+            WRAP_RING_SAID[ring_said::REPLACED].fetch_add(1, Ordering::Relaxed);
+            crate::descriptor::metal::wrap_replaced(old.wrap_id);
         }
         let held = Held::of(at, &w);
         self.map.insert(at, w);
@@ -1404,6 +1408,125 @@ struct KeptWraps {
     frame: u64,
     last: KeptWrap,
     sets: Box<[[KeptWrap; 2]]>,
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: the count of released wraps at the last entering.
+    seen: u64,
+}
+
+/// mac: `VICTORY_METAL_WRAP_CACHE=ring` and `=ring_check` (off by default;
+/// an audit of the hot path of 21 December and its specification): a
+/// thread's kept cache of wraps lets go only the wraps that went, not all it
+/// holds whenever any wrap or span goes (52 to 58 a frame: 76 % of 69,600
+/// lookups a frame were answered from the cache, the rest under the wraps'
+/// lock). The wraps released are remembered by number in a ring of 256
+/// (`crate::descriptor::metal`'s, written at every release under the
+/// exclusive `BUILDING`, before `UNMAP_EPOCH` steps); entering the cache
+/// (under `BUILDING` held shared) reads the ring's count: the same, nothing;
+/// else the entries of the wraps released since are put out, or all of
+/// them if the ring no longer holds every one. The epoch is not asked: a
+/// release may then step it and write the ring at different times. A new
+/// frame empties the cache as before. `ring_check`: the cache works as
+/// without the switch, and a second one beside it by the ring; where the
+/// second holds what the first does not, its place is compared with the
+/// lookup's, which is given. A "wrap cache by the ring" line after the
+/// frame summary counts both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WrapRing {
+    Off,
+    Check,
+    On,
+}
+
+fn wrap_ring_of(value: Option<&str>) -> WrapRing {
+    match value.map(str::trim) {
+        Some("ring") => WrapRing::On,
+        Some("ring_check") => WrapRing::Check,
+        _ => WrapRing::Off,
+    }
+}
+
+fn wrap_ring() -> WrapRing {
+    static MODE: std::sync::OnceLock<WrapRing> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = wrap_ring_of(std::env::var("VICTORY_METAL_WRAP_CACHE").ok().as_deref());
+        if mode != WrapRing::Off {
+            tracing::info!(
+                ?mode,
+                "VICTORY_METAL_WRAP_CACHE=ring: a thread's kept cache of wraps lets go the wraps that went, by the ring of released wraps \
+                 (ring_check: beside the cache as it is, compared with the lookup); the \"wrap cache by the ring\" line counts it"
+            );
+        }
+        mode
+    })
+}
+
+/// The counts of the ring's line ([`WRAP_RING_SAID`]).
+mod ring_said {
+    /// Enterings that emptied the cache: the frame was another; the ring did not hold all released since.
+    pub(super) const NEW_FRAME: usize = 0;
+    pub(super) const NOT_HELD: usize = 1;
+    /// Entries put out by their wrap's number.
+    pub(super) const PUT_OUT: usize = 2;
+    /// `ring_check`: lookups the second cache would have answered and the first did not; of them, another place than the lookup's.
+    pub(super) const WOULD: usize = 3;
+    pub(super) const WRONG: usize = 4;
+    /// Wraps replaced with no release (`WrapsTable::insert`).
+    pub(super) const REPLACED: usize = 5;
+    pub(super) const COUNT: usize = 6;
+}
+
+static WRAP_RING_SAID: [AtomicU64; ring_said::COUNT] = [const { AtomicU64::new(0) }; ring_said::COUNT];
+
+thread_local! {
+    /// The thread's counts for the ring's line, poured out when its guard ends.
+    static WRAP_RING_OWN: std::cell::Cell<[u64; ring_said::COUNT]> = const { std::cell::Cell::new([0; ring_said::COUNT]) };
+}
+
+fn ring_count(what: usize, n: u64) {
+    WRAP_RING_OWN.with(|c| {
+        let mut own = c.get();
+        own[what] += n;
+        c.set(own);
+    });
+}
+
+fn ring_pour() {
+    let own = WRAP_RING_OWN.with(|c| c.replace([0; ring_said::COUNT]));
+    for (shared, n) in WRAP_RING_SAID.iter().zip(own) {
+        if n != 0 {
+            shared.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The line after the frame summary, `None` without the switch.
+pub(crate) fn wrap_ring_line(frames: f64) -> Option<String> {
+    let mode = wrap_ring();
+    (mode != WrapRing::Off).then(|| {
+        let c: [u64; ring_said::COUNT] = std::array::from_fn(|i| WRAP_RING_SAID[i].swap(0, Ordering::Relaxed));
+        wrap_ring_words(mode, frames.max(1.0), c)
+    })
+}
+
+fn wrap_ring_words(mode: WrapRing, frames: f64, c: [u64; ring_said::COUNT]) -> String {
+    let a = |n: u64| n as f64 / frames;
+    let check = if mode == WrapRing::Check {
+        format!(
+            "; lookups the ring's cache would have answered and the cache did not {:.0} a frame, of them another place than the lookup's {} in all",
+            a(c[ring_said::WOULD]),
+            c[ring_said::WRONG]
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "wrap cache by the ring (VICTORY_METAL_WRAP_CACHE={}): emptied {:.1} times a frame for a new frame and {:.2} for more released than the ring holds, \
+         entries put out by their wrap's number {:.1} a frame{check}; wraps replaced with no release {} in all",
+        if mode == WrapRing::Check { "ring_check" } else { "ring" },
+        a(c[ring_said::NEW_FRAME]),
+        a(c[ring_said::NOT_HELD]),
+        a(c[ring_said::PUT_OUT]),
+        c[ring_said::REPLACED],
+    )
 }
 
 impl KeptWraps {
@@ -1414,6 +1537,59 @@ impl KeptWraps {
             frame: u64::MAX,
             last: KeptWrap::default(),
             sets: vec![[KeptWrap::default(); 2]; WRAP_CACHE_SETS].into_boxed_slice(),
+            seen: 0,
+        }
+    }
+
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: before a thread's lookups, under `BUILDING` held shared. `now` is
+    /// the count of released wraps, `gone_since` the wraps released since a count (none if the ring no
+    /// longer holds them all). What it did: emptied for a new frame, emptied for the ring, how many
+    /// entries it put out.
+    fn enter_ring(&mut self, frame: u64, now: u64, gone_since: impl FnOnce(u64, u64) -> Option<Vec<u64>>) -> (bool, bool, u64) {
+        if self.stamp == 0 || self.frame != frame {
+            self.frame = frame;
+            self.stamp += 1;
+            self.seen = now;
+            return (true, false, 0);
+        }
+        if now == self.seen {
+            return (false, false, 0);
+        }
+        let Some(gone) = gone_since(self.seen, now) else {
+            self.stamp += 1;
+            self.seen = now;
+            return (false, true, 0);
+        };
+        // (`now` was read before the ring: a wrap released since is met at the next entering.)
+        self.seen = now;
+        let stamp = self.stamp;
+        let mut put_out = 0;
+        let mut out = |e: &mut KeptWrap| {
+            if e.stamp == stamp && e.wrap.end != 0 && gone.contains(&e.wrap.wrap_id) {
+                e.wrap.end = 0;
+                put_out += 1;
+            }
+        };
+        out(&mut self.last);
+        for set in self.sets.iter_mut() {
+            out(&mut set[0]);
+            out(&mut set[1]);
+        }
+        (false, false, put_out)
+    }
+
+    /// [`KeptWraps::enter_ring`] by the ring of released wraps, counted for the line.
+    fn enter_by_ring(&mut self, frame: u64) {
+        let now = crate::descriptor::metal::wraps_released();
+        let (new_frame, not_held, put_out) = self.enter_ring(frame, now, crate::descriptor::metal::wraps_gone_since);
+        if new_frame {
+            ring_count(ring_said::NEW_FRAME, 1);
+        }
+        if not_held {
+            ring_count(ring_said::NOT_HELD, 1);
+        }
+        if put_out != 0 {
+            ring_count(ring_said::PUT_OUT, put_out);
         }
     }
 
@@ -1463,6 +1639,8 @@ struct WrapCache {
     entries: [CachedWrap; 8],
     /// `VICTORY_METAL_WRAP_CACHE=1`: the kept cache, in place of `entries`.
     kept: Option<Box<KeptWraps>>,
+    /// `VICTORY_METAL_WRAP_CACHE=ring_check`: a second kept cache, by the ring, asked only to compare.
+    ring: Option<Box<KeptWraps>>,
 }
 
 impl WrapCache {
@@ -1480,6 +1658,7 @@ impl WrapCache {
                 wrap_id: 0,
             }; 8],
             kept: None,
+            ring: None,
         }
     }
 }
@@ -1507,7 +1686,18 @@ impl WrapCacheGuard {
             if c.active == 0 {
                 if kept {
                     let (epoch, frame) = (UNMAP_EPOCH.load(Ordering::Acquire), crate::frame::current());
-                    c.kept.get_or_insert_with(|| Box::new(KeptWraps::new())).enter(epoch, frame);
+                    // mac (`VICTORY_METAL_WRAP_CACHE=ring`): by the ring of released wraps, not the epoch;
+                    // `ring_check`: as ever, and a second cache by the ring beside it.
+                    let ring = wrap_ring();
+                    let cache = c.kept.get_or_insert_with(|| Box::new(KeptWraps::new()));
+                    if ring == WrapRing::On {
+                        cache.enter_by_ring(frame);
+                    } else {
+                        cache.enter(epoch, frame);
+                    }
+                    if ring == WrapRing::Check {
+                        c.ring.get_or_insert_with(|| Box::new(KeptWraps::new())).enter_by_ring(frame);
+                    }
                 } else {
                     c.kept = None;
                     c.next = 0;
@@ -1537,6 +1727,10 @@ impl Drop for WrapCacheGuard {
         if ended {
             // mac: this thread's lookups, for the frame line (`super::streaming`).
             super::streaming::flush();
+            // mac (`VICTORY_METAL_WRAP_CACHE=ring`): and its counts for the ring's line.
+            if wrap_ring() != WrapRing::Off {
+                ring_pour();
+            }
         }
     }
 }
@@ -1589,6 +1783,15 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
+    // mac (`VICTORY_METAL_WRAP_CACHE=ring_check`): what the ring's cache would have answered, to compare below.
+    let would = WRAP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.active == 0 {
+            return None;
+        }
+        let end_need = va.checked_add(len.max(1))?;
+        c.ring.as_mut()?.find(va, end_need)
+    });
     let map = wraps_read_counted(false);
     let place = find(&map, va as usize);
     let mut is_single = true;
@@ -1617,6 +1820,20 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         other => other,
     };
+    if let Some(would) = would {
+        ring_count(ring_said::WOULD, 1);
+        // The lookup's place is the answer; the ring's must be it (no place found: the wrap went, and
+        // the ring's cache still held it).
+        if found != Some(would) {
+            ring_count(ring_said::WRONG, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(va = format_args!("{va:#x}"), len, by_the_ring = ?would, looked_up = ?found, "VICTORY_METAL_WRAP_CACHE=ring_check: the ring's cache holds another place than the lookup's");
+            }
+            #[cfg(test)]
+            panic!("VICTORY_METAL_WRAP_CACHE=ring_check: by the ring {would:?}, looked up {found:?} for {va:#x}");
+        }
+    }
     if let Some(p) = found {
         collect(p.handle);
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
@@ -1634,6 +1851,9 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
                         id: p.id,
                         wrap_id: p.wrap_id,
                     };
+                    if let Some(ring) = c.ring.as_mut() {
+                        ring.keep(va, wrap);
+                    }
                     if let Some(kept) = c.kept.as_mut() {
                         kept.keep(va, wrap);
                     } else {
@@ -2892,6 +3112,53 @@ mod tests {
     /// `VICTORY_PIN_LAST=1`: an object found again is pinned once, as without it; the counts of the pins
     /// are the same, and they go when the pins are dropped. A set given to another keeps what it remembers
     /// true: what it remembers is still in it.
+    /// `VICTORY_METAL_WRAP_CACHE=ring`: entering lets go the wraps released since the last entering and no
+    /// other; all of them when the ring does not hold every one released, or the frame is another; a wrap
+    /// that went and came again at the same addresses is found anew, as another object.
+    #[test]
+    fn a_kept_cache_lets_go_the_wraps_that_went() {
+        let wrap = |start: u64, wrap_id: u64| CachedWrap { start, end: start + 0x1_0000, base_offset: 0, base_gpu: 0x9_0000_0000 + start, handle: 100 + wrap_id, id: Some(wrap_id as u32), wrap_id };
+        let (a, b) = (0x7e10_0000_0000u64, 0x7e10_0001_0000u64);
+        let none = |_: u64, _: u64| -> Option<Vec<u64>> { panic!("the ring is not read") };
+        let mut k = KeptWraps::new();
+        assert_eq!(k.enter_ring(5, 40, none), (true, false, 0));
+        k.keep(a, wrap(a, 1));
+        k.keep(b, wrap(b, 2));
+        // (Both in their sets, the second also the one found last.)
+        assert_eq!(k.find(a + 8, a + 16).map(|p| (p.wrap_id, p.wrap_offset)), Some((1, 8)));
+        assert_eq!(k.find(b, b + 1).map(|p| p.wrap_id), Some(2));
+        // Nothing released: nothing asked of the ring, nothing let go.
+        assert_eq!(k.enter_ring(5, 40, none), (false, false, 0));
+        // Another wrap went: both stay, with the places they had.
+        assert_eq!(k.enter_ring(5, 41, |since, now| ((since, now) == (40, 41)).then(|| vec![9])), (false, false, 0));
+        assert_eq!(k.find(a + 8, a + 16).map(|p| (p.wrap_id, p.gpu)), Some((1, 0x9_0000_0000 + a + 8)));
+        assert!(k.find(b, b + 1).is_some());
+        // The second went (it is the one found last and in its set: both entries go); the first stays.
+        assert_eq!(k.enter_ring(5, 43, |since, now| ((since, now) == (41, 43)).then(|| vec![2, 7])), (false, false, 2));
+        assert_eq!(k.find(b, b + 1), None);
+        assert!(k.find(a, a + 1).is_some());
+        // It came again at the same addresses, another object: found anew.
+        k.keep(b, wrap(b, 3));
+        assert_eq!(k.find(b, b + 1).map(|p| (p.wrap_id, p.handle)), Some((3, 103)));
+        // More released than the ring holds: everything goes.
+        assert_eq!(k.enter_ring(5, 43 + 257, |_, _| None), (false, true, 0));
+        assert_eq!((k.find(a, a + 1), k.find(b, b + 1)), (None, None));
+        k.keep(a, wrap(a, 1));
+        // Another frame: everything goes, the ring not asked.
+        assert_eq!(k.enter_ring(6, 300, none), (true, false, 0));
+        assert_eq!(k.find(a, a + 1), None);
+        assert_eq!(wrap_ring_of(Some("ring")), WrapRing::On);
+        assert_eq!(wrap_ring_of(Some(" ring_check ")), WrapRing::Check);
+        assert_eq!([wrap_ring_of(Some("1")), wrap_ring_of(None)], [WrapRing::Off; 2]);
+        let line = wrap_ring_words(WrapRing::Check, 10.0, [10, 1, 250, 30_000, 0, 0]);
+        assert_eq!(
+            line,
+            "wrap cache by the ring (VICTORY_METAL_WRAP_CACHE=ring_check): emptied 1.0 times a frame for a new frame and 0.10 for more released than the ring holds, \
+             entries put out by their wrap's number 25.0 a frame; lookups the ring's cache would have answered and the cache did not 3000 a frame, of them another place \
+             than the lookup's 0 in all; wraps replaced with no release 0 in all"
+        );
+    }
+
     #[test]
     fn the_last_pinned_object_is_not_pinned_again() {
         let count = |h: Handle| PIN_STATE.lock().unwrap().as_ref().and_then(|s| s.counts.get(&h).copied()).unwrap_or(0);
