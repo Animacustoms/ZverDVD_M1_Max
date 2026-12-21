@@ -1168,7 +1168,7 @@ mod made {
         fn a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
-            if by_thread() {
+            if by_threads() {
                 println!("SKIPPED a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
                 return;
             }
@@ -1193,7 +1193,7 @@ mod made {
         fn a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
             // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
-            if by_thread() {
+            if by_threads() {
                 println!("SKIPPED a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
                 return;
             }
