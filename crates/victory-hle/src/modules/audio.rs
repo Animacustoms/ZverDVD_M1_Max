@@ -893,6 +893,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // mac (`VICTORY_THREAD_PRIORITY=record_feed`): level with the title's recording threads.
+                    super::priority::feed_thread("XMA decoder");
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
