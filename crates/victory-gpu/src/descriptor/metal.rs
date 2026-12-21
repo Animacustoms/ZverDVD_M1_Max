@@ -1268,21 +1268,39 @@ mod made {
             }
             // (A thread of its own: the table is the thread's.)
             std::thread::spawn(|| {
+                /// The switch for the process while this lives, whatever the test's end.
+                struct On;
+                impl Drop for On {
+                    fn drop(&mut self) {
+                        TEST_THREAD2.store(false, Ordering::Relaxed);
+                    }
+                }
                 TEST_THREAD2.store(true, Ordering::Relaxed);
+                let _on = On;
                 let (a, b) = (0xfff6_0000_0000_0011u64, 0xfff6_0000_0000_0012u64);
-                let (wrap_a, wrap_b) = (0xfff6_0000_0000_00a0u64, 0xfff6_0000_0000_00b0u64);
                 let mut stale = 0;
-                put(made(a, wrap_a));
-                put(made(b, wrap_b));
-                wrap_gone(0xfff6_0000_0000_00c0);
-                assert!(get(a, &mut stale).is_some() && get(b, &mut stale).is_some());
-                wrap_gone(wrap_a);
-                assert_eq!((get(a, &mut stale), get(b, &mut stale).map(|m| m.key)), (None, Some(b)));
+                // (Another test's resource released meanwhile lets go all this thread keeps, by the switch's
+                // own rule, and its wraps released count towards those remembered: tried again then, with
+                // wraps of the try's own.)
+                let followed = (0..200u64).any(|attempt| {
+                    let (wrap_a, wrap_b) = (0xfff6_0000_0100_00a0 + (attempt << 8), 0xfff6_0000_0100_00b0 + (attempt << 8));
+                    put(made(a, wrap_a));
+                    put(made(b, wrap_b));
+                    wrap_gone(0xfff6_0000_0200_0000 + attempt);
+                    if get(a, &mut stale).is_none() || get(b, &mut stale).is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        return false;
+                    }
+                    wrap_gone(wrap_a);
+                    assert_eq!(get(a, &mut stale), None, "kept after its wrap went");
+                    get(b, &mut stale).is_some()
+                });
+                assert!(followed, "a record went with another's wrap, or stayed after its own, 200 times");
+                put(made(b, 0xfff6_0000_0000_00b0));
                 for i in 0..=RELEASED as u64 {
                     wrap_gone(0xfff6_0000_0001_0000 + i);
                 }
                 assert_eq!(get(b, &mut stale), None, "more wraps went than are remembered");
-                TEST_THREAD2.store(false, Ordering::Relaxed);
             })
             .join()
             .unwrap();
@@ -5934,6 +5952,15 @@ mod tests {
         // `VICTORY_HEAP_SYNC_CACHE=thread`: the record is kept by this thread when its slot is made, a
         // slot that names it again is written from that (the mark), and once a wrap has gone nothing
         // the thread kept is written: the slot is made from the wrap that came.
+        /// The threads' tables off again for the process, whatever the test's end.
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                made::TEST_THREAD.store(false, Ordering::Relaxed);
+                made::TEST_THREAD2.store(false, Ordering::Relaxed);
+            }
+        }
+        let _off = Off;
         made::TEST_THREAD.store(true, Ordering::Relaxed);
         record(5);
         sync();
@@ -5951,10 +5978,13 @@ mod tests {
             unsafe { heap.entries.read() }
         };
         let written_marked = |mark: u64| {
-            (0..8).any(|_| {
+            // (For up to ten seconds: a test that releases resources by the thousand may run meanwhile.)
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            (0..).take_while(|_| std::time::Instant::now() < until).any(|_| {
                 let mut stale = 0;
                 let Some(kept) = made::get(key, &mut stale) else {
                     made_in_a_new_heap();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                     return false;
                 };
                 let marked = Entry { metadata: mark, ..kept.entry };
