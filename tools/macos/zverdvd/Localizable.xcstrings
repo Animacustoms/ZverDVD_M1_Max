@@ -1,2835 +1,2835 @@
 {
-  "sourceLanguage" : "en-GB",
-  "strings" : {
-    "check.bridge.missing" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no %1$@ or %2$@: build the bridge (docs/USAGE.md)"
+  "sourceLanguage": "en-GB",
+  "strings": {
+    "check.bridge.missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no %1$@ or %2$@: build the bridge (docs/USAGE.md)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "falta %1$@ ou %2$@: compile a ponte (docs/USAGE.md)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta %1$@ ou %2$@: compile a ponte (docs/USAGE.md)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет %1$@ или %2$@: соберите мост (docs/USAGE.md)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет %1$@ или %2$@: соберите мост (docs/USAGE.md)"
           }
         }
       }
     },
-    "check.built" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "built %@"
+    "check.built": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "built %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "compilado %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "compilado %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "собран %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "собран %@"
           }
         }
       }
     },
-    "check.cache_dir" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cache folder"
+    "check.cache_dir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache folder"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pasta de caches"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta de caches"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Папка кэшей"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка кэшей"
           }
         }
       }
     },
-    "check.data_dir" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Data folder"
+    "check.data_dir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data folder"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pasta de dados"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta de dados"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Папка данных"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка данных"
           }
         }
       }
     },
-    "check.exe" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game executable"
+    "check.exe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game executable"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Executável do jogo"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Executável do jogo"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Путь к exe игры"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Путь к exe игры"
           }
         }
       }
     },
-    "check.exe.none" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "not chosen"
+    "check.exe.none": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "not chosen"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "não escolhido"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "não escolhido"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "не выбран"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "не выбран"
           }
         }
       }
     },
-    "check.missing_dir" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no folder %@"
+    "check.missing_dir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no folder %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "falta a pasta %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta a pasta %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет папки %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет папки %@"
           }
         }
       }
     },
-    "check.missing_file" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "missing %@"
+    "check.missing_file": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "missing %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "falta %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет %@"
           }
         }
       }
     },
-    "check.previous" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Previous run"
+    "check.previous": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous run"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Execução anterior"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Execução anterior"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Прошлый запуск"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прошлый запуск"
           }
         }
       }
     },
-    "check.previous.alive" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "victory.exe/wineserver still alive (pid %@): the script tells wineserver to end and waits up to 180 s"
+    "check.previous.alive": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "victory.exe/wineserver still alive (pid %@): the script tells wineserver to end and waits up to 180 s"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "victory.exe/wineserver ainda vivos (pid %@): o script manda o wineserver terminar e espera até 180 s"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "victory.exe/wineserver ainda vivos (pid %@): o script manda o wineserver terminar e espera até 180 s"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "живы victory.exe/wineserver (pid %@): скрипт велит wineserver закончить и ждёт их до 180 с"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "живы victory.exe/wineserver (pid %@): скрипт велит wineserver закончить и ждёт их до 180 с"
           }
         }
       }
     },
-    "check.repo" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Repository"
+    "check.repo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Repositório"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repositório"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Репозиторий"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Репозиторий"
           }
         }
       }
     },
-    "check.repo.missing" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no tools/macos/forjavi-play.sh: choose the repository folder above"
+    "check.repo.missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no tools/macos/forjavi-play.sh: choose the repository folder above"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "falta tools/macos/forjavi-play.sh: escolha a pasta do repositório acima"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta tools/macos/forjavi-play.sh: escolha a pasta do repositório acima"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет tools/macos/forjavi-play.sh: выберите папку репозитория выше"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет tools/macos/forjavi-play.sh: выберите папку репозитория выше"
           }
         }
       }
     },
-    "check.wine.missing" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no target/wine-cx/bin/wine (forjavi-play.sh takes wineserver and libmetalirconverter from there)"
+    "check.wine.missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no target/wine-cx/bin/wine (forjavi-play.sh takes wineserver and libmetalirconverter from there)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "falta target/wine-cx/bin/wine (o forjavi-play.sh pega daí o wineserver e o libmetalirconverter)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta target/wine-cx/bin/wine (o forjavi-play.sh pega daí o wineserver e o libmetalirconverter)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "нет target/wine-cx/bin/wine (forjavi-play.sh берёт отсюда wineserver и libmetalirconverter)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет target/wine-cx/bin/wine (forjavi-play.sh берёт отсюда wineserver и libmetalirconverter)"
           }
         }
       }
     },
-    "command.exe_placeholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "<game executable>"
+    "command.exe_placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "<game executable>"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "<executável do jogo>"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "<executável do jogo>"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "<путь к exe игры>"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "<путь к exe игры>"
           }
         }
       }
     },
-    "console.note.s" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series S — every run goes like this (the script itself passes --console series-s)."
+    "console.note.s": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series S — every run goes like this (the script itself passes --console series-s)."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series S — é assim que todas as execuções rodam (o próprio script passa --console series-s)."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series S — é assim que todas as execuções rodam (o próprio script passa --console series-s)."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series S — так идут все забеги (скрипт сам передаёт --console series-s)."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series S — так идут все забеги (скрипт сам передаёт --console series-s)."
           }
         }
       }
     },
-    "console.note.x" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X (VICTORY_CONSOLE=series-x): more title memory (10 + 3.5 GiB) and 52 CUs. Not tested on the M1 Max — experimental."
+    "console.note.x": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X (VICTORY_CONSOLE=series-x): more title memory (10 + 3.5 GiB) and 52 CUs. Not tested on the M1 Max — experimental."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X (VICTORY_CONSOLE=series-x): mais memória do título (10 + 3,5 GiB) e 52 CUs. Não testado no M1 Max — experimental."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X (VICTORY_CONSOLE=series-x): mais memória do título (10 + 3,5 GiB) e 52 CUs. Não testado no M1 Max — experimental."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X (VICTORY_CONSOLE=series-x): больше памяти тайтла (10 + 3,5 ГиБ) и 52 CU. На M1 Max не проверялась — экспериментально."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X (VICTORY_CONSOLE=series-x): больше памяти тайтла (10 + 3,5 ГиБ) и 52 CU. На M1 Max не проверялась — экспериментально."
           }
         }
       }
     },
-    "console.profile" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Script profile"
+    "console.profile": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Script profile"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Perfil do script"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil do script"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Профиль скрипта"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль скрипта"
           }
         }
       }
     },
-    "console.profile.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The first argument of tools/macos/forjavi-play.sh: recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5) and ultra-calidad have defaults of their own."
+    "console.profile.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The first argument of tools/macos/forjavi-play.sh: recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5) and ultra-calidad have defaults of their own."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Primeiro argumento do tools/macos/forjavi-play.sh: valores padrão próprios em recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Primeiro argumento do tools/macos/forjavi-play.sh: valores padrão próprios em recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Первый аргумент tools/macos/forjavi-play.sh: свои значения по умолчанию у recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Первый аргумент tools/macos/forjavi-play.sh: свои значения по умолчанию у recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
           }
         }
       }
     },
-    "console.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Console profile"
+    "console.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Console profile"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Perfil do console"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil do console"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Профиль консоли"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль консоли"
           }
         }
       }
     },
-    "flags.group.all" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "whole group"
+    "flags.group.all": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "whole group"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "grupo inteiro"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "grupo inteiro"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "вся группа"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "вся группа"
           }
         }
       }
     },
-    "flags.group.all.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Switches every flag of the group on or off together (but the empty and dead ones)"
+    "flags.group.all.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switches every flag of the group on or off together (but the empty and dead ones)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Liga e desliga juntas todas as flags do grupo (menos as vazias e mortas)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liga e desliga juntas todas as flags do grupo (menos as vazias e mortas)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включает и выключает вместе все флаги группы (кроме пустых и мёртвых)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Включает и выключает вместе все флаги группы (кроме пустых и мёртвых)"
           }
         }
       }
     },
-    "flags.group.dead" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "no effect: SERIAL_COMPUTE=0"
+    "flags.group.dead": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no effect: SERIAL_COMPUTE=0"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "sem efeito: SERIAL_COMPUTE=0"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sem efeito: SERIAL_COMPUTE=0"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "не действуют: SERIAL_COMPUTE=0"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "не действуют: SERIAL_COMPUTE=0"
           }
         }
       }
     },
-    "flags.origin.default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "default %@"
+    "flags.origin.default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "default %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "padrão %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "padrão %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "умолч. %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "умолч. %@"
           }
         }
       }
     },
-    "flags.origin.parent" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "from %@"
+    "flags.origin.parent": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "from %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "de %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "от %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "от %@"
           }
         }
       }
     },
-    "flags.origin.script" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "script: %@"
+    "flags.origin.script": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "script: %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "script: %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "script: %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "скрипт: %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скрипт: %@"
           }
         }
       }
     },
-    "flags.origin.unset" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "not set"
+    "flags.origin.unset": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "not set"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "não definido"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "não definido"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "не задан"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "не задан"
           }
         }
       }
     },
-    "flags.preset" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Preset"
+    "flags.preset": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preset"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Predefinição"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Predefinição"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Пресет"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пресет"
           }
         }
       }
     },
-    "flags.reset" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "reset"
+    "flags.reset": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "reset"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "redefinir"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "redefinir"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "сброс"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "сброс"
           }
         }
       }
     },
-    "flags.reset.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Do not pass it: the script's or the program's value stays"
+    "flags.reset.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Do not pass it: the script's or the program's value stays"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Não passar: fica o valor do script ou do programa"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não passar: fica o valor do script ou do programa"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Не передавать: остаётся значение скрипта или программы"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не передавать: остаётся значение скрипта или программы"
           }
         }
       }
     },
-    "flags.search" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Search"
+    "flags.search": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Buscar"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buscar"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Поиск"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Поиск"
           }
         }
       }
     },
-    "flags.show_hidden" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Show «dead on Metal» and «empty»"
+    "flags.show_hidden": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show «dead on Metal» and «empty»"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mostrar «morto no Metal» e «vazio»"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar «morto no Metal» e «vazio»"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Показать «мёртв на Metal» и «пустой»"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Показать «мёртв на Metal» и «пустой»"
           }
         }
       }
     },
-    "flags.unset_note" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A switch with no ZverDVD value is not passed: the script's value (grey text) or the program's applies. Catalogue: %@"
+    "flags.unset_note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A switch with no ZverDVD value is not passed: the script's value (grey text) or the program's applies. Catalogue: %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Uma flag sem valor do ZverDVD não é passada: vale o valor do script (texto cinza) ou do programa. Catálogo: %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uma flag sem valor do ZverDVD não é passada: vale o valor do script (texto cinza) ou do programa. Catálogo: %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Флаг без значения ZverDVD не передаётся: работает значение скрипта (серый текст) или программы. Каталог: %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Флаг без значения ZverDVD не передаётся: работает значение скрипта (серый текст) или программы. Каталог: %@"
           }
         }
       }
     },
-    "flags.window" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Extra flags"
+    "flags.window": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extra flags"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flags extras"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Flags extras"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Extra flags"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extra flags"
           }
         }
       }
     },
-    "graphics.output" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Output (window)"
+    "graphics.output": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output (window)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Saída (janela)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saída (janela)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Выход (окно)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выход (окно)"
           }
         }
       }
     },
-    "graphics.output.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_OUTPUT: the game's own modes only (resolution.rs MODES)."
+    "graphics.output.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_OUTPUT: the game's own modes only (resolution.rs MODES)."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_OUTPUT: só os modos do jogo (resolution.rs MODES)."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_OUTPUT: só os modos do jogo (resolution.rs MODES)."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_OUTPUT: только режимы игры (resolution.rs MODES)."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_OUTPUT: только режимы игры (resolution.rs MODES)."
           }
         }
       }
     },
-    "graphics.output.script" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "the script's (%@)"
+    "graphics.output.script": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the script's (%@)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "do script (%@)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "do script (%@)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "скрипта (%@)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скрипта (%@)"
           }
         }
       }
     },
-    "graphics.render" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Render"
+    "graphics.render": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Render"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Render"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Render"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Рендер"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рендер"
           }
         }
       }
     },
-    "graphics.render.experimental" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "⚠︎ Experimental: not measured in the M1 Max runs. Check the «render scale» line in the log."
+    "graphics.render.experimental": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "⚠︎ Experimental: not measured in the M1 Max runs. Check the «render scale» line in the log."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "⚠︎ Experimental: não medido nas execuções no M1 Max. Confira a linha «render scale» no log."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "⚠︎ Experimental: não medido nas execuções no M1 Max. Confira a linha «render scale» no log."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "⚠︎ Экспериментально: в забегах на M1 Max не измерялся. Проверять строку «render scale» в логе."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "⚠︎ Экспериментально: в забегах на M1 Max не измерялся. Проверять строку «render scale» в логе."
           }
         }
       }
     },
-    "graphics.render.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_RENDER_SIZE: the output's shape, 0.5–2.0 of it, at most 3840x2160."
+    "graphics.render.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_RENDER_SIZE: the output's shape, 0.5–2.0 of it, at most 3840x2160."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_RENDER_SIZE: a proporção da saída, 0,5–2,0 dela, no máximo 3840x2160."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_RENDER_SIZE: a proporção da saída, 0,5–2,0 dela, no máximo 3840x2160."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_RENDER_SIZE: форма выхода, 0,5–2,0 от него, не больше 3840x2160."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_RENDER_SIZE: форма выхода, 0,5–2,0 от него, не больше 3840x2160."
           }
         }
       }
     },
-    "graphics.render.title_default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "the game's (2/3 of the output)"
+    "graphics.render.title_default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the game's (2/3 of the output)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "do jogo (2/3 da saída)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "do jogo (2/3 da saída)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "игры (2/3 выхода)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "игры (2/3 выхода)"
           }
         }
       }
     },
-    "graphics.textures" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Textures"
+    "graphics.textures": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Textures"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Texturas"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texturas"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Текстуры"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Текстуры"
           }
         }
       }
     },
-    "graphics.textures.0" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Full (0)"
+    "graphics.textures.0": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full (0)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Completas (0)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completas (0)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Полные (0)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Полные (0)"
           }
         }
       }
     },
-    "graphics.textures.1" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "High (1) — without 1 detailed mip"
+    "graphics.textures.1": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High (1) — without 1 detailed mip"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Altas (1) — sem 1 mip detalhado"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Altas (1) — sem 1 mip detalhado"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Высокие (1) — без 1 детального мипа"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Высокие (1) — без 1 детального мипа"
           }
         }
       }
     },
-    "graphics.textures.2" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Medium (2) — without 2 detailed"
+    "graphics.textures.2": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medium (2) — without 2 detailed"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Médias (2) — sem 2 detalhados"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Médias (2) — sem 2 detalhados"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Средние (2) — без 2 детальных"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Средние (2) — без 2 детальных"
           }
         }
       }
     },
-    "graphics.textures.3" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Low (3) — without 3 detailed"
+    "graphics.textures.3": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low (3) — without 3 detailed"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Baixas (3) — sem 3 detalhados"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baixas (3) — sem 3 detalhados"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Низкие (3) — без 3 детальных"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Низкие (3) — без 3 детальных"
           }
         }
       }
     },
-    "graphics.textures.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_METAL_TEX_MIP_DROP (0–3): large 2D textures (1024 and up) lose their n most detailed levels; each level is ¾ of the texture's memory. The A/B runs use 1."
+    "graphics.textures.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_TEX_MIP_DROP (0–3): large 2D textures (1024 and up) lose their n most detailed levels; each level is ¾ of the texture's memory. The A/B runs use 1."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_METAL_TEX_MIP_DROP (0–3): nas texturas 2D grandes (a partir de 1024) os n níveis mais detalhados são descartados; cada nível é ¾ da memória da textura. As execuções A/B usam 1."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_TEX_MIP_DROP (0–3): nas texturas 2D grandes (a partir de 1024) os n níveis mais detalhados são descartados; cada nível é ¾ da memória da textura. As execuções A/B usam 1."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_METAL_TEX_MIP_DROP (0–3): у больших (от 1024) 2D-текстур отбрасываются n самых детальных уровней; каждый уровень — ¾ памяти текстуры. Забеги A/B — на 1."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_TEX_MIP_DROP (0–3): у больших (от 1024) 2D-текстур отбрасываются n самых детальных уровней; каждый уровень — ¾ памяти текстуры. Забеги A/B — на 1."
           }
         }
       }
     },
-    "graphics.textures.script" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "the script's (2)"
+    "graphics.textures.script": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the script's (2)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "do script (2)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "do script (2)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "скрипта (2)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скрипта (2)"
           }
         }
       }
     },
-    "graphics.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Graphics"
+    "graphics.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Graphics"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gráficos"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gráficos"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Графика"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Графика"
           }
         }
       }
     },
-    "graphics.ui" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Interface"
+    "graphics.ui": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Interface"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Интерфейс"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Интерфейс"
           }
         }
       }
     },
-    "graphics.ui.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_UI_SIZE: the size the game lays its HUD and subtitles out for. Usually the output's."
+    "graphics.ui.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_UI_SIZE: the size the game lays its HUD and subtitles out for. Usually the output's."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_UI_SIZE: o tamanho para o qual o jogo monta o HUD e as legendas. Normalmente igual à saída."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_UI_SIZE: o tamanho para o qual o jogo monta o HUD e as legendas. Normalmente igual à saída."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_UI_SIZE: размер, под который игра верстает HUD и субтитры. Обычно равен выходу."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_UI_SIZE: размер, под который игра верстает HUD и субтитры. Обычно равен выходу."
           }
         }
       }
     },
-    "graphics.ui.unset" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "not set (laid out for 3840x2160)"
+    "graphics.ui.unset": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "not set (laid out for 3840x2160)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "não definido (layout para 3840x2160)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "não definido (layout para 3840x2160)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "не задан (вёрстка под 3840x2160)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "не задан (вёрстка под 3840x2160)"
           }
         }
       }
     },
-    "info.gives" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What it gives"
+    "info.gives": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What it gives"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O que traz"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O que traz"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что даёт"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Что даёт"
           }
         }
       }
     },
-    "info.not_gives" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What it does not give"
+    "info.not_gives": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What it does not give"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O que não traz"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O que não traz"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что не даёт"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Что не даёт"
           }
         }
       }
     },
-    "info.program_default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "program default: %@"
+    "info.program_default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "program default: %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "padrão do programa: %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "padrão do programa: %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "умолчание программы: %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "умолчание программы: %@"
           }
         }
       }
     },
-    "info.requires" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Depends on"
+    "info.requires": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Depends on"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Depende de"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Depende de"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Зависит от"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зависит от"
           }
         }
       }
     },
-    "info.requires.when" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "(with the value %@)"
+    "info.requires.when": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "(with the value %@)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "(com o valor %@)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "(com o valor %@)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "(при значении %@)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "(при значении %@)"
           }
         }
       }
     },
-    "info.risks" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Risks"
+    "info.risks": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Risks"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Riscos"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Riscos"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Риски"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Риски"
           }
         }
       }
     },
-    "info.script_default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "scripts: %@"
+    "info.script_default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "scripts: %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "scripts: %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "scripts: %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "скрипты: %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скрипты: %@"
           }
         }
       }
     },
-    "info.source" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Source"
+    "info.source": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fonte"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fonte"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Источник"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Источник"
           }
         }
       }
     },
-    "info.type" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "type %@"
+    "info.type": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "type %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "tipo %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tipo %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "тип %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "тип %@"
           }
         }
       }
     },
-    "info.what" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What it does"
+    "info.what": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What it does"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O que faz"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O que faz"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что делает"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Что делает"
           }
         }
       }
     },
-    "mac.cpu" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "CPU %1$ld cores (%2$ld performance + %3$ld efficiency)"
+    "mac.cpu": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU %1$ld cores (%2$ld performance + %3$ld efficiency)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "CPU %1$ld núcleos (%2$ld de desempenho + %3$ld de eficiência)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU %1$ld núcleos (%2$ld de desempenho + %3$ld de eficiência)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "CPU %1$ld ядер (%2$ld произв. + %3$ld энергоэфф.)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU %1$ld ядер (%2$ld произв. + %3$ld энергоэфф.)"
           }
         }
       }
     },
-    "mac.gib" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ GiB"
+    "mac.gib": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ GiB"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ GiB"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ GiB"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ ГиБ"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ГиБ"
           }
         }
       }
     },
-    "mac.gpu" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU %ld cores"
+    "mac.gpu": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU %ld cores"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU %ld núcleos"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU %ld núcleos"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU %ld ядер"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU %ld ядер"
           }
         }
       }
     },
-    "mac.gpu.unknown" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU ? cores"
+    "mac.gpu.unknown": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU ? cores"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU ? núcleos"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU ? núcleos"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU ? ядер"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU ? ядер"
           }
         }
       }
     },
-    "mac.memory" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "memory %@"
+    "mac.memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "memory %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "memória %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "memória %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "память %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "память %@"
           }
         }
       }
     },
-    "mac.metal" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
+    "mac.metal": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal: %1$@ · recommendedMaxWorkingSetSize %2$@"
           }
         }
       }
     },
-    "main.advanced" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Advanced"
+    "main.advanced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Avançado"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avançado"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Дополнительно"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дополнительно"
           }
         }
       }
     },
-    "main.dualsense.help" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Turns on a DualSense over USB or Bluetooth: its triggers, motors and haptics, the pad's button prompts, a second look for the pad at start; the mouse and automatic driving are turned off beside it. Leave it off for another pad or the keyboard."
+    "main.dualsense.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turns on a DualSense over USB or Bluetooth: its triggers, motors and haptics, the pad's button prompts, a second look for the pad at start; the mouse and automatic driving are turned off beside it. Leave it off for another pad or the keyboard."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ativa um DualSense por USB ou Bluetooth: gatilhos, motores e resposta tátil, os ícones dos botões do controle, uma segunda busca pelo controle na partida; o mouse e a condução automática ficam desligados. Deixe desligado para outro controle ou para o teclado."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ativa um DualSense por USB ou Bluetooth: gatilhos, motores e resposta tátil, os ícones dos botões do controle, uma segunda busca pelo controle na partida; o mouse e a condução automática ficam desligados. Deixe desligado para outro controle ou para o teclado."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включает DualSense по USB или Bluetooth: курки, моторы и тактильную отдачу, подсказки с кнопками пада, повторный поиск пада на старте; мышь и автоматическое вождение при этом выключаются. Для другого геймпада или клавиатуры оставьте выключенным."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Включает DualSense по USB или Bluetooth: курки, моторы и тактильную отдачу, подсказки с кнопками пада, повторный поиск пада на старте; мышь и автоматическое вождение при этом выключаются. Для другого геймпада или клавиатуры оставьте выключенным."
           }
         }
       }
     },
-    "main.game" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game *"
+    "main.game": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game *"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Jogo *"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jogo *"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Игра *"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра *"
           }
         }
       }
     },
-    "main.profile.note" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The launch script's «%@» profile sets %d switches by itself; ZverDVD adds only what is chosen here. The command below is exactly what Play runs."
+    "main.profile.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The launch script's «%@» profile sets %d switches by itself; ZverDVD adds only what is chosen here. The command below is exactly what Play runs."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O perfil «%@» do script de execução define %d opções por conta própria; o ZverDVD só acrescenta o que for escolhido aqui. O comando abaixo é exatamente o que Jogar executa."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O perfil «%@» do script de execução define %d opções por conta própria; o ZverDVD só acrescenta o que for escolhido aqui. O comando abaixo é exatamente o que Jogar executa."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Профиль «%@» скрипта запуска сам ставит %d ключей; ZverDVD добавляет только выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль «%@» скрипта запуска сам ставит %d ключей; ZverDVD добавляет только выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
           }
         }
       }
     },
-    "main.profile.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What the «%@» profile sets (%d switches, read from the script)"
+    "main.profile.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the «%@» profile sets (%d switches, read from the script)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O que o perfil «%@» define (%d opções, lidas do script)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O que o perfil «%@» define (%d opções, lidas do script)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что ставит профиль «%@» (%d ключей, прочитано из скрипта)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Что ставит профиль «%@» (%d ключей, прочитано из скрипта)"
           }
         }
       }
     },
-    "main.repo" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Repository"
+    "main.repo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Repositório"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repositório"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Репозиторий"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Репозиторий"
           }
         }
       }
     },
-    "main.repo.placeholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "the built checkout (the folder with tools/macos/forjavi-play.sh)"
+    "main.repo.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "the built checkout (the folder with tools/macos/forjavi-play.sh)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "o checkout compilado (a pasta com tools/macos/forjavi-play.sh)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "o checkout compilado (a pasta com tools/macos/forjavi-play.sh)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "собранный репозиторий (папка с tools/macos/forjavi-play.sh)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "собранный репозиторий (папка с tools/macos/forjavi-play.sh)"
           }
         }
       }
     },
-    "main.resolution" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Picture"
+    "main.resolution": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Picture"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Imagem"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imagem"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Картинка"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Картинка"
           }
         }
       }
     },
-    "main.resolution.note.1080" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1080p: the profile as it is, 1920x1080. This is the set the numbers were measured with on an M1 Max."
+    "main.resolution.note.1080": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p: the profile as it is, 1920x1080. This is the set the numbers were measured with on an M1 Max."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1080p: o perfil como está, 1920x1080. É o conjunto com que os números foram medidos num M1 Max."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p: o perfil como está, 1920x1080. É o conjunto com que os números foram medidos num M1 Max."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1080p: профиль как есть, 1920x1080. Это набор, на котором сняты цифры на M1 Max."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p: профиль как есть, 1920x1080. Это набор, на котором сняты цифры на M1 Max."
           }
         }
       }
     },
-    "main.resolution.note.720" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p is being checked."
+    "main.resolution.note.720": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p is being checked."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p está em verificação."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p está em verificação."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p проверяется."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p проверяется."
           }
         }
       }
     },
-    "paths.cache" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Caches"
+    "paths.cache": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Caches"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Caches"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Caches"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Кэши"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Кэши"
           }
         }
       }
     },
-    "paths.cache.note" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. A folder of your own — the first run is cold."
+    "paths.cache.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. A folder of your own — the first run is cold."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. Pasta própria — a primeira execução é fria."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. Pasta própria — a primeira execução é fria."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. Своя папка — первый забег холодный."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_CACHE_DIR: shaders, pipelines, images, shader-containers. Своя папка — первый забег холодный."
           }
         }
       }
     },
-    "paths.cache.placeholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "default: %LOCALAPPDATA%\\victory\\cache in the prefix"
+    "paths.cache.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "default: %LOCALAPPDATA%\\victory\\cache in the prefix"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "padrão: %LOCALAPPDATA%\\victory\\cache no prefixo"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "padrão: %LOCALAPPDATA%\\victory\\cache no prefixo"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "по умолчанию: %LOCALAPPDATA%\\victory\\cache в префиксе"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "по умолчанию: %LOCALAPPDATA%\\victory\\cache в префиксе"
           }
         }
       }
     },
-    "paths.choose" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose…"
+    "paths.choose": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose…"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Escolher…"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escolher…"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Выбрать…"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выбрать…"
           }
         }
       }
     },
-    "paths.clear" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Clear: the switch is not passed"
+    "paths.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear: the switch is not passed"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Limpar: a flag não é passada"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limpar: a flag não é passada"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Очистить: флаг не передаётся"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Очистить: флаг не передаётся"
           }
         }
       }
     },
-    "paths.data" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Data"
+    "paths.data": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dados"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dados"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Данные"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Данные"
           }
         }
       }
     },
-    "paths.data.no_saves" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; no saves folder yet."
+    "paths.data.no_saves": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; no saves folder yet."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; ainda não há pasta saves."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; ainda não há pasta saves."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; папки saves пока нет."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; папки saves пока нет."
           }
         }
       }
     },
-    "paths.data.placeholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "default: %LOCALAPPDATA%\\victory\\data in the prefix"
+    "paths.data.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "default: %LOCALAPPDATA%\\victory\\data in the prefix"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "padrão: %LOCALAPPDATA%\\victory\\data no prefixo"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "padrão: %LOCALAPPDATA%\\victory\\data no prefixo"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "по умолчанию: %LOCALAPPDATA%\\victory\\data в префиксе"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "по умолчанию: %LOCALAPPDATA%\\victory\\data в префиксе"
           }
         }
       }
     },
-    "paths.data.saves" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves found: %ld."
+    "paths.data.saves": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves found: %ld."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; saves encontrados: %ld."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; saves encontrados: %ld."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; найдено сохранений: %ld."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; найдено сохранений: %ld."
           }
         }
       }
     },
-    "paths.exe" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game executable *"
+    "paths.exe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game executable *"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Executável do jogo *"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Executável do jogo *"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Путь к exe игры *"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Путь к exe игры *"
           }
         }
       }
     },
-    "paths.exe.placeholder" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game executable — required"
+    "paths.exe.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game executable — required"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Executável do jogo — obrigatório"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Executável do jogo — obrigatório"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Путь к exe игры — обязательно"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Путь к exe игры — обязательно"
           }
         }
       }
     },
-    "paths.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Paths"
+    "paths.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paths"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Caminhos"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Caminhos"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Пути"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пути"
           }
         }
       }
     },
-    "preset.count" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "switches set: %ld"
+    "preset.count": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "switches set: %ld"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "flags definidas: %ld"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "flags definidas: %ld"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "задано флагов: %ld"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "задано флагов: %ld"
           }
         }
       }
     },
-    "preset.extra_flags" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Extra flags…"
+    "preset.extra_flags": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extra flags…"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flags extras…"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Flags extras…"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Extra flags…"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extra flags…"
           }
         }
       }
     },
-    "preset.provisional" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This preset is provisional: it will be settled in a later version."
+    "preset.provisional": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This preset is provisional: it will be settled in a later version."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esta predefinição é provisória: será fechada numa versão posterior."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta predefinição é provisória: será fechada numa versão posterior."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Этот пресет предварительный: его состав определится в следующих версиях."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Этот пресет предварительный: его состав определится в следующих версиях."
           }
         }
       }
     },
-    "preset.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Flag preset"
+    "preset.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Flag preset"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Predefinição de flags"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Predefinição de flags"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Пресет флагов"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пресет флагов"
           }
         }
       }
     },
-    "run.blocked" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cannot start: %1$@ — %2$@"
+    "run.blocked": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot start: %1$@ — %2$@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Não dá para iniciar: %1$@ — %2$@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não dá para iniciar: %1$@ — %2$@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Нельзя: %1$@ — %2$@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нельзя: %1$@ — %2$@"
           }
         }
       }
     },
-    "run.copy_command" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copy the command"
+    "run.copy_command": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy the command"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copiar o comando"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copiar o comando"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Скопировать команду"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скопировать команду"
           }
         }
       }
     },
-    "run.exit" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The script ended: code %ld"
+    "run.exit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The script ended: code %ld"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O script terminou: código %ld"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O script terminou: código %ld"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Скрипт закончил: код %ld"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скрипт закончил: код %ld"
           }
         }
       }
     },
-    "run.failed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not start: %@"
+    "run.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not start: %@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Não foi possível iniciar: %@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível iniciar: %@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Не удалось запустить: %@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось запустить: %@"
           }
         }
       }
     },
-    "run.open_logs" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open the logs folder"
+    "run.open_logs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the logs folder"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Abrir a pasta de logs"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir a pasta de logs"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Открыть папку логов"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Открыть папку логов"
           }
         }
       }
     },
-    "run.play" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Play"
+    "run.play": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Jogar"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jogar"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Играть"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Играть"
           }
         }
       }
     },
-    "run.running" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Running…"
+    "run.running": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running…"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Rodando…"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rodando…"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Идёт…"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Идёт…"
           }
         }
       }
     },
-    "run.stop" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Stop"
+    "run.stop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Parar"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parar"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Остановить"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Остановить"
           }
         }
       }
     },
-    "run.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Launch"
+    "run.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Launch"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Execução"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Execução"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Запуск"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Запуск"
           }
         }
       }
     },
-    "settings.language" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Interface language"
+    "settings.language": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface language"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Idioma da interface"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idioma da interface"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Язык интерфейса"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Язык интерфейса"
           }
         }
       }
     },
-    "settings.language.note" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Numbers that go into the game's environment are always written with a decimal point, in any language."
+    "settings.language.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Numbers that go into the game's environment are always written with a decimal point, in any language."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Números que vão para o ambiente do jogo são sempre escritos com ponto, em qualquer idioma."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Números que vão para o ambiente do jogo são sempre escritos com ponto, em qualquer idioma."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Числа, которые уходят в окружение игры, всегда пишутся с точкой, на любом языке."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Числа, которые уходят в окружение игры, всегда пишутся с точкой, на любом языке."
           }
         }
       }
     },
-    "settings.language.system" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "As the system (%@)"
+    "settings.language.system": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As the system (%@)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Como no sistema (%@)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Como no sistema (%@)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Как в системе (%@)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Как в системе (%@)"
           }
         }
       }
     },
-    "settings.repo" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Repository folder"
+    "settings.repo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository folder"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pasta do repositório"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta do repositório"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Папка репозитория"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка репозитория"
           }
         }
       }
     },
-    "settings.repo.note" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The built checkout with tools/macos/forjavi-play.sh. Found by itself when ZverDVD runs from the checkout's build folder; choose it once for a copy in Applications."
+    "settings.repo.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The built checkout with tools/macos/forjavi-play.sh. Found by itself when ZverDVD runs from the checkout's build folder; choose it once for a copy in Applications."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O checkout compilado com tools/macos/forjavi-play.sh. É encontrado sozinho quando o ZverDVD roda da pasta build do checkout; escolha-o uma vez para uma cópia em Aplicativos."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O checkout compilado com tools/macos/forjavi-play.sh. É encontrado sozinho quando o ZverDVD roda da pasta build do checkout; escolha-o uma vez para uma cópia em Aplicativos."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Собранный репозиторий с tools/macos/forjavi-play.sh. Находится сам, если ZverDVD запущен из папки build репозитория; для копии в «Программах» выберите его один раз."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Собранный репозиторий с tools/macos/forjavi-play.sh. Находится сам, если ZverDVD запущен из папки build репозитория; для копии в «Программах» выберите его один раз."
           }
         }
       }
     },
-    "time.help.formula" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "speed = min(1, step × fps)"
+    "time.help.formula": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "speed = min(1, step × fps)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "velocidade = min(1, passo × fps)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "velocidade = min(1, passo × fps)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "скорость = min(1, шаг × fps)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "скорость = min(1, шаг × fps)"
           }
         }
       }
     },
-    "time.help.fps" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Your average fps:"
+    "time.help.fps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your average fps:"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Seu fps médio:"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seu fps médio:"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ваш средний fps:"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ваш средний fps:"
           }
         }
       }
     },
-    "time.help.fps.invalid" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Type a number above zero."
+    "time.help.fps.invalid": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Type a number above zero."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Digite um número maior que zero."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Digite um número maior que zero."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Введите число больше нуля."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Введите число больше нуля."
           }
         }
       }
     },
-    "time.help.practice" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A smaller value — smoother and slower in heavy scenes: driving is steadier, but timers, physics and AI fall behind the clock. A larger one — honest time, but more loading per frame, and a lower fps in heavy places."
+    "time.help.practice": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A smaller value — smoother and slower in heavy scenes: driving is steadier, but timers, physics and AI fall behind the clock. A larger one — honest time, but more loading per frame, and a lower fps in heavy places."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Valor menor — mais suave e mais lento nas cenas pesadas: a direção fica mais regular, mas timers, física e IA ficam atrás do relógio. Valor maior — tempo real de verdade, mas mais carregamento por quadro, e o fps cai nos trechos pesados."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valor menor — mais suave e mais lento nas cenas pesadas: a direção fica mais regular, mas timers, física e IA ficam atrás do relógio. Valor maior — tempo real de verdade, mas mais carregamento por quadro, e o fps cai nos trechos pesados."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Меньшее значение — плавнее и медленнее в тяжёлых сценах: езда ровнее, но таймеры, физика и ИИ отстают от часов. Большее — честное время, но за кадр приходится больше подгрузки, и в тяжёлых местах fps ниже."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Меньшее значение — плавнее и медленнее в тяжёлых сценах: езда ровнее, но таймеры, физика и ИИ отстают от часов. Большее — честное время, но за кадр приходится больше подгрузки, и в тяжёлых местах fps ниже."
           }
         }
       }
     },
-    "time.help.practice.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "In practice"
+    "time.help.practice.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In practice"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Na prática"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Na prática"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "На практике"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "На практике"
           }
         }
       }
     },
-    "time.help.result" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "At %1$@ fps: %2$@"
+    "time.help.result": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "At %1$@ fps: %2$@"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Com %1$@ fps: %2$@"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Com %1$@ fps: %2$@"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "При %1$@ fps: %2$@"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "При %1$@ fps: %2$@"
           }
         }
       }
     },
-    "time.help.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game-time slow-down: VICTORY_TIME_STEP_MAX"
+    "time.help.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game-time slow-down: VICTORY_TIME_STEP_MAX"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Desaceleração do tempo: VICTORY_TIME_STEP_MAX"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desaceleração do tempo: VICTORY_TIME_STEP_MAX"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Замедление времени: VICTORY_TIME_STEP_MAX"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Замедление времени: VICTORY_TIME_STEP_MAX"
           }
         }
       }
     },
-    "time.help.what" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The longest step of game time a frame counts. While a frame is shorter than the step, game time runs with the clock. When a frame is longer, the game counts only the step, and time slows down."
+    "time.help.what": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The longest step of game time a frame counts. While a frame is shorter than the step, game time runs with the clock. When a frame is longer, the game counts only the step, and time slows down."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O maior passo de tempo de jogo por quadro. Enquanto o quadro for mais curto que o passo, o tempo do jogo anda como o real. Se o quadro for mais longo, o jogo conta só o passo, e o tempo desacelera."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O maior passo de tempo de jogo por quadro. Enquanto o quadro for mais curto que o passo, o tempo do jogo anda como o real. Se o quadro for mais longo, o jogo conta só o passo, e o tempo desacelera."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Наибольший шаг игрового времени за кадр. Пока кадр короче этого шага, игровое время идёт как реальное. Если кадр длиннее, игра засчитывает только шаг, и время замедляется."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Наибольший шаг игрового времени за кадр. Пока кадр короче этого шага, игровое время идёт как реальное. Если кадр длиннее, игра засчитывает только шаг, и время замедляется."
           }
         }
       }
     },
-    "time.stop.console" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "As on the console (1/15 s, default)"
+    "time.stop.console": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As on the console (1/15 s, default)"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Como no console (1/15 s, padrão)"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Como no console (1/15 s, padrão)"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Как на консоли (1/15 с, по умолчанию)"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Как на консоли (1/15 с, по умолчанию)"
           }
         }
       }
     },
-    "time.stop.seconds" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ s"
+    "time.stop.seconds": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ s"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ s"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ s"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ с"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ с"
           }
         }
       }
     },
-    "time.summary.default" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game time slows down below %1$@ fps: the game's own limit, as on the console. ZverDVD passes nothing (VICTORY_TIME_STEP_MAX unset)."
+    "time.summary.default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game time slows down below %1$@ fps: the game's own limit, as on the console. ZverDVD passes nothing (VICTORY_TIME_STEP_MAX unset)."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O tempo do jogo desacelera abaixo de %1$@ fps: o limite do próprio jogo, como no console. O ZverDVD não passa nada (VICTORY_TIME_STEP_MAX não definido)."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O tempo do jogo desacelera abaixo de %1$@ fps: o limite do próprio jogo, como no console. O ZverDVD não passa nada (VICTORY_TIME_STEP_MAX não definido)."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Игровое время замедляется ниже %1$@ fps: это штатный предел игры, как на консоли. ZverDVD ничего не передаёт (VICTORY_TIME_STEP_MAX не задан)."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игровое время замедляется ниже %1$@ fps: это штатный предел игры, как на консоли. ZverDVD ничего не передаёт (VICTORY_TIME_STEP_MAX не задан)."
           }
         }
       }
     },
-    "time.summary.passed" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game time slows down below %1$@ fps. Passes VICTORY_TIME_STEP_MAX=%2$@."
+    "time.summary.passed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game time slows down below %1$@ fps. Passes VICTORY_TIME_STEP_MAX=%2$@."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "O tempo do jogo desacelera abaixo de %1$@ fps. Passa VICTORY_TIME_STEP_MAX=%2$@."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O tempo do jogo desacelera abaixo de %1$@ fps. Passa VICTORY_TIME_STEP_MAX=%2$@."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Игровое время замедляется ниже %1$@ fps. Передаётся VICTORY_TIME_STEP_MAX=%2$@."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игровое время замедляется ниже %1$@ fps. Передаётся VICTORY_TIME_STEP_MAX=%2$@."
           }
         }
       }
     },
-    "time.title" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Game-time slow-down"
+    "time.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Game-time slow-down"
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Desaceleração do tempo"
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desaceleração do tempo"
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Замедление времени"
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Замедление времени"
           }
         }
       }
     },
-    "warning.cache_dir" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A cache folder of your own: its shader and pipeline cache is empty, so the first run is cold (compiling). The bridge then turns on its own Metal archive cache."
+    "warning.cache_dir": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cache folder of your own: its shader and pipeline cache is empty, so the first run is cold (compiling). The bridge then turns on its own Metal archive cache."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pasta de caches própria: o cache de shaders e pipelines nela está vazio, a primeira execução será fria (compilação). A ponte então liga o seu cache de arquivos Metal."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta de caches própria: o cache de shaders e pipelines nela está vazio, a primeira execução será fria (compilação). A ponte então liga o seu cache de arquivos Metal."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Своя папка кэшей: кэш шейдеров и пайплайнов в ней пуст, первый забег будет холодным (компиляция). Мост при этом включает свой кэш Metal-архивов."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Своя папка кэшей: кэш шейдеров и пайплайнов в ней пуст, первый забег будет холодным (компиляция). Мост при этом включает свой кэш Metal-архивов."
           }
         }
       }
     },
-    "warning.requires" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@: needs %2$@ — %3$@."
+    "warning.requires": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@: needs %2$@ — %3$@."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@: precisa de %2$@ — %3$@."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@: precisa de %2$@ — %3$@."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@: нужен %2$@ — %3$@."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@: нужен %2$@ — %3$@."
           }
         }
       }
     },
-    "warning.series_x" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X has not been tested on the M1 Max: more title memory (10 + 3.5 GiB). Experimental."
+    "warning.series_x": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X has not been tested on the M1 Max: more title memory (10 + 3.5 GiB). Experimental."
           }
         },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X não foi testado no M1 Max: mais memória do título (10 + 3,5 GiB). Experimental."
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X não foi testado no M1 Max: mais memória do título (10 + 3,5 GiB). Experimental."
           }
         },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Series X на M1 Max не проверялась: больше памяти тайтла (10 + 3,5 ГиБ). Экспериментально."
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Series X на M1 Max не проверялась: больше памяти тайтла (10 + 3,5 ГиБ). Экспериментально."
           }
         }
       }
     }
   },
-  "version" : "1.0"
+  "version": "1.0"
 }
