@@ -2764,6 +2764,18 @@ fn holding_slot(address: u64, len: u64) -> usize {
     ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) ^ len.max(1)) as usize & 255
 }
 
+thread_local! {
+    /// mac (log only): this thread's [`buffer_holding`] calls that its own
+    /// table of answers did not hold, so far.
+    static HOLDING_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// mac (log only): the calling thread's [`buffer_holding`] calls that were
+/// looked up under the map's lock, so far.
+pub(crate) fn holding_misses() -> u64 {
+    HOLDING_MISSES.with(std::cell::Cell::get)
+}
+
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len.max(1))?;
@@ -2792,6 +2804,8 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     if let Some(res) = cached {
         return res;
     }
+    // mac (log only, `VICTORY_ARGS_STATS=1` reads it): looked up under the map's lock.
+    HOLDING_MISSES.with(|m| m.set(m.get().wrapping_add(1)));
     let res = {
         let map = buffers_read();
         let lowest = end.saturating_sub(BIG_THRESHOLD);

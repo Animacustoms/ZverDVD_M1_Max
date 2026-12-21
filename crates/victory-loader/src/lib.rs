@@ -96,6 +96,10 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
 pub use tls::title_tls_index;
+pub use tls::{
+    direct_asked as tls_direct_asked, direct_selftest as tls_direct_selftest, fill_other_threads as tls_direct_fill_other_threads,
+    set_direct_key as set_tls_direct_key,
+};
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, in_title_image};
 #[cfg(windows)]

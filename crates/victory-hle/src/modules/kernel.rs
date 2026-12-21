@@ -406,7 +406,7 @@ pub(crate) fn module() -> HleModule {
         hle_export!(SetUnhandledExceptionFilter),
         hle_export!(SuspendThread),
     ];
-    // `VICTORY_THREAD_PRIORITY=title|title_ds|log`: the title's thread
+    // `VICTORY_THREAD_PRIORITY=title|title_ds|log|idle|record`: the title's thread
     // priorities pass through us; otherwise they go to the host as before.
     if super::priority::bound() {
         use super::priority::{GetThreadPriority, SetThreadPriority};
@@ -667,6 +667,77 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_TLS_DIRECT` with the Metal bridge's key (`victory_loader`'s
+    /// `tls`): what title code reads at `gs:[8 * key]` is the key's value
+    /// as the system has it; a load in place yields where this thread's
+    /// block's address is, on this thread and on one started after, whose
+    /// value the loader's thread callback wrote; a check thunk counts a
+    /// compare and nothing amiss, and counts an empty value apart.
+    #[test]
+    #[cfg(windows)]
+    fn the_titles_thread_local_reads_go_by_the_bridges_key() {
+        let name = "the_titles_thread_local_reads_go_by_the_bridges_key";
+        let Some(key) = victory_gpu::metal_tls_key() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // (Once for the process; this exe's own static TLS has index 0.)
+        if let Err(why) = victory_loader::set_tls_direct_key(key) {
+            assert_eq!(why, "a key is given already");
+        }
+        // The block's address as title code finds it without the switch: `[gs:58h][0]`.
+        let block = || {
+            let array: *const usize;
+            // SAFETY: reads TEB.ThreadLocalStoragePointer, then its first element.
+            unsafe {
+                std::arch::asm!("mov {}, gs:[0x58]", out(reg) array);
+                array.read()
+            }
+        };
+        let (yielded, counts) = victory_loader::tls_direct_selftest(0).unwrap();
+        assert_ne!(yielded, 0, "{name}: the thread that gave the key has no value");
+        assert_eq!(victory_gpu::metal_tls_key_value(None), Some(yielded as u64), "{name}: gs:[8 * key] is not the key's value");
+        // SAFETY: the word the key's value points to.
+        assert_eq!(unsafe { (yielded as *const usize).read() }, block(), "{name}: this thread's block");
+        assert_eq!(counts, [1, 0, 0], "{name}: one compare, nothing amiss");
+        let here = yielded;
+        std::thread::spawn(move || {
+            let (yielded, counts) = victory_loader::tls_direct_selftest(0).unwrap();
+            assert!(yielded != 0 && yielded != here, "{name}: a new thread has a word of its own ({yielded:#x})");
+            // SAFETY: as above.
+            assert_eq!(unsafe { (yielded as *const usize).read() }, block(), "{name}: a new thread's block");
+            assert_eq!(counts, [1, 0, 0], "{name}: a new thread");
+            // Its value emptied the system's way: read as empty in place, and counted so by the thunk.
+            assert_eq!(victory_gpu::metal_tls_key_value(Some(0)), Some(0));
+            let (yielded, counts) = victory_loader::tls_direct_selftest(0).unwrap();
+            assert_eq!((yielded, counts), (0, [1, 0, 1]), "{name}: an empty value");
+        })
+        .join()
+        .unwrap();
+        // A thread whose value is empty (as one that was there before the key) has it written from
+        // another thread, through the gs base its block names.
+        let (emptied, written) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(victory_gpu::metal_tls_key_value(Some(0)), Some(0));
+                emptied.wait();
+                written.wait();
+                let (yielded, counts) = victory_loader::tls_direct_selftest(0).unwrap();
+                assert_ne!(yielded, 0, "{name}: the value was not written from the other thread");
+                assert_eq!(victory_gpu::metal_tls_key_value(None), Some(yielded as u64));
+                // SAFETY: the word the key's value points to.
+                assert_eq!(unsafe { (yielded as *const usize).read() }, block(), "{name}: the thread's own block");
+                assert_eq!(counts, [1, 0, 0]);
+            });
+            emptied.wait();
+            let (wrote, left) = victory_loader::tls_direct_fill_other_threads();
+            println!("{name}: written for {wrote} threads from this one, {left} left");
+            // (The other thread goes on first: it fails by itself if nothing was written for it.)
+            written.wait();
+            assert!(wrote >= 1, "{name}: no thread's value written ({left} left)");
+        });
+    }
+
     use super::*;
 
     /// A thread of ours (started outside any title image) is not stopped

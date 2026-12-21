@@ -47,6 +47,19 @@
 //!   frames (a thread of ours turns them when the halves turn), and the
 //!   line has each thread's orders, submits and processor time by half.
 //!
+//! - mac: `record` (Timur's specification of 21 December, N-529): a thread
+//!   of the title's at normal that starts a command list's recording runs
+//!   above normal from then on (31 -> 36 on macOS); `GetThreadPriority`
+//!   still answers normal for it. In a profile of 20 December the title's
+//!   13 threads at normal were its recording workers, ready for 155 ms a
+//!   frame and on a core for 97. A thread at another priority is left as
+//!   it is (the main recording thread is above normal already), and once
+//!   the title sets such a thread's priority itself it has what the title
+//!   asks. With `VICTORY_METAL_AB=record` only in every other 64 frames.
+//!   Every 5 s a line: the threads lifted, each with its priority as macOS
+//!   has it. Our own threads at normal (streaming's workers, the XMA
+//!   decoder, rayon's) are then under those threads.
+//!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
 
@@ -66,20 +79,23 @@ pub struct Mode {
     pub log: bool,
     /// The title's idle threads (-15) run at lowest (-2).
     pub idle: bool,
+    /// The title's threads at normal that record command lists run above normal.
+    pub record: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
 pub(crate) const ABOVE_NORMAL: i32 = 1;
+pub(crate) const NORMAL: i32 = 0;
 /// `THREAD_PRIORITY_IDLE` and `THREAD_PRIORITY_LOWEST`.
 pub(crate) const IDLE: i32 = -15;
 pub(crate) const LOWEST: i32 = -2;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming, log: false, idle: false }
+    Mode { title, streaming, log: false, idle: false, record: false }
 }
 
-/// The switch's value: `title`, `title_ds`, `ds`, `log` or `idle`; anything
-/// else is off.
+/// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle` or
+/// `record`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
@@ -88,6 +104,7 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
         Some("log") => Mode { log: true, ..Mode::default() },
         // (What `log` says is said with it: its line is how it is read.)
         Some("idle") => Mode { log: true, idle: true, ..Mode::default() },
+        Some("record") => Mode { record: true, ..Mode::default() },
         _ => Mode::default(),
     }
 }
@@ -103,10 +120,16 @@ pub(crate) fn mode() -> Mode {
                 streaming = mode.streaming,
                 log = mode.log,
                 idle = mode.idle,
+                record = mode.record,
                 halves = halves_of(mode).is_some(),
                 "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
-                 streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2)"
+                 streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2); \
+                 record = the title's threads at normal that record command lists at above normal"
             );
+        }
+        #[cfg(windows)]
+        if mode.record {
+            victory_gpu::on_title_recording(host::recording);
         }
         mode
     })
@@ -114,11 +137,13 @@ pub(crate) fn mode() -> Mode {
 
 /// Whose lift `ab` (`VICTORY_METAL_AB`) asks for by halves with `mode`: the
 /// priority the title asks that is lifted in half B alone (`idle`: -15,
-/// `title`: below normal); none, every lift is always.
+/// `title`: below normal; `record`: normal, which is what its threads have
+/// and no ask of the title's is lifted from); none, every lift is always.
 fn halves_named(mode: Mode, ab: Option<&str>) -> Option<i32> {
     match ab.map(str::trim) {
         Some("idle") if mode.idle => Some(IDLE),
         Some("title") if mode.title => Some(BELOW_NORMAL),
+        Some("record") if mode.record => Some(NORMAL),
         _ => None,
     }
 }
@@ -139,6 +164,7 @@ fn halves() -> Option<i32> {
             Some("title") if !mode().title => {
                 tracing::warn!("VICTORY_METAL_AB=title does nothing: its switch (VICTORY_THREAD_PRIORITY=title or title_ds) is off")
             }
+            Some("record") if !mode().record => tracing::warn!("VICTORY_METAL_AB=record does nothing: its switch (VICTORY_THREAD_PRIORITY=record) is off"),
             _ => {}
         }
         halves_of(mode())
@@ -173,6 +199,8 @@ fn read_back(now: i32, asked: Option<i32>) -> i32 {
     match asked {
         Some(BELOW_NORMAL) if now == ABOVE_NORMAL => BELOW_NORMAL,
         Some(IDLE) if now == LOWEST => IDLE,
+        // (`record`: a thread listed with normal is one lifted from it.)
+        Some(NORMAL) if now == ABOVE_NORMAL => NORMAL,
         _ => now,
     }
 }
@@ -193,7 +221,7 @@ fn half_words(halves: &Halves) -> String {
 
 /// Whether the title's priorities pass through us.
 pub(crate) fn bound() -> bool {
-    mode().title || mode().log
+    mode().title || mode().log || mode().record
 }
 
 /// Under `log`: the calling thread ordered a read, or (`submit`) sent what
@@ -259,7 +287,7 @@ mod host {
     /// `SYNCHRONIZE`: the right to wait for a thread's end.
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    use super::{ABOVE_NORMAL, Halves, LOWEST, Mode, given_in, half_words, halves, mode, read_back};
+    use super::{ABOVE_NORMAL, Halves, LOWEST, Mode, NORMAL, given_in, half_words, halves, mode, read_back};
 
     /// A thread given (or, by halves, at times given) another priority than
     /// the title asked.
@@ -274,6 +302,20 @@ mod host {
         /// thread that ended is never mistaken for one made after it
         /// (Timur's review of 18 December).
         handle: usize,
+        /// `record`: lifted for its recording, from normal (`asked`), not
+        /// at an ask of the title's.
+        record: bool,
+    }
+
+    impl Lifted {
+        /// What the thread has in half B (`half_b`) or A.
+        fn given(&self, half_b: bool) -> i32 {
+            if self.record {
+                if half_b { ABOVE_NORMAL } else { NORMAL }
+            } else {
+                given_in(mode(), self.asked, half_b)
+            }
+        }
     }
 
     impl Drop for Lifted {
@@ -343,7 +385,7 @@ mod host {
         });
         for t in list.iter().filter(|t| t.handle != 0) {
             // SAFETY: a handle of ours to a living thread.
-            unsafe { set(t.handle as *mut c_void, given_in(mode(), t.asked, half_b)) };
+            unsafe { set(t.handle as *mut c_void, t.given(half_b)) };
         }
     }
 
@@ -369,13 +411,17 @@ mod host {
                 if turned && handle == 0 {
                     tracing::warn!(thread = id, asked, "VICTORY_METAL_AB (idle, title): no handle to the thread; it stays as set now");
                 }
-                list.push(Lifted { id, asked, handle });
+                list.push(Lifted { id, asked, handle, record: false });
             }
             if turned {
                 turn_with_the_halves();
             }
         }
         drop(list);
+        if ok != 0 && id != 0 {
+            // (`record`: the title set it itself, so it is of the lifted no more.)
+            recorders().remove(&id);
+        }
         if mode.log && ok != 0 && id != 0 {
             watched(|w| w.entry(id).or_default().asked = Some(asked));
         }
@@ -392,6 +438,116 @@ mod host {
             );
         }
         ok
+    }
+
+    /// `record`: the threads lifted for their recording, each with its
+    /// priority as macOS has it (base, current) as it last read it itself.
+    static RECORDERS: Mutex<Option<HashMap<u32, Option<[u32; 2]>>>> = Mutex::new(None);
+
+    fn recorders() -> impl std::ops::DerefMut<Target = HashMap<u32, Option<[u32; 2]>>> {
+        struct Held(std::sync::MutexGuard<'static, Option<HashMap<u32, Option<[u32; 2]>>>>);
+        impl std::ops::Deref for Held {
+            type Target = HashMap<u32, Option<[u32; 2]>>;
+            fn deref(&self) -> &Self::Target {
+                self.0.as_ref().expect("made below")
+            }
+        }
+        impl std::ops::DerefMut for Held {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                self.0.as_mut().expect("made below")
+            }
+        }
+        let mut held = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
+        held.get_or_insert_default();
+        Held(held)
+    }
+
+    /// `record` (`victory_gpu::on_title_recording`): the calling thread, one
+    /// of the title's, starts a command list's recording, for the first
+    /// time (`first`) or the 64th since it was last told. At the first, a
+    /// thread at normal is given above normal (in half B alone by halves,
+    /// `VICTORY_METAL_AB=record`) and listed; a thread at anything else is
+    /// left. At the others a listed thread reads its priority as macOS has
+    /// it, for the line.
+    pub(super) fn recording(first: bool) {
+        // SAFETY: plain calls on the calling thread.
+        let (me, id) = unsafe { (GetCurrentThread(), GetCurrentThreadId()) };
+        if first {
+            let mut list = lifted();
+            // SAFETY: as above.
+            if unsafe { get(me) } != NORMAL {
+                return;
+            }
+            let by_halves = halves() == Some(NORMAL);
+            let given = if lifted_now(NORMAL) { ABOVE_NORMAL } else { NORMAL };
+            // SAFETY: as above.
+            if unsafe { set(me, given) } == 0 {
+                tracing::warn!(thread = id, "VICTORY_THREAD_PRIORITY=record: a recording thread was not lifted");
+                return;
+            }
+            // SAFETY: this thread's own number; null if refused.
+            let handle = if by_halves { (unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) }) as usize } else { 0 };
+            if by_halves && handle == 0 {
+                tracing::warn!(thread = id, "VICTORY_METAL_AB=record: no handle to the thread; it stays as set now");
+            }
+            // (A thread that ended and whose number this one has is listed no more.)
+            list.retain(|t| t.id != id);
+            list.push(Lifted { id, asked: NORMAL, handle, record: true });
+            drop(list);
+            if by_halves {
+                turn_with_the_halves();
+            }
+            recorders().insert(id, victory_gpu::metal_thread_mac_priority());
+            record_line();
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+                tracing::info!(thread = id, given, "VICTORY_THREAD_PRIORITY=record: a thread of the title's at normal started recording");
+            }
+        } else if let Some(mac) = recorders().get_mut(&id) {
+            *mac = victory_gpu::metal_thread_mac_priority();
+        }
+    }
+
+    /// `record`'s words for the line: how many threads are lifted and each
+    /// with its priority as macOS has it, by number.
+    pub(super) fn record_words(mut threads: Vec<(u32, Option<[u32; 2]>)>) -> String {
+        threads.sort_unstable();
+        let each: Vec<String> = threads
+            .iter()
+            .map(|(id, mac)| mac.map_or(format!("{id} (mac not read)"), |[base, current]| format!("{id} (mac {base}/{current})")))
+            .collect();
+        format!("VICTORY_THREAD_PRIORITY=record (5 s): recording threads lifted {}: {}", each.len(), each.join(", "))
+    }
+
+    /// Starts the thread that says `record`'s line every 5 s; a thread
+    /// that is gone is of the lifted no more.
+    fn record_line() {
+        static LINE: std::sync::Once = std::sync::Once::new();
+        LINE.call_once(|| {
+            let line = || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let mut threads = recorders();
+                    threads.retain(|&id, _| {
+                        // SAFETY: a thread's number; null if there is none. The handle is closed once.
+                        unsafe {
+                            let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, id);
+                            let lives = !handle.is_null() && WaitForSingleObject(handle, 0) != WAIT_OBJECT_0;
+                            if !handle.is_null() {
+                                CloseHandle(handle);
+                            }
+                            lives
+                        }
+                    });
+                    let words = record_words(threads.iter().map(|(&id, &mac)| (id, mac)).collect());
+                    drop(threads);
+                    tracing::info!("{words}");
+                }
+            };
+            if std::thread::Builder::new().name("victory record priorities".into()).spawn(line).is_err() {
+                tracing::warn!("VICTORY_THREAD_PRIORITY=record: its line's thread did not start");
+            }
+        });
     }
 
     pub(super) fn get_priority(thread: *mut c_void) -> i32 {
@@ -643,6 +799,65 @@ mod tests {
         assert_eq!((halves_named(title, Some(" title ")), halves_named(parse(Some("title_ds")), Some("title"))), (Some(BELOW_NORMAL), Some(BELOW_NORMAL)));
         assert_eq!((halves_named(title, Some("idle")), halves_named(idle, Some("title")), halves_named(title, None)), (None, None, None));
         assert_eq!((halves_named(idle, Some("idle")), halves_named(Mode::default(), Some("title"))), (Some(IDLE), None));
+    }
+
+    #[test]
+    fn record_is_a_value_of_its_own() {
+        let record = parse(Some("record"));
+        assert_eq!(record, Mode { record: true, ..Mode::default() });
+        // No ask of the title's is given otherwise with it.
+        for asked in [IDLE, LOWEST, BELOW_NORMAL, NORMAL, ABOVE_NORMAL, 2, 15] {
+            assert_eq!((given_in(record, asked, true), given_in(record, asked, false)), (asked, asked));
+        }
+        assert_eq!((halves_named(record, Some("record")), halves_named(record, Some("title"))), (Some(NORMAL), None));
+        assert_eq!(halves_named(parse(Some("title")), Some("record")), None);
+        // A thread lifted from normal reads back normal; one the title set above normal itself is not listed.
+        assert_eq!((read_back(ABOVE_NORMAL, Some(NORMAL)), read_back(ABOVE_NORMAL, None), read_back(NORMAL, Some(NORMAL))), (NORMAL, ABOVE_NORMAL, NORMAL));
+    }
+
+    /// `record`: a thread at normal that starts recording runs above normal
+    /// and reads back normal; one at another priority is left; and what the
+    /// title asks later is what the thread has.
+    #[test]
+    #[cfg(windows)]
+    fn a_recording_thread_at_normal_runs_above_normal() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority as real};
+        if std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "record") {
+            println!("SKIPPED a_recording_thread_at_normal_runs_above_normal: by halves (VICTORY_METAL_AB=record) the frame's half says which");
+            return;
+        }
+        let record = parse(Some("record"));
+        std::thread::spawn(move || {
+            // SAFETY: the pseudo-handle and number of this thread.
+            let (me, id) = unsafe { (GetCurrentThread(), GetCurrentThreadId()) };
+            host::recording(true);
+            // SAFETY: as above.
+            assert_eq!((unsafe { real(me) }, host::get_priority(me)), (ABOVE_NORMAL, NORMAL));
+            host::recording(false);
+            assert!(host::record_words(vec![(id, None)]).ends_with(&format!("lifted 1: {id} (mac not read)")));
+            // The title's own ask undoes it.
+            assert_ne!(host::set_priority(record, me, BELOW_NORMAL), 0);
+            // SAFETY: as above.
+            assert_eq!((unsafe { real(me) }, host::get_priority(me)), (BELOW_NORMAL, BELOW_NORMAL));
+            assert_ne!(host::set_priority(record, me, ABOVE_NORMAL), 0);
+            assert_eq!(host::get_priority(me), ABOVE_NORMAL, "the title's own +1 reads back as +1");
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(|| {
+            // SAFETY: the pseudo-handle of this thread.
+            let me = unsafe { GetCurrentThread() };
+            assert_ne!(host::set_priority(Mode::default(), me, 2), 0);
+            host::recording(true);
+            // SAFETY: as above.
+            assert_eq!((unsafe { real(me) }, host::get_priority(me)), (2, 2), "a thread not at normal is left");
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            host::record_words(vec![(9, Some([36, 36])), (4, Some([31, 36]))]),
+            "VICTORY_THREAD_PRIORITY=record (5 s): recording threads lifted 2: 4 (mac 31/36), 9 (mac 36/36)"
+        );
     }
 
     /// By halves (`VICTORY_THREAD_PRIORITY=title` with

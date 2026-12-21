@@ -1570,6 +1570,16 @@ impl Recording {
         let t = &translated.host;
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
+        // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
+        let mut probe = super::arg_stats::begin(
+            compute,
+            stage,
+            std::sync::Arc::as_ptr(shader) as usize,
+            self.roots[roots_i].iter().enumerate().filter_map(|(at, root)| match root {
+                Root::Table(handle) => Some((at, *handle)),
+                _ => None,
+            }),
+        );
         if out.capacity() < 192 {
             out.reserve(192 - out.len());
         }
@@ -1582,6 +1592,8 @@ impl Recording {
                 continue;
             }
             let index = index as u32;
+            let part_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
+            let part_kind = if matches!(param.kind, ParamKind::Constants { .. }) { super::arg_stats::CONSTANTS } else { super::arg_stats::VIEWS };
             match param.kind {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
@@ -1690,6 +1702,9 @@ impl Recording {
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
                             let cap: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 256 << 20 };
+                            if let Some(probe) = &mut probe {
+                                probe.root_view();
+                            }
                             let len = crate::shadow::buffer_holding(address, 1)
                                 .map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
                             crate::metal::pages::name_holding(address, len);
@@ -1743,7 +1758,11 @@ impl Recording {
                     out.extend(gpu.to_le_bytes());
                 }
             }
+            if let Some(probe) = &mut probe {
+                probe.part(part_kind, part_started);
+            }
         }
+        let tables_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
         // The stage's static samplers' table, after its parameters
         // (`descriptor::metal::static_sampler_table`).
         if p.layout.root.samplers.iter().any(|s| seen(s.visibility)) {
@@ -1781,14 +1800,22 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if twin.needs_mirror(index, at) {
+                    let dirty = twin.needs_mirror(index, at);
+                    if let Some(probe) = &mut probe {
+                        probe.checked(dirty);
+                    }
+                    if dirty {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
+                            let mirror_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
                             if !dirty_heap.is_empty() {
                                 self.mirror_slots(prev, &mut dirty_heap);
                                 dirty_heap.clear();
                             } else {
                                 self.mirror_slots(prev, &mut dirty_stack[..dirty_len]);
+                            }
+                            if let Some(probe) = &mut probe {
+                                probe.part(super::arg_stats::MIRROR, mirror_started);
                             }
                             dirty_len = 0;
                         }
@@ -1814,11 +1841,18 @@ impl Recording {
             }
         }
         if let Some(twin) = dirty_twin {
+            let mirror_started = probe.as_ref().and_then(super::arg_stats::Probe::clock);
             if !dirty_heap.is_empty() {
                 self.mirror_slots(twin, &mut dirty_heap);
             } else if dirty_len > 0 {
                 self.mirror_slots(twin, &mut dirty_stack[..dirty_len]);
             }
+            if let Some(probe) = &mut probe {
+                probe.part(super::arg_stats::MIRROR, mirror_started);
+            }
+        }
+        if let Some(probe) = &mut probe {
+            probe.part(super::arg_stats::TABLES, tables_started);
         }
         true
     }
@@ -2709,6 +2743,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac (`VICTORY_THREAD_PRIORITY=record`): the thread starts a recording; nothing without the switch.
+    crate::title_recording();
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
     let reset_cpu = crate::metal::frame_thread::recording_processor();
     with_state(this, |r| {

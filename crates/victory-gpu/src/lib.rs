@@ -143,6 +143,8 @@ mod sync_workers;
 #[cfg(windows)]
 mod exception_stats;
 pub mod object;
+// mac: a sleep that makes no timer (`VICTORY_SLEEP_PLAIN=1`).
+pub mod pause;
 pub mod pipeline;
 #[cfg(windows)]
 mod placement;
@@ -357,6 +359,58 @@ pub fn metal_thread_cpu_ns() -> Option<u64> {
 /// (`victory_hle`'s `VICTORY_THREAD_PRIORITY=idle`).
 pub fn ab_half_b() -> bool {
     frame::half_b(frame::current())
+}
+
+/// mac (`VICTORY_TLS_DIRECT`, `victory_loader::tls`): a pthread key of the
+/// process's own, made by the Metal bridge: under this Wine the title's
+/// code reads the key's value on its thread as `gs:[8 * key]`. Asked before
+/// the title's image is loaded, so the bridge is loaded for it alone (no
+/// device is made); `None` without the Metal backend or its library.
+#[cfg(windows)]
+pub fn metal_tls_key() -> Option<u32> {
+    if !metal::on() {
+        return None;
+    }
+    static KEY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| metal::bridge::Bridge::load().ok()?.tls_key(0, 0).map(|(key, _)| key))
+}
+
+/// Tests of `VICTORY_TLS_DIRECT` outside this crate: the calling thread's
+/// value of [`metal_tls_key`] as the system has it, set first if `set`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn metal_tls_key_value(set: Option<u64>) -> Option<u64> {
+    let bridge = metal::bridge::Bridge::load().ok()?;
+    if let Some(value) = set {
+        bridge.tls_key(1, value)?;
+    }
+    bridge.tls_key(2, 0).map(|(_, value)| value)
+}
+
+/// mac: what [`on_title_recording`] was given.
+static TITLE_RECORDING: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// mac: `told` is called on a thread of the title's when it first starts a
+/// command list's recording (with `true`), and at every 64th start after
+/// (with `false`): for a switch outside this crate that goes by the
+/// recording threads (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record`).
+/// Given once; nothing is counted until it is.
+pub fn on_title_recording(told: fn(bool)) {
+    let _ = TITLE_RECORDING.set(told);
+}
+
+/// mac: the calling thread starts a command list's recording
+/// ([`on_title_recording`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn title_recording() {
+    let Some(told) = TITLE_RECORDING.get() else { return };
+    thread_local! {
+        static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = STARTS.with(|s| s.replace(s.get().wrapping_add(1)));
+    if n % 64 == 0 {
+        told(n == 0);
+    }
 }
 
 /// mac: the calling thread's priority as macOS has it, base and current

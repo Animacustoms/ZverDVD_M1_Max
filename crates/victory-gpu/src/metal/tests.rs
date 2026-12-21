@@ -2844,6 +2844,55 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
     assert_eq!(own[3], 120_000);
 }
 
+/// `VICTORY_METAL_PRESENT_ONE_PASS=1`: the picture with the overlay drawn
+/// in its own pass is within 1 of 255 a channel of the overlay drawn in a
+/// second pass over it (the picture is blended before it is rounded to the
+/// surface's 8 bits, not after), scaled up and at the picture's own size;
+/// at that size the five taps read give the bits the five samples give.
+/// `VICTORY_METAL_UPSCALER_PACK=bits`: the packed word made from the
+/// number's bits is the logarithm's, but for colours whose largest channel
+/// is at a power of two, where the two words are of neighbouring exponents
+/// and unpack to the same colour within a step of the 9-bit mantissa.
+#[test]
+fn the_overlay_in_the_pictures_pass_and_the_packing_by_bits_give_the_same_picture() {
+    let Some(m) = bridge("the_overlay_in_the_pictures_pass_and_the_packing_by_bits_give_the_same_picture") else { return };
+    let ask = |[w, h]: [u64; 2], [tw, th]: [u64; 2], [ow, oh]: [u64; 2]| {
+        let mut a = bridge::PresentTestArgs { w, h, tw, th, ow, oh, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::PresentTest, &mut a) };
+        a
+    };
+    let scaled = ask([320, 180], [416, 234], [0, 0]);
+    if scaled.ok == 0 {
+        println!("SKIPPED the_overlay_in_the_pictures_pass_and_the_packing_by_bits_give_the_same_picture: VICTORY_METAL_PRESENT_SHARP=0, or the passes did not build");
+        return;
+    }
+    println!("scaled {scaled:?}");
+    assert!(scaled.one <= 1, "one pass against two, scaled: {} of 255", scaled.one);
+    // An overlay of another size than the surface (the title's interface layer is of its own size): it is
+    // sampled by its own size in the one pass as in the second of two.
+    for (picture, target, overlay) in [([320, 180], [416, 234], [1280, 720]), ([416, 234], [416, 234], [320, 180]), ([416, 234], [416, 234], [1920, 1080])] {
+        let other = ask(picture, target, overlay);
+        println!("overlay {overlay:?} on {target:?}: {other:?}");
+        assert!(other.ok == 1 && other.one <= 1, "an overlay of {overlay:?} on {target:?}: {} of 255", other.one);
+        if picture == target {
+            assert_eq!((other.exact, other.one_exact), (0, 0), "an overlay of {overlay:?} on {target:?}");
+        }
+    }
+    // At the picture's own size, the sizes of the title's outputs and of the window fitted to the screen among them.
+    let mut same = scaled;
+    for size in [[416, 234], [1664, 936], [1720, 938], [1920, 1080]] {
+        same = ask(size, size, [0, 0]);
+        println!("same size {size:?}: {same:?}");
+        assert!(same.ok == 1 && same.one <= 1, "one pass against two at {size:?}: {} of 255", same.one);
+        assert_eq!(same.exact, 0, "{size:?}: the picture read is not the picture sampled");
+        assert_eq!(same.one_exact, 0, "{size:?}: one pass read is not one pass sampled");
+    }
+    // The packing: over 60,000 colours; a word may differ only as far as a step of the mantissa (1/256 of the top channel).
+    assert!(same.pack_n >= 60_000, "{same:?}");
+    assert!(same.pack_ppm <= 4_000, "the two packings unpack {} millionths apart", same.pack_ppm);
+}
+
 /// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
 /// picture is held for whole refreshes of the display, the number nearest to
 /// the switch's share of half the title's frame time (not the most that fit

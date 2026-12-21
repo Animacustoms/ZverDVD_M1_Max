@@ -303,7 +303,7 @@ impl Queue {
         }
         let queue = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms.into()));
+            victory_gpu::pause::sleep(Duration::from_millis(delay_ms.into()));
             queue.deliver_delayed(port, id);
         });
         S_OK

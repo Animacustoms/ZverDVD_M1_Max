@@ -165,7 +165,7 @@ pub(crate) extern "system" fn wait(
     let (tick, wait) = next_tick(kind, limit);
     let (hr, sleep) = if wait > limit { (TIMEOUT, limit) } else { (S_OK, wait) };
     let timed = sleeps::on().then(Instant::now);
-    std::thread::sleep(sleep);
+    crate::pause::sleep(sleep);
     if let Some(at) = timed {
         sleeps::note(kind, sleep, at.elapsed());
     }

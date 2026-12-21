@@ -862,6 +862,10 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (log only): which pipelines the draws and dispatches of `skipped_unmade` were of.
+            if let Some(line) = crate::pipeline::unmade_line() {
+                tracing::info!("metal: {line}");
+            }
             // mac (log only): the writes the guards do not see, and those whose second marking had nothing to mark again.
             let [ended, unchanged] = crate::watch::take_writes_ended();
             tracing::info!(
@@ -870,6 +874,18 @@ impl Metal {
                 share = format_args!("{:.0}%", if ended > 0 { unchanged as f64 * 100.0 / ended as f64 } else { 0.0 }),
                 "metal: guard writes ended (no tracker took pages, no alias link made, no tracker added meanwhile)"
             );
+            // mac (`VICTORY_GUARD_WRITING_LEAN`): the ends not marked once more, or (`=check`) those that should not have been.
+            if let Some(line) = crate::watch::take_lean(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_ARGS_STATS=1`, log only): what the draws' arguments took, by part.
+            if let Some(line) = crate::list::arg_stats::line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
+            if let Some(line) = crate::descriptor::metal::direct_line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
                 tracing::info!("metal: {line}");

@@ -388,10 +388,97 @@ static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// reason).
 pub(crate) fn note_left_out(p: &Pending) {
     match state(p) {
-        None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
-        Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
-        Some(true) => return,
+        None => {
+            LEFT_OUT[0].fetch_add(1, Ordering::Relaxed);
+            unmade::note(p);
+        }
+        Some(false) => {
+            LEFT_OUT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(true) => {}
     };
+}
+
+/// mac (log only): which pipelines the draws and dispatches left out for
+/// one not made yet were of (the frame line's `skipped_unmade` gives their
+/// number alone). A pipeline is named by its programs' hashes as the
+/// `shader translated` lines print them. The first [`unmade::SAID`]
+/// of a run (a pipeline new to its window) are said as they come; [`unmade::line`] gives those
+/// of the window for a line beside the frame summary.
+pub(crate) mod unmade {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::Pending;
+
+    /// Pipelines said at their first draw left out.
+    pub(super) const SAID: u32 = 16;
+    /// Pipelines a window's line names (those with the most draws left out).
+    const NAMED: usize = 8;
+    /// Pipelines a window keeps apart; the draws of others are counted together.
+    const KEPT: usize = 256;
+
+    /// The window's pipelines by the address of their state, with their
+    /// name and draws left out; and the draws of those past [`KEPT`].
+    static WINDOW: Mutex<Option<(HashMap<usize, (String, u64)>, u64)>> = Mutex::new(None);
+    static FIRST: AtomicU32 = AtomicU32::new(0);
+
+    /// `p`'s programs: `<stage> <hash>` of each, in the title's order.
+    pub(super) fn name(p: &Pending) -> String {
+        let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        if names.is_empty() { "no program".into() } else { names.join(", ") }
+    }
+
+    /// A draw or dispatch was left out for `p`, not made yet.
+    pub(super) fn note(p: &Pending) {
+        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let (seen, others) = window.get_or_insert_with(Default::default);
+        let at = std::ptr::from_ref(p) as usize;
+        if let Some(entry) = seen.get_mut(&at) {
+            entry.1 += 1;
+            return;
+        }
+        if seen.len() >= KEPT {
+            *others += 1;
+            return;
+        }
+        let name = name(p);
+        if FIRST.load(Ordering::Relaxed) < SAID {
+            let n = FIRST.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                n,
+                queued = p.queued.load(Ordering::Relaxed),
+                taken = p.taken.load(Ordering::Relaxed),
+                "metal: a draw or dispatch left out, its pipeline not made yet (said {SAID} times in a run): {name}"
+            );
+        }
+        seen.insert(at, (name, 1));
+    }
+
+    /// The window's line and a new window: the pipelines with the most
+    /// draws and dispatches left out, `None` if none was.
+    pub(crate) fn line() -> Option<String> {
+        let (seen, others) = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        text(seen.into_values().collect(), others)
+    }
+
+    pub(super) fn text(mut seen: Vec<(String, u64)>, others: u64) -> Option<String> {
+        if seen.is_empty() {
+            return None;
+        }
+        let all: u64 = seen.iter().map(|(_, n)| n).sum::<u64>() + others;
+        let pipelines = seen.len();
+        seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let named: Vec<String> = seen.iter().take(NAMED).map(|(name, n)| format!("{n} [{name}]")).collect();
+        let rest = if pipelines > NAMED || others > 0 { "; the rest not named" } else { "" };
+        Some(format!(
+            "draws and dispatches left out since the last line, their pipeline not made yet: {all} of {pipelines} pipelines{}; \
+             the most: {}{rest}",
+            if others > 0 { format!(" and of others past {KEPT}") } else { String::new() },
+            named.join(", ")
+        ))
+    }
 }
 
 /// The draws and dispatches [`note_left_out`] counted since the last call:
@@ -777,6 +864,23 @@ mod tests {
         note_left_out(&p);
         assert_eq!(take_left_out(), [0, 1], "refused");
         assert_eq!(take_left_out(), [0, 0], "taken");
+    }
+
+    #[test]
+    fn the_unmade_line_names_the_pipelines_with_the_most_left_out() {
+        assert_eq!(unmade::text(Vec::new(), 0), None);
+        let seen = vec![("pixel aa".to_string(), 2), ("compute cc".to_string(), 7), ("pixel bb".to_string(), 2)];
+        assert_eq!(
+            unmade::text(seen, 0).as_deref(),
+            Some(
+                "draws and dispatches left out since the last line, their pipeline not made yet: 11 of 3 pipelines; \
+                 the most: 7 [compute cc], 2 [pixel aa], 2 [pixel bb]"
+            )
+        );
+        let many: Vec<(String, u64)> = (0..9).map(|i| (format!("pixel {i}"), 1)).collect();
+        let line = unmade::text(many, 3).unwrap();
+        assert!(line.contains(": 12 of 9 pipelines and of others past 256; the most: 1 [pixel 0], "), "{line}");
+        assert!(line.ends_with("1 [pixel 7]; the rest not named"), "{line}");
     }
 
     /// A pipeline made while a draw waits for it ends the wait, and what

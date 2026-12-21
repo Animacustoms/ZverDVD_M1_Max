@@ -678,7 +678,8 @@ pub(crate) fn render(
         running,
         whole,
         scale,
-        40,
+        // mac: with `VICTORY_PROFILE_TOP=<n>` the n hottest functions (40 at least).
+        functions_listed(std::env::var("VICTORY_PROFILE_TOP").ok().as_deref()),
         &function_name,
     );
 
@@ -946,6 +947,14 @@ pub(crate) fn render(
     out
 }
 
+/// mac: how many functions the whole process's list names: 40, or with
+/// `VICTORY_PROFILE_TOP=<n>` n if it is more (the list of the session 7
+/// profile ended at 1.64 ms a frame, with 62 of our code's 143 ms named).
+/// Read when the report is written, after the sampling: no cost to the run.
+fn functions_listed(top: Option<&str>) -> usize {
+    top.and_then(|v| v.trim().parse::<usize>().ok()).map_or(40, |n| n.max(40))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1008,15 @@ mod tests {
         ]);
         let names: Vec<_> = m.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["a.dll", "c.dll"]);
+    }
+
+    #[test]
+    fn the_functions_list_is_as_long_as_asked_and_forty_at_least() {
+        assert_eq!(functions_listed(None), 40);
+        assert_eq!(functions_listed(Some("")), 40);
+        assert_eq!(functions_listed(Some("8")), 40);
+        assert_eq!(functions_listed(Some(" 400 ")), 400);
+        assert_eq!(functions_listed(Some("many")), 40);
     }
 
     #[test]

@@ -1448,6 +1448,13 @@ pub(crate) fn take_left_out() -> [u64; 2] {
     make::take_left_out()
 }
 
+/// mac (log only): the pipelines those of `skipped_unmade` were of since
+/// the last call, by their programs' hashes (`make::unmade`).
+#[cfg(windows)]
+pub(crate) fn unmade_line() -> Option<String> {
+    make::unmade::line()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

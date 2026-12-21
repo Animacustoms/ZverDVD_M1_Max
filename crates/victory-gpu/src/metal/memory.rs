@@ -2332,7 +2332,7 @@ fn wait_until(
             return Ended::Failed;
         }
         if before > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::pause::sleep(std::time::Duration::from_millis(1));
             if started.elapsed() > give_up {
                 return Ended::GaveUp;
             }
