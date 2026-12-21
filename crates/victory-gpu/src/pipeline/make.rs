@@ -270,6 +270,38 @@ fn parse_wait_ms(v: Option<&str>) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(500, |ms| ms.min(500))
 }
 
+/// mac (from WinMac #456, ae923b5 by munder6, and its 5a3113f: 100 ms;
+/// GPL-3.0): `VICTORY_COMPUTE_WAIT_MS` (100; 0 to 1000), the waiting a
+/// frame is allowed for compute pipelines still being made, apart from the
+/// allowance of the others ([`budget`]). A dispatch left out because its
+/// pipeline is not made yet feeds passes that come later (skinning, the
+/// faces' blend shapes): with a cold cache and the short
+/// `VICTORY_PIPELINE_WAIT_MS` of the measured set, heads and faces were
+/// missing until the pipelines were made. `0`: one allowance for all, as
+/// before. A compute pipeline never gets less than the others: where this
+/// is no more than their allowance (the 500 ms without the other switch),
+/// it waits with them as before.
+fn compute_budget(p: &Pending) -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = parse_compute_wait_ms(std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().as_deref());
+        tracing::info!(ms, "VICTORY_COMPUTE_WAIT_MS: waiting allowed per frame for compute pipelines still being made (0: with the others)");
+        ms
+    });
+    compute_allowance(p.graphics.is_some(), p.screen, crate::metal::on(), budget().as_millis() as u64, ms).map(Duration::from_millis)
+}
+
+fn parse_compute_wait_ms(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(100, |ms| ms.min(1000))
+}
+
+/// The allowance of its own a pipeline has (ms), if any: a compute pipeline
+/// that is no pass over the screen, on Metal, where `compute_ms` is more
+/// than the allowance of the others (`general_ms`).
+fn compute_allowance(graphics: bool, screen: bool, metal: bool, general_ms: u64, compute_ms: u64) -> Option<u64> {
+    (!graphics && !screen && metal && compute_ms > general_ms).then_some(compute_ms)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -402,6 +434,12 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     if p.screen && wait_long(p) {
+        return;
+    }
+    // mac (`VICTORY_COMPUTE_WAIT_MS`): a compute pipeline's own allowance, counted apart.
+    if let Some(allowed) = compute_budget(p) {
+        static COMPUTE: FrameWait = FrameWait::new();
+        wait_within(p, frame, allowed, &COMPUTE);
         return;
     }
     static FRAME: FrameWait = FrameWait::new();
@@ -828,6 +866,25 @@ mod tests {
 
 #[cfg(test)]
 mod wait_ms_tests {
+    #[test]
+    fn a_compute_pipeline_has_an_allowance_of_its_own_only_where_it_is_more() {
+        use super::{compute_allowance, parse_compute_wait_ms};
+        assert_eq!(parse_compute_wait_ms(None), 100);
+        assert_eq!(parse_compute_wait_ms(Some(" 250 ")), 250);
+        assert_eq!(parse_compute_wait_ms(Some("0")), 0);
+        assert_eq!(parse_compute_wait_ms(Some("9000")), 1000);
+        assert_eq!(parse_compute_wait_ms(Some("x")), 100);
+        // The measured set's 5 ms for the others: a compute pipeline waits up to 100.
+        assert_eq!(compute_allowance(false, false, true, 5, 100), Some(100));
+        // Without the other switch (500 ms for all) and with 0: with the others, as before.
+        assert_eq!(compute_allowance(false, false, true, 500, 100), None);
+        assert_eq!(compute_allowance(false, false, true, 5, 0), None);
+        // A draw's pipeline, a pass over the screen, and the D3D12 host: as before.
+        assert_eq!(compute_allowance(true, false, true, 5, 100), None);
+        assert_eq!(compute_allowance(false, true, true, 5, 100), None);
+        assert_eq!(compute_allowance(false, false, false, 5, 100), None);
+    }
+
     #[test]
     fn parse_wait_ms() {
         assert_eq!(super::parse_wait_ms(None), 500);

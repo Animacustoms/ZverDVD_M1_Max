@@ -862,6 +862,31 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (log only): the writes the guards do not see, and those whose second marking had nothing to mark again.
+            let [ended, unchanged] = crate::watch::take_writes_ended();
+            tracing::info!(
+                a_frame = format_args!("{:.1}", ended as f64 / frames),
+                with_nothing_changed_since_they_opened = format_args!("{:.1}", unchanged as f64 / frames),
+                share = format_args!("{:.0}%", if ended > 0 { unchanged as f64 * 100.0 / ended as f64 } else { 0.0 }),
+                "metal: guard writes ended (no tracker took pages, no alias link made, no tracker added meanwhile)"
+            );
+            // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
+            if let Some(line) = crate::descriptor::metal::kept_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (log only): dispatches recorded with no groups, which still end a pass and take an encoder.
+            let [empty, ended] = crate::list::metal::take_empty_dispatches();
+            tracing::info!(
+                a_frame = format_args!("{:.1}", empty as f64 / frames),
+                ending_a_pass = format_args!("{:.1}", ended as f64 / frames),
+                "metal: direct dispatches of no groups recorded (each takes a compute encoder)"
+            );
+            // mac: submissions of texture uploads that failed, in a line of their own (the summary's
+            // fields stay as the tools that read them know them); none, no line.
+            let failed = queue::upload_errors();
+            if failed > 0 {
+                tracing::warn!(failed, "metal: submissions of texture uploads failed since the start (their textures were not updated)");
+            }
             if crate::pipeline::mesh_pull() {
                 // (made, compute pipeline refused, render pipeline refused), and the
                 // mesh pipelines without a variant by reason.

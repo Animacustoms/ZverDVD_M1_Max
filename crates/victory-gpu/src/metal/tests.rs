@@ -2845,29 +2845,37 @@ fn present_gaps_count_for_the_picture_that_ends_them() {
 }
 
 /// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
-/// picture is held for whole refreshes of the display, the most that fit in
-/// the switch's share of half the title's frame time, and the display is
+/// picture is held for whole refreshes of the display, the number nearest to
+/// the switch's share of half the title's frame time (not the most that fit
+/// in it: the owner's session 6), and the display is
 /// asked for half a refresh less (it rounds up; asking for the share of
 /// half the frame as it is made 27.5 ms into 33.3 at 120 Hz, and a pair
 /// longer than the frame: the owner's session 5). The frame time taken is
 /// the middle one of three, which one long frame does not move.
 #[test]
-fn a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame() {
-    let Some(m) = bridge("a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame") else { return };
+fn a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame() {
+    let Some(m) = bridge("a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame") else { return };
     let ask = |dt: f64, hz: f64, share: f64| {
         let mut a = bridge::FgPaceTestArgs { dt, step: if hz > 0.0 { 1.0 / hz } else { 0.0 }, share, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
         (a.steps, (a.hold * 1e6).round() as u64)
     };
-    // 55 ms a frame at 120 Hz: 27.5 ms holds 3 refreshes (25 ms), asked as 2.5 (20.833 ms); two pictures fit the frame.
+    // 55 ms a frame at 120 Hz: 27.5 ms is nearest to 3 refreshes (25 ms), asked as 2.5 (20.833 ms).
     assert_eq!(ask(0.055, 120.0, 1.0), (3, 20_833));
-    assert_eq!(ask(0.0588, 120.0, 1.0), (3, 20_833), "29.4 ms is not yet 4");
-    assert_eq!(ask(0.050, 120.0, 1.0), (3, 20_833), "25 ms is 3 whole ones");
+    // The frames of the owner's session 6, 48 to 54 ms: three throughout (rounded down, two below 50 ms).
+    assert_eq!(ask(0.048, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.050, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.054, 120.0, 1.0), (3, 20_833));
+    assert_eq!(ask(0.0588, 120.0, 1.0), (4, 29_167), "29.4 ms is nearer to 33.3 than to 25");
+    assert_eq!(ask(0.058, 120.0, 1.0), (3, 20_833), "29 ms is not");
+    assert_eq!(ask(0.041, 120.0, 1.0), (2, 12_500), "20.5 ms is nearer to 16.7");
     assert_eq!(ask(0.067, 120.0, 1.0), (4, 29_167));
-    assert_eq!(ask(0.055, 120.0, 0.5), (1, 4_167), "half the share: 13.75 ms");
-    assert_eq!(ask(0.055, 60.0, 1.0), (1, 8_333), "at 60 Hz one refresh fits in 27.5 ms");
-    assert_eq!(ask(0.030, 60.0, 1.0), (0, 0), "not one fits: no hold");
+    assert_eq!(ask(0.055, 120.0, 0.5), (2, 12_500), "half the share: 13.75 ms");
+    assert_eq!(ask(0.055, 60.0, 1.0), (2, 25_000), "at 60 Hz 27.5 ms is nearer to two refreshes");
+    assert_eq!(ask(0.045, 60.0, 1.0), (1, 8_333));
+    assert_eq!(ask(0.030, 60.0, 1.0), (1, 8_333), "15 ms is nearer to one than to none");
+    assert_eq!(ask(0.016, 60.0, 1.0), (0, 0), "less than half a refresh: no hold");
     assert_eq!(ask(0.055, 120.0, 0.0), (0, 0), "off");
     assert_eq!(ask(0.055, 0.0, 1.0), (0, 0), "no refresh known");
     assert_eq!(ask(0.0, 120.0, 1.0), (0, 0));
@@ -2882,6 +2890,70 @@ fn a_generated_picture_is_held_for_whole_refreshes_within_half_the_frame() {
     assert_eq!(mid([0.180, 0.056, 0.055]), 0.056);
     assert_eq!(mid([0.055, 0.070, 0.071]), 0.070, "a change that stays is taken with its second frame");
     assert_eq!(mid([0.05, 0.05, 0.05]), 0.05);
+}
+
+/// mac (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): whether a
+/// pipeline's dispatches are left out is read from a table without the lock,
+/// and says what the list walked under the lock says (the way it was found
+/// until 20 December), after every listing and letting go: of handles that
+/// share a slot, of one listed twice and let go once, of ones that went and
+/// came back, and of 0 and 1, which the table keeps for its own marks.
+#[test]
+fn a_pipeline_whose_dispatches_are_left_out_is_found_without_the_lock_as_under_it() {
+    let Some(m) = bridge("a_pipeline_whose_dispatches_are_left_out_is_found_without_the_lock_as_under_it") else { return };
+    let ask = |op: u64, handle: u64| {
+        let mut a = bridge::SkipTestArgs { op, handle, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::SkipTest, &mut a) };
+        assert_eq!(a.fast, a.listed, "op {op} of {handle:#x}: the table and the list differ");
+        a.fast == 1
+    };
+    // Odd numbers: no object's address, so no pipeline of another test's is one of them.
+    let handle = |i: u64| (i << 16 | 0x8001).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut model = std::collections::HashMap::<u64, u32>::new();
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..6000u64 {
+        let h = handle(next() % 300);
+        match next() % 5 {
+            // (Listed at most twice at once: 300 handles stay well inside the list's 1,024.)
+            0 | 1 if model.get(&h).copied().unwrap_or(0) < 2 => {
+                assert!(ask(0, h), "round {round}: listed and not found");
+                *model.entry(h).or_default() += 1;
+            }
+            2 | 3 => {
+                let left = model.get(&h).copied().unwrap_or(0).saturating_sub(1);
+                assert_eq!(ask(1, h), left > 0, "round {round}: let go, {left} of it left in the list");
+                if left == 0 {
+                    model.remove(&h);
+                } else {
+                    model.insert(h, left);
+                }
+            }
+            _ => assert_eq!(ask(2, h), model.contains_key(&h), "round {round}"),
+        }
+        // Another handle each round, listed or not.
+        let other = handle(round % 300);
+        assert_eq!(ask(2, other), model.contains_key(&other), "round {round}: {other:#x}");
+    }
+    // The marks' own values, and a handle never listed.
+    for h in [0u64, 1] {
+        assert!(!ask(2, h));
+        assert!(ask(0, h));
+        assert!(!ask(1, h));
+    }
+    assert!(!ask(2, handle(100_000)));
+    // Nothing of this test's is left for the dispatches of another's.
+    for (h, n) in model {
+        for left in (0..n).rev() {
+            assert_eq!(ask(1, h), left > 0);
+        }
+    }
 }
 
 /// mac (WinMac's #414, item 1, as it is with us): the bridge's scratch

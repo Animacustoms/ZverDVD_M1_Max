@@ -901,6 +901,11 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    /// mac: the texture memory's key ([`memory_key`]) with the address it
+    /// was made for, kept from the first asking ([`texture_memory_keyed`]):
+    /// the description does not change while the resource lives, and the
+    /// key was made again for every texture slot a heap sync writes.
+    key: std::sync::OnceLock<(u64, Option<MemoryKey>)>,
     /// Textures also live on the host GPU (decision 0007), made on first use
     /// ([`Resource::host`]); buffers do not yet. `None`: not made (yet, or
     /// given up by [`evict`]); `Some(None)`: the host refused it.
@@ -1401,6 +1406,30 @@ mod memory_key_tests {
         }
     }
 
+    /// mac: the key a resource keeps for its texture memory is the one made
+    /// from its address and description at every asking before, the first
+    /// time and after it; for textures of several shapes, formats and
+    /// layout fields.
+    #[cfg(windows)]
+    #[test]
+    fn a_resource_keeps_the_key_its_memory_and_description_give() {
+        let mut keyed = 0;
+        for (width, height, format, layout) in [(64u64, 64u32, 28u32, 1u32), (256, 128, 28, 0), (128, 128, 77, 0), (2048, 2048, 98, 0), (33, 17, 61, 1), (64, 64, 2, 1)] {
+            let texture = test_texture(width, height, format, layout);
+            let (memory, desc) = texture_memory(texture).expect("a texture");
+            let made = memory_key(memory as u64, &desc);
+            for asking in 0..3 {
+                let (m, d, key) = texture_memory_keyed(texture).expect("a texture");
+                assert_eq!(m, memory, "{width}x{height} format {format}");
+                assert_eq!(memory_key(m as u64, &d), made);
+                assert_eq!(key, made, "{width}x{height} format {format} layout {layout}, asking {asking}");
+            }
+            keyed += u32::from(made.is_some());
+        }
+        assert!(keyed >= 4, "{keyed} of the textures have a key");
+        assert!(texture_memory_keyed(std::ptr::null_mut()).is_none());
+    }
+
     /// mac: a texture memory's key holds the swizzle mode it held when a
     /// layout was built for it at every asking: for every format number and
     /// every layout field (the library's pick by the flags, linear, each
@@ -1816,6 +1845,24 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// [`texture_memory`] with the memory's key ([`memory_key`] of that address
+/// and description; `None` where it gives none), kept with the resource
+/// after the first asking. The key kept counts only for the address it was
+/// made for: at another (none is known to change) it is made as before.
+pub(crate) fn texture_memory_keyed(this: This) -> Option<(*const u8, ResourceDesc, Option<MemoryKey>)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let at = r.data().cast_const();
+    let (kept_at, kept) = *r.key.get_or_init(|| (at as u64, memory_key(at as u64, &r.desc)));
+    let key = if kept_at == at as u64 { kept } else { memory_key(at as u64, &r.desc) };
+    Some((at, r.desc, key))
 }
 
 /// A texture's description as words (the layout of placed views'
@@ -2578,6 +2625,7 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
+        key: std::sync::OnceLock::new(),
         #[cfg(windows)]
         host: std::sync::Mutex::new(None),
         // The clear value names the format too: format, then color or

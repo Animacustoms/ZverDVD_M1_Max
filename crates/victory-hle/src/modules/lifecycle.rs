@@ -214,6 +214,90 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     (left, top, w, h)
 }
 
+/// mac: `VICTORY_WINDOW_CLIENT=1` (off by default): the title's size is the
+/// size of what the window shows (its client area), not of the window with
+/// its frame and caption. The title asks for a window as large as its
+/// output, and the frame came out of the picture's room: an output of
+/// 1664x936 was shown in 1656x902, and one of 1920x1080, fitted to
+/// 1728x972, in 1720x938 (the swap chain stretches to whatever the window
+/// shows, so each was scaled, and 3 % more one way than the other). With
+/// the switch the window is the size asked plus its frame, and when that
+/// does not fit the work area the client area is scaled down in the
+/// title's proportions and the frame added to it. Centred in the work
+/// area. Not with `VICTORY_WINDOW_SECONDARY`.
+fn window_client() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CLIENT").is_some_and(|v| v != "0"))
+}
+
+/// What a window of `style` is larger by than its client area (width,
+/// height), by the system's own sum.
+fn frame_of(style: u32, ex_style: u32) -> Option<(i32, i32)> {
+    const PROBE: i32 = 1000;
+    let mut rect = RECT { left: 0, top: 0, right: PROBE, bottom: PROBE };
+    // SAFETY: `rect` is ours; the styles are the title's own.
+    let ok = unsafe { wm::AdjustWindowRectEx(&raw mut rect, style, 0, ex_style) };
+    let frame = (rect.right - rect.left - PROBE, rect.bottom - rect.top - PROBE);
+    (ok != 0 && frame.0 >= 0 && frame.1 >= 0).then_some(frame)
+}
+
+/// The window (with its frame) whose client area is `width` x `height`,
+/// or, where that does not fit `area`, the largest of those proportions
+/// that does. `None`: no size to go by, or the frame alone does not fit.
+fn fit_client(area: &RECT, width: i32, height: i32, frame: (i32, i32)) -> Option<(i32, i32)> {
+    let (aw, ah) = (area.right - area.left - frame.0, area.bottom - area.top - frame.1);
+    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 {
+        return None;
+    }
+    let (w, h) = if width <= aw && height <= ah {
+        (width, height)
+    } else if i64::from(width) * i64::from(ah) <= i64::from(height) * i64::from(aw) {
+        // The height decides (in whole numbers: the side that decides is the area's exactly).
+        ((i64::from(width) * i64::from(ah) / i64::from(height)) as i32, ah)
+    } else {
+        (aw, (i64::from(height) * i64::from(aw) / i64::from(width)) as i32)
+    };
+    (w > 0 && h > 0).then_some((w + frame.0, h + frame.1))
+}
+
+/// [`fit`] for `VICTORY_WINDOW_CLIENT=1`: the place and size of the window
+/// whose client area is the title's size, or as near as the work area (and
+/// `VICTORY_WINDOW_MAX`, a limit on the whole window as without the
+/// switch) lets it be. `None`: as without the switch.
+fn fit_to_client(style: u32, ex_style: u32, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    let frame = frame_of(style, ex_style)?;
+    let mut area = RECT::default();
+    // SAFETY: `area` receives the primary monitor's work area.
+    let known =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    if known == 0 {
+        return None;
+    }
+    let limit = window_limit();
+    let bounded = match limit {
+        Some((max_width, max_height)) => RECT {
+            left: 0,
+            top: 0,
+            right: (area.right - area.left).min(max_width),
+            bottom: (area.bottom - area.top).min(max_height),
+        },
+        None => area,
+    };
+    let (w, h) = fit_client(&bounded, width, height, frame)?;
+    tracing::info!(
+        width,
+        height,
+        window = ?(w, h),
+        client = ?(w - frame.0, h - frame.1),
+        ?frame,
+        ?limit,
+        "VICTORY_WINDOW_CLIENT=1: title window sized by what it shows"
+    );
+    let left = area.left + (area.right - area.left - w) / 2;
+    let top = area.top + (area.bottom - area.top - h) / 2;
+    Some((left, top, w, h))
+}
+
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
     let (width, height) = value.trim().split_once(['x', 'X'])?;
     let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
@@ -289,6 +373,8 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
             w,
             h,
         )
+    } else if let Some(placed) = window_client().then(|| fit_to_client(style, ex_style, width, height)).flatten() {
+        placed
     } else {
         fit(std::ptr::null_mut(), x, y, width, height)
     };
@@ -851,6 +937,25 @@ mod tests {
             fit_with_limit(&area, 1600, 1200, Some((1920, 1080))),
             (1440, 1080)
         );
+    }
+
+    /// `VICTORY_WINDOW_CLIENT=1`: the frame is added to the size asked, and
+    /// a window that does not fit keeps the title's proportions in what it
+    /// shows (the sizes of the owner's display: work area 1728x972, frame
+    /// 8 and 34).
+    #[test]
+    fn the_window_is_sized_by_what_it_shows_when_asked() {
+        let area = RECT { left: 0, top: 25, right: 1728, bottom: 997 };
+        let frame = (8, 34);
+        // 1664x936 fits with its frame: shown one to one.
+        assert_eq!(fit_client(&area, 1664, 936, frame), Some((1672, 970)));
+        // 1920x1080 does not: the height decides, 938 of 1080, and the width follows it (1667), not the area's 1720.
+        assert_eq!(fit_client(&area, 1920, 1080, frame), Some((1667 + 8, 938 + 34)));
+        // A wide one: the width decides.
+        assert_eq!(fit_client(&area, 3440, 1440, frame), Some((1720 + 8, 720 + 34)));
+        assert_eq!(fit_client(&area, 1280, 720, frame), Some((1288, 754)));
+        assert_eq!(fit_client(&area, 0, 720, frame), None);
+        assert_eq!(fit_client(&area, 1280, 720, (1728, 34)), None, "the frame alone fills the area");
     }
 
     #[test]

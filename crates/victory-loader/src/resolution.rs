@@ -46,6 +46,8 @@
 //!   2/3 on Series S. The fork also changes that one (`VICTORY_FFX_SCALE`),
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
 //!   count came back 0 and the title divided by it (+0x28f03e8).
+//!   mac: `VICTORY_FFX_SCALE` is back (off by default), see
+//!   [`FFX_SCALE_LOAD`]: the Metal upscaler goes by this path.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 //! - **Interface size.** With `VICTORY_OUTPUT` alone the interface (button
@@ -438,6 +440,75 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// mac: FidelityFX's render size method (+0x28ef680, slot 0x50 of its
+/// vtable at +0x6300b50): `vmovss xmm0, [+0x615d95c]`, the 2/3 it multiplies
+/// the output by when +0x75140 returns true (the 1.0 of +0x5fc6ed8
+/// otherwise). With `VICTORY_METAL_UPSCALER=metalfx` the title takes this
+/// path: its context says `max_render=1280x720` for a 1920x1080 output
+/// (runs n2 14.12), and `VICTORY_RENDER_SCALE` does not reach it. The 2/3
+/// at +0x615d95c is read by many other places, so the load is pointed at a
+/// scale of its own ([`FFX_SCALE_VALUE`]) instead of changing it.
+pub const FFX_SCALE_LOAD: Site = Site {
+    at: 0x28ef6b2,
+    what: "FidelityFX's render scale load",
+    bytes: &[0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03], // vmovss xmm0, [rip+0x386e2a2]
+};
+
+/// mac: the `.text` padding after the divide-clamp trampoline
+/// ([`DIV_TRAMP`]), where the scale [`FFX_SCALE_LOAD`] reads goes.
+pub const FFX_SCALE_VALUE: Site = Site {
+    at: 0x5f40980,
+    what: "FidelityFX's render scale",
+    bytes: &[0xcc; 4],
+};
+
+/// What goes at [`FFX_SCALE_LOAD`]: the same `vmovss`, reading
+/// [`FFX_SCALE_VALUE`].
+pub fn ffx_scale_load_code() -> Vec<u8> {
+    let mut c = FFX_SCALE_LOAD.bytes[..4].to_vec();
+    c.extend(rel(
+        FFX_SCALE_VALUE.at,
+        FFX_SCALE_LOAD.at + FFX_SCALE_LOAD.bytes.len(),
+    ));
+    c
+}
+
+/// mac: `VICTORY_FFX_SCALE=<s>`, FidelityFX's render scale in place of its
+/// 2/3, 0.5 to 1.0 (off by default). The fork's switch of the same name was
+/// left out of the port for Series S at 0.5 (a jitter phase count of 0, the
+/// title dividing by it at +0x28f03e8); here that divisor is clamped
+/// ([`DIV_ZERO`]) and, with the Metal upscaler, the phase count is answered
+/// by `victory_hle::modules::fidelityfx` (8 times the area ratio, at least 8;
+/// its "first jitter phase count asked" line).
+///
+/// `VICTORY_FFX_SCALE=<w>x<h>`: the render size itself, for the output
+/// asked (`VICTORY_OUTPUT`, else the settings' size), as
+/// `VICTORY_RENDER_SIZE` gives the title's own upscaler its size (and as
+/// WinMac's `WINMAC_RENDER_SIZE`): the scale is found that the title's
+/// multiply and truncation in `f32` turn into exactly that size. Typed as a
+/// number it is easy to miss by one: for 1280x720 of a 1664x936 output,
+/// 0.7692 and 0.76923 give 1279x719.
+pub fn asked_ffx_scale(output: Option<(u32, u32)>) -> Option<f32> {
+    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
+    let output = output.unwrap_or(SETTINGS_OUTPUT);
+    let s = parse_ffx_scale(&spec, output);
+    if s.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0, or <w>x<h> of the output's shape ({}x{}) at 0.5 to 1.0 of it",
+            output.0, output.1
+        );
+    }
+    s
+}
+
+/// 0.5 to 1.0, or `<w>x<h>` for `output`: the scale whose [`render_size`]
+/// is exactly that ([`parse_render_size`]), within the same bounds.
+pub fn parse_ffx_scale(spec: &str, output: (u32, u32)) -> Option<f32> {
+    let spec = spec.trim();
+    let s = if spec.contains(['x', 'X']) { parse_render_size(spec, output) } else { spec.parse::<f32>().ok() };
+    s.filter(|s| (0.5..=1.0).contains(s))
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -595,6 +666,24 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((
             vec![(&PICKER, picker_code(kind))],
             format!("returns {kind}"),
+        ));
+    }
+    if let Some(s) = asked_ffx_scale(output) {
+        let out = output.unwrap_or(SETTINGS_OUTPUT);
+        let (w, h) = render_size(out, s);
+        let line = format!(
+            "resolution: FidelityFX render scale {s} asked: {w}x{h} render for the {}x{} output when the title takes FidelityFX's path (written if the title's bytes match, lines below)",
+            out.0, out.1
+        );
+        tracing::info!("{line}");
+        println!("{line}");
+        // The value first, then the load that reads it.
+        asked.push((
+            vec![
+                (&FFX_SCALE_VALUE, s.to_le_bytes().to_vec()),
+                (&FFX_SCALE_LOAD, ffx_scale_load_code()),
+            ],
+            format!("{s}"),
         ));
     }
     // The divide-clamp: always on, so a small output that zeroes the
@@ -786,6 +875,61 @@ mod tests {
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+    }
+
+    /// `VICTORY_FFX_SCALE=<w>x<h>`: 1280x720 for the 1664x936 output comes
+    /// out exactly, as the title multiplies and truncates; the same typed
+    /// as a number to four or five places does not; a size of another
+    /// shape, above the output or under half of it is refused.
+    #[test]
+    fn the_ffx_scale_from_a_render_size_is_exact() {
+        let out = (1664, 936);
+        let s = parse_ffx_scale("1280x720", out).expect("a scale");
+        assert_eq!(render_size(out, s), (1280, 720));
+        assert!((0.5..=1.0).contains(&s));
+        for near in ["0.7692", "0.76923"] {
+            assert_eq!(render_size(out, parse_ffx_scale(near, out).unwrap()), (1279, 719), "{near}");
+        }
+        assert_eq!(render_size(out, parse_ffx_scale("0.7693", out).unwrap()), (1280, 720));
+        // The title's own 2/3 of 1080p, as a size. (Its 1109x624 of this output is no one scale's from the width:
+        // 1109/1664 of 936 is 623; that size is had by leaving the switch out.)
+        assert_eq!(render_size((1920, 1080), parse_ffx_scale("1280x720", (1920, 1080)).unwrap()), (1280, 720));
+        assert_eq!(parse_ffx_scale("1109x624", out), None);
+        assert_eq!(render_size(out, parse_ffx_scale(" 1664X936 ", out).unwrap()), out);
+        assert_eq!(parse_ffx_scale("1280x700", out), None, "another shape");
+        assert_eq!(parse_ffx_scale("1920x1080", out), None, "above the output");
+        assert_eq!(parse_ffx_scale("640x360", out), None, "under half");
+        assert_eq!(parse_ffx_scale("1280x", out), None);
+    }
+
+    #[test]
+    fn the_ffx_scale_codes() {
+        let len = FFX_SCALE_LOAD.bytes.len();
+        let disp = |c: &[u8]| i32::from_le_bytes(c[4..8].try_into().unwrap()) as i64;
+        // The title's load reads its 2/3 at +0x615d95c.
+        assert_eq!(
+            FFX_SCALE_LOAD.at as i64 + len as i64 + disp(FFX_SCALE_LOAD.bytes),
+            0x615d95c
+        );
+        // Ours: the same instruction, the same length, reading our value.
+        let c = ffx_scale_load_code();
+        assert_eq!(c.len(), len);
+        assert_eq!(c[..4], FFX_SCALE_LOAD.bytes[..4]);
+        assert_eq!(
+            FFX_SCALE_LOAD.at as i64 + len as i64 + disp(&c),
+            FFX_SCALE_VALUE.at as i64
+        );
+        // The value sits after the trampoline, aligned, inside the padding
+        // (`.text` ends at +0x5f40966, its raw size at +0x5f40a00).
+        assert!(FFX_SCALE_VALUE.at >= DIV_TRAMP.at + div_trampoline_code().len());
+        assert_eq!(FFX_SCALE_VALUE.at % 4, 0);
+        assert!(FFX_SCALE_VALUE.at + 4 <= 0x5f40a00);
+        let out = (1920, 1080);
+        assert_eq!(parse_ffx_scale("0.58", out), Some(0.58));
+        assert_eq!(parse_ffx_scale(" 1 ", out), Some(1.0));
+        assert_eq!(parse_ffx_scale("0.4", out), None);
+        assert_eq!(parse_ffx_scale("1.2", out), None);
+        assert_eq!(render_size((1920, 1080), 0.58), (1113, 626));
     }
 
     #[cfg(windows)]

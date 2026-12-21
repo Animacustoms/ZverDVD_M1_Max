@@ -756,6 +756,8 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
     for &page in &pages {
         g.holders.entry(page).or_default().push(changed.clone());
     }
+    // mac (log only): for a write under way ([`since_opening`]).
+    TRACKERS_ADDED.fetch_add(1, std::sync::atomic::Ordering::Release);
     drop(g);
     Some(Tracked {
         start,
@@ -1389,6 +1391,9 @@ impl Tracked {
             if pages_counting { whole.iter().copied().filter(|p| !g.protected.contains(p)).collect() } else { Vec::new() };
         let taken = protect_asked(&mut g, &whole, &mut unmapped, &asked);
         let newly: Vec<usize> = open_before.into_iter().filter(|p| g.protected.contains(p)).collect();
+        if !taken.is_empty() {
+            took();
+        }
         for &page in &taken {
             changed.remove(&page);
             self.changed.taken(page);
@@ -1486,6 +1491,7 @@ impl Tracked {
                 }
                 let t = reqs[k].0;
                 let mut changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                took();
                 for page in whole.iter().copied().filter(|p| taken.binary_search(p).is_ok()) {
                     changed.remove(&page);
                     t.changed.taken(page);
@@ -1613,6 +1619,7 @@ impl Tracked {
                 });
             if all {
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                took();
                 for &page in whole {
                     changed.remove(&page);
                     self.changed.taken(page);
@@ -1668,6 +1675,7 @@ impl Tracked {
             .copied()
             .filter(|p| !unguarded.contains(p) && !g.open.contains_key(p))
             .collect();
+        took();
         for page in protect(&mut g, &pages) {
             changed.remove(&page);
             self.changed.taken(page);
@@ -2101,6 +2109,50 @@ pub(crate) fn frame_done() {
     g.written_before = written;
 }
 
+/// mac (log only; the reviewer's specification of 21 December for a write's
+/// second pass): what may have changed between a [`Writing`]'s opening and
+/// its end so that its pages must be marked changed once more: the times a
+/// tracker took pages (their marks removed: [`Tracked::take`] and its
+/// kin), the alias links made ([`LINKS_MADE`]) and the trackers added
+/// (`track_as`). Stepped under the guard lock (the fast take under its read
+/// lock); a write reads the three at its opening and at its end under the
+/// same lock.
+static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRACKERS_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A tracker's marks were removed for pages it took.
+fn took() {
+    TAKES.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// The three counts now.
+fn since_opening() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Acquire;
+    [TAKES.load(Acquire), LINKS_MADE.load(Acquire), TRACKERS_ADDED.load(Acquire)]
+}
+
+/// Writes ended, and those of them with the three counts as at their
+/// opening, since the last [`take_writes_ended`].
+static WRITES_ENDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A write that opened at `opened` ends (the guard lock held).
+fn write_ended(opened: [u64; 3]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WRITES_ENDED[0].fetch_add(1, Relaxed);
+    if since_opening() == opened {
+        WRITES_ENDED[1].fetch_add(1, Relaxed);
+    }
+}
+
+/// mac (log only): the writes the guards do not see that ended since the
+/// last call ([`Writing`], and [`WritingRuns`] by run), and those of them
+/// during which no tracker took pages, no alias link was made and no
+/// tracker was added: whose second marking under the guard lock found, by
+/// these counts, nothing to mark again.
+pub(crate) fn take_writes_ended() -> [u64; 2] {
+    std::array::from_fn(|i| WRITES_ENDED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// A write into title memory the guards do not see, under way: its pages
 /// stay open (a tracker taking them meanwhile would guard them, and the
 /// kernel's write would fail) until it is dropped, which marks them changed
@@ -2111,6 +2163,8 @@ pub struct Writing {
     last: usize,
     /// The bytes written, `[start, end)` (`crate::dirty_why`, log only).
     bytes: (usize, usize),
+    /// [`since_opening`] at the opening (log only).
+    opened: [u64; 3],
 }
 
 impl Drop for Writing {
@@ -2120,6 +2174,7 @@ impl Drop for Writing {
         if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
             g.busy.swap_remove(i);
         }
+        write_ended(self.opened);
         let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
         let _bytes = crate::dirty_why::range(self.bytes.0, self.bytes.1);
         changed(&mut g, self.first, self.last, false);
@@ -2144,7 +2199,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
     let _bytes = crate::dirty_why::range(bytes.0, bytes.1);
     changed(&mut g, first, last, true);
-    Writing { first, last, bytes }
+    Writing { first, last, bytes, opened: since_opening() }
 }
 
 /// mac (`VICTORY_LANDER=verify`'s detail lines, `crate::host::lander`): what
@@ -2617,6 +2672,8 @@ impl Tracked {
 #[must_use = "the writes must happen while this lives"]
 pub(crate) struct WritingRuns {
     runs: Vec<(usize, usize)>,
+    /// [`since_opening`] at the opening (log only).
+    opened: [u64; 3],
 }
 
 /// Opens all guarded pages in `runs` (`[first_page, last_page)`), marks them
@@ -2624,7 +2681,7 @@ pub(crate) struct WritingRuns {
 /// the same copy), and keeps them busy under a single hold of the guard lock.
 pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
     if runs.is_empty() {
-        return WritingRuns { runs: Vec::new() };
+        return WritingRuns { runs: Vec::new(), opened: [0; 3] };
     }
     // mac (`VICTORY_STREAMED_FINAL`, log only): final ranges they meet end first.
     if crate::streamed::on() {
@@ -2639,6 +2696,7 @@ pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
     }
     WritingRuns {
         runs: runs.to_vec(),
+        opened: since_opening(),
     }
 }
 
@@ -2656,6 +2714,7 @@ impl WritingRuns {
             if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
                 g.busy.swap_remove(i);
             }
+            write_ended(self.opened);
             changed(&mut g, first, last, false);
         }
         if !taken.is_empty() {
@@ -2667,6 +2726,7 @@ impl WritingRuns {
                 .copied()
                 .filter(|p| !unguarded.contains(p))
                 .collect();
+            took();
             for page in protect(&mut g, &pages) {
                 changed_set.remove(&page);
                 tracked.changed.taken(page);
@@ -2682,10 +2742,12 @@ impl Drop for WritingRuns {
             return;
         }
         let mut g = guards();
+        let opened = self.opened;
         for (first, last) in self.runs.drain(..) {
             if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
                 g.busy.swap_remove(i);
             }
+            write_ended(opened);
             changed(&mut g, first, last, false);
         }
     }
@@ -2694,6 +2756,28 @@ impl Drop for WritingRuns {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// mac (log only): a write the guards do not see carries the three counts
+    /// of its opening; a tracker added on its pages and a take of them while
+    /// it is under way each step one, so its end is not counted among those
+    /// with nothing changed. (The sums of the ends are the process's, and
+    /// other tests take pages and end writes meanwhile: not asserted.)
+    #[test]
+    fn a_write_knows_what_changed_since_it_opened() {
+        let p = pool(2);
+        let write = writing(p, 16);
+        let opened = write.opened;
+        assert!(since_opening().iter().zip(opened).all(|(now, was)| *now >= was));
+        let t = track(p + PAGE, PAGE, true).expect("pool memory is tracked");
+        let added = since_opening();
+        assert!(added[2] > opened[2], "a tracker added is not counted");
+        assert_eq!(t.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(since_opening()[0] > added[0], "a take is not counted");
+        assert_ne!(since_opening(), opened);
+        drop(write);
+        drop(t);
+        free(p);
+    }
 
     #[test]
     fn a_fault_under_the_guard_lock_does_not_hang() {
