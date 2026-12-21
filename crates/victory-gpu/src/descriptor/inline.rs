@@ -202,6 +202,13 @@ fn padding_level() -> u8 {
     })
 }
 
+/// mac (`VICTORY_SLOT_DIRECT`): whether shapes are made with
+/// `VICTORY_VIEW_SHAPE_PADDING=2`, so that the title has thousands of them
+/// and not a shape for nearly every view of a buffer.
+pub(super) fn shapes_are_few() -> bool {
+    padding_level() >= 2
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     shape_of_as(unordered, resource, desc, padding_level())
