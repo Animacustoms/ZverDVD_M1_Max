@@ -590,6 +590,32 @@ pub(crate) fn bitmap() -> Option<u64> {
     BITMAP_BUF.get_or_init(|| Ours::new(BITMAP_BYTES)).as_ref().map(|b| b.gpu)
 }
 
+/// mac (`VICTORY_LIGHT_SETS`, `crate::list::light_sets`): the written-pages
+/// bitmap's handle, and its words in use now (a block's words for each
+/// block named, after the null block's).
+pub(crate) fn bitmap_in_use() -> Option<(Handle, usize)> {
+    bitmap()?;
+    let b = BITMAP_BUF.get()?.as_ref()?;
+    let n_blocks = BLOCK_COUNT.load(Ordering::Acquire).min(CAPACITY);
+    Some((b.handle, (n_blocks + 1) * (BLOCK / 64)))
+}
+
+/// Tests: the written-pages bitmap's memory.
+#[cfg(test)]
+pub(crate) fn bitmap_at() -> Option<*mut u64> {
+    bitmap()?;
+    BITMAP_BUF.get()?.as_ref().map(|b| b.at.cast())
+}
+
+/// mac (`crate::list::light_sets`): the title address of the 64 KiB page
+/// that bit `bit` of the written-pages bitmap's word `word` stands for.
+pub(crate) fn bitmap_page(word: usize, bit: u32) -> u64 {
+    let words_per_block = BLOCK / 64;
+    let block = word / words_per_block;
+    let region = u64::from(BLOCK_REGION.get(block).map_or(0, |r| r.load(Ordering::Acquire))) << 28;
+    region | (((word % words_per_block) * 64 + bit as usize) as u64) << PAGE_SHIFT
+}
+
 /// Drains every 64 KiB page marked in [`BITMAP_BUF`] by GPU shaders writing
 /// through the title-memory page table and notifies `crate::watch` so tracked
 /// textures and descriptor heaps over those pages refresh.
@@ -605,6 +631,8 @@ pub(crate) fn drain_bitmap() -> u64 {
     // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
     let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
     let mut marked = 0u64;
+    // mac (`VICTORY_LIGHT_SETS`): while a snapshot of the bitmap is open, what is drained is kept for it.
+    let snapping = crate::list::light_sets::snap_open();
     for blk in 1..=n_blocks {
         let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
@@ -618,6 +646,9 @@ pub(crate) fn drain_bitmap() -> u64 {
                 continue;
             }
             let mut bits = slot.swap(0, Ordering::AcqRel);
+            if snapping {
+                crate::list::light_sets::drained(base_word + w, bits);
+            }
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;

@@ -1,0 +1,781 @@
+//! mac: `VICTORY_LIGHT_SETS=<hash>,<hash>` (log only, off by default; the
+//! reviewer's spec_light_sets.md of 21 December): what the chains of compute
+//! dispatches that begin with the title programs named read and write, and
+//! where the two meet, to tell whether the second chain (the volumetric
+//! light) could run beside the first (the clustered light and the shadows
+//! after it).
+//!
+//! A chain is a dispatch of a program named (by its 16-digit hash; A the
+//! first, B the second) and the compute dispatches after it in the same
+//! command list, up to the list's first draw or its end. Each one is a
+//! place of its chain, numbered from 0. Every 8th frame (by the frame its
+//! chain begins in) each place's dispatch is read in
+//! `Recording::arguments_into`:
+//!
+//! - its root views, by GPU address range: read, or may be written for an
+//!   unordered one;
+//! - its table slots, by what the slot holds when the dispatch is recorded;
+//! - the resources its program takes from the resource heap
+//!   (`HostShader::heap_uses`, translated with the switch): the heap index
+//!   of each is worked out from the dispatch's user data by the programs
+//!   the translator made of it, every choice of them; the slot's buffer by
+//!   GPU address range, its texture by the title resource.
+//!
+//! A resource is written where a store or an atomic of the program goes
+//! through it, may be written where it is only opened for unordered access.
+//! What is said of a meeting says whether it holds only on "may be
+//! written". Not seen: what a program reads or writes at an address it works
+//! out (through the page table), and what the title writes into a slot
+//! between the recording and the GPU's reading.
+//!
+//! The sets of a window (the 5 s of a frame summary) are the union over its
+//! sampled frames. Without the switch: one load of a flag a dispatch.
+//!
+//! What chain A writes at addresses its programs work out (the clustered
+//! light's first program marks the pages it writes through the page table
+//! in the written-pages bitmap, `crate::metal::pages`): in a sampled run the
+//! bitmap is copied into a buffer of ours before the chain's first dispatch
+//! and into another after its last (in the list's own commands, in their
+//! order), and the pages marked in the second and not in the first are
+//! written by the chain (or by work that ran beside it). Marks the
+//! submission takes from the bitmap meanwhile (`pages::drain_bitmap`) are
+//! kept for the snapshot while it is open and counted in. The copies are
+//! read a few frames on, when the GPU is past them; the pages, by title
+//! address, are met with chain B's ranges through their wraps' GPU
+//! addresses.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// The two programs that begin a chain, by hash (A, then B), if the switch
+/// names any.
+fn chains() -> &'static [Option<String>; 2] {
+    static CHAINS: OnceLock<[Option<String>; 2]> = OnceLock::new();
+    CHAINS.get_or_init(|| {
+        let made = parse(std::env::var("VICTORY_LIGHT_SETS").ok().as_deref());
+        if made.iter().any(Option::is_some) {
+            tracing::info!(
+                a = made[0].as_deref().unwrap_or("-"),
+                b = made[1].as_deref().unwrap_or("-"),
+                "VICTORY_LIGHT_SETS: the chains of compute dispatches from these programs are read every 8th frame (the \"light sets\" line after the frame summary)"
+            );
+        }
+        made
+    })
+}
+
+/// The switch's value: two 16-digit hashes, a comma between (either may be
+/// left out); anything else names nothing.
+fn parse(value: Option<&str>) -> [Option<String>; 2] {
+    let mut out = [None, None];
+    let Some(value) = value else { return out };
+    for (k, hash) in value.split(',').map(str::trim).take(2).enumerate() {
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out[k] = Some(hash.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Whether the switch names a program (the translations then list their
+/// heap resources: `crate::shader_cache`).
+pub(crate) fn on() -> bool {
+    chains().iter().any(Option::is_some)
+}
+
+/// Which chain program `hash` begins, if any.
+fn chain_of(hash: &str) -> Option<usize> {
+    chains().iter().position(|c| c.as_deref() == Some(hash))
+}
+
+/// What a range is to its dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Access {
+    Read,
+    /// Opened for unordered access, with no store or atomic found on it.
+    MayWrite,
+    Written,
+}
+
+/// Buffers by GPU address range, textures by their title resource (a range
+/// of one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Domain {
+    Buffer,
+    Texture,
+}
+
+/// What a sampled dispatch was seen to touch, and its counts.
+#[derive(Default)]
+pub(super) struct Dispatch {
+    hash: String,
+    ranges: Vec<(Domain, Access, u64, u64)>,
+    /// The user data the dispatch's program reads (its constants).
+    pub(super) user: Vec<u32>,
+    /// Heap resources whose index is of no form worked out, whose index
+    /// programs read title memory (and of those, what could not be read),
+    /// with more than one choice of index, and slots whose content is not
+    /// known.
+    not_of_form: u64,
+    from_memory: u64,
+    memory_unread: u64,
+    choices: u64,
+    unknown_slots: u64,
+}
+
+impl Dispatch {
+    pub(super) fn touch(&mut self, domain: Domain, access: Access, start: u64, len: u64) {
+        if len != 0 {
+            self.ranges.push((domain, access, start, start.saturating_add(len)));
+        }
+    }
+
+    /// What a slot holds now (`MetalHeap::slot_resource`), touched so.
+    pub(super) fn slot(&mut self, held: crate::descriptor::metal::SlotResource, access: Access) {
+        use crate::descriptor::metal::SlotResource;
+        match held {
+            SlotResource::Buffer(gpu, bytes) => self.touch(Domain::Buffer, access, gpu, bytes),
+            SlotResource::Texture(root) => self.touch(Domain::Texture, access, root, 1),
+            SlotResource::Null => {}
+            SlotResource::Unknown => self.unknown_slots += 1,
+        }
+    }
+
+    /// The program's heap resources: each index worked out from the user
+    /// data by every choice of its programs; `root` answers a program's
+    /// read of a root view's dword (`None`: not read), `slot` what a heap
+    /// slot holds.
+    pub(super) fn heap_uses(
+        &mut self,
+        uses: &[victory_shader::emit::HeapUse],
+        root: &mut dyn FnMut(u32, u32) -> Option<u32>,
+        slot: &mut dyn FnMut(u32) -> crate::descriptor::metal::SlotResource,
+    ) {
+        use victory_shader::emit::host_slot::{Load, loads, run_with};
+        for u in uses {
+            if u.programs.is_empty() {
+                self.not_of_form += 1;
+                continue;
+            }
+            if u.programs.len() > 1 {
+                self.choices += 1;
+            }
+            let access = if u.written {
+                Access::Written
+            } else if u.unordered {
+                Access::MayWrite
+            } else {
+                Access::Read
+            };
+            let user = std::mem::take(&mut self.user);
+            for program in &u.programs {
+                let memory = loads(program);
+                self.from_memory += u64::from(memory);
+                let index = run_with(program, &user, &mut |load| match load {
+                    Load::Root { param, offset } => root(param, offset),
+                    // (The dword of a heap buffer view, or of the stride table: not read here.)
+                    Load::Heap { .. } | Load::Stride { .. } => None,
+                });
+                match index {
+                    Some(index) => self.slot(slot(index), access),
+                    // Counted, not left out unsaid (the reviewer's N-557).
+                    None if memory => {
+                        self.memory_unread += 1;
+                        self.not_of_form += 1;
+                    }
+                    None => self.not_of_form += 1,
+                }
+            }
+            self.user = user;
+        }
+    }
+}
+
+/// A list's chain under way: which, its place count, whether its frame is
+/// sampled, and the places read. Given to the window when it ends (a draw,
+/// another chain, the list's close; dropped with its recording otherwise).
+#[derive(Default)]
+pub(crate) struct Chain {
+    which: Option<usize>,
+    places: u32,
+    sampled: bool,
+    read: Vec<(u32, Dispatch)>,
+    /// A snapshot of the written-pages bitmap was taken before this run
+    /// (chain A, sampled): the one after is taken at its end.
+    snapping: bool,
+}
+
+/// The snapshots of the written-pages bitmap around a sampled run of chain
+/// A: the two buffers of ours, the words copied, and where it stands.
+struct Snap {
+    buffers: Option<(super::super::metal::pages::Ours, super::super::metal::pages::Ours)>,
+    words: usize,
+    /// 0: none under way; 1: the copy before is recorded; 2: both are, in
+    /// the run of this frame (`frame`).
+    state: u8,
+    frame: u64,
+    /// What `drain_bitmap` took from the bitmap while the snapshot was open.
+    drained: Vec<u64>,
+}
+
+static SNAP: Mutex<Snap> = Mutex::new(Snap { buffers: None, words: 0, state: 0, frame: 0, drained: Vec::new() });
+static SNAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn snap() -> std::sync::MutexGuard<'static, Snap> {
+    SNAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a snapshot is open (`pages::drain_bitmap` keeps what it takes).
+pub(crate) fn snap_open() -> bool {
+    SNAP_OPEN.load(Ordering::Acquire)
+}
+
+/// `pages::drain_bitmap` took `bits` of the bitmap's word `word` while a
+/// snapshot was open.
+pub(crate) fn drained(word: usize, bits: u64) {
+    let mut s = snap();
+    if s.state == 0 {
+        return;
+    }
+    if s.drained.len() <= word {
+        s.drained.resize(word + 1, 0);
+    }
+    s.drained[word] |= bits;
+}
+
+/// The pages chain A was seen to write by address in a sampled run whose
+/// copies the GPU is past, by title address; the runs read so; snapshots
+/// given up (the list ended before the chain did, or the bitmap was not
+/// there).
+static PAGES: Mutex<(Vec<u64>, u64, u64)> = Mutex::new((Vec::new(), 0, 0));
+
+/// The copy before a sampled run of chain A, into `stream`, if none is
+/// under way; what an earlier one found is read first, its GPU work being
+/// frames behind.
+fn snap_before(stream: &mut crate::metal::stream::Stream) -> bool {
+    let mut s = snap();
+    if s.state == 2 {
+        if crate::frame::current() < s.frame + 4 {
+            return false;
+        }
+        read_snapshot(&mut s);
+    }
+    if s.state != 0 {
+        return false;
+    }
+    let Some((bitmap, words)) = crate::metal::pages::bitmap_in_use() else { return false };
+    if s.buffers.is_none() {
+        let bytes = (words * 8).next_multiple_of(1 << 16).max(1 << 20);
+        s.buffers = crate::metal::pages::Ours::new(bytes).zip(crate::metal::pages::Ours::new(bytes));
+    }
+    let Some((before, _)) = &s.buffers else { return false };
+    let words = words.min(1 << 17);
+    stream.copy((bitmap, 0), (before.handle(), 0), (words * 8) as u64);
+    s.words = words;
+    s.state = 1;
+    s.drained.clear();
+    SNAP_OPEN.store(true, Ordering::Release);
+    true
+}
+
+/// The copy after the run, into `stream` (`None`: the list ends with no
+/// stream to record into, and the snapshot is given up).
+fn snap_after(stream: Option<&mut crate::metal::stream::Stream>) {
+    let mut s = snap();
+    if s.state != 1 {
+        return;
+    }
+    match (stream, crate::metal::pages::bitmap_in_use(), &s.buffers) {
+        (Some(stream), Some((bitmap, _)), Some((_, after))) => {
+            stream.copy((bitmap, 0), (after.handle(), 0), (s.words * 8) as u64);
+            s.state = 2;
+            s.frame = crate::frame::current();
+        }
+        _ => {
+            s.state = 0;
+            SNAP_OPEN.store(false, Ordering::Release);
+            PAGES.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
+        }
+    }
+}
+
+/// The pages marked after the run and not before (or taken by the drain
+/// meanwhile), by title address, into [`PAGES`]; the snapshot is done.
+fn read_snapshot(s: &mut Snap) {
+    SNAP_OPEN.store(false, Ordering::Release);
+    s.state = 0;
+    let Some((before, after)) = &s.buffers else { return };
+    // SAFETY: two buffers of ours of at least `words` words, which the GPU wrote frames ago.
+    let (b, a) = unsafe {
+        (std::slice::from_raw_parts(before.at.cast::<u64>(), s.words), std::slice::from_raw_parts(after.at.cast::<u64>(), s.words))
+    };
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    pages.1 += 1;
+    for w in 0..s.words {
+        let mut bits = (a[w] | s.drained.get(w).copied().unwrap_or(0)) & !b[w];
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            let page = crate::metal::pages::bitmap_page(w, bit);
+            if !pages.0.contains(&page) {
+                pages.0.push(page);
+            }
+        }
+    }
+}
+
+impl Chain {
+    /// A dispatch of program `hash` (or a draw, `None`) is recorded: the
+    /// chain it is a place of, if it is one and its frame is sampled, with
+    /// the dispatch to fill (given back by [`Chain::done`]).
+    pub(super) fn dispatch(&mut self, hash: Option<&str>, stream: &mut crate::metal::stream::Stream) -> Option<Dispatch> {
+        if !on() {
+            return None;
+        }
+        let Some(hash) = hash else {
+            self.end(Some(stream));
+            return None;
+        };
+        if let Some(k) = chain_of(hash) {
+            self.end(Some(&mut *stream));
+            self.which = Some(k);
+            self.sampled = crate::frame::current().is_multiple_of(8);
+            // Chain A's writes at computed addresses: the bitmap before its first dispatch.
+            self.snapping = k == 0 && self.sampled && snap_before(stream);
+        }
+        self.which?;
+        let place = self.places;
+        self.places += 1;
+        DISPATCHES[self.which? * 2 + usize::from(self.sampled)].fetch_add(1, Ordering::Relaxed);
+        let _ = place;
+        self.sampled.then(|| Dispatch { hash: hash.to_owned(), ranges: Vec::with_capacity(16), ..Dispatch::default() })
+    }
+
+    /// A sampled dispatch's reading, done.
+    pub(super) fn done(&mut self, d: Dispatch) {
+        let place = self.places.saturating_sub(1);
+        self.read.push((place, d));
+    }
+
+    /// The list closes: a chain under way ends with it.
+    pub(super) fn list_closed(&mut self, stream: &mut crate::metal::stream::Stream) {
+        self.end(Some(stream));
+    }
+
+    fn end(&mut self, stream: Option<&mut crate::metal::stream::Stream>) {
+        if std::mem::take(&mut self.snapping) {
+            snap_after(stream);
+        }
+        if let Some(k) = self.which.take() {
+            let read = std::mem::take(&mut self.read);
+            if self.sampled {
+                window().add(k, read);
+            }
+        }
+        self.places = 0;
+        self.sampled = false;
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        self.end(None);
+    }
+}
+
+/// Dispatches of chain A and B, not sampled and sampled, since the last line.
+static DISPATCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A place of a chain over a window: its program, and what it touched.
+#[derive(Default)]
+struct Place {
+    hash: String,
+    ranges: Vec<(Domain, Access, u64, u64)>,
+}
+
+#[derive(Default)]
+struct Window {
+    /// By chain: its sampled runs, and by place what was read.
+    runs: [u64; 2],
+    places: [Vec<Place>; 2],
+    counts: [u64; 5],
+    /// Pages chain A wrote by address in the snapshots read, snapshots read
+    /// and given up, and those pages as GPU address ranges (through their
+    /// wraps), for the line.
+    pages: (u64, u64, u64, Vec<(Domain, u64, u64)>),
+}
+
+impl Window {
+    fn add(&mut self, k: usize, read: Vec<(u32, Dispatch)>) {
+        self.runs[k] += 1;
+        for (place, d) in read {
+            let places = &mut self.places[k];
+            if places.len() <= place as usize {
+                places.resize_with(place as usize + 1, Place::default);
+            }
+            let p = &mut places[place as usize];
+            // (The same place with another program in another run: one place, the first program named.)
+            if p.hash.is_empty() {
+                p.hash = d.hash;
+            }
+            p.ranges.extend(d.ranges);
+            for (n, c) in [d.not_of_form, d.from_memory, d.memory_unread, d.choices, d.unknown_slots].into_iter().zip(&mut self.counts) {
+                *c += n;
+            }
+        }
+        for p in &mut self.places[k] {
+            merge(&mut p.ranges);
+        }
+    }
+}
+
+impl Window {
+    const fn new() -> Self {
+        Window { runs: [0; 2], places: [Vec::new(), Vec::new()], counts: [0; 5], pages: (0, 0, 0, Vec::new()) }
+    }
+}
+
+fn window() -> std::sync::MutexGuard<'static, Window> {
+    static WINDOW: Mutex<Window> = Mutex::new(Window::new());
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sorts `ranges` and merges the ones of a domain and an access that touch.
+fn merge(ranges: &mut Vec<(Domain, Access, u64, u64)>) {
+    ranges.sort_unstable();
+    let mut out: Vec<(Domain, Access, u64, u64)> = Vec::with_capacity(ranges.len());
+    for &r in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if (last.0, last.1) == (r.0, r.1) && r.2 <= last.3 => last.3 = last.3.max(r.3),
+            _ => out.push(r),
+        }
+    }
+    *ranges = out;
+}
+
+/// The ranges of `places` of a domain with one of `accesses`, merged.
+fn of(places: &[Place], accesses: &[Access]) -> Vec<(Domain, u64, u64)> {
+    let mut all: Vec<(Domain, Access, u64, u64)> = places
+        .iter()
+        .flat_map(|p| p.ranges.iter().copied())
+        .filter(|r| accesses.contains(&r.1))
+        .map(|(d, _, s, e)| (d, Access::Read, s, e))
+        .collect();
+    merge(&mut all);
+    all.into_iter().map(|(d, _, s, e)| (d, s, e)).collect()
+}
+
+/// How many ranges of `a` and `b` (each merged, of one domain each range)
+/// meet, and their bytes in common (textures count a resource as 1).
+fn meet(a: &[(Domain, u64, u64)], b: &[(Domain, u64, u64)]) -> (u64, u64) {
+    let (mut n, mut bytes) = (0, 0);
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        if (x.0, x.2) <= (y.0, y.1) {
+            i += 1;
+            continue;
+        }
+        if (y.0, y.2) <= (x.0, x.1) {
+            j += 1;
+            continue;
+        }
+        let (start, end) = (x.1.max(y.1), x.2.min(y.2));
+        n += 1;
+        bytes += end - start;
+        if x.2 <= y.2 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    (n, bytes)
+}
+
+fn bytes(ranges: &[(Domain, u64, u64)]) -> (usize, u64) {
+    (ranges.len(), ranges.iter().filter(|r| r.0 == Domain::Buffer).map(|r| r.2 - r.1).sum())
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// The line's words for a window (and the meetings to say, the first ones).
+fn words(w: &Window, dispatches: [u64; 4]) -> String {
+    use Access::{MayWrite, Read, Written};
+    let names = chains();
+    let mut line = format!("light sets (VICTORY_LIGHT_SETS, 5 s, sampled runs A {} B {})", w.runs[0], w.runs[1]);
+    for k in 0..2 {
+        let reads = bytes(&of(&w.places[k], &[Read]));
+        let writes = bytes(&of(&w.places[k], &[Written]));
+        let may = bytes(&of(&w.places[k], &[MayWrite]));
+        line += &format!(
+            ": chain {} {} places {} dispatches {} (sampled {}), reads {} ranges / {:.1} MiB, writes {} / {:.1} MiB, may write {} / {:.1} MiB",
+            ["A", "B"][k],
+            names[k].as_deref().unwrap_or("-"),
+            w.places[k].len(),
+            dispatches[2 * k] + dispatches[2 * k + 1],
+            dispatches[2 * k + 1],
+            reads.0,
+            reads.1 as f64 / MIB,
+            writes.0,
+            writes.1 as f64 / MIB,
+            may.0,
+            may.1 as f64 / MIB,
+        );
+    }
+    let [a, b] = &w.places;
+    let pair = |x: &[Place], xs: &[Access], y: &[Place], ys: &[Access]| meet(&of(x, xs), &of(y, ys));
+    let say = |(n, bytes): (u64, u64)| format!("{n} ranges / {:.2} MiB", bytes as f64 / MIB);
+    line += &format!(
+        "; A writes ∩ B reads {} (with A's may-write {}); B writes ∩ A reads {} (with B's may-write {}); A writes ∩ B writes {} (with may-write {})",
+        say(pair(a, &[Written], b, &[Read])),
+        say(pair(a, &[Written, MayWrite], b, &[Read])),
+        say(pair(b, &[Written], a, &[Read])),
+        say(pair(b, &[Written, MayWrite], a, &[Read])),
+        say(pair(a, &[Written], b, &[Written])),
+        say(pair(a, &[Written, MayWrite], b, &[Written, MayWrite])),
+    );
+    // By place of A: those that meet B either way, the most bytes first.
+    let b_any = of(b, &[Read, Written, MayWrite]);
+    let b_writes = of(b, &[Written, MayWrite]);
+    let mut by_place: Vec<(u64, usize, &str, bool)> = a
+        .iter()
+        .enumerate()
+        .filter_map(|(n, p)| {
+            let one = std::slice::from_ref(p);
+            let sure = meet(&of(one, &[Written]), &b_any).1 + meet(&of(one, &[Read]), &of(b, &[Written])).1;
+            let all = meet(&of(one, &[Written, MayWrite]), &b_any).1 + meet(&of(one, &[Read]), &b_writes).1;
+            (all > 0).then_some((all, n, p.hash.as_str(), sure == 0))
+        })
+        .collect();
+    by_place.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+    let shown: Vec<String> = by_place
+        .iter()
+        .take(12)
+        .map(|(bytes, n, hash, only_may)| format!("{n} {hash} {:.2} MiB{}", *bytes as f64 / MIB, if *only_may { " (only on may-write)" } else { "" }))
+        .collect();
+    line += &format!("; places of A that meet B: {} ({})", by_place.len(), if shown.is_empty() { "none".to_owned() } else { shown.join(", ") });
+    let (pages, runs, given_up, by_gpu) = &w.pages;
+    let b_reads_writes = of(b, &[Read, Written, MayWrite]);
+    let meets = meet(by_gpu, &b_reads_writes);
+    line += &format!(
+        "; pages A wrote by address (bitmap snapshots, {runs} runs read, {given_up} given up) {} / {:.1} MiB, of them met by B {} ranges / {:.2} MiB",
+        pages,
+        *pages as f64 * 65536.0 / MIB,
+        meets.0,
+        meets.1 as f64 / MIB
+    );
+    let [not_of_form, from_memory, memory_unread, choices, unknown] = w.counts;
+    line += &format!(
+        "; heap resources of no form worked out {not_of_form}, indices read from title memory {from_memory} (not read {memory_unread}), \
+         with more than one choice {choices}; slots not known {unknown}; not seen: reads and writes at computed addresses, slots changed after the recording"
+    );
+    line
+}
+
+/// The first meetings of a run said one by one (the first 8): a range of
+/// a place of A that one of B's places reads, writes or may write, or the
+/// other way, with both programs and what each does there.
+fn say_meetings(w: &Window) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.load(Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let [a, b] = &w.places;
+    for (pa, x) in a.iter().enumerate() {
+        for (pb, y) in b.iter().enumerate() {
+            for &(da, aa, sa, ea) in &x.ranges {
+                for &(db, ab, sb, eb) in &y.ranges {
+                    let writes = aa != Access::Read || ab != Access::Read;
+                    if da != db || !writes || ea <= sb || eb <= sa {
+                        continue;
+                    }
+                    if SAID.fetch_add(1, Ordering::Relaxed) >= 8 {
+                        return;
+                    }
+                    let (start, end) = (sa.max(sb), ea.min(eb));
+                    tracing::warn!(
+                        domain = ?da,
+                        start = format_args!("{start:#x}"),
+                        bytes = end - start,
+                        a_place = pa,
+                        a_program = x.hash.as_str(),
+                        a_does = ?aa,
+                        b_place = pb,
+                        b_program = y.hash.as_str(),
+                        b_does = ?ab,
+                        "VICTORY_LIGHT_SETS: chains A and B meet here (buffers by GPU address, textures by title resource)"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The line after the frame summary, `None` without the switch; a new window.
+pub(crate) fn line() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let mut w = std::mem::replace(&mut *window(), Window::new());
+    // The pages of the snapshots read: as GPU ranges through their wraps.
+    let (pages, runs, given_up) = std::mem::take(&mut *PAGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by_gpu: Vec<(Domain, Access, u64, u64)> = pages
+        .iter()
+        .filter_map(|&page| crate::metal::memory::translate(page, 1 << 16).map(|p| (Domain::Buffer, Access::Written, p.gpu, p.gpu + (p.left as u64).min(1 << 16))))
+        .collect();
+    merge(&mut by_gpu);
+    w.pages = (pages.len() as u64, runs, given_up, by_gpu.into_iter().map(|(d, _, s, e)| (d, s, e)).collect());
+    say_meetings(&w);
+    let dispatches = std::array::from_fn(|i| DISPATCHES[i].swap(0, Ordering::Relaxed));
+    Some(words(&w, dispatches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Held by the tests of the snapshots: the open flag and the pages are the process's.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    /// A snapshot's pages: marked after and not before, or taken by the
+    /// drain while it was open; marked before stay out.
+    #[test]
+    fn a_snapshot_gives_the_pages_marked_between_its_copies() {
+        let (Some(before), Some(after)) = (crate::metal::pages::Ours::new(1 << 16), crate::metal::pages::Ours::new(1 << 16)) else {
+            println!("SKIPPED a_snapshot_gives_the_pages_marked_between_its_copies: no Metal bridge");
+            return;
+        };
+        // SAFETY: buffers of ours of 64 KiB, written here as the GPU's copies would be.
+        unsafe {
+            let (b, a) = (before.at.cast::<u64>(), after.at.cast::<u64>());
+            b.add(9).write(0b0001);
+            a.add(9).write(0b0011);
+            a.add(10).write(0b1000_0000);
+        }
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Snap { buffers: Some((before, after)), words: 16, state: 2, frame: 0, drained: vec![0; 12] };
+        s.drained[11] = 1 << 5;
+        let was = std::mem::take(&mut *PAGES.lock().unwrap());
+        read_snapshot(&mut s);
+        let (pages, runs, _) = std::mem::replace(&mut *PAGES.lock().unwrap(), was);
+        let want: Vec<u64> = [(9, 1), (10, 7), (11, 5)].iter().map(|&(w, b)| crate::metal::pages::bitmap_page(w, b)).collect();
+        assert_eq!((pages, runs, s.state), (want, 1, 0));
+        assert!(!snap_open());
+    }
+
+    /// On the GPU: the copies before and after go into the commands in
+    /// their order, a page marked in the bitmap between them is found, and
+    /// one marked before them is not; marks the drain takes meanwhile are
+    /// counted in.
+    #[test]
+    fn the_bitmap_copied_around_a_run_gives_the_pages_marked_in_it() {
+        let name = "the_bitmap_copied_around_a_run_gives_the_pages_marked_in_it";
+        let (Some(m), Some(bitmap)) = (crate::metal::metal(), crate::metal::pages::bitmap_at()) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        if snap().state != 0 {
+            println!("SKIPPED {name}: a snapshot of the process's is under way");
+            return;
+        }
+        let word = 3usize;
+        // SAFETY: the bitmap's shared memory, words of the null block's (no shader of a test marks them).
+        let mark = |bit: u32| unsafe { std::ptr::write_volatile(bitmap.add(word), std::ptr::read_volatile(bitmap.add(word)) | 1 << bit) };
+        mark(2);
+        let mut s = crate::metal::stream::Stream::default();
+        assert!(snap_before(&mut s), "{name}: no copy before");
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert!(snap_open());
+        mark(9);
+        drained(word, 1 << 11);
+        let mut s = crate::metal::stream::Stream::default();
+        snap_after(Some(&mut s));
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        let was = std::mem::take(&mut *PAGES.lock().unwrap());
+        read_snapshot(&mut snap());
+        let (pages, runs, _) = std::mem::replace(&mut *PAGES.lock().unwrap(), was);
+        // SAFETY: as above; the marks of this test taken out again.
+        unsafe { std::ptr::write_volatile(bitmap.add(word), 0) };
+        let want: Vec<u64> = [9u32, 11].iter().map(|&b| crate::metal::pages::bitmap_page(word, b)).collect();
+        assert_eq!((pages, runs), (want, 1), "{name}");
+    }
+
+    #[test]
+    fn the_switch_names_two_programs() {
+        assert_eq!(parse(None), [None, None]);
+        assert_eq!(parse(Some("7c90a988167650a1,4E65E4280BE47B4B")), [Some("7c90a988167650a1".into()), Some("4e65e4280be47b4b".into())]);
+        assert_eq!(parse(Some(" 7c90a988167650a1 ")), [Some("7c90a988167650a1".into()), None]);
+        assert_eq!(parse(Some("7c90,4e65e4280be47b4b")), [None, Some("4e65e4280be47b4b".into())]);
+    }
+
+    /// The heap resources' indices from the user data, every choice; a
+    /// resource of no form, and one whose index reads memory that is not
+    /// read, are counted; a written one is written, one only opened may be.
+    #[test]
+    fn heap_resources_are_found_by_their_index_programs() {
+        use crate::descriptor::metal::SlotResource;
+        use victory_shader::emit::HeapUse;
+        use victory_shader::emit::host_slot::{CONST, LOAD_ROOT, LSHR, USER};
+        let mut d = Dispatch { user: vec![64, 128], ..Dispatch::default() };
+        let index = |word: u32| vec![USER, word, CONST, 5, LSHR];
+        let uses = [
+            HeapUse { programs: vec![index(0)], unordered: false, written: false, texture: false },
+            HeapUse { programs: vec![index(1), index(0)], unordered: true, written: true, texture: true },
+            HeapUse { programs: vec![index(1)], unordered: true, written: false, texture: false },
+            HeapUse { programs: Vec::new(), unordered: false, written: false, texture: false },
+            HeapUse { programs: vec![vec![CONST, 0, LOAD_ROOT, 3]], unordered: false, written: false, texture: false },
+        ];
+        let mut slot = |index: u32| match index {
+            2 => SlotResource::Buffer(0x1000, 0x100),
+            4 => SlotResource::Texture(0xabc),
+            _ => SlotResource::Unknown,
+        };
+        d.heap_uses(&uses, &mut |_, _| None, &mut slot);
+        assert_eq!(
+            d.ranges,
+            [
+                (Domain::Buffer, Access::Read, 0x1000, 0x1100),
+                (Domain::Texture, Access::Written, 0xabc, 0xabd),
+                (Domain::Buffer, Access::Written, 0x1000, 0x1100),
+                (Domain::Texture, Access::MayWrite, 0xabc, 0xabd),
+            ]
+        );
+        assert_eq!((d.not_of_form, d.from_memory, d.memory_unread, d.choices, d.unknown_slots), (2, 1, 1, 1, 0));
+        assert_eq!(d.user, [64, 128], "the user data stays");
+    }
+
+    /// Meetings over merged ranges, by domain; and the line says them, with
+    /// the places of A that meet B, the ones that do only on may-write marked.
+    #[test]
+    fn the_line_says_where_the_chains_meet() {
+        let r = |d, a, s, e| (d, a, s, e);
+        use Access::{MayWrite, Read, Written};
+        use Domain::{Buffer, Texture};
+        let place = |hash: &str, ranges: Vec<(Domain, Access, u64, u64)>| Place { hash: hash.into(), ranges };
+        let w = Window {
+            runs: [2, 2],
+            places: [
+                vec![
+                    place("aaaa", vec![r(Buffer, Written, 0, 1 << 20), r(Buffer, Read, 8 << 20, 9 << 20)]),
+                    place("bbbb", vec![r(Buffer, MayWrite, 4 << 20, 5 << 20)]),
+                    place("cccc", vec![r(Texture, Read, 7, 8)]),
+                ],
+                vec![place("dddd", vec![r(Buffer, Read, 0, 2 << 20), r(Buffer, Read, 4 << 20, 6 << 20), r(Texture, Written, 7, 8)])],
+            ],
+            counts: [1, 2, 0, 3, 4],
+            pages: (2, 1, 0, vec![(Buffer, 5 << 20, 7 << 20)]),
+        };
+        let line = words(&w, [10, 2, 5, 1]);
+        assert!(line.contains("A writes ∩ B reads 1 ranges / 1.00 MiB (with A's may-write 2 ranges / 2.00 MiB)"), "{line}");
+        assert!(line.contains("B writes ∩ A reads 1 ranges / 0.00 MiB"), "{line}");
+        assert!(line.contains("places of A that meet B: 3 (0 aaaa 1.00 MiB, 1 bbbb 1.00 MiB (only on may-write), 2 cccc 0.00 MiB)"), "{line}");
+        assert!(line.contains("dispatches 12 (sampled 2)"), "{line}");
+        assert!(line.contains("pages A wrote by address (bitmap snapshots, 1 runs read, 0 given up) 2 / 0.1 MiB, of them met by B 1 ranges / 1.00 MiB"), "{line}");
+        assert!(line.contains("heap resources of no form worked out 1, indices read from title memory 2 (not read 0), with more than one choice 3; slots not known 4"), "{line}");
+        assert_eq!(meet(&[(Buffer, 0, 10)], &[(Texture, 0, 10)]), (0, 0), "domains apart");
+    }
+}

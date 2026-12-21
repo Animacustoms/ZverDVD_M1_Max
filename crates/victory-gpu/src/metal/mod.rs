@@ -878,6 +878,10 @@ impl Metal {
             if let Some(line) = crate::watch::take_lean(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.
+            if let Some(line) = crate::list::light_sets::line() {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_ARGS_STATS=1`, log only): what the draws' arguments took, by part.
             if let Some(line) = crate::list::arg_stats::line(frames) {
                 tracing::info!("metal: {line}");
