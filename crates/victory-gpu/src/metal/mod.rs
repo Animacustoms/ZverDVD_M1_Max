@@ -862,6 +862,10 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (log only): which pipelines the draws and dispatches of `skipped_unmade` were of.
+            if let Some(line) = crate::pipeline::unmade_line() {
+                tracing::info!("metal: {line}");
+            }
             // mac (log only): the writes the guards do not see, and those whose second marking had nothing to mark again.
             let [ended, unchanged] = crate::watch::take_writes_ended();
             tracing::info!(
