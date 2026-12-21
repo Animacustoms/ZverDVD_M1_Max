@@ -1,4 +1,4 @@
-//! mac: `VICTORY_ARGS_STATS=1` (log only, off by default; step 0 of Lada's
+//! mac: `VICTORY_ARGS_STATS=1` (log only, off by default; step 0 of the
 //! specification of 21 December for a draw's arguments): what
 //! `Recording::arguments_into` does, counted and timed, for a line after the
 //! frame summary. The profile of 20 December names the function alone (6.5

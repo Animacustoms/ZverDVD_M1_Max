@@ -7,8 +7,8 @@
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
 //!
-//! mac: `VICTORY_TLS_DIRECT` (off by default; the reviewer's levers report
-//! of 21 December, section 5, and his N-536). The thunks are a call and a
+//! mac: `VICTORY_TLS_DIRECT` (off by default; the levers report
+//! of 21 December, section 5). The thunks are a call and a
 //! return at each of the title's 53,246 reads of its thread-local block:
 //! 10.7 ms of the title's threads' time a frame in a profile of 20
 //! December. With `=1` a read stays one instruction in place,

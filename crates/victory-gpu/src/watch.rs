@@ -2109,7 +2109,7 @@ pub(crate) fn frame_done() {
     g.written_before = written;
 }
 
-/// mac (log only; the reviewer's specification of 21 December for a write's
+/// mac (log only; the specification of 21 December for a write's
 /// second pass): what may have changed between a [`Writing`]'s opening and
 /// its end so that its pages must be marked changed once more: the times a
 /// tracker took pages (their marks removed: [`Tracked::take`] and its
@@ -2147,7 +2147,7 @@ fn write_ended(opened: [u64; 3]) -> bool {
     same
 }
 
-/// mac (`VICTORY_GUARD_WRITING_LEAN`, off by default; the reviewer's
+/// mac (`VICTORY_GUARD_WRITING_LEAN`, off by default; the
 /// specification of 21 December): what a write's end does when the three
 /// counts are as at its opening ([`since_opening`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

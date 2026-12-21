@@ -303,8 +303,8 @@ impl Pin<'_> {
     }
 }
 
-/// mac: `VICTORY_SLOT_MOVES_LEAN=1` (off by default; the reviewer's
-/// specification of 21 December for the copies in our code, with Lada's
+/// mac: `VICTORY_SLOT_MOVES_LEAN=1` (off by default; the
+/// specification of 21 December for the copies in our code, with the
 /// rule for lists that hold destructors): on the way of a slot made from
 /// its view, the view's pin is lent to the functions that write the slot
 /// and not moved through them ([`Pin`]), and a heap sync's lists of plain
@@ -515,8 +515,8 @@ mod slot_textures_tests {
 /// - its view's resource is released (`super::forget`): the record's
 ///   generation is spent, and the entry is taken out by its key;
 /// - another record takes its place in the table.
-/// mac: `VICTORY_SLOT_DIRECT=1` (off by default; `spec_gpu_views.md` of 21
-/// December, read by both reviewers, N-545): a slot whose record names a
+/// mac: `VICTORY_SLOT_DIRECT=1` (off by default; the design of 21
+/// December for views made from their record): a slot whose record names a
 /// constant buffer view or a placed buffer view that is not typed is made
 /// from the record's two words, without the view being built from them and
 /// an entry made of the view (`View`, [`entry`], the address words and the
@@ -787,7 +787,7 @@ mod direct {
     /// (`write_made_in_stripe`): an answer found before the usual way read
     /// its epoch would pass that guard as if it were the usual way's own,
     /// and leave the slot empty, or cut short, beside the wrap that came
-    /// (Lada's review of da3d9cac, D.4). So what was found counts only
+    /// (a review's note on da3d9cac). So what was found counts only
     /// while the epoch is the one read before it was found.
     pub(super) fn translate(address: u64, size: u64) -> Option<crate::metal::memory::Place> {
         if mode() != Mode::On {

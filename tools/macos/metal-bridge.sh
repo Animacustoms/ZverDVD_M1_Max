@@ -1730,7 +1730,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    return plane.sample(lin, v.uv);\n"
     "}\n"
-    // VICTORY_METAL_PRESENT_ONE_PASS=1 (off by default; the reviewer's N-540): present_sharp_fragment's picture and
+    // VICTORY_METAL_PRESENT_ONE_PASS=1 (off by default; a review's finding): present_sharp_fragment's picture and
     // the overlay over it in one pass, lerped by the overlay's alpha as the overlay's blending does (`one`); and
     // for a drawable of the picture's own size the five taps as reads of the texels the samples land on (`exact`:
     // the same values, a sample at a texel's centre being that texel).
@@ -6725,7 +6725,7 @@ static const char *UPSCALE_SOURCE =
     "    uint3 m = min(uint3(c * scale + 0.5f), uint3(511u));\n"
     "    return m.x | (m.y << 9u) | (m.z << 18u) | (uint(e) << 27u);\n"
     "}\n"
-    // VICTORY_METAL_UPSCALER_PACK=bits (off by default; the reviewer's N-540): the same word with the exponent read
+    // VICTORY_METAL_UPSCALER_PACK=bits (off by default; a review's finding): the same word with the exponent read
     // from the number's own bits and the scale made of bits, where pack9995_log takes a logarithm and two powers for
     // every pixel. (max(top, 1e-9) is a normal number, so its exponent field less 127 is floor(log2) of it; the
     // scale's exponent, 24 - e, is -7 to 24.) The words differ only where the logarithm's rounding put a power of
