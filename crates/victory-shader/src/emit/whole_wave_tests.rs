@@ -438,6 +438,7 @@ mod gpu {
             uav_writes: l.uav_writes,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            heap_uses: Default::default(),
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),

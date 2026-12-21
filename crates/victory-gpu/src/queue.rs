@@ -826,6 +826,8 @@ extern "system" fn present(
     let _time = crate::metal::frame_thread::presenting();
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
+    // mac (`VICTORY_THREAD_PRIORITY=record_frame`): the frame's thread is told of; nothing without the switch.
+    crate::title_present();
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.

@@ -101,6 +101,7 @@ fn build(words: &[u32], buffers: bool, nonuniform_handles: u32) -> HostShader {
         uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

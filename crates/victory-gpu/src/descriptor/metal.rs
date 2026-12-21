@@ -2047,7 +2047,7 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            slot_tex_root: (!sampler && (crate::metal::barrier_stats::wave_dry() || crate::list::light_sets::on())).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),

@@ -391,6 +391,8 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only): the compute waves a planner
     /// would form ([`Recording::wave_dry_dispatch`]).
     wave_dry: crate::metal::barrier_stats::DryRun,
+    /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
+    light: super::light_sets::Chain,
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -1570,6 +1572,9 @@ impl Recording {
         let t = &translated.host;
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
+        // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): a dispatch of a chain of the light, read.
+        let mut light =
+            if super::light_sets::on() { self.light.dispatch(compute.then_some(shader.hash.as_str()), &mut self.current.stream) } else { None };
         // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
         let mut probe = super::arg_stats::begin(
             compute,
@@ -1673,6 +1678,11 @@ impl Recording {
                             }
                         }
                     }
+                    if let Some(d) = &mut light
+                        && binding.user_data.is_some_and(|(at, _)| at == index)
+                    {
+                        d.user = values.to_vec();
+                    }
                     out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
                 }
                 _ => {
@@ -1712,6 +1722,11 @@ impl Recording {
                             fix = Some((address, len));
                             match self.translate_cached(address, len) {
                                 Some(p) => {
+                                    if let Some(d) = &mut light {
+                                        use super::light_sets::{Access, Domain};
+                                        let access = if matches!(param.kind, ParamKind::Uav) { Access::MayWrite } else { Access::Read };
+                                        d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64));
+                                    }
                                     if (p.left as u64) < len {
                                         root_view_note(&shader.hash, 1, address, len, p.left as u64);
                                     }
@@ -1800,6 +1815,10 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    if let Some(d) = &mut light {
+                        use super::light_sets::Access;
+                        d.slot(twin.slot_resource(index), if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
+                    }
                     let dirty = twin.needs_mirror(index, at);
                     if let Some(probe) = &mut probe {
                         probe.checked(dirty);
@@ -1853,6 +1872,22 @@ impl Recording {
         }
         if let Some(probe) = &mut probe {
             probe.part(super::arg_stats::TABLES, tables_started);
+        }
+        if let Some(mut d) = light {
+            let roots = &self.roots[roots_i];
+            let heap = self.view_twin();
+            d.heap_uses(
+                &t.heap_uses,
+                &mut |param, offset| match roots.get(param as usize) {
+                    Some(Root::View(address)) if *address != 0 => {
+                        let mut word = [0u8; 4];
+                        crate::host::read_into((address + u64::from(offset)) as *const u8, &mut word).then(|| u32::from_le_bytes(word))
+                    }
+                    _ => None,
+                },
+                &mut |index| heap.map_or(crate::descriptor::metal::SlotResource::Unknown, |h| h.slot_resource(index)),
+            );
+            self.light.done(d);
         }
         true
     }
@@ -2706,6 +2741,10 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         put_off = std::mem::take(&mut r.put_off_any);
         reset_at = r.reset_at.take();
         reset_cpu = r.reset_cpu.take();
+        // mac (`VICTORY_LIGHT_SETS`, log only): a chain of the light under way ends with the list.
+        if crate::list::light_sets::on() {
+            r.light.list_closed(&mut r.current.stream);
+        }
         r.close_with(uploads);
     });
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time inside the list.

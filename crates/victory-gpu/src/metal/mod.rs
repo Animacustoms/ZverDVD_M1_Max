@@ -55,6 +55,9 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+/// The highest serial submitted so far.
+static LAST_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -521,7 +524,16 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.ok != 0 {
+            // mac (`VICTORY_LIGHT_SETS`): what the snapshots of the bitmap wait for.
+            LAST_SUBMITTED.fetch_max(a.serial, Ordering::Relaxed);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
+    /// The last serial submitted (`crate::list::light_sets`).
+    pub(crate) fn last_submitted(&self) -> u64 {
+        LAST_SUBMITTED.load(Ordering::Relaxed)
     }
 
     /// The last serial the GPU finished (one atomic load).
@@ -876,6 +888,10 @@ impl Metal {
             );
             // mac (`VICTORY_GUARD_WRITING_LEAN`): the ends not marked once more, or (`=check`) those that should not have been.
             if let Some(line) = crate::watch::take_lean(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.
+            if let Some(line) = crate::list::light_sets::line() {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_ARGS_STATS=1`, log only): what the draws' arguments took, by part.

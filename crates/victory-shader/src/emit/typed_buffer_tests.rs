@@ -152,6 +152,7 @@ fn shader() -> HostShader {
         uav_writes: lowered.uav_writes,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     }
 }
 

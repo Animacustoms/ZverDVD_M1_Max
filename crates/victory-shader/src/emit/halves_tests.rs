@@ -183,6 +183,7 @@ fn shader(l: lower::Lowered) -> super::HostShader {
         uav_writes: l.uav_writes,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        heap_uses: Default::default(),
     }
 }
 

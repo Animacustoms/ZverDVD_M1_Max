@@ -272,3 +272,29 @@ fn heap_reads_by_a_table_are_the_hosts() {
     // The table's slot holds a buffer view (its stride word), then its dword.
     assert_eq!(asked, [Load::Stride { offset: 8 }, Load::Heap { index: 2, offset: 16 }]);
 }
+
+/// Mac (`light_sets`, `HostShader::heap_uses`): nothing is listed without
+/// it; with it, a texture read through the heap is listed once with the
+/// program of its index (heap byte 32: index 1), read and not written; a
+/// buffer view stored through is listed opened for unordered access and
+/// written; and an index read from title memory has a program that loads.
+#[test]
+fn heap_resources_are_listed_with_their_index_and_writes() {
+    let light = lower::Mac { light_sets: true, ..Default::default() };
+    assert!(two_heap_reads(Default::default()).heap_uses.is_empty());
+    let reads = two_heap_reads(light);
+    assert!(!reads.heap_uses.is_empty(), "{:?}", reads.heap_uses);
+    for u in &reads.heap_uses {
+        assert!(u.texture && !u.unordered && !u.written, "{u:?}");
+        assert!(!u.programs.is_empty(), "{u:?}");
+        assert!(u.programs.iter().all(|p| super::host_slot::run(p, &[0; 8]) == Some(1)), "{u:?}");
+    }
+    let stores = view_stores_mac(2, light);
+    let written: Vec<_> = stores.heap_uses.iter().filter(|u| u.unordered).collect();
+    assert!(!written.is_empty() && written.iter().all(|u| u.written && !u.texture), "{:?}", stores.heap_uses);
+    let by_table = heap_read_by_table(light);
+    let texture: Vec<_> = by_table.heap_uses.iter().filter(|u| u.texture).collect();
+    assert!(!texture.is_empty() && texture.iter().all(|u| u.programs.iter().all(|p| super::host_slot::loads(p))), "{:?}", by_table.heap_uses);
+    // And the translation itself is the same with it.
+    assert_eq!(two_heap_reads(light).dxil, two_heap_reads(Default::default()).dxil);
+}
