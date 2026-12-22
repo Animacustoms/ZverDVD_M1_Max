@@ -33,6 +33,8 @@ pub mod rpcrt4;
 /// mac (`VICTORY_SLEEP_DIRECT=audio|1|log`, off by default; from WinMac
 /// ab1d7f8): the title's `Sleep` without Wine's yield.
 pub mod sleep_direct;
+// mac (`VICTORY_PAUSE_WATCH=1` with `VICTORY_DSTORAGE_STATS=1`, log only): who wakes the title's thread that sends its reads.
+pub mod event_watch;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
@@ -114,6 +116,14 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if sleep_direct::on() {
         all.push(sleep_direct::module());
+    }
+    // mac (`VICTORY_PAUSE_WATCH=1` with `VICTORY_DSTORAGE_STATS=1`; log
+    // only): the title's WaitForSingleObject, SetEvent and ReleaseSemaphore
+    // pass through the event watch only with both; without them the imports
+    // go to the host as ever.
+    #[cfg(windows)]
+    if event_watch::on() {
+        all.push(event_watch::module());
     }
     // `VICTORY_METAL_FRAME_THREAD=1` (log only): those waits by thread.
     #[cfg(windows)]

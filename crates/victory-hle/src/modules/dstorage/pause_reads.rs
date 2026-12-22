@@ -77,6 +77,9 @@ struct Read {
 /// A status entry sent to the workers behind its batch.
 #[derive(Clone, Copy)]
 struct Batch {
+    /// The title's frame it was sent in, and the one of its first look (0: not looked at).
+    frame: u64,
+    seen_frame: u64,
     lane: u64,
     sent: Instant,
     written: Option<Instant>,
@@ -107,6 +110,40 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(state.get_or_insert_default())
 }
 
+/// The title's frame now.
+fn frame() -> u64 {
+    victory_gpu::frame::number()
+}
+
+/// Over all the batches of a pause (not the named ones alone): the frames
+/// they were sent in, `sent`, and the frames of their first looks, `seen`
+/// (each as the title's frame numbers). Says whether the batches came one
+/// a frame, several in a frame, or with frames between them: from the first
+/// frame of either to the last, in how many frames a batch was sent and in
+/// how many none was, the most sent in one frame, and in how many frames a
+/// batch was first looked at.
+fn by_frames(sent: &[u64], seen: &[u64]) -> String {
+    let Some((&first, &last)) = sent.iter().chain(seen).min().zip(sent.iter().chain(seen).max()) else {
+        return "no batch sent or looked at".to_owned();
+    };
+    let mut a_frame: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    for &frame in sent {
+        *a_frame.entry(frame).or_default() += 1;
+    }
+    let frames = last - first + 1;
+    let looked: std::collections::BTreeSet<u64> = seen.iter().copied().collect();
+    format!(
+        "{} batches sent and {} first looked at over the title's frames {first} to {last} ({frames} frames): a batch was sent in {} of them and \
+         none in {}, the most in one frame {}; a first look in {} of them",
+        sent.len(),
+        seen.len(),
+        a_frame.len(),
+        frames - a_frame.len() as u64,
+        a_frame.values().max().copied().unwrap_or(0),
+        looked.len()
+    )
+}
+
 /// A read became ours: its number, its queue, its class.
 pub(super) fn ours(seq: u64, lane: u64, class: usize) {
     if on() {
@@ -118,7 +155,7 @@ pub(super) fn ours(seq: u64, lane: u64, class: usize) {
 pub(super) fn sent(seq: u64, lane: u64, entry: usize) {
     if on() {
         with(|state| {
-            state.batches.insert(seq, Batch { lane, sent: Instant::now(), written: None, seen: None });
+            state.batches.insert(seq, Batch { frame: frame(), seen_frame: 0, lane, sent: Instant::now(), written: None, seen: None });
             state.by_entry.insert(entry, seq);
         });
     }
@@ -185,6 +222,7 @@ pub(super) fn seen(entry: usize) {
             && batch.seen.is_none()
         {
             batch.seen = Some(now);
+            batch.seen_frame = frame();
         }
     });
     tick(now);
@@ -265,7 +303,8 @@ fn lines(number: u32, from: Instant, to: Instant, state: &State) -> Vec<String> 
                 last = Some(last.map_or(read.done, |l| l.max(read.done)));
             }
             format!(
-                "#{seq}: sent {:+.0}, last read done {}, status written {}, first look {:+.0} ms; {n} reads, {} KiB",
+                "#{seq} (frame {}): sent {:+.0}, last read done {}, status written {}, first look {:+.0} ms; {n} reads, {} KiB",
+                batch.frame,
                 at(batch.sent),
                 last.map_or("(no read kept)".to_owned(), |l| format!("{:+.0}", at(l))),
                 batch.written.map_or("?".to_owned(), |w| format!("{:+.0}", at(w))),
@@ -294,12 +333,16 @@ fn lines(number: u32, from: Instant, to: Instant, state: &State) -> Vec<String> 
     waits.sort_unstable();
     let unlooked =
         state.batches.values().filter(|batch| batch.written.is_some_and(|w| w <= to) && batch.seen.is_none_or(|seen| seen > to)).count();
+    // (All the batches of the pause by the title's frames, not the named rounds alone.)
+    let sent_in: Vec<u64> = state.batches.values().filter(|batch| inside(batch.sent)).map(|batch| batch.frame).collect();
+    let seen_in: Vec<u64> = taken.iter().map(|&(_, _, batch)| batch.seen_frame).collect();
     let first = format!(
         "dstorage in pause {number} ({:.0} ms): batches sent {sent}, status entries written {written}, first looked at {} (out of the order of \
-         their numbers {out_of_order}); the rounds taken, ms from the pause's start: {}{}; the last taken: {last}; from written to the first \
-         look: {} entries, median {:.1} ms, the most {:.1} ms; written and not looked at when the pause ended: {unlooked}",
+         their numbers {out_of_order}); by frames: {}; the rounds taken, ms from the pause's start: {}{}; the last taken: {last}; from written \
+         to the first look: {} entries, median {:.1} ms, the most {:.1} ms; written and not looked at when the pause ended: {unlooked}",
         ms(to.saturating_duration_since(from)),
         taken.len(),
+        by_frames(&sent_in, &seen_in),
         if rounds.is_empty() { "none".to_owned() } else { rounds.join("; ") },
         if taken.len() > ROUNDS_NAMED { format!("; and {} more", taken.len() - ROUNDS_NAMED) } else { String::new() },
         waits.len(),
@@ -385,21 +428,30 @@ mod tests {
         };
         let mut state = State::default();
         // (Before the pause, on another queue: batch 3, looked at inside the pause after batch 12.)
-        state.batches.insert(3, Batch { lane: 2, sent: zero, written: Some(zero), seen: Some(t(700)) });
+        state.batches.insert(3, Batch { frame: 90, seen_frame: 108, lane: 2, sent: zero, written: Some(zero), seen: Some(t(700)) });
         state.reads.extend([
             read(1, 10, 100, 110, 150, 10, what(64 << 10, 256 << 10)),
             read(1, 11, 100, 105, 190, 20, what(64 << 10, 256 << 10)),
             read(1, 13, 300, 420, 640, 60, what(512 << 10, 4096 << 10)),
         ]);
-        state.batches.insert(12, Batch { lane: 1, sent: t(100), written: Some(t(190)), seen: Some(t(250)) });
-        state.batches.insert(14, Batch { lane: 1, sent: t(300), written: Some(t(640)), seen: Some(t(900)) });
-        state.batches.insert(15, Batch { lane: 1, sent: t(700), written: Some(t(950)), seen: None });
+        // (Two batches sent in one frame, 100; a third four frames later; first looks in three frames up to 110.)
+        state.batches.insert(12, Batch { frame: 100, seen_frame: 101, lane: 1, sent: t(100), written: Some(t(190)), seen: Some(t(250)) });
+        state.batches.insert(14, Batch { frame: 100, seen_frame: 110, lane: 1, sent: t(300), written: Some(t(640)), seen: Some(t(900)) });
+        state.batches.insert(15, Batch { frame: 104, seen_frame: 0, lane: 1, sent: t(700), written: Some(t(950)), seen: None });
         let said = lines(7, t(0), t(1000), &state);
         assert_eq!(said.len(), 2);
         let first = &said[0];
         assert!(first.starts_with("dstorage in pause 7 (1000 ms): batches sent 3, status entries written 3, first looked at 3 (out of the order of their numbers 1)"), "{first}");
-        assert!(first.contains("#12: sent +100, last read done +190, status written +190, first look +250 ms; 2 reads, 512 KiB"), "{first}");
-        assert!(first.contains("#3: sent -1000, last read done (no read kept), status written -1000, first look +700 ms; 0 reads, 0 KiB"), "{first}");
+        assert!(first.contains("#12 (frame 100): sent +100, last read done +190, status written +190, first look +250 ms; 2 reads, 512 KiB"), "{first}");
+        assert!(first.contains("#3 (frame 90): sent -1000, last read done (no read kept), status written -1000, first look +700 ms; 0 reads, 0 KiB"), "{first}");
+        assert!(
+            first.contains(
+                "by frames: 3 batches sent and 3 first looked at over the title's frames 100 to 110 (11 frames): a batch was sent in 2 of them \
+                 and none in 9, the most in one frame 2; a first look in 3 of them; the rounds taken"
+            ),
+            "{first}"
+        );
+        assert_eq!(by_frames(&[], &[]), "no batch sent or looked at");
         assert!(first.contains("the last taken: #14 (1 reads, the longest 340 ms: zlib 512 to 4096 KiB), its first look 100 ms before the pause's end"), "{first}");
         assert!(first.contains("from written to the first look: 3 entries, median 260.0 ms, the most 1700.0 ms"), "{first}");
         assert!(first.ends_with("written and not looked at when the pause ended: 1"), "{first}");
@@ -422,8 +474,8 @@ mod tests {
         let mut state = State::default();
         let late = zero + KEPT + Duration::from_secs(5);
         state.reads.extend([read(1, zero), read(2, zero + Duration::from_secs(10)), read(4, late)]);
-        state.batches.insert(3, Batch { lane: 1, sent: zero, written: None, seen: None });
-        state.batches.insert(5, Batch { lane: 1, sent: late, written: None, seen: None });
+        state.batches.insert(3, Batch { frame: 1, seen_frame: 0, lane: 1, sent: zero, written: None, seen: None });
+        state.batches.insert(5, Batch { frame: 2, seen_frame: 0, lane: 1, sent: late, written: None, seen: None });
         state.by_entry.extend([(0x10, 3), (0x20, 5)]);
         state.open.insert(9, (zero, 1, 1));
         state.forget(late + Duration::from_secs(6));

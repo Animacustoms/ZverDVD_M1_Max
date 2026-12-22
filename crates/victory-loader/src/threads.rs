@@ -389,6 +389,17 @@ pub(crate) fn title_image_base(address: usize) -> Option<usize> {
     })
 }
 
+/// mac: where `address` lies in an image the title loaded, as its offset
+/// from that image's base; `None` outside them all (the host's code, ours).
+/// For log lines that name the title's code by the offsets a review of the
+/// image uses.
+pub fn title_offset(address: usize) -> Option<usize> {
+    images().iter().find_map(|m| {
+        let base = m.image.base();
+        (base..base + m.image.info().size_of_image as usize).contains(&address).then(|| address - base)
+    })
+}
+
 /// Whether `address` lies in an image the title loaded (its executable or
 /// one of its DLLs), as opposed to the host's own code.
 pub fn in_title_image(address: usize) -> bool {

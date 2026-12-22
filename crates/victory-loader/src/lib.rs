@@ -113,7 +113,7 @@ pub use tls::{
     set_direct_key as set_tls_direct_key,
 };
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, in_title_image};
+pub use threads::{disable_thread_calls, in_title_image, title_offset};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

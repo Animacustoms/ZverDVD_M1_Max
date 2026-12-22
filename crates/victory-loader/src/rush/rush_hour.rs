@@ -323,6 +323,53 @@ fn rain(n: &Natives<'_>, value: f32) {
     call(n, Native::Rain, &[f(value)], 0);
 }
 
+/// mac: the seconds of the wall clock one minute of the title's clock is
+/// taken to last. An assumption (the usual figure for this title's series):
+/// neither our code nor the notes have the rate, and the scenario has no
+/// native that reads the title's clock.
+pub(super) const SECONDS_A_GAME_MINUTE: f32 = 2.;
+
+/// mac: the seconds from the arrival at the place to the count's begin,
+/// without the wait of `VICTORY_RUSH_SETTLE`: 31 s in a run of 22 December
+/// with a settle of 15 s (3 s shown, the scenario's own things, its 4.5 s).
+pub(super) const ARRIVAL_TO_COUNT: f32 = 16.;
+
+/// mac: the hour the clock is set to at the arrival so that it shows the
+/// scenario's hour ([`BENCHMARK_CLOCK`]) about when the count begins,
+/// `ahead` seconds later: that many seconds of the title's clock earlier,
+/// to the minute.
+pub(super) fn hour_at_arrival(ahead: f32) -> (u32, u32) {
+    let back = (ahead.max(0.) / SECONDS_A_GAME_MINUTE).round() as u32;
+    let minutes = (BENCHMARK_CLOCK.0 * 60 + BENCHMARK_CLOCK.1 + 24 * 60 - back % (24 * 60)) % (24 * 60);
+    (minutes / 60, minutes % 60)
+}
+
+/// mac: the hour, the weather and the rain of the scenario's start, set
+/// once, at the arrival at the place (`super::State`'s wait), and nowhere
+/// else: `Run::prepare` set them, after the wait, and the title changed the
+/// time of day at the very start of the test (the owner, 22 December: set
+/// at the arrival only, not twice). The three calls are the ones `prepare`
+/// made. `ahead`: the seconds from here to the count's begin; gives the
+/// hour and minute set ([`hour_at_arrival`]).
+pub(super) fn start_world(n: &Natives<'_>, ahead: f32) -> (u32, u32) {
+    let (hour, minute) = hour_at_arrival(ahead);
+    n.set_clock(hour, minute);
+    n.set_weather(downtown::joaat(BENCHMARK_WEATHER.as_bytes()));
+    rain(n, 0.85);
+    (hour, minute)
+}
+
+#[test]
+fn rush_hour_sets_the_clock_earlier_by_the_wait() {
+    // 31 s to the count at 2 s a minute: 16 minutes (15.5, rounded) before 17:45.
+    assert_eq!(hour_at_arrival(ARRIVAL_TO_COUNT + 15.), (17, 29));
+    // No settle: 8 minutes; no wait at all: the hour itself; over the hour's and the day's edge.
+    assert_eq!(hour_at_arrival(ARRIVAL_TO_COUNT), (17, 37));
+    assert_eq!(hour_at_arrival(0.), BENCHMARK_CLOCK);
+    assert_eq!(hour_at_arrival(120.), (16, 45));
+    assert_eq!(hour_at_arrival(2. * 60. * 18.), (23, 45));
+}
+
 // (mac: seen by `super` for `VICTORY_RUSH=scene`, which sets the densities each frame as a run does.)
 pub(super) fn traffic(n: &Natives<'_>) {
     for native in [
@@ -841,11 +888,11 @@ pub(super) struct Run {
 impl Run {
     pub(super) fn prepare(n: &Natives<'_>) -> Self {
         let ped = n.player();
-        n.set_clock(BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1);
-        n.set_weather(downtown::joaat(BENCHMARK_WEATHER.as_bytes()));
+        // (mac: the hour, the weather and the rain are set at the arrival at
+        // the place, once, and not here: `start_world`. The only way here is
+        // from that arrival, `super::State`'s wait, after it has set them.)
         n.max_wanted_level(0);
         n.invincible(ped, true);
-        rain(n, 0.85);
         n.request_collision(CAR);
         n.clear_area(CAR, 4.);
         for step in 1..=35 {
