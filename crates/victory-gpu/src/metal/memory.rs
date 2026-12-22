@@ -1422,6 +1422,8 @@ struct KeptWraps {
     sets: Box<[[KeptWrap; 2]]>,
     /// `VICTORY_METAL_WRAP_CACHE=ring`: the count of released wraps at the last entering.
     seen: u64,
+    /// `ring_check`'s counting cache "not emptied at a new frame": a new frame lets nothing go.
+    keep_frames: bool,
 }
 
 /// mac: `VICTORY_METAL_WRAP_CACHE=ring` and `=ring_check` (off by default;
@@ -1485,7 +1487,11 @@ mod ring_said {
     pub(super) const WRONG: usize = 4;
     /// Wraps replaced with no release (`WrapsTable::insert`).
     pub(super) const REPLACED: usize = 5;
-    pub(super) const COUNT: usize = 6;
+    /// `ring_check`, counts only: of the cache's misses, those a ring's cache not emptied at a new frame would
+    /// have answered, and those one of 4096 sets (emptied at a new frame) would have.
+    pub(super) const WOULD_KEEP_FRAMES: usize = 6;
+    pub(super) const WOULD_WIDE: usize = 7;
+    pub(super) const COUNT: usize = 8;
 }
 
 static WRAP_RING_SAID: [AtomicU64; ring_said::COUNT] = [const { AtomicU64::new(0) }; ring_said::COUNT];
@@ -1525,9 +1531,13 @@ fn wrap_ring_words(mode: WrapRing, frames: f64, c: [u64; ring_said::COUNT]) -> S
     let a = |n: u64| n as f64 / frames;
     let check = if mode == WrapRing::Check {
         format!(
-            "; lookups the ring's cache would have answered and the cache did not {:.0} a frame, of them another place than the lookup's {} in all",
+            "; lookups the ring's cache would have answered and the cache did not {:.0} a frame, of them another place than the lookup's {} in all; \
+             of the cache's misses a ring's cache not emptied at a new frame would have answered {:.0} a frame, one of 4096 sets {:.0} a frame \
+             (counts only: neither is compared with the lookup)",
             a(c[ring_said::WOULD]),
-            c[ring_said::WRONG]
+            c[ring_said::WRONG],
+            a(c[ring_said::WOULD_KEEP_FRAMES]),
+            a(c[ring_said::WOULD_WIDE]),
         )
     } else {
         String::new()
@@ -1552,7 +1562,13 @@ impl KeptWraps {
             last: KeptWrap::default(),
             sets: vec![[KeptWrap::default(); 2]; WRAP_CACHE_SETS].into_boxed_slice(),
             seen: 0,
+            keep_frames: false,
         }
+    }
+
+    /// `ring_check`'s counting caches: of `sets` sets (a power of two), emptied at a new frame or not.
+    fn counting(sets: usize, keep_frames: bool) -> Self {
+        Self { sets: vec![[KeptWrap::default(); 2]; sets].into_boxed_slice(), keep_frames, ..Self::new() }
     }
 
     /// `VICTORY_METAL_WRAP_CACHE=ring`: before a thread's lookups, under `BUILDING` held shared. `now` is
@@ -1560,7 +1576,7 @@ impl KeptWraps {
     /// longer holds them all). What it did: emptied for a new frame, emptied for the ring, how many
     /// entries it put out.
     fn enter_ring(&mut self, frame: u64, now: u64, gone_since: impl FnOnce(u64, u64) -> Option<Vec<u64>>) -> (bool, bool, u64) {
-        if self.stamp == 0 || self.frame != frame {
+        if self.stamp == 0 || (self.frame != frame && !self.keep_frames) {
             self.frame = frame;
             self.stamp += 1;
             self.seen = now;
@@ -1622,7 +1638,8 @@ impl KeptWraps {
         if let Some(p) = of(&self.last) {
             return Some(p);
         }
-        let set = &mut self.sets[(va >> 16) as usize & (WRAP_CACHE_SETS - 1)];
+        let mask = self.sets.len() - 1;
+        let set = &mut self.sets[(va >> 16) as usize & mask];
         if let Some(p) = of(&set[0]) {
             self.last = set[0];
             return Some(p);
@@ -1638,7 +1655,8 @@ impl KeptWraps {
     /// Keeps `wrap`, found for address `va`.
     fn keep(&mut self, va: u64, wrap: CachedWrap) {
         let entry = KeptWrap { stamp: self.stamp, wrap };
-        let set = &mut self.sets[(va >> 16) as usize & (WRAP_CACHE_SETS - 1)];
+        let mask = self.sets.len() - 1;
+        let set = &mut self.sets[(va >> 16) as usize & mask];
         if !(set[0].stamp == entry.stamp && set[0].wrap.start == wrap.start) {
             set[1] = set[0];
         }
@@ -1655,6 +1673,9 @@ struct WrapCache {
     kept: Option<Box<KeptWraps>>,
     /// `VICTORY_METAL_WRAP_CACHE=ring_check`: a second kept cache, by the ring, asked only to compare.
     ring: Option<Box<KeptWraps>>,
+    /// `ring_check`, counts only: a ring's cache not emptied at a new frame, and one of 4096 sets; how many of
+    /// the cache's misses each would have answered says what the misses are of.
+    counting: Option<Box<[KeptWraps; 2]>>,
 }
 
 impl WrapCache {
@@ -1673,6 +1694,7 @@ impl WrapCache {
             }; 8],
             kept: None,
             ring: None,
+            counting: None,
         }
     }
 }
@@ -1711,6 +1733,10 @@ impl WrapCacheGuard {
                     }
                     if ring == WrapRing::Check {
                         c.ring.get_or_insert_with(|| Box::new(KeptWraps::new())).enter_by_ring(frame);
+                        let now = crate::descriptor::metal::wraps_released();
+                        for cache in c.counting.get_or_insert_with(|| Box::new([KeptWraps::counting(WRAP_CACHE_SETS, true), KeptWraps::counting(4096, false)])).iter_mut() {
+                            let _ = cache.enter_ring(frame, now, crate::descriptor::metal::wraps_gone_since);
+                        }
                     }
                 } else {
                     c.kept = None;
@@ -1804,6 +1830,14 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
+        // (And the two counting caches: counts only.)
+        if let Some(counting) = c.counting.as_mut() {
+            for (cache, what) in counting.iter_mut().zip([ring_said::WOULD_KEEP_FRAMES, ring_said::WOULD_WIDE]) {
+                if cache.find(va, end_need).is_some() {
+                    ring_count(what, 1);
+                }
+            }
+        }
         c.ring.as_mut()?.find(va, end_need)
     });
     let map = wraps_read_counted(false);
@@ -1867,6 +1901,11 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
                     };
                     if let Some(ring) = c.ring.as_mut() {
                         ring.keep(va, wrap);
+                    }
+                    if let Some(counting) = c.counting.as_mut() {
+                        for cache in counting.iter_mut() {
+                            cache.keep(va, wrap);
+                        }
                     }
                     if let Some(kept) = c.kept.as_mut() {
                         kept.keep(va, wrap);
@@ -3548,13 +3587,30 @@ mod tests {
         assert_eq!(wrap_ring_of(Some("ring")), WrapRing::On);
         assert_eq!(wrap_ring_of(Some(" ring_check ")), WrapRing::Check);
         assert_eq!([wrap_ring_of(Some("1")), wrap_ring_of(None)], [WrapRing::Off; 2]);
-        let line = wrap_ring_words(WrapRing::Check, 10.0, [10, 1, 250, 30_000, 0, 0]);
+        let line = wrap_ring_words(WrapRing::Check, 10.0, [10, 1, 250, 30_000, 0, 0, 90_000, 40_000]);
         assert_eq!(
             line,
             "wrap cache by the ring (VICTORY_METAL_WRAP_CACHE=ring_check): emptied 1.0 times a frame for a new frame and 0.10 for more released than the ring holds, \
              entries put out by their wrap's number 25.0 a frame; lookups the ring's cache would have answered and the cache did not 3000 a frame, of them another place \
-             than the lookup's 0 in all; wraps replaced with no release 0 in all"
+             than the lookup's 0 in all; of the cache's misses a ring's cache not emptied at a new frame would have answered 9000 a frame, one of 4096 sets \
+             4000 a frame (counts only: neither is compared with the lookup); wraps replaced with no release 0 in all"
         );
+        // The counting caches: one keeps what it holds over a new frame, one has more sets (two wraps 256 pages apart do not share a set).
+        let mut over = KeptWraps::counting(WRAP_CACHE_SETS, true);
+        assert_eq!(over.enter_ring(5, 40, none), (true, false, 0));
+        over.keep(a, wrap(a, 1));
+        assert_eq!(over.enter_ring(6, 40, none), (false, false, 0));
+        assert!(over.find(a, a + 1).is_some(), "a new frame emptied the cache that keeps frames");
+        let (mut narrow, mut wide) = (KeptWraps::new(), KeptWraps::counting(4096, false));
+        for k in &mut [&mut narrow, &mut wide] {
+            assert_eq!(k.enter_ring(5, 40, none), (true, false, 0));
+            for i in 0..3u64 {
+                k.keep(a + (i << 24), wrap(a + (i << 24), 10 + i));
+            }
+        }
+        // (Three wraps 256 pages apart: one set of two in the cache of 256 sets, three sets in the wide one. The
+        // one kept last is also the one found last, which answers by itself.)
+        assert!(narrow.find(a, a + 1).is_none() && wide.find(a, a + 1).is_some());
     }
 
     #[test]
