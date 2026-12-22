@@ -77,8 +77,13 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// The event's handle (0: not known yet) and the thread that sleeps on it.
+/// The event's handle (0: not known yet; [`NOT_FOUND`]: looked for and
+/// given up) and the thread that sleeps on it.
 static EVENT: AtomicUsize = AtomicUsize::new(0);
+/// No handle: the wait was not seen in [`LOOKS_MOST`] waits looked at, and
+/// no more are looked at.
+const NOT_FOUND: usize = usize::MAX;
+const LOOKS_MOST: u32 = 20_000;
 static SLEEPER: AtomicU32 = AtomicU32::new(0);
 /// Waits with no time limit looked at before the event was known.
 static LOOKED: AtomicU32 = AtomicU32::new(0);
@@ -189,7 +194,7 @@ fn tick(now: Instant) {
         }
         state.said = number;
         let event = EVENT.load(Relaxed);
-        let said = line(number, from, to, state, (event != 0).then(|| SLEEPER.load(Relaxed)), LOOKED.load(Relaxed));
+        let said = line(number, from, to, state, (event != 0 && event != NOT_FOUND).then(|| SLEEPER.load(Relaxed)), LOOKED.load(Relaxed));
         while state.sleeps.front().is_some_and(|&(_, b, _)| now.saturating_duration_since(b) > KEPT) {
             state.sleeps.pop_front();
         }
@@ -270,7 +275,19 @@ mod host {
         let mut event = EVENT.load(Relaxed);
         if event == 0 && ms == INFINITE && !handle.is_null() {
             // (Not known yet: is this the wait of the thread that sends the reads?)
-            LOOKED.fetch_add(1, Relaxed);
+            // A limit on the looks (a review's condition): the title waits with no time limit
+            // thousands of times a second (its workers wait for work), and every look is a stack
+            // capture. Should the wait never be seen (the capture does not pass the title's wrapper,
+            // or the address is another), the looking would go on through the whole run.
+            if LOOKED.fetch_add(1, Relaxed) + 1 > LOOKS_MOST {
+                EVENT.store(NOT_FOUND, Relaxed);
+                tracing::warn!(
+                    "event watch: no wait with no time limit returned to +{WAIT_RETURN:#x} of the title's image in {LOOKS_MOST} waits looked at: \
+                     the watch stops looking (its line after a pause says the event is not known)"
+                );
+                // SAFETY: the title's own arguments, to the host's function.
+                return unsafe { host_wait(handle, ms) };
+            }
             // (Its first two callers in the image: the title's wrapper of the wait, then the loop.)
             if title_callers()[..2].contains(&WAIT_RETURN) {
                 // SAFETY: no arguments.
@@ -287,7 +304,7 @@ mod host {
                 tick(Instant::now());
             }
         }
-        if event == 0 || handle as usize != event {
+        if event == 0 || event == NOT_FOUND || handle as usize != event {
             // SAFETY: the title's own arguments, to the host's function.
             return unsafe { host_wait(handle, ms) };
         }
@@ -301,7 +318,7 @@ mod host {
 
     /// The watched object is signalled through one of the title's imports, while a pause is on: kept.
     fn signalled(handle: HANDLE, semaphore: bool) {
-        if handle as usize == EVENT.load(Relaxed) && !handle.is_null() && pause_on() {
+        if handle as usize == EVENT.load(Relaxed) && !handle.is_null() && handle as usize != NOT_FOUND && pause_on() {
             // SAFETY: no arguments.
             let thread = unsafe { GetCurrentThreadId() };
             set(Instant::now(), Stack { thread, semaphore, callers: title_callers() });
@@ -377,6 +394,8 @@ mod tests {
     fn a_set_through_the_watch_wakes_the_sleeper_and_is_counted() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE};
+        // (It starts a thread: one at a time with the tests that need an address to stay free.)
+        let _one = crate::modules::xmem::ADDRESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: an event of ours, auto-reset, not set.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         assert!(!event.is_null());

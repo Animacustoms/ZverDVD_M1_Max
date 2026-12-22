@@ -2086,9 +2086,13 @@ fn wraps_check(todo: &[&Entry], cut: &[victory_gpu::PhysicalMetalView]) {
 /// reserve address space in this module take this, one at a time: run in
 /// parallel, a reservation of one fell into the hole of another (two
 /// failures in about ten runs of the whole set on 22 December; none in five
-/// runs in one thread).
+/// runs in one thread). The event watch's test, which starts a thread (a
+/// thread's stack is a reservation too), takes it as well. That is not
+/// what makes `low_guards`' two fail now and then: with it taken they
+/// still failed in 2 runs of 10 of the whole set that day; the cause is
+/// not found.
 #[cfg(test)]
-static ADDRESS_TESTS: Mutex<()> = Mutex::new(());
+pub(crate) static ADDRESS_TESTS: Mutex<()> = Mutex::new(());
 
 /// mac (`VICTORY_XMEM_BATCH`): whether the switch asks for anything (read
 /// once; a check that turned it off later is not looked at here).
