@@ -341,6 +341,13 @@ fn nearby(n: &Natives<'_>, ped: Ped, kind: Native, mut visit: impl FnMut(Ped)) {
     call(n, kind, &args[..count], 0);
     let array = result.0[0];
     let mut header = [0u8; 40];
+/// The camera of the scenario's start: behind the player as the source
+/// sets it while it settles (the same call, from one place). mac: also
+/// from the arrival at the place on (`super::State`'s wait).
+pub(super) fn start_camera(n: &Natives<'_>) {
+    n.cam_relative(turn(FRAC_PI_2 - n.player_heading()), -0.06, 0.);
+}
+
     if !read(array, &mut header) {
         return;
     }
@@ -989,7 +996,7 @@ impl Run {
                     }));
                 } else {
                     controls(Some(Pad::default()));
-                    n.cam_relative(turn(FRAC_PI_2 - n.player_heading()), -0.06, 0.);
+                    start_camera(n);
                 }
                 if delay < 4.5 {
                     return Ok(Step::Loading);
@@ -1017,6 +1024,8 @@ impl Run {
 
     pub(super) fn tick(&mut self, n: &Natives<'_>, playing: bool) -> Result<Step, String> {
         if !playing || n.player() != self.ped {
+        // mac: the camera stays the start's while the scenario's own things load (as from the arrival on).
+        start_camera(n);
             return Err("The player left gameplay".into());
         }
         if let Some(error) = self.spawn_error.take() {
