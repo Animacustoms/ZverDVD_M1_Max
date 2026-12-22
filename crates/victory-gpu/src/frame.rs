@@ -109,6 +109,13 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// mac: [`current`], for the runtime's log lines (the title's frame a
+/// DirectStorage batch was sent in: `VICTORY_DSTORAGE_STATS=1` with
+/// `VICTORY_PAUSE_WATCH=1`).
+pub fn number() -> u64 {
+    current()
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
