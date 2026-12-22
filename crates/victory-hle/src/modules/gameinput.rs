@@ -596,6 +596,20 @@ impl Hub {
 }
 
 impl State {
+    /// macOS port (`VICTORY_RUSH_INPUT=read`): the scenario's pad as it is
+    /// now becomes the newest reading, at the title's own read. Only where
+    /// the scenario drives at this moment (else nothing: no reading of the
+    /// host's devices is made here, so none is taken for gone); the events
+    /// wait for the poll thread, which delivers them at its next turn.
+    #[cfg(windows)]
+    fn scenario_now(&mut self, devices: &[Device; DEVICES], one_pad: bool) {
+        let now = now();
+        if let Some(pad) = self.rush.drive(now, false) {
+            let events = std::mem::take(&mut self.pending);
+            self.pending = self.poll_scenario(devices, pad, one_pad, now, events);
+        }
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -931,9 +945,13 @@ extern "system" fn current_reading(
     // without it): while the scenario drives, its pad is taken at the
     // title's own gamepad reading, not at our poll's next turn
     // (gameinput_rush.rs, `at_the_read`).
+    // (Not a whole poll: the host's devices are not read from the title's
+    // thread, and no event is delivered inside the title's own call: what
+    // the scenario's pad makes is left pending for our poll thread's turn.
+    // A review's two notes.)
     #[cfg(windows)]
     if kind & GAMEPAD_KIND != 0 && rush::at_the_read() {
-        hub.poll();
+        hub.state().scenario_now(&hub.devices, hub.one_pad);
     }
     let mut state = hub.state();
     let newest = |i: usize| {
