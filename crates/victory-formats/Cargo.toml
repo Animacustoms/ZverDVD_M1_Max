@@ -12,6 +12,11 @@ miniz_oxide.workspace = true
 libdeflate-sys.workspace = true
 fast-bcpack.workspace = true
 
+[dev-dependencies]
+# Only for the unpack microtest, for comparison: zlib-rs (zlib licence), the
+# Rust port of zlib-ng with its NEON and SSE paths.
+zlib-rs = "0.6.9"
+
 # mac: the unpack microtest (benches/unpack.rs): one build's speed on the
 # title's streams, for comparing targets on one Mac.
 [[bench]]

@@ -54,10 +54,58 @@ fn fnv(hash: u64, bytes: &[u8]) -> u64 {
 
 const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
+/// What a zlib stream is inflated with.
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    /// `victory_formats::zlib`'s inflater, with the stream's Adler-32
+    /// checked or not.
+    Ours(Inflater, bool),
+    /// macOS's own (libcompression, `COMPRESSION_ZLIB`), which takes the
+    /// deflate data alone: the stream without its 2 bytes of header and 4 of
+    /// checksum. It checks nothing.
+    #[cfg(target_os = "macos")]
+    Apple,
+    /// zlib-rs (the Rust port of zlib-ng), which checks the Adler-32.
+    ZlibRs,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "compression")]
+unsafe extern "C" {
+    fn compression_decode_buffer(
+        dst: *mut u8,
+        dst_size: usize,
+        src: *const u8,
+        src_size: usize,
+        scratch: *mut std::ffi::c_void,
+        algorithm: u32,
+    ) -> usize;
+}
+
+/// `COMPRESSION_ZLIB` of `<compression.h>`.
+#[cfg(target_os = "macos")]
+const COMPRESSION_ZLIB: u32 = 0x205;
+
 /// Unpacks `stream` into `out` (its `unpacked` bytes): the bytes written.
-fn unpack(stream: &Stream, out: &mut [u8], inflater: Inflater, tables: Option<&Tables>) -> Result<usize, String> {
+fn unpack(stream: &Stream, out: &mut [u8], method: Method, tables: Option<&Tables>) -> Result<usize, String> {
     match stream.kind {
-        Kind::Zlib => zlib::inflate(&stream.source, out, Options { inflater, check_adler: true }).map_err(|e| e.to_string()),
+        Kind::Zlib => match method {
+            Method::Ours(inflater, check_adler) => zlib::inflate(&stream.source, out, Options { inflater, check_adler }).map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            Method::Apple => {
+                let deflate = stream.source.get(2..stream.source.len().saturating_sub(4)).filter(|d| !d.is_empty()).ok_or("too short for a zlib stream")?;
+                // SAFETY: both buffers are ours and of the lengths given; no scratch buffer is asked for.
+                let n = unsafe { compression_decode_buffer(out.as_mut_ptr(), out.len(), deflate.as_ptr(), deflate.len(), std::ptr::null_mut(), COMPRESSION_ZLIB) };
+                if n == 0 { Err("libcompression gave nothing".into()) } else { Ok(n) }
+            }
+            Method::ZlibRs => {
+                let (done, code) = zlib_rs::decompress_slice(out, &stream.source, zlib_rs::InflateConfig::default());
+                match code {
+                    zlib_rs::ReturnCode::Ok => Ok(done.len()),
+                    code => Err(format!("zlib-rs: {code:?}")),
+                }
+            }
+        },
         Kind::Bcpack(bc) => {
             let tables = tables.ok_or("no BCPack tables")?;
             bcpack::decode(bc, &stream.source, out, tables).map(|()| out.len()).map_err(|e| e.0.to_string())
@@ -93,50 +141,148 @@ fn main() {
         }
         None => None,
     };
-    let groups: [(&str, Box<dyn Fn(&Stream) -> bool>, Inflater); 3] = [
-        ("zlib, libdeflate", Box::new(|s| s.kind == Kind::Zlib), Inflater::Libdeflate),
-        ("zlib, miniz", Box::new(|s| s.kind == Kind::Zlib), Inflater::Miniz),
-        ("BCPack", Box::new(|s| matches!(s.kind, Kind::Bcpack(_))), Inflater::Libdeflate),
+    let zlib = |s: &Stream| s.kind == Kind::Zlib;
+    let packed = |s: &Stream| matches!(s.kind, Kind::Bcpack(_));
+    let mut groups: Vec<(&str, &dyn Fn(&Stream) -> bool, Method)> = vec![
+        ("libdeflate", &zlib, Method::Ours(Inflater::Libdeflate, true)),
+        ("libdeflate, no Adler", &zlib, Method::Ours(Inflater::Libdeflate, false)),
+        ("miniz", &zlib, Method::Ours(Inflater::Miniz, true)),
     ];
-    println!("{:<18} {:>7} {:>9} {:>9} {:>8} {:>10} {:>7} {:>6}  {}", "what", "streams", "MB in", "MB out", "best s", "MB/s out", "failed", "short", "hash of the bytes");
-    for (name, of, inflater) in &groups {
-        let chosen: Vec<&Stream> = streams.iter().filter(|s| of(s)).collect();
-        if chosen.is_empty() {
-            println!("{name:<18} {:>7}", 0);
-            continue;
-        }
-        // A first pass: the bytes' hash, and the streams that fail or end short.
-        let (mut hash, mut failed, mut short, mut written) = (FNV_START, 0usize, 0usize, 0usize);
-        for stream in &chosen {
-            let out = &mut out[..stream.unpacked];
-            out.fill(0xa5);
-            match unpack(stream, out, *inflater, tables.as_ref()) {
-                Ok(len) if len <= out.len() => {
-                    short += usize::from(len < out.len());
-                    written += len;
-                    hash = fnv(hash, &out[..len]);
+    #[cfg(target_os = "macos")]
+    groups.push(("Apple libcompression", &zlib, Method::Apple));
+    groups.push(("zlib-rs", &zlib, Method::ZlibRs));
+    groups.push(("BCPack", &packed, Method::Ours(Inflater::Libdeflate, true)));
+    // `VICTORY_UNPACK_THREADS` (default 1): as many threads unpack at once,
+    // each every stream into a buffer of its own; `VICTORY_UNPACK_BUSY`
+    // (default 0): and so many more threads only spin, as the game's own
+    // threads keep the other cores.
+    let count = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default);
+    let (threads, busy) = (count("VICTORY_UNPACK_THREADS", 1).max(1), count("VICTORY_UNPACK_BUSY", 0));
+    println!("{threads} threads unpacking, {busy} more spinning");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    // By the size a stream unpacks to: the leader may differ.
+    let sizes: [(&str, usize, usize); 4] = [("all", 0, usize::MAX), ("under 64 KiB", 0, 64 << 10), ("64 KiB to 1 MiB", 64 << 10, 1 << 20), ("1 MiB and more", 1 << 20, usize::MAX)];
+    println!(
+        "{:<22} {:<16} {:>7} {:>9} {:>9} {:>10} {:>10} {:>10} {:>7} {:>6}  {}",
+        "what", "streams of", "streams", "MB in", "MB out", "MB/s best", "MB/s worst", "MB/cpu s", "failed", "short", "hash of the bytes"
+    );
+    // (MB/s: of all the threads together, by the clock. MB/cpu s: by the
+    // threads' own processor time, what one thread does while it has a core.)
+    std::thread::scope(|scope| {
+        for _ in 0..busy {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
                 }
-                _ => failed += 1,
+            });
+        }
+        for (name, of, method) in &groups {
+            for (size, from, below) in sizes {
+                let chosen: Vec<&Stream> = streams.iter().filter(|s| of(s) && s.unpacked >= from && s.unpacked < below).collect();
+                if chosen.is_empty() {
+                    continue;
+                }
+                // A first pass: the bytes' hash, and the streams that fail or end short.
+                let (mut hash, mut failed, mut short, mut written) = (FNV_START, 0usize, 0usize, 0usize);
+                for stream in &chosen {
+                    let out = &mut out[..stream.unpacked];
+                    out.fill(0xa5);
+                    match unpack(stream, out, *method, tables.as_ref()) {
+                        Ok(len) if len <= out.len() => {
+                            short += usize::from(len < out.len());
+                            written += len;
+                            hash = fnv(hash, &out[..len]);
+                        }
+                        _ => failed += 1,
+                    }
+                }
+                let (mut best, mut worst) = (Duration::MAX, Duration::ZERO);
+                // The threads' processor time in the round that was best by the clock.
+                let mut processor = 0.0;
+                // (The threads' buffers are made, and touched, before the clock runs.)
+                let mut buffers: Vec<Vec<u8>> = (0..threads).map(|_| vec![0xa5u8; largest]).collect();
+                for _ in 0..rounds {
+                    let started = Instant::now();
+                    let spent: f64 = std::thread::scope(|workers| {
+                        let running: Vec<_> = buffers
+                            .iter_mut()
+                            .map(|out| {
+                                let (chosen, method, tables) = (&chosen, *method, tables.as_ref());
+                                workers.spawn(move || {
+                                    let began = thread_seconds();
+                                    for stream in chosen {
+                                        let _ = black_box(unpack(stream, &mut out[..stream.unpacked], method, tables));
+                                    }
+                                    thread_seconds() - began
+                                })
+                            })
+                            .collect();
+                        running.into_iter().map(|thread| thread.join().unwrap_or(0.0)).sum()
+                    });
+                    let took = started.elapsed();
+                    if took < best {
+                        processor = spent;
+                    }
+                    (best, worst) = (best.min(took), worst.max(took));
+                }
+                let source: usize = chosen.iter().map(|s| s.source.len()).sum();
+                // (Every thread wrote all of it.)
+                let all = (written * threads) as f64 / 1e6;
+                println!(
+                    "{name:<22} {size:<16} {:>7} {:>9.1} {:>9.1} {:>10.1} {:>10.1} {:>10.1} {failed:>7} {short:>6}  {hash:016x}",
+                    chosen.len(),
+                    source as f64 / 1e6,
+                    written as f64 / 1e6,
+                    all / best.as_secs_f64(),
+                    all / worst.as_secs_f64(),
+                    if processor > 0.0 { all / processor } else { 0.0 }
+                );
             }
         }
-        let mut best = Duration::MAX;
-        for _ in 0..rounds {
-            let started = Instant::now();
-            for stream in &chosen {
-                let _ = black_box(unpack(stream, &mut out[..stream.unpacked], *inflater, tables.as_ref()));
-            }
-            best = best.min(started.elapsed());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// What a thread's processor time is to be multiplied by: under Rosetta the
+/// thread clock gives the kernel's ticks (24 MHz on Apple silicon) as if
+/// they were nanoseconds, 125/3 times too few (measured here: one thread's
+/// 446.8 MB/s by the wall clock read as 18,652 by this one).
+#[cfg(target_os = "macos")]
+fn translated_scale() -> f64 {
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        unsafe extern "C" {
+            fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, old_len: *mut usize, new: *mut std::ffi::c_void, new_len: usize) -> i32;
         }
-        let source: usize = chosen.iter().map(|s| s.source.len()).sum();
-        let s = best.as_secs_f64();
-        println!(
-            "{name:<18} {:>7} {:>9.1} {:>9.1} {s:>8.3} {:>10.1} {failed:>7} {short:>6}  {hash:016x}",
-            chosen.len(),
-            source as f64 / 1e6,
-            written as f64 / 1e6,
-            written as f64 / 1e6 / s
-        );
+        let (mut translated, mut len) = (0i32, size_of::<i32>());
+        // SAFETY: a read of one integer the system keeps, into a value of ours of its size.
+        let known = unsafe { sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&raw mut translated).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+        if known && translated == 1 { 125.0 / 3.0 } else { 1.0 }
+    })
+}
+
+/// The calling thread's processor time so far, in seconds (0 where the
+/// system has no such clock).
+fn thread_seconds() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            seconds: i64,
+            nanoseconds: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+        }
+        /// `CLOCK_THREAD_CPUTIME_ID` of macOS's `<time.h>`.
+        const THREAD_CPUTIME: i32 = 16;
+        let mut time = Timespec { seconds: 0, nanoseconds: 0 };
+        // SAFETY: a clock read into a value of ours.
+        if unsafe { clock_gettime(THREAD_CPUTIME, &mut time) } == 0 {
+            return (time.seconds as f64 + time.nanoseconds as f64 / 1e9) * translated_scale();
+        }
     }
+    0.0
 }
 
 /// The largest stream and the largest output a file's name may ask for:
