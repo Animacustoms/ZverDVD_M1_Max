@@ -629,6 +629,16 @@ pub fn run(
             Err(why) => println!("pool watch     not started: {why}"),
         }
     }
+    // macOS port: the title's pauses of the world in the log
+    // (victory_loader::pause_watch); only with `VICTORY_PAUSE_WATCH=1`.
+    if let Some(line) = victory_loader::pause_watch::at_start(
+        std::env::var(victory_loader::pause_watch::SWITCH).ok().as_deref(),
+        &hash,
+        image.base(),
+        image.info().size_of_image,
+    ) {
+        println!("pause watch    {line}");
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
