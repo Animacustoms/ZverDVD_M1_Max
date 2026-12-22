@@ -6,9 +6,20 @@
 # Why: macOS turns Game Mode on for the application whose window is full screen, and only for one whose Info.plist
 # says it is a game (LSApplicationCategoryType public.app-category.games, LSSupportsGameMode). The game's window
 # belongs to Wine's process, a bare binary outside any bundle; the launcher's own category does not reach it. Run
-# from this bundle, the process is an application of its own (its name, its bundle identifier local.zverdvd.game).
+# from this bundle, the process is an application of its own, with the bundle's name.
 #
-# The Wine installed is not read by the game then and is never changed: the bundle is made from a copy of it,
+# Its bundle identifier is the one Wine's loader carries in its own binary (the __info_plist section; CrossOver's
+# Wine: com.codeweavers.CrossOver.wineloader), read from the copy's loader, not written here: macOS keeps its own
+# cache of compiled Metal programs in a folder named by the identifier ($(getconf DARWIN_USER_CACHE_DIR)/<identifier>),
+# and a process started from a bundle takes the bundle's (seen on 21 December: with an identifier of our own a GPU
+# test run from the bundle made a new folder and wrote its programs there, while the game's cache of 7 GiB lies under
+# the loader's). With the loader's own the same test used the loader's folder and no new one appeared: the bundle
+# goes on with the cache the bare loader filled. A loader that carries none gets local.zverdvd.game, and the script
+# says that the first run compiles everything anew.
+#
+# The Wine installed is never changed, and its loader and libraries are not what the game's process runs then (the
+# converter and compiler libraries that VICTORY_MSC_LIB and DXC_LIB name are still read from it: forjavi-play.sh and
+# victory.sh set those from the Wine installed). The bundle is made from a copy of it,
 # target/wine-app-<n>, where <n> is a checksum of the list of Wine's files with their sizes and times of writing.
 # The copy is APFS clones (cp -c): it shares the files' blocks and takes no room, and leaves Wine's files as they
 # are, their link counts too (WinMac's hard links are another name for the same file, and count in it). A Wine
@@ -51,7 +62,11 @@ if [ ! -f "$prefix/lib/wine/x86_64-unix/ntdll.so" ]; then
     cp -cRp "$installed" "$prefix.new.$$" && mv "$prefix.new.$$" "$prefix" || { echo "game-app.sh: cannot clone $installed into $prefix" >&2; exit 1; }
     echo "game-app.sh: a copy of $installed (clones) is at $prefix" >&2
     for old in "$root"/target/wine-app-*; do
-        [ "$old" = "$prefix" ] || [ ! -d "$old" ] || echo "game-app.sh: an older copy stays at $old (nothing uses it now)" >&2
+        [ "$old" != "$prefix" ] && [ -d "$old" ] || continue
+        case "$old" in
+            *.new.*) echo "game-app.sh: a copy that was not finished stays at $old (an earlier run was cut short; nothing uses it)" >&2 ;;
+            *) echo "game-app.sh: an older copy stays at $old (nothing uses it now)" >&2 ;;
+        esac
     done
 fi
 unix="$prefix/lib/wine/x86_64-unix"
@@ -76,13 +91,20 @@ done
 link "$prefix/bin" "$app/bin"
 link "$prefix/share" "$app/share"
 xml_name=$(printf '%s' "$name" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+# The identifier the loader carries (see above): the string after the key in its embedded property list.
+identifier=$(LC_ALL=C grep -a -A1 '<key>CFBundleIdentifier</key>' "$macos/wine" 2>/dev/null |
+    LC_ALL=C sed -n 's/.*<string>\([A-Za-z0-9._-]*\)<\/string>.*/\1/p' | head -1)
+if [ -z "$identifier" ]; then
+    identifier=local.zverdvd.game
+    echo "game-app.sh: Wine's loader carries no bundle identifier: the bundle's is $identifier, and macOS keeps its Metal cache for it apart (the first run compiles everything anew)" >&2
+fi
 plist="$app/Contents/Info.plist"
 new=$(cat <<EOF2
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>wine</string>
-<key>CFBundleIdentifier</key><string>local.zverdvd.game</string>
+<key>CFBundleIdentifier</key><string>$identifier</string>
 <key>CFBundleName</key><string>$xml_name</string>
 <key>CFBundleDisplayName</key><string>$xml_name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -93,5 +115,6 @@ new=$(cat <<EOF2
 </dict></plist>
 EOF2
 )
-[ -f "$plist" ] && [ "$(cat "$plist")" = "$new" ] || printf '%s\n' "$new" > "$plist"
+# (A changed Info.plist: the bundle's folder is touched, so that the system reads it again.)
+[ -f "$plist" ] && [ "$(cat "$plist")" = "$new" ] || { printf '%s\n' "$new" > "$plist"; touch "$app"; }
 printf '%s\n' "$macos/wine"

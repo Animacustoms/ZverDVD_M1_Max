@@ -289,9 +289,11 @@ fi
 # tools/macos/victory.sh will use (WINEPREFIX, WINE; a relative WINE is from the repository root, as there).
 wine=${WINE:-$R/target/wine-cx/bin/wine}
 WINEPREFIX="${WINEPREFIX:-$R/target/wineprefix-play}" "$(dirname "$wine")/wineserver" -k 2>/dev/null || true
-# (With VICTORY_APP=1 the server is the one of the bundle's copy of Wine: target/wine-app-<n>/bin/wineserver, or by
-# the bundle's own path, target/<name>.app/.../bin/wineserver.)
-alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|\.app/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
+# (With VICTORY_APP=1 the server is the one of the bundle's copy of Wine, by the bundle's own path as it was seen with
+# the real Wine on 21 December: target/<name>.app/Contents/MacOS/../../bin/wineserver; or target/wine-app-<n>/bin/wineserver.
+# Only a bundle in a target folder: the server of another application made of Wine, CrossOver's own among them, is not
+# waited for, as it never was.)
+alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|/target/[^/]*\.app/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
 waited=0
 while old=$(alive); [ -n "$old" ]; do
     [ "$waited" -lt 180 ] || { echo "forjavi-play: an earlier victory.exe or wineserver is still there after ${waited} s (pid $old): not starting beside it. End it (kill $old), or wait, and run this again." >&2; exit 1; }

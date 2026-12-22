@@ -100,7 +100,8 @@ export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # the file VICTORY_METAL_BOX names.
 # mac: VICTORY_APP=1 (off by default; from WinMac 781ee83 and its #508): Wine's loader runs from an application bundle of
 # its own, target/<name>.app (tools/macos/game-app.sh makes it from a copy of Wine, target/wine-app-<n>, of APFS
-# clones: the Wine installed is not changed, and the game does not read it; an Info.plist that says a
+# clones: the Wine installed is not changed, and its loader is not the one that runs (VICTORY_MSC_LIB and DXC_LIB
+# still name libraries in it); the loader's own bundle identifier, so macOS's Metal cache stays; an Info.plist that says a
 # game that supports Game Mode), so that macOS may turn Game Mode on while the game's window is full screen: a bare wine
 # binary never gets it. VICTORY_APP_NAME names the bundle ("ZverDVD Game"). If the bundle cannot be made, the script
 # says why and the game starts from Wine as ever. A dry run makes nothing and says what it would run.
