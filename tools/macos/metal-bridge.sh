@@ -1468,10 +1468,12 @@ static int keep_ms(void)
 // Whether a commit of the set asks for its residency at once.
 static int ask_after_commit(void) { return res_batch() || detach_on(); }
 static _Atomic u64 keep_ns, keep_n, keep_worst;
-// Asks for the set's residency, timed for the "residency requests" line: every request after the first, whatever
-// the switches (a new heap's, a commit's, the keeping thread's). Called with residency_lock held.
+// Asks for the set's residency, timed for the "residency requests" line: every request after the first (a new
+// heap's, a commit's, the keeping thread's). Timed only where the line is said: with the keeping thread, or with
+// VICTORY_METAL_CPU_TIMES=1 (no instrument is on without its switch). Called with residency_lock held.
 static void keep_resident(void)
 {
+    if (!rs_on() && keep_ms() == 0) { [residency requestResidency]; return; }
     u64 t = now_ns();
     [residency requestResidency];
     u64 d = now_ns() - t;
@@ -1480,9 +1482,9 @@ static void keep_resident(void)
     u64 w = atomic_load(&keep_worst);
     while (d > w && !atomic_compare_exchange_weak(&keep_worst, &w, d)) {}
 }
-// The requests' line, every 5 s (log only, always on: whether any request is long without
-// VICTORY_METAL_RESIDENCY_DETACH too): how many, their time in all and the longest. Said by the keeping thread
-// where there is one, else at a submission.
+// The requests' line, every 5 s (log only): how many, their time in all and the longest. Said by the keeping
+// thread where there is one (VICTORY_METAL_RESIDENCY_DETACH, _KEEP); without it at a submission, with
+// VICTORY_METAL_CPU_TIMES=1 only: whether any request is long without DETACH too.
 static void residency_say(u64 now)
 {
     static _Atomic u64 said;
@@ -11714,7 +11716,7 @@ static NTSTATUS submit(void *p)
             residency_unrequested = 0;
         }
         os_unfair_lock_unlock(&residency_lock);
-        if (keep_ms() == 0) residency_say(now_ns());
+        if (rs_on() && keep_ms() == 0) residency_say(now_ns());
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
