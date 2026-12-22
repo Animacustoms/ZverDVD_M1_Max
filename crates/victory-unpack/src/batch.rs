@@ -43,6 +43,8 @@ pub const SLOTS: usize = 256;
 pub const AREA: usize = 128 << 20;
 /// What the area is given out in.
 const GRAIN: usize = 64 << 10;
+/// What `bc` says of a zlib job whose Adler-32 is not to be checked.
+pub const ZLIB_NO_ADLER: u32 = 1;
 /// Callers at most (each is woken by itself).
 pub const CALLERS: usize = 64;
 
@@ -330,7 +332,8 @@ impl Client {
                     let mut heard = [0u8; 16];
                     let right = stream.set_nonblocking(false).and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(1)))).and_then(|()| stream.read_exact(&mut heard)).is_ok() && heard == word;
                     if right {
-                        break stream.set_read_timeout(None).and_then(|()| stream.set_nodelay(true)).map(|()| stream);
+                        // (A helper that reads nothing must not hold a caller in a write to it.)
+                        break stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(Some(Duration::from_millis(100)))).and_then(|()| stream.set_nodelay(true)).map(|()| stream);
                     }
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break Err(e),
@@ -345,8 +348,9 @@ impl Client {
             Ok(both) => both,
             Err(e) => {
                 unlink();
+                // (Never waited for: see `Client::kill`.)
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.try_wait();
                 return Err(e);
             }
         };
@@ -392,7 +396,7 @@ impl Client {
         if !mapped {
             let _ = to.shutdown(std::net::Shutdown::Both);
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.try_wait();
             return Err(std::io::Error::other("the helper did not map the shared memory in time"));
         }
         Ok(Client {
@@ -590,9 +594,14 @@ impl Client {
         self.gone.store(true, SeqCst);
         // The connection's end ends the helper (under Wine there is nothing else to end it by).
         let _ = self.to.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both);
+        // The process is asked to end and never waited for: under Wine
+        // there is no handle to it, and a wait for a helper that is stuck
+        // would hold the caller (in the game, the collector with its reads)
+        // for as long. The helper's own reading of the connection ends it.
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.try_wait();
+        drop(child);
         for turn in self.turns.iter() {
             *turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             turn.1.notify_all();
@@ -632,6 +641,11 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
     let files: Arc<Mutex<BTreeMap<u32, Arc<File>>>> = Arc::default();
     let turn = Arc::new((Mutex::new(0u64), Condvar::new()));
     let replies = Arc::new(Mutex::new(replies));
+    // The threads below only unpack. This one alone reads `messages`, and
+    // the process ends when it returns: threads stuck in their work do not
+    // keep a helper whose client is gone or has given it up.
+    // `VICTORY_UNPACK_STALL_MS` (a test's): every job waits that long first.
+    let stall: u64 = std::env::var("VICTORY_UNPACK_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     for n in 0..threads.max(1) {
         let (shared, files, turn, replies) = (shared.clone(), files.clone(), turn.clone(), replies.clone());
         std::thread::Builder::new().name(format!("unpack {n}")).spawn(move || {
@@ -662,6 +676,10 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
                     }
                 };
                 let s = shared.slot(slot);
+                // (A test's: a helper whose threads are stuck in their work.)
+                if stall != 0 {
+                    std::thread::sleep(Duration::from_millis(stall));
+                }
                 let written = unpack(&shared, &files, s, &mut source, &mut tables);
                 s.written.store(written.unwrap_or(0) as u64, SeqCst);
                 s.state.store(if written.is_some() { DONE } else { FAILED }, SeqCst);
@@ -738,7 +756,8 @@ fn unpack(
     // SAFETY: the job's own part of the area, as `part` checked; the client reads it only once the slot says done.
     let into = unsafe { std::slice::from_raw_parts_mut(into, room) };
     match s.kind.load(SeqCst) {
-        KIND_ZLIB => zlib::inflate(source, into, Options { inflater: Inflater::Libdeflate, check_adler: true }).ok(),
+        // (For zlib, `bc` 1: the client does not check the stream's Adler-32 either.)
+        KIND_ZLIB => zlib::inflate(source, into, Options { inflater: Inflater::Libdeflate, check_adler: s.bc.load(SeqCst) != ZLIB_NO_ADLER }).ok(),
         KIND_BCPACK => {
             let bc = u8::try_from(s.bc.load(SeqCst)).ok()?;
             let tables = tables.get_or_insert_with(|| Tables::builtin().map_err(|e| e.0)).as_ref().ok()?;

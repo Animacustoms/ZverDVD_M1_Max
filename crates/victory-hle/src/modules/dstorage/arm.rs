@@ -38,7 +38,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_unpack::KIND_ZLIB;
-use victory_unpack::batch::{Client, Job as Posted, Taken, host_name_of, host_name_wide};
+use victory_unpack::batch::{Client, Job as Posted, Taken, ZLIB_NO_ADLER, host_name_of, host_name_wide};
 
 use super::{BCPACK, File, HRESULT, Instance, Job, MEMORY_SOURCE, PAGE_DESTINATION, Request, Scheduler, ZLIB};
 
@@ -63,6 +63,8 @@ struct Settings {
 const MOST: usize = 32;
 /// Reads late in a row (none in time between them) at which the helper is killed.
 const LATE_RUN: u32 = 4;
+/// Reads the helper could not unpack in a row (none unpacked between them) at which it is not used again.
+const LOST_RUN: u32 = 8;
 /// How long a given-up read may stay with the helper before the helper is killed.
 const SILENCE: Duration = Duration::from_secs(2);
 
@@ -157,6 +159,8 @@ struct Counts {
     ours: [AtomicU64; 9],
     /// What the collector spent unpacking late reads by itself (while it took nothing the helper ended).
     late_ns: AtomicU64,
+    /// Streams the helper unpacked that ended short of their buffer.
+    short: AtomicU64,
     /// zlib streams by what they unpack to: under 64 KiB, 64 to 256 KiB, more; their number and bytes.
     sizes: [[AtomicU64; 2]; 3],
     /// ms from posted to written into the title's memory.
@@ -255,13 +259,24 @@ pub(super) fn offer(job: Job, started: Instant) -> Result<(), Job> {
         let Some(number) = *file.helper.get_or_init(|| host_name(&file.file).and_then(|named| state.client.file(std::path::Path::new(&named)).ok())) else {
             break 'ours Ours::NoFile;
         };
-        let Some(posted) = state.client.post(state.caller, KIND_ZLIB, 0, number, request.offset, request.source_size as usize, size) else {
+        // (`VICTORY_DSTORAGE_SKIP_ADLER`: the helper checks what we would.)
+        let adler = if super::inflate_options().check_adler { 0 } else { ZLIB_NO_ADLER };
+        let Some(posted) = state.client.post(state.caller, KIND_ZLIB, adler, number, request.offset, request.source_size as usize, size) else {
             break 'ours Ours::NoRoom;
         };
+        // Under the lock the collector's end takes (`Hands::drop`): a read
+        // is the collector's only if there is one to end it.
+        let mut queue = state.posted.lock().unwrap_or_else(|e| e.into_inner());
+        if STOPPED.load(Ordering::Acquire) {
+            drop(queue);
+            state.client.abandon(posted);
+            break 'ours Ours::NotReady;
+        }
         FLYING.fetch_add(1, Ordering::AcqRel);
         counts().handed.fetch_add(1, Ordering::Relaxed);
         counts().bytes.fetch_add(size as u64, Ordering::Relaxed);
-        state.posted.lock().unwrap_or_else(|e| e.into_inner()).push_back(Flying { job, posted, started, at: Instant::now() });
+        queue.push_back(Flying { job, posted, started, at: Instant::now() });
+        drop(queue);
         state.come.notify_one();
         return Ok(());
     };
@@ -274,33 +289,38 @@ pub(super) fn offer(job: Job, started: Instant) -> Result<(), Job> {
 fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
     let settings = settings();
     let mut input = Vec::new();
-    let mut mine: VecDeque<Flying> = VecDeque::new();
-    // Reads late since the last one in time.
-    let mut late = 0u32;
+    let mut hands = Hands { mine: VecDeque::new(), now: None, state, scheduler };
+    // Reads late since the last one in time, and lost since the last one that came.
+    let (mut late, mut lost) = (0u32, 0u32);
+    // (`Client::kill` closes the connection and waits for nothing.)
     let stop = |why: &str| {
         if !STOPPED.swap(true, Ordering::AcqRel) {
-            tracing::warn!("dstorage unpack: {why}: the helper is killed; zlib streams are unpacked here from now on");
+            tracing::warn!("dstorage unpack: {why}: the helper is told to end; zlib streams are unpacked here from now on");
         }
         state.client.kill();
     };
     loop {
         {
             let mut posted = state.posted.lock().unwrap_or_else(|e| e.into_inner());
-            while mine.is_empty() && posted.is_empty() {
+            while hands.mine.is_empty() && posted.is_empty() {
                 posted = state.come.wait(posted).unwrap_or_else(|e| e.into_inner());
             }
-            mine.extend(posted.drain(..));
+            hands.mine.extend(posted.drain(..));
         }
         if state.client.reap().is_some_and(|kept| kept >= SILENCE) {
             stop("a read given up is still with the helper");
         }
         let mut ended = false;
-        for _ in 0..mine.len() {
-            let Some(flying) = mine.pop_front() else { break };
+        for _ in 0..hands.mine.len() {
+            let Some(flying) = hands.mine.pop_front() else { break };
+            // (In `hands` while it is worked on: see `Hands::drop`.)
+            let flying = hands.now.insert(flying);
             let request = &flying.job.request;
-            let result = match state.client.look(&flying.posted) {
+            let (result, given_up) = match state.client.look(&flying.posted) {
                 Taken::Running if flying.at.elapsed() < settings.wait => {
-                    mine.push_back(flying);
+                    if let Some(flying) = hands.now.take() {
+                        hands.mine.push_back(flying);
+                    }
                     continue;
                 }
                 // Late: unpacked here; whatever the helper makes of it is not read.
@@ -313,36 +333,74 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
                     let began = Instant::now();
                     let result = super::execute(request, &mut input);
                     counts().late_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    state.client.abandon(flying.posted);
-                    FLYING.fetch_sub(1, Ordering::AcqRel);
-                    drop(super::complete(scheduler, &flying.job, result, flying.started));
-                    ended = true;
-                    continue;
+                    (result, true)
                 }
                 Taken::Done(bytes) => {
-                    late = 0;
-                    land(request, bytes, settings.mode == Mode::Check, &mut input)
+                    (late, lost) = (0, 0);
+                    (land(request, bytes, settings.mode == Mode::Check, &mut input), false)
                 }
+                // Lost: the helper is gone, or could not unpack it (a file
+                // it cannot open, a stream it takes for bad).
                 Taken::Lost => {
                     ours(Ours::Lost);
-                    super::execute(request, &mut input)
+                    lost += 1;
+                    if lost >= LOST_RUN && !state.client.gone() {
+                        stop("reads lost in a row");
+                    }
+                    (super::execute(request, &mut input), false)
                 }
             };
-            state.client.done(flying.posted);
-            FLYING.fetch_sub(1, Ordering::AcqRel);
-            if let Ok(mut waits) = counts().waits.lock()
-                && waits.len() < 1 << 16
-            {
-                waits.push(flying.at.elapsed().as_secs_f32() * 1e3);
+            let Some(flying) = hands.now.take() else { continue };
+            if given_up {
+                state.client.abandon(flying.posted);
+            } else {
+                state.client.done(flying.posted);
+                if let Ok(mut waits) = counts().waits.lock()
+                    && waits.len() < 1 << 16
+                {
+                    waits.push(flying.at.elapsed().as_secs_f32() * 1e3);
+                }
             }
+            FLYING.fetch_sub(1, Ordering::AcqRel);
             drop(super::complete(scheduler, &flying.job, result, flying.started));
             ended = true;
         }
         // Nothing ended: until the oldest is, or half of them are, or the
         // oldest has been there as long as a read may (the next turn takes
         // it for late).
-        if !ended && let Some(oldest) = mine.front() {
-            state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, mine.len());
+        if !ended && let Some(oldest) = hands.mine.front() {
+            state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, hands.mine.len());
+        }
+    }
+}
+
+/// The reads the collector has. If the collector panics, every read it
+/// had, and every read posted and not yet its, is unpacked here and ended,
+/// and no more are posted: none is left running for ever.
+struct Hands {
+    mine: VecDeque<Flying>,
+    /// The one being worked on.
+    now: Option<Flying>,
+    state: &'static State,
+    scheduler: &'static Scheduler,
+}
+
+impl Drop for Hands {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // (`offer` looks at this under the lock taken below.)
+        STOPPED.store(true, Ordering::Release);
+        tracing::error!("dstorage unpack: THE COLLECTOR PANICKED; its reads are unpacked here, and the helper is not used again in this run");
+        self.state.client.kill();
+        let mut input = Vec::new();
+        loop {
+            let next = self.now.take().or_else(|| self.mine.pop_front()).or_else(|| self.state.posted.lock().unwrap_or_else(|e| e.into_inner()).pop_front());
+            let Some(flying) = next else { break };
+            let result = super::execute(&flying.job.request, &mut input);
+            FLYING.fetch_sub(1, Ordering::AcqRel);
+            drop(super::complete(self.scheduler, &flying.job, result, flying.started));
         }
     }
 }
@@ -370,6 +428,11 @@ fn land(request: &Request, bytes: &[u8], check: bool, input: &mut Vec<u8>) -> Re
             out[..n].copy_from_slice(&own[..n]);
             Ok(n)
         });
+    }
+    // (As `inflate` counts them: a stream that ends short of its buffer.
+    // Here the title's bytes past its end are left as they were.)
+    if bytes.len() < size {
+        counts().short.fetch_add(1, Ordering::Relaxed);
     }
     super::into_destination(request, size, |out| {
         let n = bytes.len().min(out.len());
@@ -405,12 +468,13 @@ pub(super) fn tick() {
     let woken = [wakes[0] - WAKES[0].swap(wakes[0], Ordering::Relaxed).min(wakes[0]), wakes[1] - WAKES[1].swap(wakes[1], Ordering::Relaxed).min(wakes[1])];
     let sizes: Vec<String> = counts.sizes.iter().map(|s| format!("{}, {:.1} MB", take(&s[0]), take(&s[1]) as f64 / 1e6)).collect();
     tracing::info!(
-        "dstorage unpack ({secs:.1} s{}): to the helper {handed} streams, {:.1} MB ({:.1} MB/s); from posted to written ms p50 {:.1} p95 {:.1}; \
+        "dstorage unpack ({secs:.1} s{}): to the helper {handed} streams, {:.1} MB ({:.1} MB/s), ended short of their buffer {}; from posted to written ms p50 {:.1} p95 {:.1}; \
          unpacked here: {} than {} KiB; the collector's own time on late reads {:.1} ms; wakes to the helper {}, back {}; \
          zlib streams by size: under 64 KiB {} | 64 to 256 KiB {} | 256 KiB and more {}",
         if STOPPED.load(Ordering::Acquire) { ", the helper stopped" } else { "" },
         bytes as f64 / 1e6,
         bytes as f64 / 1e6 / secs,
+        take(&counts.short),
         at(50),
         at(95),
         by_ourselves.join(", "),

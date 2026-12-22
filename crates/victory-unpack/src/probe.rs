@@ -58,7 +58,7 @@ fn main() -> std::process::ExitCode {
         return fail("naming the data file to the helper", "the pipe to the helper is closed".into());
     };
     let mut right = 0;
-    for round in 0..8 {
+    for round in 0..if then == "stall" { 0 } else { 8 } {
         let Some(job) = client.post(caller, KIND_ZLIB, 0, file, 4096, packed.len(), plain.len()) else {
             return fail("posting", format!("round {round}: no slot, no room, or the helper is gone ({})", client.gone()));
         };
@@ -79,6 +79,19 @@ fn main() -> std::process::ExitCode {
         "leave" => {
             println!("5. leaving the helper {} to end by itself: look for it on the host", client.helper());
             std::process::exit(0);
+        }
+        // (Run with VICTORY_UNPACK_STALL_MS=60000: the helper's threads are stuck in these jobs.)
+        "stall" => {
+            let jobs: Vec<_> = (0..4).filter_map(|_| client.post(caller, KIND_ZLIB, 0, file, 4096, packed.len(), plain.len())).collect();
+            let in_time = jobs.first().is_some_and(|job| client.wait(Duration::from_millis(300), job, jobs.len()));
+            println!("5. {} jobs posted to a stalled helper; the oldest came in 300 ms: {in_time}; given up, and the connection is closed: look for the helper on the host", jobs.len());
+            for job in jobs {
+                client.abandon(job);
+            }
+            client.kill();
+            println!("6. after that: posting gives {:?}, the oldest given-up job is still kept: {}", client.post(caller, KIND_ZLIB, 0, file, 4096, packed.len(), plain.len()).is_some(), client.reap().is_some());
+            std::thread::sleep(Duration::from_secs(5));
+            return std::process::ExitCode::SUCCESS;
         }
         "hang" => {
             println!("5. sleeping; kill this program and look for the helper {} on the host", client.helper());
