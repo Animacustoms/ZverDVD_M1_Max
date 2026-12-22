@@ -58,13 +58,24 @@ const HOLD_MOST: f32 = 6.;
 // is held: for the boarding (both cars), and for the C4 charges.
 const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
-const HOLD_MOST_OF: [f32; 4] = [HOLD_MOST, 8., 1.5, 1.5];
-const HOLD_FOR: [&str; 4] = ["the boarding", "the C4 charges", "the pistol", "the first charge's place"];
-const HOLD_WHY: [&str; 4] = [
+// (And for the player on his feet before each of the two bursts, 2 s each:
+// an explosion sometimes throws him down; `pursuit::Stance`.)
+const HOLD_MOST_OF: [f32; 6] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2.];
+const HOLD_FOR: [&str; 6] = [
+    "the boarding",
+    "the C4 charges",
+    "the pistol",
+    "the first charge's place",
+    "the player on his feet before the first burst",
+    "the player on his feet before the second burst",
+];
+const HOLD_WHY: [&str; 6] = [
     "the player is not in the car yet",
     "the title has not counted the C4 charges yet",
     "the pistol is not in the hand with its clip read yet",
     "the player has not come to the first charge's point yet",
+    "the player is down (his height is more than 0.5 m under his standing height) before the first burst",
+    "the player is down (his height is more than 0.5 m under his standing height) before the second burst",
 ];
 
 /// mac: the moment of the schedule to hold at, at `t`, while the player is
@@ -77,6 +88,59 @@ fn boarding_hold(t: f32, pressed: bool) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// mac: the wait of the schedule at a tick that came from `last` to `t`
+/// (the scenario's seconds; `t` not yet taken back by a hold): its moment
+/// and what it is for. `wait_at` says what is waited for at a moment;
+/// `holding`: the moment a hold going on stands at; `moments`: where waits
+/// begin.
+///
+/// Why not `wait_at(t)` alone: a wait's window is from its moment to the
+/// action it stands before, 0.05 to 0.1 s for most, and a tick is 0.05 to
+/// 0.13 s and more. In a hold every tick ends its length past the moment:
+/// one longer than the window ended past the window, the wait was taken for
+/// over, and the action's check failed (a run of 22 December: held at
+/// 104.9 s for the second car, a tick of 0.105 s, "Missed the driver's
+/// seat" at 105.0 with 5.7 of its 6 s unused). And a tick that stepped
+/// over the whole window never began the wait. So it is asked at the
+/// moment a hold stands at, at every moment the tick stepped over, and at
+/// `t`; the earliest wait found is the one.
+fn held_at(
+    holding: Option<f32>,
+    last: f32,
+    t: f32,
+    moments: impl Iterator<Item = f32>,
+    wait_at: impl Fn(f32) -> Option<(f32, usize)>,
+) -> Option<(f32, usize)> {
+    holding
+        .into_iter()
+        .chain(moments.filter(|&moment| last < moment && moment <= t))
+        .chain([t])
+        .filter_map(wait_at)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+#[test]
+fn rush_hour_a_long_tick_neither_ends_a_wait_nor_steps_over_it() {
+    // The second car: waited for from 104.9 s, checked at 105.0 s.
+    let in_car = std::cell::Cell::new(false);
+    let wait_at = |t: f32| ((LAUNCH_HOLD..LAUNCH).contains(&t) && !in_car.get()).then_some((LAUNCH_HOLD, 0));
+    let moments = || [LAUNCH_HOLD].into_iter();
+    // A tick of 0.13 s over the whole window: the wait begins.
+    assert_eq!(held_at(None, LAUNCH - 0.12, LAUNCH + 0.01, moments(), wait_at), Some((LAUNCH_HOLD, 0)));
+    // In the hold a tick of 0.13 s ends past the window: the wait goes on (asking at the tick's end alone gives none).
+    assert_eq!(wait_at(LAUNCH_HOLD + 0.13), None);
+    assert_eq!(held_at(Some(LAUNCH_HOLD), LAUNCH_HOLD, LAUNCH_HOLD + 0.13, moments(), wait_at), Some((LAUNCH_HOLD, 0)));
+    // He is in: no wait, whatever the tick.
+    in_car.set(true);
+    assert_eq!(held_at(Some(LAUNCH_HOLD), LAUNCH_HOLD, LAUNCH_HOLD + 0.13, moments(), wait_at), None);
+    assert_eq!(held_at(None, LAUNCH - 0.12, LAUNCH + 0.01, moments(), wait_at), None);
+    // Two waits stepped over in one tick: the earlier one.
+    let both = |t: f32| if t < 10.05 { Some((10., 1)) } else { Some((10.1, 2)) };
+    assert_eq!(held_at(None, 9.9, 10.3, [10.1, 10.].into_iter(), both), Some((10., 1)));
+    // Every moment a wait of the charges, the pistol and the bursts begins at is among the moments.
+    assert!(pursuit::hold_moments().count() >= 8);
 }
 
 /// mac: where to walk to get to the driver's door from `at`. The car stands
@@ -734,7 +798,7 @@ pub(super) struct Run {
     // seconds in all, and the one going on (its moment, the sum before it).
     // (`held`: for the boarding, both cars, and for the C4 charges; the one
     // going on: its moment, that sum before it, and which of the two.)
-    held: [f32; 4],
+    held: [f32; 6],
     holding: Option<(f32, f32, usize)>,
     last: f32,
     next_check: f32,
@@ -777,7 +841,7 @@ impl Run {
             last_game: None,
             stood: 0.,
             stood_in_all: (0., 0),
-            held: [0.; 4],
+            held: [0.; 6],
             holding: None,
             last: -WARMUP,
             next_check: -WARMUP,
@@ -984,16 +1048,25 @@ impl Run {
             let [a, b] = self.ped;
             let using = |car: Ped| call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) == car;
             let pressed = self.stick.boarding.is_some();
-            let wait = if t < DRIVE as f32 {
-                boarding_hold(t, pressed).filter(|_| !using(first)).map(|moment| (moment, 0))
-            } else if (PARK..LAUNCH).contains(&t) {
-                self.pursuit.waits(t).or_else(|| {
-                    (t >= LAUNCH_HOLD && !self.getaway.is_some_and(using)).then_some((LAUNCH_HOLD, 0))
-                })
-            } else {
-                None
+            // (What the schedule waits for at a moment `t` of its own, within what each wait may take.)
+            let wait_at = |t: f32| {
+                let wait = if t < DRIVE as f32 {
+                    boarding_hold(t, pressed).filter(|_| !using(first)).map(|moment| (moment, 0))
+                } else if (PARK..LAUNCH).contains(&t) {
+                    self.pursuit.waits(t).or_else(|| {
+                        (t >= LAUNCH_HOLD && !self.getaway.is_some_and(using)).then_some((LAUNCH_HOLD, 0))
+                    })
+                } else {
+                    None
+                };
+                wait.filter(|&(_, which)| self.held[which] < HOLD_MOST_OF[which])
             };
-            match wait.filter(|&(_, which)| self.held[which] < HOLD_MOST_OF[which]) {
+            // mac: asked at the moment a hold going on stands at, and at every
+            // moment a wait begins at that this tick stepped over, not at the
+            // tick's end alone (`held_at`: a tick longer than a wait's window
+            // ended the wait, or never began it).
+            let moments = [HOLD_UNPRESSED, HOLD_ENTRY, LAUNCH_HOLD].into_iter().chain(pursuit::hold_moments());
+            match held_at(self.holding.map(|(moment, ..)| moment), self.last, t, moments, wait_at) {
                 Some((moment, which)) => {
                     let more = (t - moment).clamp(0., HOLD_MOST_OF[which] - self.held[which]);
                     if let Some(clock) = &mut self.started {

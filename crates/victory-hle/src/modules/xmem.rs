@@ -400,7 +400,7 @@ pub extern "system" fn XMemVirtualQuery(
         }
         let info = &mut *out;
         if in_direct_reservation(address as usize, 1)
-            && key_at(&physical(), address as usize).is_none()
+            && key_at(&physical_as(table_lock::QUERY), address as usize).is_none()
         {
             info.host.State = MEM_RESERVE;
             info.host.Protect = PAGE_NOACCESS;
@@ -860,7 +860,7 @@ fn aliases(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
 /// The addresses of title views showing `pages` (page numbers): writes into
 /// them through our own views must be reported there.
 fn shown_at(pages: &[usize]) -> Vec<usize> {
-    let physical = physical();
+    let physical = physical_as(table_lock::READS);
     pages
         .iter()
         .filter_map(|p| physical.pages.get(p))
@@ -927,12 +927,50 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
     true
 }
 
-fn physical() -> MutexGuard<'static, Physical> {
+/// The tables' lock held. mac (`VICTORY_XMEM_STATS=1`, [`table_lock`]):
+/// with what took it and when, where that is counted (`mark`).
+struct Held {
+    guard: std::mem::ManuallyDrop<MutexGuard<'static, Physical>>,
+    mark: Option<table_lock::Mark>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Physical;
+    fn deref(&self) -> &Physical {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Physical {
+        &mut self.guard
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let line = self.mark.take().and_then(table_lock::let_go);
+        // SAFETY: dropped here once and never used after (the lock is let go before the line is said).
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
+        if let Some(line) = line {
+            tracing::info!("{line}");
+        }
+    }
+}
+
+fn physical() -> Held {
+    physical_as(table_lock::OTHER)
+}
+
+/// The tables' lock, taken for `who` (a kind of [`table_lock`]; counted
+/// only with `VICTORY_XMEM_STATS=1`).
+fn physical_as(who: usize) -> Held {
     // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the wait, for a page mapping's line.
     let span = victory_gpu::map_time::start();
-    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tables: &'static Mutex<Physical> = &PHYSICAL;
+    let (guard, mark) = table_lock::take(tables, who);
     victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::PageTable);
-    physical
+    Held { guard: std::mem::ManuallyDrop::new(guard), mark }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1025,7 +1063,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 }
             }
         }
-        let mut physical = physical();
+        let mut physical = physical_as(table_lock::PAGES);
         let Some(first) = physical.take(n) else {
             drop(physical);
             tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
@@ -1097,7 +1135,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     {
         victory_gpu::native_section_made(Arc::as_ptr(&section) as usize, whole, size);
     }
-    let mut physical = physical();
+    let mut physical = physical_as(table_lock::PAGES);
     let Some(first) = physical.take(n) else {
         drop(physical);
         // The title keeps 21 bits of a number (`FRAMES`).
@@ -1157,7 +1195,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
-    let mut physical = physical();
+    let mut physical = physical_as(table_lock::PAGES);
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         physical.free(unsafe { *pages.add(i) });
@@ -1233,7 +1271,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
     let mut wait_serial = 0u64;
     let runs = {
-        let mut physical = physical();
+        let mut physical = physical_as(table_lock::READS);
         let mut runs: Vec<(Slice, usize)> = Vec::new();
         for page in pages {
             let slice = physical.pages.get(page)?.clone();
@@ -1346,12 +1384,12 @@ pub extern "system" fn XMemMapPhysicalPages(
         // SAFETY: the title passes `n` page numbers.
         let pages = unsafe { std::slice::from_raw_parts(pages, n) };
         let waiting = {
-            let physical = physical();
+            let physical = physical_as(table_lock::MAP);
             waiting_sections(pages.iter().filter_map(|p| physical.pages.get(p)))
         };
         resident_now(waiting);
     }
-    let mut physical = physical();
+    let mut physical = physical_as(table_lock::MAP);
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
         let pages = unsafe { std::slice::from_raw_parts(pages, n) };
@@ -1665,7 +1703,7 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
         if pages[0] != 0 {
             // (Cut before a page the table does not know: see the module.)
             let known = {
-                let physical = physical();
+                let physical = physical_as(table_lock::SCATTER_RUNS);
                 pages.iter().take_while(|page| physical.pages.contains_key(page)).count()
             };
             if known < pages.len() {
@@ -1688,7 +1726,7 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
         // (Its time apart in the mappings' line, not to be taken for the mapping's.)
         let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Check);
         let wrong = {
-            let physical = physical();
+            let physical = physical_as(table_lock::SCATTER_RUNS);
             last.iter()
                 .filter(|&&(address, page)| match page {
                     0 => slice_at(&physical, address).is_some(),
@@ -1746,6 +1784,8 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
 /// The page numbers of the whole call are known before the first unmap.
 /// The portion is `VICTORY_XMEM_BATCH_PAGES` pages (64 unset; 1 to 1024).
 mod wraps;
+// mac (`VICTORY_XMEM_STATS=1`, log only): who holds the tables' lock while another waits.
+mod table_lock;
 
 mod portions {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1866,7 +1906,8 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
     }
     let (mut count, mut shown, mut applied) = (0, 0, last.len());
     for (nth, portion) in last.chunks(portions::pages()).enumerate() {
-        let mut physical = physical();
+        // (A copy of mappings' portions count as the copy's: `table_lock::copying`.)
+        let mut physical = physical_as(table_lock::SCATTER_PORTIONS);
         if portion.iter().any(|(_, want, source)| want.as_ref().is_some_and(|slice| !still(&physical, *source, slice))) {
             applied = nth * portions::pages();
             portions::usual(portions::SOURCE_CHANGED, last.len() - applied);
@@ -1953,7 +1994,7 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
         let began = std::time::Instant::now();
         let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Check);
         let wrong = {
-            let physical = physical();
+            let physical = physical_as(table_lock::SCATTER_PORTIONS);
             last.iter()
                 .filter(|(at, want, _)| match want {
                     Some(slice) => !shows(&physical, *at, slice) || !physical.shown.get(&slice.key(0)).is_some_and(|list| list.contains(at)),
@@ -2087,7 +2128,7 @@ pub fn map_alias_many(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     // (`VICTORY_METAL_PHYS_LAZY`: the sources' sections resident before the page table's lock, as `map_alias`.)
     if victory_gpu::phys_lazy_on() {
         let waiting = {
-            let physical = physical();
+            let physical = physical_as(table_lock::COPY);
             let slices: Vec<Slice> =
                 ranges.iter().flat_map(addresses).filter(|(_, from, _)| *from != 0).filter_map(|(_, from, k)| slice_at(&physical, from + k)).collect();
             waiting_sections(slices.iter())
@@ -2096,7 +2137,7 @@ pub fn map_alias_many(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     }
     // Every source page known before anything is unmapped.
     let entries: Option<Vec<Entry>> = {
-        let physical = physical();
+        let physical = physical_as(table_lock::COPY);
         ranges
             .iter()
             .flat_map(addresses)
@@ -2114,6 +2155,8 @@ pub fn map_alias_many(ranges: &[(u64, u64, u64)]) -> Option<bool> {
         return None;
     }
     let timed = victory_gpu::map_time::call(victory_gpu::map_time::COPY_PORTIONS);
+    // (For the table lock's line: these portions are a copy's.)
+    let _copy = table_lock::copying();
     let (mut done, rest) = by_portions(entries, address_still, batch == scatter_batch::Mode::Check);
     // (What a changed source sent back: a page at a time, the usual way.)
     for (to, from) in rest {
@@ -2141,14 +2184,14 @@ fn scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL
         // (`VICTORY_METAL_PHYS_LAZY`: the pages' sections resident before the page table's lock, as `XMemMapPhysicalPages`.)
         if victory_gpu::phys_lazy_on() {
             let waiting = {
-                let physical = physical();
+                let physical = physical_as(table_lock::SCATTER_PORTIONS);
                 waiting_sections(entries.iter().filter_map(|(_, page)| physical.pages.get(page)))
             };
             resident_now(waiting);
         }
         // Every page number known before anything is unmapped.
         let wanted: Option<Vec<Entry>> = {
-            let physical = physical();
+            let physical = physical_as(table_lock::SCATTER_PORTIONS);
             entries
                 .iter()
                 .map(|&(at, page)| {
@@ -2196,13 +2239,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let counting = victory_gpu::physical_counts();
     if victory_gpu::phys_lazy_on() && from != 0 {
         let waiting = {
-            let physical = physical();
+            let physical = physical_as(table_lock::COPY);
             let slices: Vec<Slice> = (0..len).step_by(PAGE).filter_map(|k| slice_at(&physical, from + k)).collect();
             waiting_sections(slices.iter())
         };
         resident_now(waiting);
     }
-    let mut physical = physical();
+    let mut physical = physical_as(table_lock::COPY);
     if from != 0
         && (0..len).step_by(PAGE).all(|k| {
             slice_at(&physical, from + k).is_some_and(|slice| shows(&physical, to + k, &slice))

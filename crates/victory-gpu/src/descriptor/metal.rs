@@ -2655,10 +2655,14 @@ impl MetalHeap {
             let mut drop_item = None;
             {
                 // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
+                // mac (`VICTORY_HEAP_SYNC_STATS=1`, `crate::sync_split`; a thread-local load outside a share
+                // of a sync shared out): the two waits of a share, here and in the batches below.
+                let waiting = crate::sync_split::clock();
                 let _building = held.unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, 1));
+                crate::sync_split::waited(crate::sync_split::BUILDING, waiting);
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
-                let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+                let mut stripe = crate::sync_split::stripe(&self.slot_locks[sid]);
                 // SAFETY: the caller verified the page containing `handle` is mapped.
                 let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                 let key = u64::from(generation) << 32 | u64::from(i);
@@ -2745,7 +2749,9 @@ impl MetalHeap {
             }
             let piece = (changed.len() - pos).min(chunk);
             // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
+            let waiting = crate::sync_split::clock();
             let _building = held.take().unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, piece));
+            crate::sync_split::waited(crate::sync_split::BUILDING, waiting);
             // mac: how long a batch holds it shared (`crate::mirror_cover`, log only).
             let _held = (piece >= crate::mirror_cover::LONG_BATCH)
                 .then(|| crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::HeapSync));
@@ -2757,7 +2763,7 @@ impl MetalHeap {
                 while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
                     end_pos += 1;
                 }
-                let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+                let mut stripe = crate::sync_split::stripe(&self.slot_locks[sid]);
                 stripe_live.clear();
                 batch_keys.clear();
                 for &(idx, handle) in &changed[pos..end_pos] {
