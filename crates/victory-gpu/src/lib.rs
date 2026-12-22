@@ -101,6 +101,9 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+/// mac (`VICTORY_HDR=1`, off by default): HDR10 output, its first part
+/// (from Florida Driving Sim ab50149).
+pub mod hdr;
 pub mod list;
 /// mac (`VICTORY_XMEM_STATS=1`, off by default; log only): where the time
 /// of the title's page mappings goes.
