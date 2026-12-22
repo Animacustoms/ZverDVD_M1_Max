@@ -33,6 +33,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
+mod enqueue;
 mod inflate_cache;
 mod stats;
 mod store;
@@ -1273,7 +1274,15 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return drop_unrun(&command);
     };
+    // mac (`VICTORY_DSTORAGE_STATS=1`; one load without it): what this
+    // enqueue takes, with its waits for the lock and for room told apart
+    // (`enqueue`); counted when `timed` goes, at every way out.
+    let mut timed = enqueue::begin();
+    let asked = timed.as_ref().map(|_| std::time::Instant::now());
     let mut lanes = scheduler.lock();
+    if let (Some(timed), Some(asked)) = (&mut timed, asked) {
+        timed.locked(asked);
+    }
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
@@ -1302,10 +1311,14 @@ fn queue(this: QueueRef, command: Command) {
             lanes.submit(id);
             scheduler.work.notify_all();
         }
+        let since = timed.as_ref().map(|_| std::time::Instant::now());
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        if let (Some(timed), Some(since)) = (&mut timed, since) {
+            timed.waited(since);
+        }
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
