@@ -21,6 +21,21 @@ public enum Lang: String, CaseIterable, Codable, Sendable {
     public static func resolve(_ setting: String, preferred: [String] = Locale.preferredLanguages) -> Lang {
         Lang(rawValue: setting) ?? system(preferred)
     }
+
+    /// Makes the system's own parts of the app (the menu bar, the file dialog, the buttons of a panel) follow the
+    /// app's language: without it they follow the system's, so an English window had a Russian menu bar on a
+    /// Russian Mac. The language is put first for this process only (the arguments' domain of the defaults,
+    /// which is not stored anywhere), so it must be called before the app asks for any localised text, at its
+    /// start; a language changed later reaches those parts at the next start. With "system" nothing is set.
+    public static func applyToSystemParts(_ setting: String, defaults: UserDefaults = .standard) {
+        var args = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        if let lang = Lang(rawValue: setting) {
+            args["AppleLanguages"] = [lang.rawValue]
+        } else {
+            args.removeValue(forKey: "AppleLanguages")
+        }
+        defaults.setVolatileDomain(args, forName: UserDefaults.argumentDomain)
+    }
 }
 
 /// Text of one language: the strings of the compiled Localizable.xcstrings (<lang>.lproj/Localizable.strings)

@@ -5,10 +5,12 @@ public struct Settings: Codable, Equatable, Sendable {
     /// The repository checkout (the folder with tools/macos/forjavi-play.sh); empty: found from where the app is.
     public var repoRoot: String = ""
     /// "system", "ru", "pt-BR" or "en-GB".
-    public var language: String = "system"
+    /// The interface language: English unless another is chosen (since 0.3.1: before it the system's language was
+    /// taken where it was one of the three). "system" follows the system, and is a choice like the others.
+    public var language: String = Lang.enGB.rawValue
     /// series-s (the scripts' default, not passed) or series-x (VICTORY_CONSOLE=series-x).
     public var console: String = "series-s"
-    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3.0, 22 December 2026: before it one of four
+    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3, 22 December 2026: before it one of four
     /// could be chosen); the field stays so that older settings still load, and what they chose is not kept.
     public var profile: String = ScriptProfile.name
     /// VICTORY_OUTPUT; empty: the script's profile's.
@@ -42,8 +44,10 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Whether "Advanced" is open on the main screen.
     public var advancedOpen: Bool = false
     /// 3 since the launcher sets no switch of its own by default (0.2.0, 21 December 2026: the script's
-    /// recomendado profile is the set); settings without it are an older launcher's.
-    public var settingsVersion: Int = 3
+    /// profile is the set); 4 since there is one profile, the console is Series S unless chosen anew and the
+    /// language English unless chosen (0.3.1, 22 December 2026). Settings with a lower number, or none, are an
+    /// older launcher's.
+    public var settingsVersion: Int = 4
 
     public init() {}
 
@@ -90,6 +94,14 @@ public struct Settings: Codable, Equatable, Sendable {
             uiSize = d.uiSize
             mipDrop = d.mipDrop
             preset = d.preset
+        }
+        // Before version 4 (0.3.0 and older): the console goes back to Series S, the one the profile is measured
+        // on (an older launcher kept Series X where it had once been chosen, and the one profile is not for it),
+        // and a language that followed the system becomes English; a language chosen by name stays. So a new
+        // user and one who updates start from the same working defaults.
+        if (try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 2) < 4 {
+            console = d.console
+            if Lang(rawValue: language) == nil { language = d.language }
         }
         settingsVersion = d.settingsVersion
     }
@@ -176,7 +188,7 @@ public enum EnvBuilder {
 
     /// What the DualSense switch sets: the pad itself, its triggers, motors and haptics. (The second look for a
     /// pad, the pad's prompts, and no mouse or automatic driving beside it are lines of the profile since
-    /// 0.3.0: the profile is made for a pad.)
+    /// 0.3: the profile is made for a pad.)
     public static let dualSense: [(String, String)] = [
         ("VICTORY_DUALSENSE", "1"), ("VICTORY_DS_TRIGGERS", "1"), ("VICTORY_DS_RUMBLE", "1"), ("VICTORY_DS_HAPTICS", "1"),
     ]

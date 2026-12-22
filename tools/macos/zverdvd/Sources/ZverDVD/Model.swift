@@ -45,6 +45,9 @@ final class LauncherModel {
     init(snapshot: Bool = false) {
         snapshotMode = snapshot
         settings = (snapshot ? nil : Settings.load()) ?? Settings()
+        // A saved folder that is not a checkout of the one profile (an older checkout, a place that is gone) is
+        // dropped, so that the folder is found or asked for anew instead of failing at Play.
+        if !snapshot, !settings.repoRoot.isEmpty, !ScriptProfile.isCheckout(settings.repoRoot) { settings.repoRoot = "" }
         if settings.repoRoot.isEmpty, let found = LauncherModel.findRepo() { settings.repoRoot = found }
         reloadCatalog()
         if Settings.load() == nil || snapshot, let catalog, settings.flags.isEmpty {
@@ -54,7 +57,8 @@ final class LauncherModel {
 
     // MARK: - Language
 
-    /// The interface language: the app's own setting, else the system's when it is one of the three, else en-GB.
+    /// The interface language: the app's own setting (English unless another is chosen; "system" follows the
+    /// system where it is one of the three, else en-GB).
     var lang: Lang { Lang.resolve(settings.language) }
 
     /// The strings of the interface language (the compiled Localizable.xcstrings in the app's Resources).
@@ -110,6 +114,14 @@ final class LauncherModel {
         let user = names.contains("crossover") ? "crossover" : (names.first ?? "crossover")
         return (users as NSString).appendingPathComponent("\(user)/AppData/Local/victory")
     }
+
+    /// The data folder a run would use: the one chosen, else the game's own in the launcher's prefix.
+    var dataFolder: String {
+        settings.dataDir.isEmpty ? (defaultLocalAppData as NSString).appendingPathComponent("data") : settings.dataDir
+    }
+
+    /// The save files in it (nil: no saves folder there).
+    var saves: Int? { DataFolder.saves(in: dataFolder) }
 
     func reloadCatalog() {
         script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: inRepo(ScriptProfile.listPath)))

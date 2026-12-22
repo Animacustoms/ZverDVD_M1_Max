@@ -1519,6 +1519,72 @@
         }
       }
     },
+    "main.data": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data folder"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasta de dados"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка данных"
+          }
+        }
+      }
+    },
+    "main.data.none": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saves in %@: the game would start from its beginning. Choose the folder that holds your saves (the one with <title id>/saves inside)."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sem saves em %@: o jogo começaria do início. Escolha a pasta que contém os seus saves (a que tem <id do título>/saves dentro)."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В %@ нет сохранений: игра начнётся с самого начала. Выберите папку со своими сохранениями (ту, внутри которой <id тайтла>/saves)."
+          }
+        }
+      }
+    },
+    "main.data.note": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game's data and saves (VICTORY_DATA_DIR): %@. Save files found: %ld."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dados e saves do jogo (VICTORY_DATA_DIR): %@. Arquivos de save encontrados: %ld."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Данные и сохранения игры (VICTORY_DATA_DIR): %@. Найдено файлов сохранений: %ld."
+          }
+        }
+      }
+    },
     "main.dualsense.help": {
       "extractionState": "manual",
       "localizations": {
@@ -1841,52 +1907,6 @@
         }
       }
     },
-    "paths.data": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Data"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dados"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Данные"
-          }
-        }
-      }
-    },
-    "paths.data.no_saves": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; no saves folder yet."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; ainda não há pasta saves."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; папки saves пока нет."
-          }
-        }
-      }
-    },
     "paths.data.placeholder": {
       "extractionState": "manual",
       "localizations": {
@@ -1906,29 +1926,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "по умолчанию: %LOCALAPPDATA%\\victory\\data в префиксе"
-          }
-        }
-      }
-    },
-    "paths.data.saves": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <title id>/{saves, storage, temp}; saves found: %ld."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <id do título>/{saves, storage, temp}; saves encontrados: %ld."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "VICTORY_DATA_DIR: <id тайтла>/{saves, storage, temp}; найдено сохранений: %ld."
           }
         }
       }

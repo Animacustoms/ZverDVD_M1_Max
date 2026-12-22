@@ -5,7 +5,15 @@ import SwiftUI
 @main
 struct ZverDVDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @State private var model = LauncherModel(snapshot: Snapshot.folder != nil)
+    @State private var model: LauncherModel
+
+    init() {
+        // First of all, before anything asks for a localised text: the menu bar and the file dialog in the
+        // app's language (the settings are read the way the model reads them, the update's resets included).
+        let snapshot = Snapshot.folder != nil
+        Lang.applyToSystemParts(((snapshot ? nil : ZverCore.Settings.load()) ?? ZverCore.Settings()).language)
+        _model = State(initialValue: LauncherModel(snapshot: snapshot))
+    }
 
     var body: some Scene {
         Window("ZverDVD", id: "main") {
