@@ -54,8 +54,8 @@ pub(crate) enum Call {
     MachName = 20,
     MachPoll = 21,
     ThreadCpu = 22,
-    #[cfg(test)]
-    PadCount = 23,
+    // (23 was the tests' count of a measure since removed: the library keeps
+    // the place, so that no entry after it changes its number.)
     #[cfg(test)]
     BarrierFreeCount = 24,
     #[cfg(test)]
@@ -353,20 +353,6 @@ pub(crate) struct BarrierFreeCount {
     pub(crate) joined: u64,
     pub(crate) checked: u64,
     pub(crate) changed: u64,
-}
-
-/// `pad_count`: `VICTORY_METAL_PAD`'s counts since the start: mesh pull
-/// kernels encoded, empty ones added, empty ones its ceiling of a present
-/// left out; and the rate now, empty kernels a kernel in 16.16 (0: none
-/// taken from a window yet).
-#[cfg(test)]
-#[repr(C)]
-#[derive(Default, Debug, Clone, Copy)]
-pub(crate) struct PadCount {
-    pub(crate) kernels: u64,
-    pub(crate) added: u64,
-    pub(crate) cut: u64,
-    pub(crate) rate: u64,
 }
 
 /// `mach_poll`: for `count` ports at `ports`, each one's Mach run state and
@@ -919,15 +905,6 @@ impl Bridge {
         let mut count = BarrierFreeCount::default();
         // SAFETY: the entry's struct, which it writes.
         unsafe { self.call(Call::BarrierFreeCount, &mut count) };
-        count
-    }
-
-    /// [`PadCount`] as it stands.
-    #[cfg(test)]
-    pub(crate) fn pad_count(&self) -> PadCount {
-        let mut count = PadCount::default();
-        // SAFETY: the entry's struct, which it writes.
-        unsafe { self.call(Call::PadCount, &mut count) };
         count
     }
 
