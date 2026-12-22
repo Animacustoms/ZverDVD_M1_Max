@@ -101,12 +101,7 @@ The steps are as follows.
 1. Install rustup and add the `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc` target. The MSVC route through `cargo-xwin` downloads the Microsoft CRT and SDK under Microsoft's licence.
 2. Build `apps/victory` and the `tests/fixtures/hle-probe` stand-in title for Windows.
 3. Run the probe under Wine to test the loader and HLE layer without any game files.
-4. Add D3DMetal from Apple's Game Porting Toolkit and check that VIctory creates a D3D12 device with mesh shaders and shader model 6.6.
-
-After setup, run `tools/macos/victory.sh gpu-check`. It uses the same D3D12
-device and feature checks as the renderer, and needs no game files. It prints
-the result for each feature and exits successfully when the device reports
-both. A failed feature query appears as `query failed`.
+4. Add D3DMetal from Apple's Game Porting Toolkit: VIctory needs a D3D12 device with mesh shaders and shader model 6.6.
 
 ## Route B: a native macOS host
 
