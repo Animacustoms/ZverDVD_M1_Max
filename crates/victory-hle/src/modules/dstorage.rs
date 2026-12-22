@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::Tables;
 use victory_formats::zlib;
@@ -33,6 +33,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
+mod enqueue;
 mod inflate_cache;
 mod stats;
 mod store;
@@ -248,11 +249,14 @@ extern "system" fn create_queue(
     lanes.next_id += 1;
     let mut lane = Lane::new(desc.priority, desc.capacity);
     lane.auto_submit = auto_submits(options_on(), desc.options);
+    // mac (`VICTORY_DSTORAGE_STAGE=1`): the queue's own staging of commands.
+    let stage = stage_on().then(|| Stage::new(lane.capacity, lane.auto_submit));
+    lane.stage = stage.clone();
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id, stage }),
     )
 }
 
@@ -359,11 +363,95 @@ static STATUS_VTABLE: Methods<5> = Methods([
 /// A queue object: its lane in the scheduler.
 struct Queue {
     id: u64,
+    /// mac (`VICTORY_DSTORAGE_STAGE=1`): its staging of commands; `None`
+    /// without the switch.
+    stage: Option<Arc<Stage>>,
+}
+
+/// mac (`VICTORY_DSTORAGE_STAGE=1`, off by default): a queue's own staging
+/// of the commands the title enqueues, from WinMac ab1d7f8
+/// (`crates/winmac-hle/src/modules/dstorage.rs`, GPL-3.0-or-later: its
+/// `Queue::unsubmitted`, `active` and `closed`, there with
+/// `WINMAC_DSTORAGE_BATCH`).
+///
+/// Without it every enqueue takes the scheduler's lock, which the workers
+/// take to start and to finish every read. In a pause of the world the
+/// title's one thread enqueues about 2,500 reads for 1.3 s (a review of
+/// 22 December). With it an enqueue into a queue that has room takes only
+/// this queue's lock, which no worker takes; the commands go on to the
+/// scheduler, in their order, where they went before: when half the queue
+/// is enqueued and it submits itself, at the title's Submit, and when the
+/// queue is full (then the enqueue goes the usual way and waits as ever).
+/// The commands, their order and numbers, what is held for the title's
+/// Submit, the status entries and the close are the scheduler's as before:
+/// a command only reaches it later, and never after one enqueued behind it.
+///
+/// The lock order is this queue's lock, then the scheduler's. The counts
+/// are the scheduler's own, left here under its lock after every change
+/// ([`Lane::mirror`]): one that is behind is only too high (a read finished
+/// since), and sends the enqueue the usual way.
+struct Stage {
+    /// Enqueued here, not yet with the scheduler.
+    commands: Mutex<Vec<Command>>,
+    capacity: usize,
+    auto_submit: AtomicBool,
+    /// The lane's entries ([`Lane::entries`]) and, of them, those enqueued
+    /// and not submitted.
+    active: AtomicUsize,
+    unsubmitted: AtomicUsize,
+    closed: AtomicBool,
+}
+
+// SAFETY: as for `Lane`: the commands' pointers are the title's, used by one
+// thread at a time under the lock.
+unsafe impl Send for Stage {}
+// SAFETY: as above.
+unsafe impl Sync for Stage {}
+
+impl Stage {
+    fn new(capacity: usize, auto_submit: bool) -> Arc<Stage> {
+        Arc::new(Stage {
+            commands: Mutex::new(Vec::new()),
+            capacity,
+            auto_submit: AtomicBool::new(auto_submit),
+            active: AtomicUsize::new(0),
+            unsubmitted: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Command>> {
+        self.commands.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// mac: whether `VICTORY_DSTORAGE_STAGE=1` is set (read once; said once).
+fn stage_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_STAGE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_DSTORAGE_STAGE=1: DirectStorage enqueues are staged by queue, past the scheduler's lock, until the queue submits itself, the title's Submit or a full queue"
+            );
+        }
+        on
+    })
+}
+
+/// mac: closes a queue: what its stage holds is dropped with the rest.
+fn close_queue(queue: &Queue) {
+    let staged = queue.stage.as_ref().map(|stage| {
+        stage.closed.store(true, Ordering::Release);
+        std::mem::take(&mut *stage.lock())
+    });
+    close_lane(queue.id);
+    staged.iter().flatten().for_each(drop_unrun);
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        close_lane(self.id);
+        close_queue(self);
     }
 }
 
@@ -554,6 +642,9 @@ struct Lane {
     /// microseconds from queued to written, and their batch's bytes.
     batch_bytes: u64,
     written: Vec<(u32, u64)>,
+    /// mac (`VICTORY_DSTORAGE_STAGE=1`): the queue's stage, for the counts
+    /// left there ([`Lane::mirror`]); `None` without the switch.
+    stage: Option<Arc<Stage>>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -852,6 +943,7 @@ impl Lanes {
             if let Some(stats) = self.stats.as_deref_mut() {
                 stats.written(lane.written.drain(..));
             }
+            lane.mirror();
         }
     }
 
@@ -952,6 +1044,7 @@ impl Lanes {
         if self.batched {
             lane.recompute_head_batch(self.batch_completions[class]);
         }
+        lane.mirror();
     }
 }
 
@@ -975,6 +1068,21 @@ impl Lane {
             head_batch_epoch: None,
             batch_bytes: 0,
             written: Vec::new(),
+            stage: None,
+        }
+    }
+
+    /// mac (`VICTORY_DSTORAGE_STAGE=1`; nothing without it): leaves this
+    /// lane's counts with the queue's stage. Called under the scheduler's
+    /// lock after whatever changes them.
+    fn mirror(&self) {
+        if let Some(stage) = &self.stage {
+            stage.active.store(self.entries(), Ordering::Release);
+            stage.unsubmitted.store(self.unsubmitted.len(), Ordering::Release);
+            stage.auto_submit.store(self.auto_submit, Ordering::Release);
+            if self.closed {
+                stage.closed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1273,7 +1381,29 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return drop_unrun(&command);
     };
-    let mut lanes = scheduler.lock();
+    // mac (`VICTORY_DSTORAGE_STATS=1`; one load without it): what this
+    // enqueue takes, with its waits for the lock and for room told apart
+    // (`enqueue`); counted when `timed` goes, at every way out.
+    let mut timed = enqueue::begin();
+    // mac (`VICTORY_DSTORAGE_STAGE=1`): into the queue's own stage where it
+    // has room, past the scheduler's lock (`Stage`); a full queue goes on
+    // from here the usual way, with what was staged given to the scheduler.
+    // SAFETY: as above.
+    let stage = unsafe { &*this }.state.stage.as_deref();
+    let (command, mut lanes) = match stage {
+        Some(stage) => match staged(scheduler, id, stage, command, &mut timed) {
+            Some(usual) => usual,
+            None => return,
+        },
+        None => {
+            let asked = timed.as_ref().map(|_| std::time::Instant::now());
+            let lanes = scheduler.lock();
+            if let (Some(timed), Some(asked)) = (&mut timed, asked) {
+                timed.locked(asked);
+            }
+            (command, lanes)
+        }
+    };
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
@@ -1302,31 +1432,102 @@ fn queue(this: QueueRef, command: Command) {
             lanes.submit(id);
             scheduler.work.notify_all();
         }
+        let since = timed.as_ref().map(|_| std::time::Instant::now());
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        if let (Some(timed), Some(since)) = (&mut timed, since) {
+            timed.waited(since);
+        }
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
         return drop_unrun(&command);
     };
     lane.unsubmitted.push(command);
+    lane.mirror();
     if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
-        lanes.submit_as(id, false);
-        scheduler.work.notify_all();
-        let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
-        let n = AUTO_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::info!(
-                n,
-                capacity,
-                held,
-                "dstorage: a queue half full submitted itself; reads into physical pages wait for the title's Submit"
-            );
-        }
+        submit_itself(scheduler, &mut lanes, id, capacity);
     }
+}
+
+/// A queue half full submits itself (the scheduler's lock is held).
+fn submit_itself(scheduler: &Scheduler, lanes: &mut Lanes, id: u64, capacity: usize) {
+    lanes.submit_as(id, false);
+    scheduler.work.notify_all();
+    let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
+    let n = AUTO_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            n,
+            capacity,
+            held,
+            "dstorage: a queue half full submitted itself; reads into physical pages wait for the title's Submit"
+        );
+    }
+}
+
+/// mac (`VICTORY_DSTORAGE_STAGE=1`): an enqueue into the queue's stage.
+/// `None`: done (staged, with the queue submitting itself where half of it
+/// is enqueued; or dropped, the queue being closed). `Some`: the queue looks
+/// full; what was staged is with the scheduler, in its order, and the
+/// command goes the usual way under the scheduler's lock given back.
+fn staged<'a>(
+    scheduler: &'a Scheduler,
+    id: u64,
+    stage: &Stage,
+    command: Command,
+    timed: &mut Option<enqueue::Timed>,
+) -> Option<(Command, MutexGuard<'a, Lanes>)> {
+    let clock = |timed: &Option<enqueue::Timed>| timed.as_ref().map(|_| std::time::Instant::now());
+    let got = |timed: &mut Option<enqueue::Timed>, asked: Option<std::time::Instant>| {
+        if let (Some(timed), Some(asked)) = (timed, asked) {
+            timed.locked(asked);
+        }
+    };
+    let asked = clock(timed);
+    let mut commands = stage.lock();
+    got(timed, asked);
+    if stage.closed.load(Ordering::Acquire) {
+        drop(commands);
+        drop_unrun(&command);
+        return None;
+    }
+    // One slot stays free, as the console's count of empty slots says.
+    let room = commands.len() + stage.active.load(Ordering::Acquire) + 1 < stage.capacity.max(2);
+    let half = (stage.capacity / 2).max(1);
+    let itself = room
+        && stage.auto_submit.load(Ordering::Acquire)
+        && commands.len() + 1 + stage.unsubmitted.load(Ordering::Acquire) >= half;
+    if room && !itself {
+        commands.push(command);
+        return None;
+    }
+    // (This queue's lock is kept to here: a Submit or an enqueue of another
+    // thread cannot put a command of this queue before these.)
+    let asked = clock(timed);
+    let mut lanes = scheduler.lock();
+    got(timed, asked);
+    let Some(lane) = lanes.lanes.get_mut(&id).filter(|l| !l.closed) else {
+        let dropped = std::mem::take(&mut *commands);
+        drop(lanes);
+        drop(commands);
+        dropped.iter().for_each(drop_unrun);
+        drop_unrun(&command);
+        return None;
+    };
+    lane.unsubmitted.append(&mut commands);
+    if !room {
+        lane.mirror();
+        drop(commands);
+        return Some((command, lanes));
+    }
+    lane.unsubmitted.push(command);
+    let capacity = lane.capacity;
+    submit_itself(scheduler, &mut lanes, id, capacity);
+    None
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1336,7 +1537,23 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // mac (`VICTORY_DSTORAGE_STAGE=1`): what the queue's stage holds goes to
+    // the scheduler first, in its order; the stage's lock is kept to the
+    // end, so no enqueue of another thread comes between.
+    // SAFETY: as above.
+    let stage = unsafe { &*this }.state.stage.as_deref();
+    let mut commands = stage.map(Stage::lock);
     let mut lanes = scheduler.lock();
+    if let Some(commands) = commands.as_deref_mut() {
+        match lanes.lanes.get_mut(&id).filter(|l| !l.closed) {
+            Some(lane) => lane.unsubmitted.append(commands),
+            None => {
+                let dropped = std::mem::take(commands);
+                drop(lanes);
+                return dropped.iter().for_each(drop_unrun);
+            }
+        }
+    }
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len() + l.held.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
@@ -1358,7 +1575,7 @@ extern "system" fn submit(this: QueueRef) {
 /// finished. Grand Theft Auto VI calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
-    close_lane(unsafe { &*this }.state.id);
+    close_queue(&unsafe { &*this }.state);
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
@@ -1969,6 +2186,122 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// mac (`VICTORY_DSTORAGE_STAGE=1`): the same commands through the
+    /// queue's stage and the usual way give the same reads in the same
+    /// order with the same numbers, the same held ones and the same status
+    /// entries: with the queue submitting itself half full, filling up, and
+    /// the title's Submit; with and without `VICTORY_DSTORAGE_ORDER`.
+    #[test]
+    fn a_staged_queue_runs_what_the_usual_way_runs() {
+        const CAPACITY: u16 = 16;
+        fn run_all(l: &mut Lanes, started: &mut Vec<(u64, u32)>) {
+            while let Some(job) = l.start() {
+                started.push((job.seq, job.request.destination_size));
+                l.finish(&job, if job.request.destination_size % 7 == 0 { Err(INVALID_DATA) } else { Ok(()) });
+            }
+        }
+        // The usual way's enqueue, a full queue being emptied by the title's Submit and the workers.
+        fn usual(l: &mut Lanes, command: Command, started: &mut Vec<(u64, u32)>) {
+            if l.lanes[&0].entries() + 1 >= usize::from(CAPACITY) {
+                l.submit(0);
+                run_all(l, started);
+            }
+            let lane = l.lanes.get_mut(&0).unwrap();
+            lane.unsubmitted.push(command);
+            lane.mirror();
+            if lane.unsubmitted.len() >= usize::from(CAPACITY / 2) {
+                l.submit_as(0, false);
+            }
+        }
+        let run = |ordered: bool, with_stage: bool| {
+            let mut l = lanes(STAGING);
+            l.ordered = ordered;
+            let stage = Stage::new(usize::from(CAPACITY), true);
+            let mut lane = Lane::new(0, CAPACITY);
+            lane.stage = with_stage.then(|| stage.clone());
+            l.lanes.insert(0, lane);
+            let scheduler = Scheduler { lanes: Mutex::new(l), work: Condvar::new(), finished: Condvar::new() };
+            let array = status_array(16).cast::<Instance<StatusArray>>();
+            let mut started = Vec::new();
+            let mut statuses = 0;
+            for i in 1..=60u32 {
+                let command = if i % 5 == 0 {
+                    add_ref_instance(array);
+                    // SAFETY: an array we created.
+                    unsafe { (*array).state.entries[statuses as usize].store(E_PENDING, Ordering::Release) };
+                    statuses += 1;
+                    Command::Status(Status::new(array, statuses - 1))
+                } else {
+                    let mut r = request(if i % 3 == 0 { PAGE_DESTINATION } else { 0 }, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+                    (r.destination_size, r.source_size) = (i, i);
+                    Command::Read(r)
+                };
+                if with_stage {
+                    if let Some((command, mut lanes)) = staged(&scheduler, 0, &stage, command, &mut None) {
+                        usual(&mut lanes, command, &mut started);
+                    }
+                } else {
+                    usual(&mut scheduler.lock(), command, &mut started);
+                }
+                // (Now and then the workers run what is theirs.)
+                if i % 11 == 0 {
+                    run_all(&mut scheduler.lock(), &mut started);
+                }
+            }
+            // The title's Submit, as `submit` does it, and the workers to the end.
+            let mut commands = stage.lock();
+            let mut l = scheduler.lock();
+            l.lanes.get_mut(&0).unwrap().unsubmitted.append(&mut commands);
+            l.submit(0);
+            run_all(&mut l, &mut started);
+            let results: Vec<HRESULT> = (0..statuses).map(|index| result(array.cast(), index)).collect();
+            assert!(results.iter().all(|r| *r != E_PENDING), "{results:?}");
+            assert_eq!(l.lanes[&0].entries(), 0);
+            (started, results, l.overtaken)
+        };
+        for ordered in [false, true] {
+            let (usual, staged) = (run(ordered, false), run(ordered, true));
+            assert_eq!(usual.0.len(), 48);
+            assert_eq!(usual, staged, "ordered {ordered}");
+        }
+    }
+
+    /// mac (`VICTORY_DSTORAGE_STAGE=1`): an enqueue into a queue with room
+    /// stays in its stage (the scheduler has nothing of it); a full queue
+    /// hands the staged ones to the scheduler, in order, and the command
+    /// goes the usual way; a closed queue drops the command.
+    #[test]
+    fn a_stage_keeps_commands_until_the_queue_is_full_or_closed() {
+        let mut l = lanes(STAGING);
+        let stage = Stage::new(4, false);
+        let mut lane = Lane::new(0, 4);
+        (lane.auto_submit, lane.stage) = (false, Some(stage.clone()));
+        l.lanes.insert(0, lane);
+        let scheduler = Scheduler { lanes: Mutex::new(l), work: Condvar::new(), finished: Condvar::new() };
+        let read = |size: u32| {
+            let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+            (r.destination_size, r.source_size) = (size, size);
+            Command::Read(r)
+        };
+        assert!(staged(&scheduler, 0, &stage, read(1), &mut None).is_none());
+        assert!(staged(&scheduler, 0, &stage, read(2), &mut None).is_none());
+        assert!(staged(&scheduler, 0, &stage, read(3), &mut None).is_none());
+        assert_eq!((stage.lock().len(), scheduler.lock().lanes[&0].unsubmitted.len()), (3, 0));
+        // A fourth would leave no slot free (one stays free of the 4): the
+        // three go to the scheduler, the fourth the usual way.
+        let Some((fourth, lanes)) = staged(&scheduler, 0, &stage, read(4), &mut None) else { panic!("staged into a full queue") };
+        let sizes = |commands: &[Command]| commands.iter().map(|c| if let Command::Read(r) = c { r.destination_size } else { 0 }).collect::<Vec<_>>();
+        assert_eq!(sizes(&lanes.lanes[&0].unsubmitted), [1, 2, 3]);
+        assert_eq!(sizes(std::slice::from_ref(&fourth)), [4]);
+        assert_eq!((stage.active.load(Ordering::Acquire), stage.unsubmitted.load(Ordering::Acquire)), (3, 3));
+        drop(lanes);
+        assert!(stage.lock().is_empty());
+        // Closed: dropped, nothing staged, nothing given to the scheduler.
+        stage.closed.store(true, Ordering::Release);
+        assert!(staged(&scheduler, 0, &stage, read(5), &mut None).is_none());
+        assert_eq!((stage.lock().len(), scheduler.lock().lanes[&0].unsubmitted.len()), (0, 3));
+    }
 
     /// mac (`VICTORY_DSTORAGE_WORKERS`): primaries, and burst workers after a plus.
     #[test]

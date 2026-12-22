@@ -29,6 +29,49 @@ const REDRAW: f32 = 85.6;
 const SECOND: f32 = 87.9;
 const BURSTS: [(f32, f32, f32); 2] = [(73.7, 74.1, FLEE), (89.25, 89.55, 92.)];
 pub(super) const CHARGES: [usize; 2] = [DROPS.len() + 1, CROSSING.len()];
+// mac: the charges by the car, by what the title counts. In two runs of
+// 22 December (one by each clock) the title counted a charge 1.1 to 1.8 s
+// after its button, and the source's buttons, 1.7 s apart, came while the
+// throw before was still playing: 3 of 5 were placed both times (counted at
+// 54.6, 59.0 and 61.9 s). So a charge's button is pressed only once the
+// title has counted the one before (and `SETTLE_AFTER` more), or `GIVE_UP`
+// after a button that it never counted; never more buttons than the
+// schedule has asked for by then.
+const PRESS: f32 = 0.53;
+const SETTLE_AFTER: f32 = 0.3;
+const GIVE_UP: f32 = 2.4;
+// mac (`VICTORY_RUSH_CLOCK=game` alone): where the schedule waits for the
+// charges (`Pursuit::waits`): `HOLD_AFTER` after each dropped one's moment
+// while the title has not counted it (so the player, who moves by the
+// schedule, drops each where the source does and not all at the end), and
+// in the aim of the thrown one, after the throw, while that is not counted.
+const HOLD_AFTER: f32 = 0.6;
+const TOSS_BY: f32 = TOSS + 0.6;
+// mac: a charge's button waits until the title has said for this long that
+// the weapon in the player's hand is the C4. The owner saw on the screen
+// (22 December) that at the first button, 1.1 s after the weapon was
+// selected, the charge was not in the hand yet: that button was lost in
+// every run. (Whether the charge's model is shown the scenario cannot ask;
+// this is the nearest it can.)
+const IN_HAND_FOR: f32 = 0.5;
+
+/// mac: what the button of a charge does at a tick. `owed`: the charges the
+/// schedule has asked for by now; `used`: those the title has counted;
+/// `press`: the last button's start and the count then; `counted`: when the
+/// count last grew; `now`: seconds that do not stand in a hold. Gives
+/// whether the button is down, and the press to keep.
+fn charge_button(owed: u64, used: u64, press: Option<(f32, u64)>, counted: f32, now: f32) -> (bool, Option<(f32, u64)>) {
+    if let Some((start, then)) = press {
+        if now - start < PRESS {
+            return (true, press);
+        }
+        let waits = if used > then { now - counted < SETTLE_AFTER } else { now - start < GIVE_UP };
+        if waits {
+            return (false, press);
+        }
+    }
+    if used < owed { (true, Some((now, used))) } else { (false, None) }
+}
 pub(super) const DETONATIONS: [f32; 2] = [DETONATE, SECOND];
 
 const TRAIL: &[(f32, [f32; 3])] = &[
@@ -150,9 +193,32 @@ pub(super) struct Pursuit {
     rounds_before_burst: Option<u64>,
     reloaded: bool,
     exploded: bool,
+    // mac (`charge_button`): the last charge's button (its start, the count
+    // then), the count at the last tick and when it last grew.
+    press: Option<(f32, u64)>,
+    seen: u64,
+    counted: f32,
+    // mac (`IN_HAND_FOR`): since when the C4 is the weapon in hand; and the
+    // line about a button that waits for it is said.
+    in_hand: Option<f32>,
+    said_waiting: bool,
 }
 
 impl Pursuit {
+    /// mac: the moment the schedule is to wait at, at `t`, for the charges
+    /// by the car (the game's clock alone; the caller holds it).
+    pub(super) fn waits(&self, t: f32) -> Option<f32> {
+        // (The first dropped one not counted yet, once its moment is past.)
+        let dropped = DROPS.get(self.used as usize).map(|start| start + HOLD_AFTER);
+        if let Some(moment) = dropped.filter(|&moment| (moment..TOSS).contains(&t)) {
+            Some(moment)
+        } else if (TOSS_BY..DRAW).contains(&t) && self.used < CHARGES[0] as u64 {
+            Some(TOSS_BY)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn new(n: &Natives<'_>, ped: Ped) -> Self {
         Self {
             ped,
@@ -167,6 +233,11 @@ impl Pursuit {
             rounds_before_burst: None,
             reloaded: false,
             exploded: false,
+            press: None,
+            seen: 0,
+            counted: 0.,
+            in_hand: None,
+            said_waiting: false,
         }
     }
 
@@ -325,8 +396,53 @@ impl Pursuit {
         at: [f32; 3],
         last: f32,
         t: f32,
+        now: f32,
     ) -> Result<(), String> {
         self.actions(n, car, at, last, t)?;
+        // mac (`charge_button`): the charges by the car, by the title's count.
+        if self.used != self.seen {
+            (self.seen, self.counted) = (self.used, now);
+        }
+        let dropping = (PLANT..TOSS).contains(&t);
+        let charge = if dropping {
+            let asked = DROPS.iter().filter(|&&start| t >= start).count() as u64;
+            // (`IN_HAND_FOR`: no button while the charge is not in the hand.)
+            self.in_hand = (current(n, self.ped) == C4).then(|| self.in_hand.unwrap_or(now));
+            let ready = self.in_hand.is_some_and(|since| now - since >= IN_HAND_FOR);
+            if !ready && asked > self.used && self.press.is_none() && !self.said_waiting {
+                self.said_waiting = true;
+                tracing::info!(t, in_hand = self.in_hand.is_some(), "Rush hour: C4 button waits: the charge is not in the hand yet");
+            }
+            let owed = if ready { asked } else { self.used.min(asked) };
+            let (down, press) = charge_button(owed, self.used, self.press, self.counted, now);
+            if press.is_some_and(|new| self.press != Some(new)) {
+                tracing::info!(t, counted = self.used, owed, "Rush hour: C4 button");
+            }
+            self.press = press;
+            down
+        } else {
+            false
+        };
+        // (The thrown one: the source's press, and in a hold after it, while
+        // the title has not counted it, once more every `GIVE_UP`.)
+        let toss = if (TOSS..TOSS + 0.52).contains(&t) {
+            if self.press.is_none_or(|(_, then)| then < DROPS.len() as u64) {
+                self.press = Some((now, self.used.max(DROPS.len() as u64)));
+            }
+            true
+        } else if (TOSS_BY..DRAW).contains(&t) && self.used < CHARGES[0] as u64 {
+            match self.press {
+                Some((start, _)) if now - start < 0.52 => true,
+                Some((start, _)) if now - start < GIVE_UP => false,
+                _ => {
+                    tracing::info!(t, counted = self.used, "Rush hour: C4 thrown once more");
+                    self.press = Some((now, DROPS.len() as u64));
+                    true
+                }
+            }
+        } else {
+            false
+        };
         let [camera, _, _, forward] = rendered_camera(n).ok_or("Missing gameplay camera")?;
         let yaw = (-forward[0]).atan2(forward[1]);
         let pitch = forward[2].clamp(-1., 1.).asin();
@@ -345,11 +461,7 @@ impl Pursuit {
             pad.left_trigger = 0.5;
         } else if t < 49.61 {
             pad.buttons = PAD_Y;
-        } else if DROPS
-            .iter()
-            .any(|&start| (start..start + 0.53).contains(&t))
-            || crossing_press(t, self.used)
-        {
+        } else if charge || crossing_press(t, self.used) {
             pad.buttons = PAD_X;
         } else if DETONATIONS
             .into_iter()
@@ -361,7 +473,7 @@ impl Pursuit {
             controls(Some(pad));
             return Ok(());
         };
-        if (TOSS..TOSS + 0.52).contains(&t) {
+        if toss {
             pad.right_trigger = 1.;
         }
         let burst = BURSTS
@@ -449,6 +561,29 @@ fn rush_hour_retries_only_missing_input() {
     assert!(crossing_press(RETRY + 0.1, 2));
     assert!(!crossing_press(RETRY + 0.1, 3));
     assert!(!crossing_press(REDRAW, 2));
+}
+
+// mac: a charge's button waits for the title's count of the one before. The
+// times are the run's of 22 December (u1): counted 1.8 s after the first
+// button.
+#[test]
+fn rush_hour_charges_go_by_the_titles_count() {
+    // The first one the schedule asks for: pressed, and held for `PRESS`.
+    let (down, press) = charge_button(1, 0, None, 0., 52.8);
+    assert_eq!((down, press), (true, Some((52.8, 0))));
+    assert!(charge_button(1, 0, press, 0., 53.3).0);
+    assert_eq!(charge_button(1, 0, press, 0., 53.4), (false, press));
+    // The schedule asks for the second (54.5 s) while the first is not counted: no button.
+    assert_eq!(charge_button(2, 0, press, 0., 54.55), (false, press));
+    // Counted at 54.61: not at once, then the second.
+    assert_eq!(charge_button(2, 1, press, 54.61, 54.7), (false, press));
+    assert_eq!(charge_button(2, 1, press, 54.61, 54.95), (true, Some((54.95, 1))));
+    // Never counted: once more after `GIVE_UP`, not before.
+    assert!(!charge_button(1, 0, press, 0., 55.1).0);
+    assert_eq!(charge_button(1, 0, press, 0., 55.25), (true, Some((55.25, 0))));
+    // All the schedule asked for are counted: nothing more.
+    assert_eq!(charge_button(2, 2, Some((54.95, 1)), 56.3, 57.), (false, None));
+    assert!(HOLD_AFTER > PRESS && DROPS[3] + HOLD_AFTER < TOSS - 0.5 && TOSS_BY < DRAW && TOSS_BY < 61.35);
 }
 
 enum Movement {
