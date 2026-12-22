@@ -520,6 +520,13 @@ struct Lanes {
     /// whose last read has started, by class: the age of one that waits.
     batched: bool,
     batch_completions: [u64; 3],
+    /// mac (`VICTORY_DSTORAGE_BATCH=oldest`, [`batch_order`]): the oldest
+    /// batch first; and for the "dstorage order" line, since the last: the
+    /// reads started, those at which the two orders chose different queues,
+    /// and by queue the reads started while another queue's batch was older.
+    oldest: bool,
+    order: [u64; 2],
+    beside: HashMap<u64, u64>,
 }
 
 /// The bytes a request counts for among the queues.
@@ -537,16 +544,101 @@ fn request_size(request: &Request) -> u64 {
 /// were. From the WinMac port (525a124, GPL-3.0, `WINMAC_DSTORAGE_BATCH`),
 /// without its queues' own staging of commands.
 fn batch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_DSTORAGE_BATCH").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!(
-                "VICTORY_DSTORAGE_BATCH=1: DirectStorage reads the batch with the fewest bytes left first (at most {MAX_BATCH_BYPASS} ahead of one that waits)"
-            );
+    batch_order() != 0
+}
+
+/// `VICTORY_DSTORAGE_BATCH`: 0 unset, 1 the batch with the fewest bytes
+/// left first (`=1`), 2 the oldest batch first (`=oldest`, mac, off by
+/// default).
+///
+/// `=oldest`: the title takes its status entries strictly oldest first (it
+/// polls the oldest it sent), so a batch done ahead of an older one waits
+/// for that one whatever its size, and the shortest-first order of `=1`
+/// leaves a long old batch for last. With `=oldest`, among the queues of
+/// the class chosen (the choice of the class is as before) whose reads
+/// have a status entry behind them, the one whose entry has the smallest
+/// number goes first: the number is the order of the title's enqueues over
+/// all queues (`Lanes::next_seq`, with `VICTORY_DSTORAGE_ORDER=1` given at
+/// the enqueue). Reads with no entry behind them yet go by the rule of
+/// `=1` whole: by bytes, and ahead of everything once passed by
+/// [`MAX_BATCH_BYPASS`] batches (the title may stand at a full queue until
+/// they go). The same reads by the same workers; the status entries'
+/// order and the data are the same.
+fn batch_order() -> u8 {
+    static ORDER: OnceLock<u8> = OnceLock::new();
+    *ORDER.get_or_init(|| {
+        let value = std::env::var("VICTORY_DSTORAGE_BATCH").ok();
+        match value.as_deref().map(str::trim) {
+            Some("1") => {
+                tracing::info!(
+                    "VICTORY_DSTORAGE_BATCH=1: DirectStorage reads the batch with the fewest bytes left first (at most {MAX_BATCH_BYPASS} ahead of one that waits)"
+                );
+                1
+            }
+            Some("oldest") => {
+                tracing::info!(
+                    "VICTORY_DSTORAGE_BATCH=oldest: DirectStorage reads the batch whose status entry the title sent first, among the queues of a \
+                     class; reads with no entry behind them yet as with =1"
+                );
+                2
+            }
+            None | Some("" | "0") => 0,
+            Some(other) => {
+                tracing::warn!("VICTORY_DSTORAGE_BATCH={other}: unknown (1, oldest): off");
+                0
+            }
         }
-        on
     })
+}
+
+/// The "dstorage order" line (`VICTORY_DSTORAGE_STATS=1` with
+/// `VICTORY_DSTORAGE_BATCH`): `order`: the reads started and those at which
+/// the oldest-first and the shortest-first order chose different queues;
+/// `beside`: by queue, the reads started while a batch of another queue (of
+/// any class) had an older status entry: what goes beside the order of the
+/// title's entries (another class, reads with no entry behind them, a queue
+/// the title does not take in that order). `ahead`: the status entries
+/// written while an older one was not, that the title has looked at since
+/// the last line, and the ms they waited for the look in all.
+fn order_line(oldest: bool, order: [u64; 2], beside: HashMap<u64, u64>, ahead: (u64, f64)) -> String {
+    let mut beside: Vec<(u64, u64)> = beside.into_iter().collect();
+    beside.sort_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
+    let all: u64 = beside.iter().map(|&(_, n)| n).sum();
+    let named: Vec<String> = beside.iter().take(6).map(|(id, n)| format!("queue {id} {n}")).collect();
+    format!(
+        "dstorage order (VICTORY_DSTORAGE_BATCH={}): reads started {}; at {} of them the oldest batch {} passed by a shorter one (the two orders \
+         chose different queues); status entries written ahead of an older one and looked at since: {}, they waited {:.0} ms for the look \
+         in all; reads started while another queue's batch was older {all}{}{}",
+        if oldest { "oldest" } else { "1" },
+        order[0],
+        order[1],
+        if oldest { "would have been" } else { "was" },
+        ahead.0,
+        ahead.1,
+        if named.is_empty() { String::new() } else { format!(": {}", named.join(", ")) },
+        if beside.len() > 6 { format!(", and {} more queues", beside.len() - 6) } else { String::new() }
+    )
+}
+
+/// A queue's place among the busy queues of its class ([`Lanes::start`]
+/// takes the least): by the order `oldest` or the one of `=1`. `passed`:
+/// its batch was passed by [`MAX_BATCH_BYPASS`] others; `status`: the entry
+/// behind its first reads, `remaining` the bytes before that; `clock` the
+/// queue's bytes started; `first` its first read; `id` the queue.
+type BatchKey = (u8, u64, u64, u64, u64);
+fn batch_key(oldest: bool, passed: bool, status: Option<u64>, remaining: u64, clock: u64, first: u64, id: u64) -> BatchKey {
+    match status {
+        // mac (`=oldest`): by the entry's number, whatever passed it.
+        Some(status) if oldest => (1, status, remaining, first, id),
+        // Passed by enough others: the oldest such first. (Reads with no
+        // entry behind them too: a batch of more than half a queue is
+        // submitted before its entry comes, and the title may stand at the
+        // full queue until they go.)
+        status if passed => (0, status.unwrap_or(first), remaining, first, id),
+        Some(status) => (1, remaining, status, first, id),
+        // Reads nothing waits for yet take turns by bytes.
+        None => (2, clock, first, first, id),
+    }
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
@@ -696,6 +788,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     stats: stats::on().then(Box::default),
                     batched: batch_on(),
                     batch_completions: [0; 3],
+                    oldest: batch_order() == 2,
+                    order: [0; 2],
+                    beside: HashMap::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -828,6 +923,8 @@ impl Lanes {
             };
             let file = if place.is_some() { source_name(request) } else { "memory" };
             stats.finished(job.seq, started.elapsed(), done, file);
+            // mac ([`pause_reads`]): the read in its parts, for a pause's lines.
+            pause_reads::done(job.seq, started, done);
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -846,6 +943,13 @@ impl Lanes {
                 tracing::info!("{}", stats.line(elapsed, &now));
                 tracing::info!("{batches}");
                 tracing::info!("{again}");
+                // mac (`VICTORY_DSTORAGE_BATCH`): the order among the queues, with either value.
+                if self.batched {
+                    tracing::info!(
+                        "{}",
+                        order_line(self.oldest, std::mem::take(&mut self.order), std::mem::take(&mut self.beside), stats::ahead_taken())
+                    );
+                }
             }
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
@@ -877,23 +981,26 @@ impl Lanes {
         let of_class = busy().filter(|(_, l)| l.class == class);
         let id = if self.batched {
             let completions = self.batch_completions[class];
-            of_class
+            // (Each queue's key by both orders: the one in effect chooses; the other is for the line.)
+            let keys: Vec<[BatchKey; 2]> = of_class
                 .filter_map(|(&id, l)| {
                     let first = *l.reads.keys().next()?;
                     let passed = l.head_batch_epoch.map_or(0, |since| completions.saturating_sub(since)) >= MAX_BATCH_BYPASS;
-                    Some(match l.head_batch_status {
-                        // Passed by enough others: the oldest such first. (Reads
-                        // with no entry behind them too: a batch of more than
-                        // half a queue is submitted before its entry comes, and
-                        // the title may stand at the full queue until they go.)
-                        status if passed => (0u8, status.unwrap_or(first), l.head_batch_remaining, first, id),
-                        Some(status) => (1, l.head_batch_remaining, status, first, id),
-                        // Reads nothing waits for yet take turns by bytes.
-                        None => (2, l.clock, first, first, id),
-                    })
+                    Some([false, true].map(|oldest| batch_key(oldest, passed, l.head_batch_status, l.head_batch_remaining, l.clock, first, id)))
                 })
-                .min()?
-                .4
+                .collect();
+            let chosen = |oldest: bool| keys.iter().map(|k| k[usize::from(oldest)]).min().map(|k| k.4);
+            let id = chosen(self.oldest)?;
+            // mac (for the "dstorage order" line): the two orders chose different queues; and the read
+            // starts while a batch of another queue (of any class) is older than its own.
+            self.order[0] += 1;
+            self.order[1] += u64::from(chosen(!self.oldest) != Some(id));
+            let own = self.lanes.get(&id).and_then(|l| l.head_batch_status);
+            let eldest = self.lanes.values().filter(|l| !l.reads.is_empty()).filter_map(|l| l.head_batch_status).min();
+            if eldest.is_some_and(|eldest| own.is_none_or(|own| eldest < own)) {
+                *self.beside.entry(id).or_default() += 1;
+            }
+            id
         } else {
             of_class.filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id))).min()?.2
         };
@@ -923,8 +1030,6 @@ impl Lanes {
             }
         }
         self.now = self.clock[class];
-            // mac ([`pause_reads`]): the read in its parts, for a pause's lines.
-            pause_reads::done(job.seq, started, done);
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
@@ -1036,9 +1141,16 @@ impl Lanes {
                     lane.batch_bytes += request_size(&request);
                     if let Some(stats) = self.stats.as_deref_mut() {
                         stats.submitted(seq, class, lane.reads.len());
+                        pause_reads::ours(seq, id, class);
                     }
                 }
                 Command::Status(mut status) => {
+                    // mac ([`pause_reads`]; one load without its switches): the batch is sent.
+                    pause_reads::sent(seq, id, std::ptr::from_ref(status.entry()) as usize);
+                    // mac (for the "dstorage order" line; with `VICTORY_DSTORAGE_STATS=1` alone).
+                    if status.queued.is_some() {
+                        stats::status_sent(seq);
+                    }
                     status.batch = std::mem::take(&mut lane.batch_bytes);
                     lane.statuses.insert(seq, status);
                 }
@@ -1141,18 +1253,13 @@ impl Lane {
                 return;
             };
             let later = self.failures.split_off(&seq);
-                        pause_reads::ours(seq, id, class);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-                    // mac ([`pause_reads`]; one load without its switches): the batch is sent.
-                    pause_reads::sent(seq, id, std::ptr::from_ref(status.entry()) as usize);
-                    // mac (for the "dstorage order" line; with `VICTORY_DSTORAGE_STATS=1` alone).
-                    if status.queued.is_some() {
-                        stats::status_sent(seq);
-                    }
             if status.queued.is_some() {
                 stats::entry_written(std::ptr::from_ref(status.entry()) as usize, status.batch);
+                pause_reads::written(seq);
+                stats::status_written(seq, std::ptr::from_ref(status.entry()) as usize);
             }
             status
                 .entry()
@@ -1208,6 +1315,7 @@ fn close_lane(id: u64) {
     };
     if let Some(stats) = stats.as_deref_mut() {
         stats.dropped(lane.reads.keys().copied());
+        stats::statuses_dropped(lane.statuses.keys().copied());
     }
     lane.closed = true;
     let mut dropped = std::mem::take(&mut lane.unsubmitted);
@@ -1258,8 +1366,6 @@ const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // Grand Theft Auto VI's packages need neither, so requests with them fail.
-                pause_reads::written(seq);
-                stats::status_written(seq, std::ptr::from_ref(status.entry()) as usize);
 
 const PAGE: usize = 64 * 1024;
 
@@ -2018,6 +2124,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // mac ([`pause_reads`]; one load without its switches): the file's part of this worker's read.
+    pause_reads::disk(started.elapsed());
     result
 }
 
@@ -2124,8 +2232,6 @@ fn write_scattered(
             }
             return Ok(());
         }
-    // mac ([`pause_reads`]; one load without its switches): the file's part of this worker's read.
-    pause_reads::disk(started.elapsed());
     }
     // `still_empty`: the list still named page 0 after the last read;
     // else the pages it names could not be written.
@@ -2665,6 +2771,9 @@ mod tests {
             stats: None,
             batched: false,
             batch_completions: [0; 3],
+            oldest: false,
+            order: [0; 2],
+            beside: HashMap::new(),
         }
     }
 
@@ -2767,6 +2876,60 @@ mod tests {
         for array in arrays {
             release(array);
         }
+    }
+
+    /// mac (`VICTORY_DSTORAGE_BATCH=oldest`): among the queues whose reads
+    /// have a status entry behind them, the one whose entry the title sent
+    /// first is read first, whatever the sizes; with `=1` the shorter batch
+    /// goes ahead. Reads with no entry behind them keep the rule of `=1`
+    /// (by bytes, after the batches). The line counts where the two orders
+    /// differ.
+    #[test]
+    fn the_oldest_status_batch_is_read_first_with_the_switch() {
+        let batch = |l: &mut Lanes, id: u64, count: usize, size: u32, status: bool| {
+            l.lanes.insert(id, Lane::new(2, 64));
+            for _ in 0..count {
+                read(l, id, 0, size);
+            }
+            if status {
+                let array = status_array(1).cast::<Instance<StatusArray>>();
+                add_ref_instance(array);
+                // SAFETY: an array we created.
+                unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+                l.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
+            }
+            l.submit(id);
+        };
+        let order = |oldest: bool| {
+            let mut l = lanes(STAGING);
+            (l.batched, l.oldest) = (true, oldest);
+            // The old long batch, a later short one, and reads nothing waits for yet.
+            batch(&mut l, 0, 6, 4096, true);
+            batch(&mut l, 1, 2, 4096, true);
+            batch(&mut l, 2, 2, 4096, false);
+            let mut started = Vec::new();
+            while let Some(job) = l.start() {
+                started.push(job.lane);
+                l.finish(&job, Ok(()));
+            }
+            (started, l.order)
+        };
+        let (started, counted) = order(true);
+        assert_eq!(started, [0, 0, 0, 0, 0, 0, 1, 1, 2, 2], "the oldest batch first");
+        // (The shortest-first order would have taken queue 1 while queue 0 had more left than it: at its first four reads.)
+        assert_eq!(counted, [10, 4]);
+        let (started, counted) = order(false);
+        assert_eq!(started, [1, 1, 0, 0, 0, 0, 0, 0, 2, 2], "the shortest batch first, as before");
+        assert_eq!(counted, [10, 2]);
+        assert_eq!(batch_key(true, true, Some(7), 100, 5, 3, 1), (1, 7, 100, 3, 1), "an entry's number, whatever passed it");
+        assert_eq!(batch_key(true, true, None, 0, 5, 3, 1), batch_key(false, true, None, 0, 5, 3, 1), "no entry behind: the rule of =1");
+        let line = order_line(true, [10, 6], HashMap::from([(4, 3), (9, 5)]), (2, 41.0));
+        assert_eq!(
+            line,
+            "dstorage order (VICTORY_DSTORAGE_BATCH=oldest): reads started 10; at 6 of them the oldest batch would have been passed by a shorter \
+             one (the two orders chose different queues); status entries written ahead of an older one and looked at since: 2, they waited 41 \
+             ms for the look in all; reads started while another queue's batch was older 8: queue 9 5, queue 4 3"
+        );
     }
 
     #[test]
