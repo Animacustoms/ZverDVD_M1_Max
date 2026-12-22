@@ -643,18 +643,31 @@ fn pump(s: &mut State) {
             // mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): the wires kept so far, drawn over the output
             // of the upscale this segment ends with. Their title addresses are resolved now and pinned with
             // the submission's own; a draw whose memory the title has unmapped since is left out (counted).
+            // The addresses are found twice, by that check and by the replay's own resolving, and between the
+            // two a view may still go (`VICTORY_UNWRAP_BATCH=1`: its first step takes no `BUILDING`): if the
+            // second finds nothing where the first found memory, the whole replay is left out of this frame
+            // and its draws counted with the others whose memory had gone.
             if let Some(target) = segment.wire_replay {
                 let _from = super::memory::ReadsFrom::submission();
                 let (replay, pins) = super::memory::collecting(|| {
                     let there = super::wire_overlay::still_there(super::wire_overlay::take());
                     super::wire_overlay::replay(&there, &target).map(|overlay| {
-                        let resolved =
-                            overlay.resolved(|va, len, root_view| if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) });
-                        (overlay, resolved)
+                        let stand_in = super::pages::scratch().map_or(0, |(handle, _)| handle);
+                        let gone = std::cell::Cell::new(false);
+                        let resolved = overlay.resolved(|va, len, root_view| {
+                            let place = if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) };
+                            if place.0 == 0 || place.0 == stand_in {
+                                gone.set(true);
+                            }
+                            place
+                        });
+                        (overlay, resolved, gone.get().then_some(there.len()))
                     })
                 });
                 o.pins.extend_from(pins);
-                if let Some((mut overlay, resolved)) = replay {
+                if let Some((_, _, Some(draws))) = replay {
+                    super::wire_overlay::went_before_the_replay(draws);
+                } else if let Some((mut overlay, resolved, None)) = replay {
                     if any_commands {
                         batch_words.push(super::Stream::BARRIER_WORD);
                     }

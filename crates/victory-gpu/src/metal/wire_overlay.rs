@@ -205,6 +205,13 @@ pub(crate) fn still_there(caps: Vec<Arc<Capture>>) -> Vec<Arc<Capture>> {
     there
 }
 
+/// A replay of `draws` kept draws was left out whole: an address of one resolved to nothing when the
+/// replay's own addresses were resolved, after [`still_there`] had found them all (a view went between
+/// the two). Counted with the draws whose memory had gone; the replay's own counts were taken already.
+pub(crate) fn went_before_the_replay(draws: usize) {
+    GONE.fetch_add(draws as u64, Ordering::Relaxed);
+}
+
 /// At a present: what no upscale replayed this frame goes, so it is not drawn over the next frame.
 pub(crate) fn presented() {
     if !HAS_PENDING.swap(false, Ordering::AcqRel) {
