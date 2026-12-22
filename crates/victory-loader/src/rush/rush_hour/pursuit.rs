@@ -24,6 +24,8 @@ const FLEE: f32 = ESCAPE as f32;
 // Leave recovery time between presses and retry a missed edge only when the
 // game's inventory still shows an unused charge. Keep both detonations fixed.
 const CROSSING: [f32; 3] = [78.08, 80.0, 81.92];
+// (mac: the source's one more button; kept for the checks of the schedule's order.)
+#[cfg(test)]
 const RETRY: f32 = 83.84;
 const REDRAW: f32 = 85.6;
 const SECOND: f32 = 87.9;
@@ -454,8 +456,19 @@ impl Pursuit {
         if self.used != self.seen {
             (self.seen, self.counted) = (self.used, now);
         }
-        // (The charges at the crossing stay the source's: `crossing_press`.)
-        let moments: Option<&[f32]> = (PLANT..TOSS).contains(&t).then_some(&DROPS[..]);
+        // mac: and the charges at the crossing, the same way (`CROSSING`): the
+        // source's three buttons 1.92 s apart and its one more at `RETRY`
+        // left one of three or two of three unplaced in runs of 22 December.
+        // The schedule is not held there: the source's check at `REDRAW`
+        // stands as it is.
+        let crossing = (CROSSING[0]..REDRAW).contains(&t);
+        let moments: Option<&[f32]> =
+            if crossing { Some(&CROSSING[..]) } else { (PLANT..TOSS).contains(&t).then_some(&DROPS[..]) };
+        // (At the crossing the hand is looked at from the moment the charges
+        // are taken, so the first button does not wait for it at its moment.)
+        if (FLEE..CROSSING[0]).contains(&t) {
+            self.in_hand = (current(n, self.ped) == C4).then(|| self.in_hand.unwrap_or(now));
+        }
         let charge = if let Some(moments) = moments {
             let asked = moments.iter().filter(|&&start| t >= start).count() as u64;
             // (`IN_HAND_FOR`: no button while the charge is not in the hand.)
@@ -471,7 +484,26 @@ impl Pursuit {
             if press.is_some_and(|new| self.press != Some(new)) {
                 let car = flag(n, Native::DoesEntityExist, &car).then(|| n.coords(car));
                 let forward = rendered_camera(n).map(|camera| camera[3]);
-                tracing::info!(t, counted = self.used, owed, ?at, ?car, ?forward, aligned = self.aligned, "Rush hour: C4 button");
+                // (What may keep the title from taking the button: the hand, a
+                // reload, a sprint, a long tick. Whether the player lies the
+                // scenario cannot ask: no such native is among its own.)
+                tracing::info!(
+                    t,
+                    counted = self.used,
+                    owed,
+                    ?at,
+                    ?car,
+                    ?forward,
+                    aligned = self.aligned,
+                    crossing,
+                    weapon = current(n, self.ped),
+                    in_hand_s = ?self.in_hand.map(|since| now - since),
+                    reloading = flag(n, Native::IsReloading, &self.ped),
+                    sprinting = flag(n, Native::IsSprinting, &self.ped),
+                    running = flag(n, Native::IsRunning, &self.ped),
+                    tick_s = t - last,
+                    "Rush hour: C4 button"
+                );
             }
             self.press = press;
             down
@@ -516,7 +548,7 @@ impl Pursuit {
             pad.left_trigger = 0.5;
         } else if t < 49.61 {
             pad.buttons = PAD_Y;
-        } else if charge || crossing_press(t, self.used) {
+        } else if charge {
             pad.buttons = PAD_X;
         } else if DETONATIONS
             .into_iter()
@@ -617,20 +649,52 @@ impl Pursuit {
     }
 }
 
-fn crossing_press(t: f32, used: u64) -> bool {
-    used < CROSSING.len() as u64
-        && CROSSING
-            .into_iter()
-            .chain([RETRY])
-            .any(|start| (start..start + 0.56).contains(&t))
-}
-
+// mac: the charges at the crossing go by the title's count too (the
+// source's `crossing_press`, three buttons at `CROSSING` and one more at
+// `RETRY` while one was missing, is gone). By the times the title took on
+// 22 December to count a charge after its button, 1.1 to 1.8 s: with none
+// lost the third is counted by 84.1 s at the latest, 1.5 s before the
+// source's check at `REDRAW`; with one button lost (`GIVE_UP` in place of a
+// count) by 84.4 s where the title counts in 1.1 s, and by 86.5 s, after the
+// check, where it counts in 1.8 s: one loss is covered while a count takes
+// less than 1.5 s (the third is counted 3.0 s and three counts after the
+// first button: 81.08 s + 3 counts).
 #[test]
-fn rush_hour_retries_only_missing_input() {
-    assert!(!crossing_press(RETRY - 0.1, 2));
-    assert!(crossing_press(RETRY + 0.1, 2));
-    assert!(!crossing_press(RETRY + 0.1, 3));
-    assert!(!crossing_press(REDRAW, 2));
+fn rush_hour_crossing_charges_fit_before_the_check() {
+    // (The buttons of three charges, each counted `count` after its button;
+    // `lost`: the first button is never counted. Gives when the third is.)
+    let third = |count: f32, lost: bool| {
+        let (mut press, mut used, mut counted, mut done) = (None, 0u64, 0f32, None);
+        let mut pending: Option<f32> = None;
+        let mut first = lost;
+        let mut t = CROSSING[0];
+        while t < REDRAW + 2. && done.is_none() {
+            let asked = CROSSING.iter().filter(|&&start| t >= start).count() as u64;
+            if pending.is_some_and(|at| t >= at) {
+                (pending, used, counted) = (None, used + 1, t);
+                if used == 3 {
+                    done = Some(t);
+                }
+            }
+            let (_, next) = charge_button(asked, used, press, counted, t);
+            if next.is_some_and(|new| press != Some(new)) {
+                // (A new button: counted `count` later, unless it is the lost one.)
+                if first {
+                    first = false;
+                } else {
+                    pending = Some(t + count);
+                }
+            }
+            press = next;
+            t += 0.02;
+        }
+        done.unwrap_or(f32::INFINITY)
+    };
+    assert!(third(1.1, false) < REDRAW - 2.5 && third(1.8, false) < REDRAW - 1.4);
+    assert!(third(1.1, true) < REDRAW - 1.0 && third(1.4, true) < REDRAW);
+    assert!(third(1.8, true) > REDRAW);
+    // (The source's one more button stood before the check, as ours do.)
+    assert!(RETRY < REDRAW);
 }
 
 // mac: a charge's button waits for the title's count of the one before. The

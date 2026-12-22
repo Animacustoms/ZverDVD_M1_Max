@@ -1745,6 +1745,8 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
 /// already are left as they are and counted (the usual way's quick way out).
 /// The page numbers of the whole call are known before the first unmap.
 /// The portion is `VICTORY_XMEM_BATCH_PAGES` pages (64 unset; 1 to 1024).
+mod wraps;
+
 mod portions {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1772,9 +1774,12 @@ mod portions {
         static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *PAGES.get_or_init(|| {
             let asked = std::env::var("VICTORY_XMEM_BATCH_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok());
-            let pages = asked.filter(|n| (1..=1024).contains(n)).unwrap_or(64);
-            if asked.is_some() {
-                tracing::info!(pages, "VICTORY_XMEM_BATCH_PAGES: the pages of a portion (1 to 1024; 64 otherwise)");
+            // mac (`VICTORY_XMEM_WRAPS`): a portion's addresses stand without wraps from its first
+            // half to its end, so its portion is half as long unless asked for otherwise.
+            let unset = if victory_gpu::wraps_many::asked() { 32 } else { 64 };
+            let pages = asked.filter(|n| (1..=1024).contains(n)).unwrap_or(unset);
+            if asked.is_some() || unset != 64 {
+                tracing::info!(pages, "VICTORY_XMEM_BATCH_PAGES: the pages of a portion (1 to 1024; 64 otherwise, 32 with VICTORY_XMEM_WRAPS)");
             }
             pages
         })
@@ -1882,6 +1887,7 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
         // unmapped, addresses in a row of one kind at once (a page that
         // comes is mapped over in place, without a detach; one that only
         // goes is detached: as the usual way has both).
+        let mut rows: Vec<(usize, usize, bool)> = Vec::new();
         let mut i = 0;
         while i < todo.len() {
             let (at, goes) = (todo[i].0, todo[i].1.is_none());
@@ -1889,9 +1895,20 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
             while i + n < todo.len() && todo[i + n].0 == at + n * PAGE && todo[i + n].1.is_none() == goes {
                 n += 1;
             }
-            unmap_as(&mut physical, at, n * PAGE, goes, true);
+            rows.push((at, n * PAGE, goes));
             i += n;
         }
+        // mac (`VICTORY_XMEM_WRAPS`, [`wraps`]; nothing without it): the
+        // wraps of every view the rows take out go first, together, and
+        // the writes owed to them are made, before any row is unmapped.
+        let wraps_open = wraps::open(&if victory_gpu::wraps_many::on() { views_of(&physical, &rows) } else { Vec::new() });
+        for &(at, len, goes) in &rows {
+            unmap_as(&mut physical, at, len, goes, true);
+        }
+        // (What was left of views cut in two enters, after the whole views left.)
+        wraps::flush();
+        let cut = wraps::remnants();
+        let second = wraps_open.is_some().then(std::time::Instant::now);
         // The second half: every page that comes, pages in a row of one
         // section at addresses in a row as one view.
         let mut i = 0;
@@ -1917,6 +1934,16 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
             }
             i += n;
         }
+        // mac (`VICTORY_XMEM_WRAPS`): the wraps of the views that came enter together; how long the
+        // addresses showed their new pages with no wrap is said; and, asked for, the check.
+        if let Some(second) = second {
+            wraps::flush();
+            victory_gpu::wraps_many::window(second.elapsed().as_nanos() as u64);
+            if victory_gpu::wraps_many::checking() {
+                wraps_check(&todo, &cut);
+            }
+        }
+        drop(wraps_open);
     }
     // (What was not applied goes back to the caller; the check is of what was.)
     let rest: Vec<(usize, usize)> = last[applied..].iter().map(|(at, _, source)| (*at, *source)).collect();
@@ -1949,6 +1976,78 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
     }
     (true, rest)
 }
+
+/// mac (`VICTORY_XMEM_WRAPS`, [`wraps`]): the views the rows of a portion's
+/// first half (`(at, len, _)`) will take out whole through the wraps:
+/// those with a Metal buffer in a direct reservation, found as `unmap_as`
+/// finds them (the view holding a row's first address, then those that
+/// start inside), each once, as `(at, len)`.
+fn views_of(physical: &Physical, rows: &[(usize, usize, bool)]) -> Vec<(usize, usize)> {
+    let mut views: Vec<(usize, usize)> = Vec::new();
+    for &(base, len, _) in rows {
+        let end = base + len;
+        let first = physical.views.range(..=base).next_back().filter(|(at, (size, _))| *at + size > base);
+        for (&at, (size, slice)) in first.into_iter().chain(physical.views.range(base + 1..end)) {
+            if slice.section.metal.is_some() && in_direct_reservation(at, *size) {
+                views.push((at, *size));
+            }
+        }
+    }
+    views.sort_unstable();
+    views.dedup();
+    views
+}
+
+/// mac (`VICTORY_XMEM_WRAPS=check`): after a portion, the wraps against
+/// what the portion was to leave: every address that got a page of a
+/// section with a Metal buffer is held by a wrap of that very slice; no
+/// wrap holds an address that only lost its page; what was left of a view
+/// cut in two stands as it was; and the views between their two steps are
+/// no more than their list takes. Anything else is said loudly and the
+/// switch is off from then on.
+fn wraps_check(todo: &[&Entry], cut: &[victory_gpu::PhysicalMetalView]) {
+    let mut wrong = 0usize;
+    for (at, want, _) in todo {
+        let want = match want {
+            Some(slice) => match &slice.section.metal {
+                Some(metal) => Some(metal.slice(slice.index * PAGE)),
+                // (No Metal buffer: its wrap is not a slice's; not looked at.)
+                None => continue,
+            },
+            None => None,
+        };
+        if !wraps::right(*at, want, victory_gpu::wraps_many::holding(*at)) {
+            wrong += 1;
+        }
+    }
+    let mut cut_wrong = 0usize;
+    for &(at, len, handle, offset, gpu, _, _) in cut {
+        if victory_gpu::wraps_many::holding(at) != Some((at, len, handle, offset, gpu)) {
+            cut_wrong += 1;
+        }
+    }
+    let leaving = victory_gpu::wraps_many::leaving();
+    if wrong != 0 || cut_wrong != 0 || leaving > 256 {
+        victory_gpu::wraps_many::broken();
+        tracing::error!(
+            wrong,
+            of = todo.len(),
+            cut_wrong,
+            cut = cut.len(),
+            leaving,
+            "VICTORY_XMEM_WRAPS=check: ==== after a portion the wraps are not what the portion was to leave; THE SWITCH IS OFF from here on: read the rest of this run as without it ===="
+        );
+    }
+}
+
+/// Tests that depend on an address staying free between two calls
+/// (`low_guards`' two, which reserve at a hole just freed) and tests that
+/// reserve address space in this module take this, one at a time: run in
+/// parallel, a reservation of one fell into the hole of another (two
+/// failures in about ten runs of the whole set on 22 December; none in five
+/// runs in one thread).
+#[cfg(test)]
+static ADDRESS_TESTS: Mutex<()> = Mutex::new(());
 
 /// mac (`VICTORY_XMEM_BATCH`): whether the switch asks for anything (read
 /// once; a check that turned it off later is not looked at here).
@@ -2398,15 +2497,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // mac: `VICTORY_PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
     if let Some(metal) = &slice.section.metal {
         let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        victory_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
-            Arc::as_ptr(&slice.section) as usize,
-            slice.index,
-        );
+        // (With a portion of `VICTORY_XMEM_WRAPS` open, at its half's end: [`wraps`].)
+        wraps::mapped((base, len, handle, offset, gpu, Arc::as_ptr(&slice.section) as usize, slice.index), None);
     } else {
         victory_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
     }
@@ -2598,7 +2690,9 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
         {
             let lo = at.max(base);
             let hi = (at + size).min(end);
-            let wait_serial = victory_gpu::metal_memory_unmapping_physical(at, size);
+            // mac (`VICTORY_XMEM_WRAPS`, [`wraps`]; a thread-local load without it): an open portion
+            // took the wrap out already, with the others of its first half.
+            let wait_serial = wraps::gone(at).unwrap_or_else(|| victory_gpu::metal_memory_unmapping_physical(at, size));
             victory_gpu::physical_unmapped(at);
             let (counting, mut twice) = (victory_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -2645,30 +2739,15 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             if at < lo {
                 let left_len = lo - at;
                 let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-                victory_gpu::physical_mapped_metal(
-                    at,
-                    left_len,
-                    handle,
-                    offset,
-                    gpu,
-                    Arc::as_ptr(&slice.section) as usize,
-                    slice.index,
-                );
+                // (With a portion of `VICTORY_XMEM_WRAPS` open, at its half's end: [`wraps`].)
+                wraps::mapped((at, left_len, handle, offset, gpu, Arc::as_ptr(&slice.section) as usize, slice.index), Some(wait_serial));
                 physical.views.insert(at, (left_len, slice.clone()));
             }
             if hi < at + size {
                 let right_len = at + size - hi;
                 let right_index = slice.index + (hi - at) / PAGE;
                 let (handle, offset, gpu) = metal.slice(right_index * PAGE);
-                victory_gpu::physical_mapped_metal(
-                    hi,
-                    right_len,
-                    handle,
-                    offset,
-                    gpu,
-                    Arc::as_ptr(&slice.section) as usize,
-                    right_index,
-                );
+                wraps::mapped((hi, right_len, handle, offset, gpu, Arc::as_ptr(&slice.section) as usize, right_index), Some(wait_serial));
                 physical.views.insert(
                     hi,
                     (
@@ -3670,6 +3749,7 @@ mod tests {
     /// mapped.
     #[test]
     fn a_scatter_call_by_runs_leaves_what_one_page_at_a_time_leaves() {
+        let _one = ADDRESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pages = allocate(4);
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!base.is_null());
@@ -3701,6 +3781,7 @@ mod tests {
     /// already is left alone (no map is made for it).
     #[test]
     fn a_call_by_portions_leaves_what_one_page_at_a_time_leaves() {
+        let _one = ADDRESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pages = allocate(4);
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!base.is_null());
@@ -4460,7 +4541,10 @@ pub mod low_guards {
     mod tests {
         use super::*;
 
-        static TEST: Mutex<()> = Mutex::new(());
+        // (The module's one lock for tests that depend on an address staying
+        // free: these two reserve at a hole just freed, and another test that
+        // reserves memory between the two calls took it.)
+        use super::super::ADDRESS_TESTS as TEST;
 
         #[test]
         fn switch_and_wine_slack_leave_bottom_free_and_guard_top_gib() {

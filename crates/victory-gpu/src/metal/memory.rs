@@ -3076,6 +3076,29 @@ pub(crate) fn xmem_lean() -> bool {
 }
 
 fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
+    let removed = remove_in_unstepped(map, at, len);
+    step_for_removed(removed.needs_wait, removed.any_unmapped);
+    removed
+}
+
+/// The epochs' step after wraps or spans left the map (its lock still held
+/// for writing): the first where the GPU may have seen one of them, the
+/// second where any left.
+fn step_for_removed(needs_wait: bool, any_unmapped: bool) {
+    if needs_wait {
+        // (`SeqCst`: see [`move_epoch`].)
+        MOVE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+    if any_unmapped {
+        // mac (`VICTORY_METAL_WRAP_CACHE=1`): the threads' kept caches may hold what went.
+        UNMAP_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// [`remove_in`] without the epochs' step, which the caller makes
+/// ([`step_for_removed`]) under the same hold of the map's lock: at once
+/// (`remove_in`), or once for many ranges ([`unwrap_many`]).
+fn remove_in_unstepped(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
     let mut removed = Removed::default();
     // mac (`VICTORY_XMEM_LEAN=1`, [`xmem_lean`]; one load without it): the
     // spans are looked at for reading first, and their lock is taken for
@@ -3138,14 +3161,6 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
             }
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
-    }
-    if removed.needs_wait {
-        // (`SeqCst`: see [`move_epoch`].)
-        MOVE_EPOCH.fetch_add(1, Ordering::SeqCst);
-    }
-    if removed.any_unmapped {
-        // mac (`VICTORY_METAL_WRAP_CACHE=1`): the threads' kept caches may hold what went.
-        UNMAP_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     removed
 }
@@ -3633,6 +3648,9 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
         MISSES.load(Ordering::Relaxed),
     )
 }
+
+/// mac (`VICTORY_XMEM_WRAPS`): a portion's views under one hold of the wraps' lock.
+pub(crate) mod many;
 
 #[cfg(test)]
 mod tests {

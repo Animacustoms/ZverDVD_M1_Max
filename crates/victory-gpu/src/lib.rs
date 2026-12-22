@@ -301,6 +301,58 @@ pub use host::{MeshSupport, host_mesh_support, on_failure};
 pub use physical_runs::{
     mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,
 };
+#[cfg(windows)]
+pub use physical_runs::{MetalView as PhysicalMetalView, mapped_metal_many as physical_mapped_metal_many};
+
+/// mac (`VICTORY_XMEM_WRAPS=1|check`, off by default; `metal::memory::many`):
+/// what XMem's portions of page mappings ask of the wraps.
+#[cfg(windows)]
+pub mod wraps_many {
+    use crate::metal::{self, memory::many};
+
+    /// Whether a portion's views go and enter under one hold of the wraps'
+    /// lock now (the switch, the two it stands on, its check not failed).
+    pub fn on() -> bool {
+        metal::on() && many::on()
+    }
+
+    /// Whether the check is asked for.
+    pub fn checking() -> bool {
+        many::checking()
+    }
+
+    /// Whether the switch is set at all (read once).
+    pub fn asked() -> bool {
+        many::asked() != 0
+    }
+
+    /// [`crate::metal_memory_unmapping_physical`] for every view of `ranges`
+    /// (`(at, len)`), under one hold; the unpaid writes by their addresses
+    /// are made before this returns.
+    pub fn unmapping(ranges: &[(usize, usize)]) -> Vec<Option<u64>> {
+        if metal::on() { many::unwrap_many(ranges) } else { vec![None; ranges.len()] }
+    }
+
+    /// A portion's second half stood `ns` with new pages and no wraps yet.
+    pub fn window(ns: u64) {
+        many::window(ns);
+    }
+
+    /// The check: the wrap holding `at` (start, length, buffer, offset, GPU address).
+    pub fn holding(at: usize) -> Option<(usize, usize, u64, usize, u64)> {
+        many::wrap_holding(at)
+    }
+
+    /// The check: the views between their two steps now.
+    pub fn leaving() -> usize {
+        many::leaving()
+    }
+
+    /// The check failed: off from here on.
+    pub fn broken() {
+        many::broken();
+    }
+}
 
 /// Wraps committed title memory `[at, at + len)` for Metal (`VICTORY_GPU=metal`).
 /// mac: for a commit of the title's; `cpu_only`:
