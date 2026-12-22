@@ -1348,6 +1348,7 @@ static void say_memory(const char *when)
 
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
+static void keep_resident(void);
 static int rs_on(void)
 {
     static int on = -1;
@@ -1376,7 +1377,7 @@ static void *res_worker(void *arg)
                 residency_dirty = 0;
                 // As submit's own commit does: asked for at once, not left to the GPU's first use.
                 if (detach_on()) { keep_resident(); residency_unrequested = 0; }
-                else if (res_batch() && residency_unrequested) { [residency requestResidency]; residency_unrequested = 0; }
+                else if (res_batch() && residency_unrequested) { keep_resident(); residency_unrequested = 0; }
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
             os_unfair_lock_unlock(&residency_lock);
@@ -1428,7 +1429,7 @@ static void make_resident_now(id<MTLAllocation> allocation)
     u64 rc0 = now_ns();
     [residency addAllocation:allocation];
     [residency commit];
-    [residency requestResidency];
+    keep_resident();
     residency_dirty = 0;
     residency_unrequested = 0;
     atomic_fetch_add(&res_commits, 1);
@@ -1467,7 +1468,8 @@ static int keep_ms(void)
 // Whether a commit of the set asks for its residency at once.
 static int ask_after_commit(void) { return res_batch() || detach_on(); }
 static _Atomic u64 keep_ns, keep_n, keep_worst;
-// Asks for the set's residency, timed for the keeping thread's line. Called with residency_lock held.
+// Asks for the set's residency, timed for the "residency requests" line: every request after the first, whatever
+// the switches (a new heap's, a commit's, the keeping thread's). Called with residency_lock held.
 static void keep_resident(void)
 {
     u64 t = now_ns();
@@ -1477,6 +1479,19 @@ static void keep_resident(void)
     atomic_fetch_add(&keep_n, 1);
     u64 w = atomic_load(&keep_worst);
     while (d > w && !atomic_compare_exchange_weak(&keep_worst, &w, d)) {}
+}
+// The requests' line, every 5 s (log only, always on: whether any request is long without
+// VICTORY_METAL_RESIDENCY_DETACH too): how many, their time in all and the longest. Said by the keeping thread
+// where there is one, else at a submission.
+static void residency_say(u64 now)
+{
+    static _Atomic u64 said;
+    u64 last = atomic_load(&said);
+    if (!last) { atomic_compare_exchange_strong(&said, &last, now); return; }
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&said, &last, now)) return;
+    u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
+    fprintf(stderr, "victory_metal: residency requests (5 s, detached %d, keep %d ms): %llu, %.1f ms in all, longest %.1f ms\n",
+            detach_on(), keep_ms(), n, ns / 1e6, w / 1e6);
 }
 // VICTORY_METAL_WIRED_WATCH=1 (log only; on with the keeping thread too): the host's wired memory read every 250 ms
 // (host_statistics64), and a line whenever it has fallen more than 0.5 GiB below its high since the line before:
@@ -1502,7 +1517,7 @@ static void *keep_worker(void *arg)
     pthread_setname_np("victory-keep");
     const int ms = keep_ms();
     const u64 step_us = ms > 0 ? (u64)ms * 1000 : 250000, watch_ns = 250000000ull;
-    u64 said = now_ns(), watched = 0, high = 0, high_at = 0, falls = 0;
+    u64 watched = 0, high = 0, high_at = 0, falls = 0;
     for (;;) {
         usleep((useconds_t)(step_us < 250000 ? step_us : 250000));
         u64 now = now_ns();
@@ -1526,12 +1541,7 @@ static void *keep_worker(void *arg)
                 high = w; high_at = now;
             }
         }
-        if (ms > 0 && now - said >= 5000000000ull) {
-            said = now;
-            u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
-            fprintf(stderr, "victory_metal: residency requests (5 s, detached %d, keep %d ms): %llu, %.1f ms in all, longest %.1f ms\n",
-                    detach_on(), ms, n, ns / 1e6, w / 1e6);
-        }
+        if (ms > 0) residency_say(now);
     }
     return NULL;
 }
@@ -11693,17 +11703,18 @@ static NTSTATUS submit(void *p)
             u64 rc0 = now_ns();
             [residency commit];
             if (detach_on()) { keep_resident(); residency_unrequested = 0; }
-            else if (res_batch()) { [residency requestResidency]; residency_unrequested = 0; }
+            else if (res_batch()) { keep_resident(); residency_unrequested = 0; }
             residency_dirty = 0;
             atomic_fetch_add(&res_commits, 1);
             atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
             if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         } else if (ask_after_commit() && residency_unrequested) {
             // Committed by the background thread since: still to be asked for before this buffer goes.
-            if (detach_on()) keep_resident(); else [residency requestResidency];
+            keep_resident();
             residency_unrequested = 0;
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (keep_ms() == 0) residency_say(now_ns());
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
