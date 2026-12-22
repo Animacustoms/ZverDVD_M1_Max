@@ -1950,6 +1950,15 @@ fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool,
     (true, rest)
 }
 
+/// Tests that depend on an address staying free between two calls
+/// (`low_guards`' two, which reserve at a hole just freed) and tests that
+/// reserve address space in this module take this, one at a time: run in
+/// parallel, a reservation of one fell into the hole of another (two
+/// failures in about ten runs of the whole set on 22 December; none in five
+/// runs in one thread).
+#[cfg(test)]
+static ADDRESS_TESTS: Mutex<()> = Mutex::new(());
+
 /// mac (`VICTORY_XMEM_BATCH`): whether the switch asks for anything (read
 /// once; a check that turned it off later is not looked at here).
 pub fn batch_asked() -> bool {
@@ -3670,6 +3679,7 @@ mod tests {
     /// mapped.
     #[test]
     fn a_scatter_call_by_runs_leaves_what_one_page_at_a_time_leaves() {
+        let _one = ADDRESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pages = allocate(4);
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!base.is_null());
@@ -3701,6 +3711,7 @@ mod tests {
     /// already is left alone (no map is made for it).
     #[test]
     fn a_call_by_portions_leaves_what_one_page_at_a_time_leaves() {
+        let _one = ADDRESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pages = allocate(4);
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!base.is_null());
@@ -4460,7 +4471,10 @@ pub mod low_guards {
     mod tests {
         use super::*;
 
-        static TEST: Mutex<()> = Mutex::new(());
+        // (The module's one lock for tests that depend on an address staying
+        // free: these two reserve at a hole just freed, and another test that
+        // reserves memory between the two calls took it.)
+        use super::super::ADDRESS_TESTS as TEST;
 
         #[test]
         fn switch_and_wine_slack_leave_bottom_free_and_guard_top_gib() {
