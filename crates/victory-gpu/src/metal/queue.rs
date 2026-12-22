@@ -642,26 +642,31 @@ fn pump(s: &mut State) {
             }
             // mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): the wires kept so far, drawn over the output
             // of the upscale this segment ends with. Their title addresses are resolved now and pinned with
-            // the submission's own.
-            if let Some(target) = segment.wire_replay
-                && let Some(mut overlay) = super::wire_overlay::replay(&super::wire_overlay::take(), &target)
-            {
+            // the submission's own; a draw whose memory the title has unmapped since is left out (counted).
+            if let Some(target) = segment.wire_replay {
                 let _from = super::memory::ReadsFrom::submission();
-                let (resolved, pins) = super::memory::collecting(|| {
-                    overlay.resolved(|va, len, root_view| if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) })
+                let (replay, pins) = super::memory::collecting(|| {
+                    let there = super::wire_overlay::still_there(super::wire_overlay::take());
+                    super::wire_overlay::replay(&there, &target).map(|overlay| {
+                        let resolved =
+                            overlay.resolved(|va, len, root_view| if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) });
+                        (overlay, resolved)
+                    })
                 });
                 o.pins.extend_from(pins);
-                if any_commands {
-                    batch_words.push(super::Stream::BARRIER_WORD);
+                if let Some((mut overlay, resolved)) = replay {
+                    if any_commands {
+                        batch_words.push(super::Stream::BARRIER_WORD);
+                    }
+                    if let Some((w, b)) = resolved {
+                        batch_words.extend_from_slice(&w);
+                        keep_bytes.push(b);
+                    } else {
+                        batch_words.extend_from_slice(overlay.sealed());
+                        keep_bytes.push(overlay.into_bytes());
+                    }
+                    any_commands = true;
                 }
-                if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
-                    keep_bytes.push(b);
-                } else {
-                    batch_words.extend_from_slice(overlay.sealed());
-                    keep_bytes.push(overlay.into_bytes());
-                }
-                any_commands = true;
             }
             o.segments.push(segment);
         }

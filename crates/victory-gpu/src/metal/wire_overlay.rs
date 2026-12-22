@@ -141,6 +141,12 @@ static DISCARDED: AtomicU64 = AtomicU64::new(0);
 /// the replays' recording took on the submitting thread, ns: since the last line.
 static PULLED: AtomicU64 = AtomicU64::new(0);
 static REPLAY_NS: AtomicU64 = AtomicU64::new(0);
+/// Kept draws not drawn again because a title address of theirs named nothing by the replay: since the
+/// last line.
+static GONE: AtomicU64 = AtomicU64::new(0);
+/// Kept draws not drawn again because their viewport was not the upscaler's input (another view: a
+/// reflection, a probe): since the last line.
+static OTHER_VIEW: AtomicU64 = AtomicU64::new(0);
 
 /// A wire pipeline's mesh draw was pulled: it is not kept (its arguments are its pull variant's).
 pub(crate) fn pulled() {
@@ -173,6 +179,30 @@ pub(crate) fn submitted(captures: &[Arc<Capture>]) {
 pub(crate) fn take() -> Vec<Arc<Capture>> {
     HAS_PENDING.store(false, Ordering::Release);
     std::mem::take(&mut *pending())
+}
+
+/// Whether every title address `stream` names still resolves to memory of the title's: `resolve` gives
+/// the buffer an address is in (0 or `scratch`, our stand-in buffer, when nothing is mapped there).
+fn names_live_memory(stream: &Stream, resolve: impl Fn(u64, u64, bool) -> Handle, scratch: Handle) -> bool {
+    stream.title_addresses().all(|(va, len, root_view)| {
+        let handle = resolve(va, len, root_view);
+        handle != 0 && handle != scratch
+    })
+}
+
+/// Of the draws kept, those to draw again now. A kept draw's arguments name title memory by address, and
+/// the replay comes after the upscale, in a later submission than the draw's own as a rule: the title may
+/// have unmapped that memory since (its segment's pins are let go). Such an address resolves to our
+/// stand-in buffer, the GPU reads zeros through it, and the wire would be drawn nowhere or not where it
+/// is: the draw is left out and counted. Called where the replay's addresses are resolved, so that what
+/// is found here is pinned with the submission's own.
+pub(crate) fn still_there(caps: Vec<Arc<Capture>>) -> Vec<Arc<Capture>> {
+    let scratch = super::pages::scratch().map_or(0, |(handle, _)| handle);
+    let resolve = |va, len, root_view| if root_view { super::memory::resolve_root_view(va).0 } else { super::memory::resolve(va, len).0 };
+    let all = caps.len();
+    let there: Vec<Arc<Capture>> = caps.into_iter().filter(|c| names_live_memory(&c.stream, resolve, scratch)).collect();
+    GONE.fetch_add((all - there.len()) as u64, Ordering::Relaxed);
+    there
 }
 
 /// At a present: what no upscale replayed this frame goes, so it is not drawn over the next frame.
@@ -229,6 +259,14 @@ fn put_f32(b: &mut [u8], at: usize, v: f32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Whether a kept draw's first viewport is of the size the upscaler takes in (none set: it is). What
+/// makes a wire's draw is its pipeline, whatever pass it draws in; the replay scales the viewport by
+/// output over input and tests against the main view's depth, so a draw of the same pipeline into
+/// another view (a reflection, a probe of the surroundings) would land on the screen where no wire is.
+fn of_the_main_view(viewports: &[[f32; 6]], input: [u32; 2]) -> bool {
+    viewports.first().is_none_or(|v| (v[2] - input[0] as f32).abs() < 0.5 && (v[3] - input[1] as f32).abs() < 0.5)
+}
+
 /// A stream that draws `caps` over `t`, right after its upscale; `None` when nothing is drawn.
 pub(crate) fn replay(caps: &[Arc<Capture>], t: &Target) -> Option<Stream> {
     if caps.is_empty() {
@@ -237,12 +275,17 @@ pub(crate) fn replay(caps: &[Arc<Capture>], t: &Target) -> Option<Stream> {
     let m = super::metal()?;
     let items: Vec<Item> = caps
         .iter()
+        .filter(|c| of_the_main_view(&c.viewports, t.input))
         .map(|c| Item { pipeline: c.overlay.handle, raster: c.raster, viewports: &c.viewports, draw: &c.stream })
         .collect();
+    OTHER_VIEW.fetch_add((caps.len() - items.len()) as u64, Ordering::Relaxed);
+    if items.is_empty() {
+        return None;
+    }
     let started = std::time::Instant::now();
     let mut s = Stream::default();
     let Some(draws) = record(&mut s, m, t, &items) else {
-        DROPPED.fetch_add(caps.len() as u64, Ordering::Relaxed);
+        DROPPED.fetch_add(items.len() as u64, Ordering::Relaxed);
         return None;
     };
     REPLAY_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -328,17 +371,19 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
 pub(crate) fn line(frames: f64) -> Option<String> {
     on().then(|| {
         let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-        let counts = [take(&KEPT), take(&REPLAYS), take(&REPLAYED), take(&DRAWS), take(&DROPPED), take(&DISCARDED), take(&PULLED), take(&REPLAY_NS)];
+        let counts = [take(&KEPT), take(&REPLAYS), take(&REPLAYED), take(&DRAWS), take(&DROPPED), take(&DISCARDED), take(&PULLED), take(&REPLAY_NS), take(&GONE), take(&OTHER_VIEW)];
         words(frames.max(1.0), counts, crate::pipeline::metal::wire_pipelines())
     })
 }
 
-fn words(frames: f64, c: [u64; 8], pipelines: [u64; 2]) -> String {
+fn words(frames: f64, c: [u64; 10], pipelines: [u64; 2]) -> String {
     let a = |n: u64| n as f64 / frames;
     format!(
         "wire overlay (VICTORY_WIRE_OVERLAY=1): pipelines of conservative rasterization over the scene's targets {} so far, of them left out {}; \
          wire draws kept {:.1} a frame, upscales that drew them again {:.2} a frame, wires drawn again {:.1} a frame in {:.1} draws, \
-         dropped (too many, or nothing to draw them over) {:.1} a frame, discarded at a present with no upscale {:.1} a frame; \
+         dropped (too many, or nothing to draw them over) {:.1} a frame, not drawn because their memory had gone by then {:.2} a frame \
+         or their viewport was not the upscaler's input {:.1} a frame, \
+         discarded at a present with no upscale {:.1} a frame; \
          pulled mesh draws of wire pipelines, not kept {:.1} a frame; the replays' recording took {:.3} ms a frame of the submitting thread",
         pipelines[0],
         pipelines[1],
@@ -347,6 +392,8 @@ fn words(frames: f64, c: [u64; 8], pipelines: [u64; 2]) -> String {
         a(c[2]),
         a(c[3]),
         a(c[4]),
+        a(c[8]),
+        a(c[9]),
         a(c[5]),
         a(c[6]),
         c[7] as f64 / 1e6 / frames,
@@ -368,6 +415,26 @@ mod tests {
         assert!(sum.0.abs() < 1e-6 && sum.1.abs() < 1e-6);
     }
 
+    /// A kept draw is drawn again only while every title address it names resolves to the title's memory:
+    /// not to nothing, not to our stand-in buffer; a draw that names none always is.
+    #[test]
+    fn a_draw_whose_memory_has_gone_is_not_drawn_again() {
+        use crate::metal::stream::ArgFix;
+        let scratch: Handle = 77;
+        let mut plain = Stream::default();
+        plain.draw(3, 0, 3, 1, 0);
+        assert!(names_live_memory(&plain, |_, _, _| 0, scratch));
+        let mut s = Stream::default();
+        s.args(RenderStage::Mesh, (3, 4), &[9u8; 40]);
+        s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000, len: 16 }]);
+        s.draw_indexed(3, 6, false, (5, 64), 1, 0, 0);
+        s.fix_place(3, 4, 0x2000, 12);
+        assert!(s.title_addresses().count() >= 2);
+        assert!(names_live_memory(&s, |_, _, _| 5, scratch));
+        assert!(!names_live_memory(&s, |va, _, _| if va == 0x2000 { scratch } else { 5 }, scratch), "an address in the stand-in buffer");
+        assert!(!names_live_memory(&s, |va, _, _| if va == 0x1000 { 0 } else { 5 }, scratch), "an address that names nothing");
+    }
+
     /// The fragment program's arguments as the bridge's struct lays them out, and the line.
     #[test]
     fn the_arguments_are_laid_out_as_the_bridge_reads_them() {
@@ -379,7 +446,18 @@ mod tests {
         assert_eq!([f(8), f(12), f(16), f(20)], [1.0 / 1.5, 1.0 / 1.5, -0.375, 0.75]);
         assert_eq!([f(24), f(28), f(32), f(36)], [1.0 + 0.01f32, 0.1, 140.0, 1.0 / 9.0]);
         assert_eq!(u32::from_le_bytes(a[40..44].try_into().unwrap()), 1);
-        let line = words(10.0, [500, 10, 480, 4320, 20, 0, 30, 2_500_000], [3, 1]);
+        let line = words(10.0, [500, 10, 480, 4320, 20, 0, 30, 2_500_000, 5, 4000], [3, 1]);
+        assert!(
+            line.contains(
+                "dropped (too many, or nothing to draw them over) 2.0 a frame, not drawn because their memory had gone by then 0.50 a frame or their viewport was not the upscaler's input 400.0 a frame, discarded"
+            ),
+            "{line}"
+        );
+        // The main view's draws only: a viewport of the upscaler's input size, or none set.
+        assert!(of_the_main_view(&[], [1280, 720]));
+        assert!(of_the_main_view(&[[0.0, 0.0, 1280.0, 720.0, 0.0, 1.0]], [1280, 720]));
+        assert!(!of_the_main_view(&[[0.0, 0.0, 256.0, 256.0, 0.0, 1.0]], [1280, 720]));
+        assert!(!of_the_main_view(&[[0.0, 0.0, 1280.0, 360.0, 0.0, 1.0]], [1280, 720]));
         assert!(line.ends_with("not kept 3.0 a frame; the replays' recording took 0.250 ms a frame of the submitting thread"), "{line}");
         assert!(line.contains("so far, of them left out 1; wire draws kept 50.0 a frame, upscales that drew them again 1.00 a frame, wires drawn again 48.0 a frame in 432.0 draws"), "{line}");
     }

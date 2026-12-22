@@ -1041,6 +1041,13 @@ impl Stream {
         &self.words
     }
 
+    /// mac (`VICTORY_WIRE_OVERLAY`): the title addresses this stream names,
+    /// each with its length and whether it is a root view's, as
+    /// [`resolved`](Self::resolved) resolves them.
+    pub(crate) fn title_addresses(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+        self.fixups.iter().map(|f| (f.va, f.len, matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. })))
+    }
+
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
     pub(crate) fn sealed(&mut self) -> &[u64] {

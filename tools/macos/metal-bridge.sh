@@ -5574,7 +5574,8 @@ static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov
     if (!cov || !dst) return 0;
     // The outputs it knows: RGB9E5 packed in R32Uint (the upscaler's with VICTORY_METAL_UPSCALER_PACK=bits), or a float format.
     const MTLPixelFormat f = dst.pixelFormat;
-    if (f != MTLPixelFormatR32Uint && f != MTLPixelFormatRGBA16Float && f != MTLPixelFormatRGBA32Float && f != MTLPixelFormatRG11B10Float) {
+    // (Not RG11B10Float: the kernel opens the output read_write, which that format has no tier of.)
+    if (f != MTLPixelFormatR32Uint && f != MTLPixelFormatRGBA16Float && f != MTLPixelFormatRGBA32Float) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1)) fprintf(stderr, "victory_metal: wire overlay resolve: an output of format %lu is left as it is\n", (unsigned long)f);
         return 0;
