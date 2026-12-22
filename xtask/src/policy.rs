@@ -163,8 +163,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let metal_source = (path.starts_with("tools/metal/")
         || path.starts_with("crates/victory-metal-proto/tests/metal/"))
         && matches!(ext.as_deref(), Some("m" | "c" | "h" | "metal"));
+    // mac: our own sources of the launcher (Swift, its strings catalogue) and the Python helpers of the
+    // Mac tools, and only in the folders they live in (tools/macos/zverdvd, tools/macos).
+    let launcher_source = (path.starts_with("tools/macos/zverdvd/")
+        && matches!(ext.as_deref(), Some("swift" | "xcstrings")))
+        || (path.starts_with("tools/macos/") && ext.as_deref() == Some("py"));
     let allowed = readme_art
         || metal_source
+        || launcher_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -339,6 +345,26 @@ mod tests {
         assert!(!check("tools/other/x.m", b"int main() {}\n").is_empty());
         assert!(
             !check("tools/metal/x.m", b"MZ\x90\0").is_empty(),
+            "magic still wins"
+        );
+    }
+
+    /// mac: the launcher's Swift sources and strings catalogue pass in its folder, a Python helper in the
+    /// Mac tools' folder, and none of the three anywhere else; the other checks still hold for them.
+    #[test]
+    fn launcher_sources_pass_only_in_their_folders() {
+        assert!(check("tools/macos/zverdvd/Package.swift", b"// swift-tools-version: 5.9\n").is_empty());
+        assert!(check("tools/macos/zverdvd/Sources/ZverCore/Lang.swift", b"enum Lang {}\n").is_empty());
+        assert!(check("tools/macos/zverdvd/Localizable.xcstrings", b"{ \"strings\" : {} }\n").is_empty());
+        assert!(check("tools/macos/zverdvd/sync-profile.py", b"print(1)\n").is_empty());
+        assert!(check("tools/macos/cpu-load.py", b"print(1)\n").is_empty());
+        assert!(!check("tools/macos/App.swift", b"enum A {}\n").is_empty());
+        assert!(!check("crates/victory-gpu/src/x.swift", b"enum A {}\n").is_empty());
+        assert!(!check("docs/Localizable.xcstrings", b"{}\n").is_empty());
+        assert!(!check("tools/x.py", b"print(1)\n").is_empty());
+        assert!(!check("x.py", b"print(1)\n").is_empty());
+        assert!(
+            !check("tools/macos/zverdvd/Sources/ZverCore/Data.swift", b"MZ\x90\0").is_empty(),
             "magic still wins"
         );
     }
