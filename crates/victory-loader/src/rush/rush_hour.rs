@@ -54,6 +54,10 @@ const SPRINT_OFF: f32 = 7.;
 const HOLD_UNPRESSED: f32 = BOARDING_CUTOFF - 0.1;
 const HOLD_ENTRY: f32 = DEPARTURE - 0.1;
 const HOLD_MOST: f32 = 6.;
+// mac: the same before the second car's launch; and the most the schedule
+// is held: for the boarding (both cars), and for the C4 charges.
+const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
+const HOLD_MOST_OF: [f32; 2] = [HOLD_MOST, 8.];
 
 /// mac: the moment of the schedule to hold at, at `t`, while the player is
 /// not in the car (`pressed`: the entry's button has been pressed).
@@ -720,8 +724,10 @@ pub(super) struct Run {
     stood_in_all: (f32, u32),
     // mac (`VICTORY_RUSH_CLOCK=game`): the schedule's holds for the boarding:
     // seconds in all, and the one going on (its moment, the sum before it).
-    held: f32,
-    holding: Option<(f32, f32)>,
+    // (`held`: for the boarding, both cars, and for the C4 charges; the one
+    // going on: its moment, that sum before it, and which of the two.)
+    held: [f32; 2],
+    holding: Option<(f32, f32, usize)>,
     last: f32,
     next_check: f32,
     settled: Option<Instant>,
@@ -763,7 +769,7 @@ impl Run {
             last_game: None,
             stood: 0.,
             stood_in_all: (0., 0),
-            held: 0.,
+            held: [0.; 2],
             holding: None,
             last: -WARMUP,
             next_check: -WARMUP,
@@ -961,28 +967,51 @@ impl Run {
         // scenario's seconds stand at the moment, `HOLD_MOST` s in all at
         // most; then the schedule goes on as the source's ("Missed the
         // driver's seat" where he is not in by the drive).
-        if started.by_the_game() && t < DRIVE as f32 {
+        // The same for the second car (before the launch, while he is not in
+        // it; out of the same 6 s), and for the C4 charges, out of 8 s of
+        // their own (`Pursuit::waits`: the title counts a charge 1.1 to
+        // 1.8 s after its button, and the source's schedule checks the
+        // count at fixed moments).
+        if started.by_the_game() {
             let [a, b] = self.ped;
+            let using = |car: Ped| call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) == car;
             let pressed = self.stick.boarding.is_some();
-            let waits = boarding_hold(t, pressed)
-                .filter(|_| self.held < HOLD_MOST)
-                .filter(|_| call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) != first);
-            match waits {
-                Some(moment) => {
-                    let more = (t - moment).clamp(0., HOLD_MOST - self.held);
+            let wait = if t < DRIVE as f32 {
+                boarding_hold(t, pressed).filter(|_| !using(first)).map(|moment| (moment, 0))
+            } else if (PARK..LAUNCH).contains(&t) {
+                self.pursuit.waits(t).map(|moment| (moment, 1)).or_else(|| {
+                    (t >= LAUNCH_HOLD && !self.getaway.is_some_and(using)).then_some((LAUNCH_HOLD, 0))
+                })
+            } else {
+                None
+            };
+            match wait.filter(|&(_, which)| self.held[which] < HOLD_MOST_OF[which]) {
+                Some((moment, which)) => {
+                    let more = (t - moment).clamp(0., HOLD_MOST_OF[which] - self.held[which]);
                     if let Some(clock) = &mut self.started {
                         clock.hold(more);
                     }
                     (elapsed, t) = (elapsed - more, t - more);
                     if self.holding.is_none() {
-                        self.holding = Some((moment, self.held));
-                        tracing::info!(t = moment, pressed, "rush: schedule held: the player is not in the car yet ({HOLD_MOST} s in all at most; VICTORY_RUSH_CLOCK=game)");
+                        self.holding = Some((moment, self.held[which], which));
+                        tracing::info!(
+                            t = moment,
+                            "rush: schedule held: {} ({} s in all at most; VICTORY_RUSH_CLOCK=game)",
+                            ["the player is not in the car yet", "the title has not counted the C4 charges yet"][which],
+                            HOLD_MOST_OF[which]
+                        );
                     }
-                    self.held += more;
+                    self.held[which] += more;
                 }
                 None => {
-                    if let Some((moment, before)) = self.holding.take() {
-                        tracing::info!(t = moment, seconds = self.held - before, in_all = self.held, "rush: schedule goes on after a hold for the boarding");
+                    if let Some((moment, before, which)) = self.holding.take() {
+                        tracing::info!(
+                            t = moment,
+                            seconds = self.held[which] - before,
+                            in_all = self.held[0] + self.held[1],
+                            "rush: schedule goes on after a hold for {}",
+                            ["the boarding", "the C4 charges"][which]
+                        );
                     }
                 }
             }
@@ -1072,7 +1101,9 @@ impl Run {
             self.say_boarding(n, car, t, at);
             on_foot(t)
         } else if (PARK..LAUNCH).contains(&t) {
-            self.pursuit.tick(n, first, at, last, t)?;
+            // mac: with the seconds that do not stand in a hold (the
+            // scenario's plus what was held): its presses go by them.
+            self.pursuit.tick(n, first, at, last, t, t + self.held[0] + self.held[1])?;
             pursuit::target(t)
         } else {
             // Forcing entry during the door animation caused a title write
