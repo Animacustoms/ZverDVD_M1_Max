@@ -123,6 +123,8 @@ static BY_BARRIERS: [[AtomicU64; 2]; b::CLASSES] = [const { [const { AtomicU64::
 static FREE_KNOWN: AtomicU64 = AtomicU64::new(0);
 static FREE_CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static FREE_CLEARS_OWED: AtomicU64 = AtomicU64::new(0);
+/// The runs by class if every run ended the series before it.
+static BY_BARRIERS_SHORT: [AtomicU64; b::CLASSES] = [const { AtomicU64::new(0) }; b::CLASSES];
 /// Of the runs of each of the first two classes: those where a target of the series, or a texture the run
 /// names, is placed in the render targets' pool (memory another target may hold under another Metal texture:
 /// such a run's class cannot be trusted).
@@ -147,6 +149,11 @@ pub(crate) struct Runs {
     between: u8,
     /// The run's dispatches when a barrier inside it cut it.
     cut: Option<u64>,
+    /// Barriers since the run's last dispatch that are general or name a target ([`b`]'s bits).
+    tail: u8,
+    /// The series and its barriers as if every run ended the series (the count beside).
+    short_series: Vec<(usize, u64)>,
+    short_between: u8,
     clears_owed: bool,
     /// A target of the series is placed in the render targets' pool; a texture the run names is.
     series_pooled: bool,
@@ -160,18 +167,28 @@ impl Runs {
     /// resource, or is of the general class), else the resources it
     /// `named`; `texture`: a resource's Metal texture (0: none).
     pub(crate) fn barrier(&mut self, general: bool, named: &[usize], texture: impl Fn(usize) -> u64) {
+        let names = |series: &[(usize, u64)]| {
+            !general
+                && named.iter().any(|&res| {
+                    let of = texture(res);
+                    series.iter().any(|&(r, t)| r == res || (of != 0 && t == of))
+                })
+        };
+        let bits = |target: bool| if general { b::GENERAL } else if target { b::TARGET } else if named.is_empty() { 0 } else { b::NAMED };
+        // The count with the series ended by every run (see `end`).
+        if !self.short_series.is_empty() && self.dispatches == 0 {
+            self.short_between |= bits(names(&self.short_series));
+        }
         if self.series.is_empty() {
             return;
         }
-        let target = !general
-            && named.iter().any(|&res| {
-                let of = texture(res);
-                self.series.iter().any(|&(r, t)| r == res || (of != 0 && t == of))
-            });
+        let target = names(&self.series);
         if self.dispatches == 0 {
-            self.between |= if general { b::GENERAL } else if target { b::TARGET } else if named.is_empty() { 0 } else { b::NAMED };
+            self.between |= bits(target);
         } else if general || target {
-            self.cut.get_or_insert(self.dispatches);
+            // Inside the run if a dispatch follows (it cuts the run there); else after it, between
+            // the series and the next run (`dispatch`, `end`).
+            self.tail |= bits(target);
         }
     }
 
@@ -190,6 +207,11 @@ impl Runs {
             self.clears_owed = clears_owed;
             self.run_pooled = false;
             self.pipelines.clear();
+            self.tail = 0;
+        }
+        if std::mem::take(&mut self.tail) != 0 {
+            // A barrier since the run's last dispatch that is general or names a target: the run is cut before this one.
+            self.cut.get_or_insert(self.dispatches);
         }
         self.run_pooled |= pooled;
         match self.pipelines.iter_mut().find(|(p, _)| *p == pipeline) {
@@ -217,9 +239,15 @@ impl Runs {
             self.series_pooled = false;
         }
         self.series_pooled |= pooled;
+        if self.short_series.is_empty() {
+            self.short_between = 0;
+        }
         for target in targets {
             if !self.series.contains(&target) {
                 self.series.push(target);
+            }
+            if !self.short_series.contains(&target) {
+                self.short_series.push(target);
             }
         }
     }
@@ -231,31 +259,52 @@ impl Runs {
         }
         N[n::RUNS].fetch_add(1, Relaxed);
         N[n::DISPATCHES].fetch_add(dispatches, Relaxed);
-        // The run ends the series before it: the next passes begin another.
-        let between = std::mem::take(&mut self.between);
-        self.series.clear();
+        let class_of = |between: u8| {
+            if between & b::TARGET != 0 {
+                3
+            } else if between & b::GENERAL != 0 {
+                2
+            } else {
+                usize::from(between & b::NAMED != 0)
+            }
+        };
+        // The count with the series ended by every run, beside the one below (what carrying the series costs).
+        let short = class_of(std::mem::take(&mut self.short_between));
+        self.short_series.clear();
+        let tail = std::mem::take(&mut self.tail);
         if !self.after {
             return;
         }
         N[n::AFTER].fetch_add(1, Relaxed);
         N[n::AFTER_DISPATCHES].fetch_add(dispatches, Relaxed);
-        let class = if between & b::TARGET != 0 {
-            3
-        } else if between & b::GENERAL != 0 {
-            2
-        } else {
-            usize::from(between & b::NAMED != 0)
-        };
+        BY_BARRIERS_SHORT[short].fetch_add(1, Relaxed);
+        let class = class_of(self.between);
         BY_BARRIERS[class][0].fetch_add(1, Relaxed);
         BY_BARRIERS[class][1].fetch_add(dispatches, Relaxed);
         let free = class < 2;
+        // The series (a review of the count, 22 December): the passes since the last encoder that waited
+        // for the shared fence. A run of the first two kinds would not have waited for it, so the shading
+        // of the passes before it may still go on while what follows is recorded: the series, its
+        // barriers and its pool mark stay, the next passes are added to them, and a barrier that came
+        // after the run's last dispatch stands between the series and the next run. (Else pass 1, a run
+        // let go, a barrier on pass 1's target, pass 2, a run that reads that target: the second run
+        // would be counted "no barrier" and let go beside pass 1's shading.) A run of the other two
+        // kinds, or one cut inside, waits for the shared fence: the series ends with it.
+        let series_pooled = self.series_pooled;
+        if free && self.cut.is_none() {
+            self.between |= tail;
+        } else {
+            self.series.clear();
+            self.between = 0;
+            self.series_pooled = false;
+        }
         if free {
             if let Some(before) = self.cut {
                 FREE_CUT[0].fetch_add(1, Relaxed);
                 FREE_CUT[1].fetch_add(before, Relaxed);
             }
             FREE_CLEARS_OWED.fetch_add(u64::from(self.clears_owed), Relaxed);
-            FREE_POOLED[class].fetch_add(u64::from(self.series_pooled || self.run_pooled), Relaxed);
+            FREE_POOLED[class].fetch_add(u64::from(series_pooled || self.run_pooled), Relaxed);
             let mut all = FREE_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
             for &(pipeline, n) in &self.pipelines {
                 match all.iter_mut().find(|(p, _)| *p == pipeline) {
@@ -331,8 +380,11 @@ fn free_words(pooled: [u64; 2], mut pipelines: Vec<(u64, u64)>, frames: f64) -> 
 }
 
 /// The second count's numbers: the four classes (runs, dispatches), then known too, cut (runs, dispatches before), clears owed.
-fn taken_by_barriers() -> [u64; 12] {
-    let mut out = [0; 12];
+fn taken_by_barriers() -> [u64; 16] {
+    let mut out = [0; 16];
+    for (class, count) in BY_BARRIERS_SHORT.iter().enumerate() {
+        out[12 + class] = count.swap(0, Relaxed);
+    }
     for (class, counts) in BY_BARRIERS.iter().enumerate() {
         out[2 * class] = counts[0].swap(0, Relaxed);
         out[2 * class + 1] = counts[1].swap(0, Relaxed);
@@ -344,13 +396,15 @@ fn taken_by_barriers() -> [u64; 12] {
     out
 }
 
-fn barrier_words(c: [u64; 12], frames: f64) -> String {
+fn barrier_words(c: [u64; 16], frames: f64) -> String {
     let a = |i: usize| c[i] as f64 / frames;
     format!(
-        "by the title's barriers between the series of passes and the run, runs after a pass (dispatches): none {:.2} ({:.1}), only named \
+        "by the title's barriers between the series of passes and the run (the series: the passes since the last run that would have \
+         waited for the shared fence), runs after a pass (dispatches): none {:.2} ({:.1}), only named \
          ones and none a target of the series {:.2} ({:.1}), one that names no resource or is general {:.2} ({:.1}), one that names a \
          target of the series {:.2} ({:.1}); of the first two kinds: with all known too {:.2}, cut inside by such a barrier {:.2} ({:.1} \
-         dispatches before the cut), begun with clears owed {:.2}",
+         dispatches before the cut), begun with clears owed {:.2}; the four kinds if every run ended the series before it (runs): \
+         {:.2}, {:.2}, {:.2}, {:.2}",
         a(0),
         a(1),
         a(2),
@@ -362,7 +416,11 @@ fn barrier_words(c: [u64; 12], frames: f64) -> String {
         a(8),
         a(9),
         a(10),
-        a(11)
+        a(11),
+        a(12),
+        a(13),
+        a(14),
+        a(15)
     )
 }
 
@@ -497,10 +555,12 @@ mod tests {
         }
         let c = taken_by_barriers();
         assert_eq!(c[..8], [2, 2, 1, 3, 1, 1, 1, 1], "runs and dispatches by class");
-        assert_eq!(c[8..], [3, 1, 2, 1], "known too; cut and the dispatches before; clears owed");
+        assert_eq!(c[8..12], [3, 1, 2, 1], "known too; cut and the dispatches before; clears owed");
+        assert_eq!(c[12..], [2, 1, 1, 1], "the same here if every run ended the series");
         let line = barrier_words(c, 1.0);
         assert!(line.contains("none 2.00 (2.0), only named ones and none a target of the series 1.00 (3.0)"), "{line}");
-        assert!(line.ends_with("with all known too 3.00, cut inside by such a barrier 1.00 (2.0 dispatches before the cut), begun with clears owed 1.00"), "{line}");
+        assert!(line.contains("with all known too 3.00, cut inside by such a barrier 1.00 (2.0 dispatches before the cut), begun with clears owed 1.00; the four"), "{line}");
+        assert!(line.ends_with("(runs): 2.00, 1.00, 1.00, 1.00"), "{line}");
         // Of the first two kinds, touching the pool: D (its run) of the first, B (its series) of the second; C
         // is of neither kind. Their dispatches by pipeline: A 1 and B 3 of pipeline 7, D 1 of pipeline 9.
         let pooled = [FREE_POOLED[0].swap(0, Relaxed), FREE_POOLED[1].swap(0, Relaxed)];
@@ -510,5 +570,63 @@ mod tests {
         assert!(line.contains("of the first kind 1.00, of the second 1.00"), "{line}");
         assert!(line.ends_with("dispatches a frame): 0x7 4.0, 0x9 1.0"), "{line}");
         let _ = taken();
+    }
+
+    /// A review's example: pass 1, a run let go, a barrier on pass 1's
+    /// target, pass 2, a run that reads that target. The first run did not
+    /// wait for the shared fence, so pass 1 is still of the series: the
+    /// barrier stands between the series and the second run, which is not
+    /// let go. (With every run ending the series it would be: the count
+    /// beside says so.) A run that is not let go, or one cut inside, ends
+    /// the series; a named barrier after a run let go, not on a target,
+    /// does not count against the next.
+    #[test]
+    fn a_run_let_go_leaves_the_series_before_it_standing() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = (taken(), taken_by_barriers());
+        let known = Access::default();
+        let texture = |_: usize| 0;
+        {
+            let mut runs = Runs::default();
+            runs.pass([(1, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            runs.barrier(false, &[1], texture);
+            runs.pass([(2, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+        }
+        let c = taken_by_barriers();
+        assert_eq!(c[..8], [1, 1, 0, 0, 0, 0, 1, 1], "the first is let go, the second meets the barrier on pass 1's target");
+        assert_eq!(c[9..12], [0, 0, 0], "the barrier after the first run's last dispatch is no cut of it");
+        assert_eq!(c[12..], [2, 0, 0, 0], "with every run ending the series, both would be let go");
+        {
+            let mut runs = Runs::default();
+            // A run let go; a barrier after it that names another resource; a pass; a run: let go too.
+            runs.pass([(1, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            runs.barrier(false, &[9], texture);
+            runs.pass([(2, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            // A general barrier, a pass, a run: not let go, and it ends the series; the barrier on target 1
+            // after it finds no series, and the run after the next pass is let go.
+            runs.barrier(true, &[], texture);
+            runs.pass([(3, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            runs.barrier(false, &[1], texture);
+            runs.pass([(4, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            // A run cut inside by a barrier on its series' target ends the series as well.
+            runs.pass([(5, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+            runs.barrier(false, &[4], texture);
+            runs.dispatch(&known, 0, false, 7, false);
+            runs.pass([(6, 0)].into_iter(), false);
+            runs.dispatch(&known, 0, false, 7, false);
+        }
+        let c = taken_by_barriers();
+        assert_eq!(c[..8], [5, 6, 0, 0, 1, 1, 0, 0], "runs and dispatches by class");
+        assert_eq!(c[9..11], [1, 1], "one cut, one dispatch before it");
+        let _ = taken();
+        let _ = (FREE_POOLED[0].swap(0, Relaxed), FREE_POOLED[1].swap(0, Relaxed));
+        FREE_PIPELINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
