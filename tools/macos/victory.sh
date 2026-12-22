@@ -60,6 +60,18 @@ elif [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
 else
     cargo build --quiet --release -p victory --target "$TARGET"
 fi
+# VICTORY_DSTORAGE_UNPACK: the helper that unpacks zlib streams as the Mac's own code is built with victory.exe and put
+# beside it, where victory.exe looks for it. Built for Apple silicon whatever this shell runs as; if it does not build,
+# there is none beside victory.exe (not an old one), and victory.exe unpacks by itself, saying so in its log.
+if [ "${FORJAVI_DRY_RUN:-0}" != 1 ] && [ "${FORJAVI_NO_BUILD:-0}" != 1 ]; then
+    unpack_dir=$(cargo metadata --format-version 1 --no-deps | /usr/bin/plutil -extract target_directory raw -o - -)
+    rm -f "$unpack_dir/$TARGET/release/victory-unpack-host"
+    if cargo build --quiet --release -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin; then
+        cp "$unpack_dir/aarch64-apple-darwin/release/victory-unpack-host" "$unpack_dir/$TARGET/release/victory-unpack-host"
+    else
+        echo "victory.sh: the unpacking helper (victory-unpack-host, aarch64-apple-darwin) did not build: VICTORY_DSTORAGE_UNPACK will do nothing" >&2
+    fi
+fi
 [ "${FORJAVI_BUILD_ONLY:-0}" != 1 ] || exit 0
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)

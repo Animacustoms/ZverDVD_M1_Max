@@ -6,6 +6,9 @@
 pub mod cityhash;
 pub mod hooks;
 pub mod mips;
+/// mac (`VICTORY_PAGER_ARENA`, off by default; from WinMac ab1d7f8): the
+/// title's streaming pager's functions and globals, by offset.
+pub mod pager;
 pub mod pipelines;
 /// mac (`VICTORY_RECORD_THREADS`): the table of what more recording threads
 /// than the build's five change in the title.

@@ -1,0 +1,37 @@
+[package]
+name = "victory-unpack"
+description = "Unpacking of DirectStorage streams in a helper process of the Mac's own architecture (macOS only; empty elsewhere): the helper, its client and the test of a call."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-formats.workspace = true
+miniz_oxide.workspace = true
+
+# The helper: built for the Mac's own architecture (aarch64-apple-darwin).
+[[bin]]
+name = "victory-unpack-host"
+path = "src/main.rs"
+
+# The probe of the exchange under Wine, without the game: built for
+# x86_64-pc-windows-gnullvm (empty elsewhere).
+[[bin]]
+name = "victory-unpack-probe"
+path = "src/probe.rs"
+
+# The test of a call: built for x86_64-apple-darwin, as the game's side is
+# translated code, with `VICTORY_UNPACK_HOST` naming the helper.
+[[bench]]
+name = "call"
+harness = false
+
+# The test of the exchange by batches, built and run the same way.
+[[bench]]
+name = "batch"
+harness = false
+
+[lints]
+workspace = true

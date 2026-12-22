@@ -484,6 +484,40 @@ pub fn run(
             println!("{line}");
         }
     }
+    // macOS port (`VICTORY_PAGER_ARENA`, off by default; from WinMac
+    // ab1d7f8): the first step of the title's streaming pager's replacement,
+    // which replaces nothing: the entries the table names are compared with
+    // the image and the pager's globals read, before the title runs, and one
+    // line says what matched (crate::pager).
+    #[cfg(windows)]
+    if crate::pager::asked() {
+        // SAFETY: the image stays mapped, readable for its whole size.
+        let line = unsafe {
+            crate::pager::at_start(image.base() as usize, image.info().size_of_image as usize, victory_game::pager::pager())
+        };
+        println!("{line}");
+        // `=check` (the port's step 6): the title's own pager runs and the
+        // allocator is asked the same requests beside it. Only where the five
+        // entries are this build's by their first 24 bytes.
+        if crate::pager::check::asked() {
+            // SAFETY: the image stays mapped, readable for its whole size.
+            let bytes = unsafe { std::slice::from_raw_parts(image.base() as *const u8, image.info().size_of_image as usize) };
+            let differ = crate::pager::signatures_differ(bytes, victory_game::pager::pager());
+            let done = if differ.is_empty() {
+                // SAFETY: the entries are this build's (just compared), and nothing of the image has run yet.
+                unsafe { crate::pager::check::install(image.base() as usize, victory_game::pager::pager()) }
+            } else {
+                Err(format!("not this build's code at its first 24 bytes: {}", differ.join(", ")))
+            };
+            match done {
+                Ok(()) => println!(
+                    "pager check    {}=check: the title's pager's allocation and release of a resource map are wrapped; the allocator shadows them (a \"pager check\" line every 5 s)",
+                    crate::pager::SWITCH
+                ),
+                Err(why) => println!("pager check    not placed: {why}"),
+            }
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.
