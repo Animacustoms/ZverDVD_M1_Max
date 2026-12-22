@@ -6,7 +6,7 @@
 # WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds:
 # this checkout's own (target/wine-cx), else the one behind the space-free
 # link in ~/Library/Caches/victory-macos. Every checkout's setup points that
-# link at its own target/ (a fleet task's too), so it names whichever ran
+# link at its own target/, so it names whichever ran
 # setup last; only the build needs it.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
