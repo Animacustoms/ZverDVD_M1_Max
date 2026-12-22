@@ -953,7 +953,17 @@ extern "system" fn current_reading(
         "current reading"
     );
     let handed = found.and_then(|r| hub.index(r.device));
+    // macOS port (`VICTORY_RUSH=1`; nothing without a scenario's press
+    // going on): the title takes a gamepad reading, counted for the
+    // scenario's short presses (gameinput_rush.rs).
+    let pad_read = kind & GAMEPAD_KIND != 0 && found.is_some();
     let hr = hand(out, found);
+    #[cfg(windows)]
+    if pad_read && hr == S_OK {
+        state.rush.title_read(now());
+    }
+    #[cfg(not(windows))]
+    let _ = pad_read;
     if hr == S_OK
         && let Some(index) = handed
     {

@@ -524,6 +524,17 @@ impl Pursuit {
             .any(|start| (last < start && t >= start) || (start..start + 0.09).contains(&t))
         {
             pad.buttons = PAD_DPAD_RIGHT;
+            // mac: every tick the detonation's button is down: what the title
+            // says is in the hand and whether it reloads (a run of
+            // 22 December ignited the car, two with the same schedule did not).
+            tracing::info!(
+                t,
+                tick_s = t - last,
+                weapon = current(n, self.ped),
+                c4_in_hand = current(n, self.ped) == C4,
+                reloading = flag(n, Native::IsReloading, &self.ped),
+                "Rush hour: detonation button down"
+            );
         }
         let Some((movement, mut look)) = direction(t, at) else {
             controls(Some(pad));
