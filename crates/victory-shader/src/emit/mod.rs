@@ -339,6 +339,9 @@ mod mesh_size;
 // macOS port: screen effects left out before translation (`VICTORY_POSTFX_*`).
 mod postfx;
 pub use postfx::Strips;
+// Apple's converter, for `msc_tests` alone.
+#[cfg(all(test, target_os = "macos"))]
+mod msc;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 mod sampler;
