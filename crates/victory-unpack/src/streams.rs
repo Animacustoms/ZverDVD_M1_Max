@@ -7,6 +7,22 @@ use std::io::{Read, Seek, SeekFrom};
 pub struct Stream {
     pub source: Vec<u8>,
     pub unpacked: usize,
+    /// Where the stream begins in the file it was found in (0 for a
+    /// synthetic one).
+    pub offset: u64,
+}
+
+/// The file a [`scan`] specification names.
+pub fn file_of(spec: &str) -> std::path::PathBuf {
+    let mut parts: Vec<&str> = spec.rsplitn(3, ':').collect();
+    parts.reverse();
+    let number = |text: &str| text.parse::<u64>().is_ok();
+    std::path::PathBuf::from(match parts.as_slice() {
+        [path, from, through] if number(from) && number(through) => path.to_string(),
+        [a, b, from] if number(from) => format!("{a}:{b}"),
+        [path, from] if number(from) => path.to_string(),
+        _ => spec.to_string(),
+    })
 }
 
 /// `<file>[:<from MiB>[:<MiB to look through>]]` (default: from 0,
@@ -46,7 +62,7 @@ pub fn scan(spec: &str) -> std::io::Result<Vec<Stream>> {
         let result = inflate(&mut state, &bytes[at..], &mut out, MZFlush::Finish);
         match result.status {
             Ok(MZStatus::StreamEnd) if (LEAST..=LARGEST).contains(&result.bytes_written) => {
-                streams.push(Stream { source: bytes[at..at + result.bytes_consumed].to_vec(), unpacked: result.bytes_written });
+                streams.push(Stream { source: bytes[at..at + result.bytes_consumed].to_vec(), unpacked: result.bytes_written, offset: (from << 20) + at as u64 });
                 taken += result.bytes_written;
                 at += result.bytes_consumed;
             }
@@ -72,7 +88,7 @@ pub fn synthetic() -> Vec<Stream> {
                 plain.extend_from_slice(&palette[(next() % 32) as usize][..1 + (next() % 15) as usize]);
             }
             plain.truncate(len);
-            Stream { source: miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6), unpacked: len }
+            Stream { source: miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6), unpacked: len, offset: 0 }
         })
         .collect()
 }

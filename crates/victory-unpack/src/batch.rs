@@ -1,0 +1,530 @@
+//! The exchange by batches (macOS): a caller posts a job and goes on to its
+//! next one; the helper's threads take jobs as they come, read the stream
+//! from the file themselves and unpack it into shared memory; the caller
+//! takes what is done when it comes back, and copies it where it belongs.
+//! Nobody sleeps for one stream: the helper is woken when a job comes while
+//! a thread of its is idle, a caller when a job is done while it waits.
+//!
+//! The shared memory (POSIX shared memory, unlinked once the helper has it):
+//! a header, [`SLOTS`] job slots, then the output area of [`AREA`] bytes.
+//! The helper is told what to do through the slots and woken through its
+//! standard input; it names files only as the client named them to it
+//! ([`Client::file`]), opens them for reading, and writes nowhere but the
+//! output area. Every number a slot holds is held to the area and to
+//! [`crate::SOURCE_MOST`] before it is used. The helper ends when its input
+//! ends.
+//!
+//! A caller that waits longer than it may, or a helper that is gone, ends
+//! the exchange for good: the helper is killed, and every job not taken yet
+//! is the caller's to unpack by itself ([`Taken::Lost`]). What the helper
+//! wrote late stays in the shared area, which nobody reads then.
+
+use std::collections::BTreeMap;
+use std::ffi::{CString, c_char, c_void};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use victory_formats::bcpack::{self, Tables};
+use victory_formats::zlib::{self, Inflater, Options};
+
+use crate::{KIND_BCPACK, KIND_ZLIB, SOURCE_MOST};
+
+/// Jobs in flight at most.
+pub const SLOTS: usize = 256;
+/// The output area: what the jobs in flight unpack to, together.
+pub const AREA: usize = 512 << 20;
+/// What the area is given out in.
+const GRAIN: usize = 64 << 10;
+
+unsafe extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn shm_open(name: *const c_char, flags: i32, ...) -> i32;
+    fn shm_unlink(name: *const c_char) -> i32;
+}
+
+const O_RDWR: i32 = 2;
+const O_CREAT_EXCL: i32 = 0x200 | 0x800;
+
+/// A slot's state.
+const FREE: u32 = 0;
+const POSTED: u32 = 1;
+const TAKEN: u32 = 2;
+const DONE: u32 = 3;
+const FAILED: u32 = 4;
+
+#[repr(C)]
+struct Header {
+    /// The helper's threads that found no job and are about to sleep, or do.
+    idle: AtomicU32,
+    /// Callers that wait for a job to be done.
+    waiting: AtomicU32,
+    /// Wakes sent: to the helper, to the callers.
+    woken: [AtomicU64; 2],
+}
+
+#[repr(C)]
+struct Slot {
+    state: AtomicU32,
+    kind: AtomicU32,
+    bc: AtomicU32,
+    file: AtomicU32,
+    offset: AtomicU64,
+    source: AtomicU64,
+    at: AtomicU64,
+    room: AtomicU64,
+    written: AtomicU64,
+}
+
+const TABLE: usize = size_of::<Header>() + SLOTS * size_of::<Slot>();
+/// The area starts on a page (16 KiB on Apple silicon).
+const AREA_AT: usize = TABLE.next_multiple_of(16 << 10);
+const SIZE: usize = AREA_AT + AREA;
+
+struct Shared {
+    at: *mut u8,
+}
+
+// SAFETY: the mapping is shared by design; its header and slots are atomics,
+// and a part of the area belongs to one job, written by the helper while the
+// slot says taken and read by the client once it says done.
+unsafe impl Send for Shared {}
+// SAFETY: as above.
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn map(fd: i32) -> std::io::Result<Shared> {
+        // SAFETY: a shared mapping of memory of ours, of the size it was given.
+        let at = unsafe { mmap(std::ptr::null_mut(), SIZE, 1 | 2, 1, fd, 0) };
+        if at as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Shared { at: at.cast() })
+    }
+
+    fn header(&self) -> &Header {
+        // SAFETY: the mapping begins with a header (zero bytes are a valid one).
+        unsafe { &*self.at.cast::<Header>() }
+    }
+
+    fn slot(&self, n: usize) -> &Slot {
+        assert!(n < SLOTS);
+        // SAFETY: `SLOTS` slots follow the header (zero bytes are valid ones).
+        unsafe { &*self.at.add(size_of::<Header>()).cast::<Slot>().add(n) }
+    }
+
+    /// `len` bytes of the area from `at`, if they lie in it.
+    fn part(&self, at: u64, len: u64) -> Option<*mut u8> {
+        let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
+        // SAFETY: inside the mapping, as just checked.
+        (at <= AREA && len <= AREA - at).then(|| unsafe { self.at.add(AREA_AT + at) })
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `map`.
+        unsafe { munmap(self.at.cast(), SIZE) };
+    }
+}
+
+/// A job a caller posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Job {
+    slot: usize,
+    at: usize,
+    room: usize,
+}
+
+/// What became of a job.
+pub enum Taken<'a> {
+    /// Not done yet.
+    Running,
+    /// Done: the bytes, in the shared area until the job is let go.
+    Done(&'a [u8]),
+    /// The helper could not unpack it, or is gone: the caller's to do.
+    Lost,
+}
+
+/// The client's state under its lock: free slots, and the area's free runs.
+struct Books {
+    slots: Vec<usize>,
+    free: BTreeMap<usize, usize>,
+    files: u32,
+}
+
+/// The client's end: any number of callers post through one.
+pub struct Client {
+    shared: Arc<Shared>,
+    books: Mutex<Books>,
+    to: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    /// Counts the callers' wakes: a job was done, or the helper is gone.
+    turn: Arc<(Mutex<u64>, Condvar)>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Client {
+    /// Starts `program batch <name> <threads>` and waits for it to map the memory.
+    pub fn start(program: &Path, threads: usize, wait: Duration) -> std::io::Result<Client> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("/vunpack{}-{}", std::process::id(), NEXT.fetch_add(1, SeqCst));
+        let c_name = CString::new(name.clone()).map_err(std::io::Error::other)?;
+        // SAFETY: a new shared memory object under a name of ours.
+        let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR | O_CREAT_EXCL, 0o600) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor just made, ours alone.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let unlink = || {
+            // SAFETY: the name made above.
+            unsafe { shm_unlink(c_name.as_ptr()) };
+        };
+        let made = file.set_len(SIZE as u64).and_then(|()| Shared::map(file.as_raw_fd())).and_then(|shared| {
+            let child = Command::new(program).args(["batch", &name, &threads.max(1).to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+            Ok((shared, child))
+        });
+        let (shared, mut child) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                unlink();
+                return Err(e);
+            }
+        };
+        let (to, mut from) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
+        let (turn, gone) = (Arc::new((Mutex::new(0u64), Condvar::new())), Arc::new(AtomicBool::new(false)));
+        // The helper's first byte says the memory is mapped; every later one
+        // that a job is done while a caller waits; the end, that it is gone.
+        let (ready, said) = (Arc::new((Mutex::new(false), Condvar::new())), (turn.clone(), gone.clone()));
+        let heard = ready.clone();
+        std::thread::Builder::new().name("unpack replies".into()).spawn(move || {
+            let mut byte = [0u8; 64];
+            let mut first = true;
+            loop {
+                let n = match from.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if std::mem::take(&mut first) {
+                    *heard.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    heard.1.notify_all();
+                    if n == 1 {
+                        continue;
+                    }
+                }
+                *said.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                said.0.1.notify_all();
+            }
+            said.1.store(true, SeqCst);
+            *said.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            said.0.1.notify_all();
+            heard.1.notify_all();
+        })?;
+        let mapped = {
+            let guard = ready.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = ready.1.wait_timeout_while(guard, wait, |ready| !*ready && !gone.load(SeqCst)).unwrap_or_else(|e| e.into_inner());
+            *guard
+        };
+        unlink();
+        if !mapped {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("the helper did not map the shared memory in time"));
+        }
+        Ok(Client {
+            shared: Arc::new(shared),
+            books: Mutex::new(Books { slots: (0..SLOTS).rev().collect(), free: BTreeMap::from([(0, AREA)]), files: 0 }),
+            to: Mutex::new(to),
+            child: Mutex::new(child),
+            turn,
+            gone,
+        })
+    }
+
+    /// Names a file to the helper (it opens it for reading): its number for [`Client::post`].
+    pub fn file(&self, path: &Path) -> std::io::Result<u32> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let len = u16::try_from(bytes.len()).map_err(std::io::Error::other)?;
+        let id = {
+            let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+            books.files += 1;
+            books.files
+        };
+        let mut message = vec![b'F'];
+        message.extend_from_slice(&id.to_le_bytes());
+        message.extend_from_slice(&len.to_le_bytes());
+        message.extend_from_slice(bytes);
+        self.to.lock().unwrap_or_else(|e| e.into_inner()).write_all(&message)?;
+        Ok(id)
+    }
+
+    /// Whether the helper is gone (then nothing is posted any more).
+    pub fn gone(&self) -> bool {
+        self.gone.load(SeqCst)
+    }
+
+    /// Wakes sent so far: to the helper, to the callers.
+    pub fn wakes(&self) -> [u64; 2] {
+        let woken = &self.shared.header().woken;
+        [woken[0].load(SeqCst), woken[1].load(SeqCst)]
+    }
+
+    /// Posts a job: `source` bytes at `offset` of file `file`, of `kind`
+    /// (and block format `bc`), unpacking to `room` bytes. `None`: no slot or
+    /// no room in the area now (take what is done and try again), or the
+    /// job is more than the helper takes, or the helper is gone.
+    pub fn post(&self, kind: u32, bc: u32, file: u32, offset: u64, source: usize, room: usize) -> Option<Job> {
+        if self.gone() || source > SOURCE_MOST || room == 0 || room > AREA {
+            return None;
+        }
+        let need = room.next_multiple_of(GRAIN);
+        let (slot, at) = {
+            let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+            let (&at, &len) = books.free.iter().find(|&(_, &len)| len >= need)?;
+            let slot = books.slots.pop()?;
+            books.free.remove(&at);
+            if len > need {
+                books.free.insert(at + need, len - need);
+            }
+            (slot, at)
+        };
+        let s = self.shared.slot(slot);
+        s.kind.store(kind, SeqCst);
+        s.bc.store(bc, SeqCst);
+        s.file.store(file, SeqCst);
+        s.offset.store(offset, SeqCst);
+        s.source.store(source as u64, SeqCst);
+        s.at.store(at as u64, SeqCst);
+        s.room.store(room as u64, SeqCst);
+        s.written.store(0, SeqCst);
+        s.state.store(POSTED, SeqCst);
+        // (The helper's thread counts itself idle before its last look at
+        // the slots: either it sees this job, or this sees it idle.)
+        let header = self.shared.header();
+        if header.idle.load(SeqCst) > 0 {
+            header.woken[0].fetch_add(1, SeqCst);
+            if self.to.lock().unwrap_or_else(|e| e.into_inner()).write_all(b"W").is_err() {
+                self.gone.store(true, SeqCst);
+            }
+        }
+        Some(Job { slot, at, room })
+    }
+
+    /// What became of `job`; it stays the caller's until [`Client::done`].
+    pub fn look(&self, job: &Job) -> Taken<'_> {
+        let s = self.shared.slot(job.slot);
+        match s.state.load(SeqCst) {
+            DONE => {
+                // What it says it wrote is held to what was asked for.
+                let written = usize::try_from(s.written.load(SeqCst)).ok().filter(|&n| n <= job.room);
+                match written.and_then(|n| self.shared.part(job.at as u64, n as u64).map(|at| (at, n))) {
+                    // SAFETY: inside the area, the job's own part, which the helper has done with.
+                    Some((at, n)) => Taken::Done(unsafe { std::slice::from_raw_parts(at, n) }),
+                    None => Taken::Lost,
+                }
+            }
+            FAILED => Taken::Lost,
+            _ if self.gone() => Taken::Lost,
+            _ => Taken::Running,
+        }
+    }
+
+    /// Lets `job` go: its slot and its part of the area are free again. A
+    /// job the helper may still be at keeps both (the helper is gone or
+    /// being killed then: nothing is posted again).
+    pub fn done(&self, job: Job) {
+        let s = self.shared.slot(job.slot);
+        if !matches!(s.state.load(SeqCst), DONE | FAILED) {
+            return;
+        }
+        s.state.store(FREE, SeqCst);
+        let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut at, mut len) = (job.at, job.room.next_multiple_of(GRAIN));
+        if let Some((&before, &size)) = books.free.range(..at).next_back()
+            && before + size == at
+        {
+            books.free.remove(&before);
+            (at, len) = (before, size + len);
+        }
+        if let Some(size) = books.free.remove(&(at + len)) {
+            len += size;
+        }
+        books.free.insert(at, len);
+        books.slots.push(job.slot);
+    }
+
+    /// Waits until a job is done (any caller's) or the helper is gone, `wait`
+    /// at most; past that the helper is killed. `ready`: looked at again
+    /// once this caller counts as waiting (a job done just before is seen).
+    pub fn wait(&self, wait: Duration, ready: impl Fn() -> bool) {
+        let header = self.shared.header();
+        let until = Instant::now() + wait;
+        let mut turn = self.turn.0.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = *turn;
+        header.waiting.fetch_add(1, SeqCst);
+        while !ready() && *turn == seen && !self.gone() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(turn);
+                header.waiting.fetch_sub(1, SeqCst);
+                self.kill();
+                return;
+            }
+            // (A job done between `ready` and the wait: the helper saw this
+            // caller waiting and sent its byte, which moves `turn`.)
+            turn = self.turn.1.wait_timeout(turn, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        header.waiting.fetch_sub(1, SeqCst);
+    }
+
+    /// Ends the helper for good.
+    pub fn kill(&self) {
+        self.gone.store(true, SeqCst);
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+        *self.turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.turn.1.notify_all();
+    }
+
+    /// The helper's process id (for the test that kills it).
+    pub fn helper(&self) -> u32 {
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).id()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// The helper's whole run in this way of exchange: `name` is the shared
+/// memory's, `threads` its unpacking threads; messages come on `messages`
+/// (`W`: look at the slots; `F`, a number, a length and a path: a file to
+/// read from), a byte goes to `replies` when the memory is mapped and when
+/// a job is done while a caller waits. Ends when `messages` ends.
+pub fn serve(name: &str, threads: usize, mut messages: impl Read, replies: impl Write + Send + 'static) -> std::io::Result<()> {
+    let c_name = CString::new(name).map_err(std::io::Error::other)?;
+    // SAFETY: the object the client made.
+    let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor just opened, ours alone.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if file.metadata()?.len() != SIZE as u64 {
+        return Err(std::io::Error::other("the shared memory is not of the size agreed"));
+    }
+    let shared = Arc::new(Shared::map(file.as_raw_fd())?);
+    drop(file);
+    let files: Arc<Mutex<BTreeMap<u32, Arc<File>>>> = Arc::default();
+    let turn = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let replies = Arc::new(Mutex::new(replies));
+    for n in 0..threads.max(1) {
+        let (shared, files, turn, replies) = (shared.clone(), files.clone(), turn.clone(), replies.clone());
+        std::thread::Builder::new().name(format!("unpack {n}")).spawn(move || {
+            let mut source = Vec::new();
+            let mut tables: Option<Result<Tables, &'static str>> = None;
+            let header = shared.header();
+            let take = || (0..SLOTS).find(|&n| shared.slot(n).state.compare_exchange(POSTED, TAKEN, SeqCst, SeqCst).is_ok());
+            loop {
+                let slot = match take() {
+                    Some(slot) => slot,
+                    None => {
+                        // Idle: counted before the last look, so that a job
+                        // posted now is either seen here or wakes this thread.
+                        let mut at = turn.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let seen = *at;
+                        header.idle.fetch_add(1, SeqCst);
+                        let found = take();
+                        if found.is_none() {
+                            while *at == seen {
+                                at = turn.1.wait(at).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                        header.idle.fetch_sub(1, SeqCst);
+                        match found {
+                            Some(slot) => slot,
+                            None => continue,
+                        }
+                    }
+                };
+                let s = shared.slot(slot);
+                let written = unpack(&shared, &files, s, &mut source, &mut tables);
+                s.written.store(written.unwrap_or(0) as u64, SeqCst);
+                s.state.store(if written.is_some() { DONE } else { FAILED }, SeqCst);
+                if header.waiting.load(SeqCst) > 0 {
+                    header.woken[1].fetch_add(1, SeqCst);
+                    let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = replies.write_all(b"!").and_then(|()| replies.flush());
+                }
+            }
+        })?;
+    }
+    {
+        // The memory is mapped and the threads are there.
+        let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
+        replies.write_all(b"!").and_then(|()| replies.flush())?;
+    }
+    loop {
+        let mut kind = [0u8; 1];
+        match messages.read_exact(&mut kind) {
+            Ok(()) => {}
+            // The client is gone, in whatever way: so are we.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        match kind[0] {
+            b'W' => {
+                *turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                turn.1.notify_all();
+            }
+            b'F' => {
+                let (mut id, mut len) = ([0u8; 4], [0u8; 2]);
+                messages.read_exact(&mut id)?;
+                messages.read_exact(&mut len)?;
+                let mut path = vec![0u8; usize::from(u16::from_le_bytes(len))];
+                messages.read_exact(&mut path)?;
+                // For reading, and nothing else of it is asked.
+                if let Ok(file) = File::open(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path)) {
+                    files.lock().unwrap_or_else(|e| e.into_inner()).insert(u32::from_le_bytes(id), Arc::new(file));
+                }
+            }
+            _ => return Err(std::io::Error::other("a message the helper does not know")),
+        }
+    }
+}
+
+/// One job, by what its slot says: the bytes written, or none (a number
+/// beyond what is agreed, a file not named, a read that fails, a bad stream).
+fn unpack(shared: &Shared, files: &Mutex<BTreeMap<u32, Arc<File>>>, s: &Slot, source: &mut Vec<u8>, tables: &mut Option<Result<Tables, &'static str>>) -> Option<usize> {
+    let len = usize::try_from(s.source.load(SeqCst)).ok().filter(|&n| n <= SOURCE_MOST)?;
+    let room = s.room.load(SeqCst);
+    let into = shared.part(s.at.load(SeqCst), room)?;
+    let room = usize::try_from(room).ok()?;
+    let file = files.lock().unwrap_or_else(|e| e.into_inner()).get(&s.file.load(SeqCst)).cloned()?;
+    source.resize(len, 0);
+    file.read_exact_at(source, s.offset.load(SeqCst)).ok()?;
+    // SAFETY: the job's own part of the area, as `part` checked; the client reads it only once the slot says done.
+    let into = unsafe { std::slice::from_raw_parts_mut(into, room) };
+    match s.kind.load(SeqCst) {
+        KIND_ZLIB => zlib::inflate(source, into, Options { inflater: Inflater::Libdeflate, check_adler: true }).ok(),
+        KIND_BCPACK => {
+            let bc = u8::try_from(s.bc.load(SeqCst)).ok()?;
+            let tables = tables.get_or_insert_with(|| Tables::builtin().map_err(|e| e.0)).as_ref().ok()?;
+            bcpack::decode(bc, source, into, tables).ok().map(|()| room)
+        }
+        _ => None,
+    }
+}

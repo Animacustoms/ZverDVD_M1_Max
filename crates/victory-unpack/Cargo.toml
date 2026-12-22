@@ -22,5 +22,10 @@ path = "src/main.rs"
 name = "call"
 harness = false
 
+# The test of the exchange by batches, built and run the same way.
+[[bench]]
+name = "batch"
+harness = false
+
 [lints]
 workspace = true
