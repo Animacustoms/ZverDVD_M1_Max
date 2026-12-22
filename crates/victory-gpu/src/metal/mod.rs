@@ -27,6 +27,8 @@ pub(crate) mod pages;
 pub(crate) mod wire_overlay;
 pub(crate) mod queue;
 pub(crate) mod barrier_stats;
+// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title's compute counted by runs between passes.
+pub(crate) mod fence_deps;
 pub(crate) mod clear_stats;
 pub(crate) mod evict_limits;
 pub(crate) mod evict_watch;
@@ -87,6 +89,14 @@ pub(crate) struct Metal {
 /// process's).
 pub fn thread_cpu_ns() -> Option<u64> {
     metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
+}
+
+/// mac (`VICTORY_EXIT_BY_HOST=1`, `crate::exit_by_host`): the process ends
+/// in the bridge's library; comes back only without the bridge.
+pub(crate) fn process_exit(code: u32) {
+    if let Some(m) = metal() {
+        m.bridge.process_exit(code);
+    }
 }
 
 /// mac (`VICTORY_METAL_CORE_WAIT=1`): the bridge's `core_wait` with `how`
@@ -944,6 +954,10 @@ impl Metal {
             crate::pager::line(frames as f64);
             // mac (`VICTORY_HEAP_SYNC_STATS=1`): the heap syncs shared out among the pool's threads.
             if let Some(line) = crate::sync_split::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=check`): the title's compute by runs between passes: known, and by the title's barriers.
+            if let Some(line) = fence_deps::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.

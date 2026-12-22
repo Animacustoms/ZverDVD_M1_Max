@@ -1939,6 +1939,15 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
 /// the render targets' pool for a placement of the pool the title has since
 /// given back (`super::poolheap::stale`): not to be found for a resource of
 /// the pool as it is now.
+impl MetalTexture {
+    /// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): whether it is placed
+    /// in the heap of the render targets' pool, where another target may
+    /// hold the same memory with a Metal texture of its own.
+    pub(crate) fn in_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+}
+
 fn of_old_pool(t: &MetalTexture) -> bool {
     t.pool.as_ref().is_some_and(|p| super::poolheap::stale(p.1))
 }
