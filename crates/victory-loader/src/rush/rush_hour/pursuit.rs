@@ -82,6 +82,82 @@ const PLANT_NEAR: f32 = 0.5;
 const LOOK_WITHIN: f32 = 0.12;
 const VOLLEY_HOLD: f32 = VOLLEY - 0.05;
 
+// mac (`VICTORY_RUSH_CLOCK=game` alone): where the schedule waits for the
+// player to be on his feet (`Pursuit::waits`): just before each burst's aim,
+// `UP_MOST` s at most each (the limit is the caller's). An explosion
+// sometimes throws him down: in a run of 22 December his height fell from
+// 2.44 to 1.64 m at 73.0 s and he was up by 75.0 s, the burst's 73.7 to 74.1
+// s passed with no shot and "No pistol shots" ended the run; another run had
+// the same at 89 to 91 s. The checks of the shots are the source's.
+const BURST_HOLDS: [f32; 2] = [BURSTS[0].0 - 0.05, BURSTS[1].0 - 0.05];
+
+/// mac: the moments [`Pursuit::waits`] begins a wait at (for the caller,
+/// which asks at each one a tick steps over: `rush_hour::held_at`).
+pub(super) fn hold_moments() -> impl Iterator<Item = f32> {
+    [PLANT_HOLD, TOSS_BY, VOLLEY_HOLD]
+        .into_iter()
+        .chain(DROPS.into_iter().map(|start| start + HOLD_AFTER))
+        .chain(BURST_HOLDS)
+}
+
+/// mac: whether the player is on his feet, by his height alone (the
+/// scenario has no native of the title's that says he lies or falls).
+///
+/// `up` is his height as last seen standing. A change of height that the
+/// ground explains moves it too: no more than `SLOPE` of the way he went
+/// across it (a fall is a drop with little way across; and a tick's drop in
+/// a fall is no more than a tick's on a slope, so the size of a drop alone
+/// does not tell them apart). A height above it is the new one. He is down
+/// while his height is more than `DOWN` under it, and up again within
+/// `UP_AGAIN` of it. Two ways back from a height taken wrongly: he has moved
+/// faster than `MOVING` for half a second (he runs: he stands); and, not
+/// down, his height has stood still for a second (a step down taken slowly).
+#[derive(Default)]
+struct Stance {
+    up: Option<f32>,
+    last: Option<([f32; 3], f32)>,
+    moving: f32,
+    steady: f32,
+    down: bool,
+}
+
+const SLOPE: f32 = 0.35;
+const DOWN: f32 = 0.5;
+const UP_AGAIN: f32 = 0.25;
+const MOVING: f32 = 2.;
+
+impl Stance {
+    /// The player is at `at` at `now` (seconds that do not stand in a hold).
+    /// Gives whether he is down.
+    fn note(&mut self, at: [f32; 3], now: f32) -> bool {
+        let z = at[2];
+        let mut up = self.up.unwrap_or(z);
+        if let Some((was, then)) = self.last {
+            let dt = (now - then).max(0.);
+            let across = (at[0] - was[0]).hypot(at[1] - was[1]);
+            self.moving = if dt > 0. && across / dt > MOVING { self.moving + dt } else { 0. };
+            let dz = z - was[2];
+            self.steady = if dz.abs() < 0.03 { self.steady + dt } else { 0. };
+            if dz.abs() <= SLOPE * across + 0.01 {
+                up += dz;
+            }
+        }
+        self.last = Some((at, now));
+        up = up.max(z);
+        if self.moving >= 0.5 || (!self.down && self.steady >= 1.) {
+            up = z;
+        }
+        let under = up - z;
+        if under > DOWN {
+            self.down = true;
+        } else if under <= UP_AGAIN {
+            self.down = false;
+        }
+        self.up = Some(up);
+        self.down
+    }
+}
+
 /// mac: what the button of a charge does at a tick. `owed`: the charges the
 /// schedule has asked for by now; `used`: those the title has counted;
 /// `press`: the last button's start and the count then; `counted`: when the
@@ -236,14 +312,23 @@ pub(super) struct Pursuit {
     aligned: bool,
     clip_said: f32,
     last_now: f32,
+    // mac (`Stance`): whether the player is on his feet, and since when he is not.
+    stance: Stance,
+    down_since: Option<f32>,
 }
 
 impl Pursuit {
     /// mac: the moment the schedule is to wait at, at `t`, for the charges
     /// by the car (the game's clock alone; the caller holds it).
     /// With what it waits for: 1 the C4 charges, 2 the pistol and the
-    /// explosions, 3 the place of the first charge.
+    /// explosions, 3 the place of the first charge, 4 and 5 the player on
+    /// his feet before the first burst and the second.
     pub(super) fn waits(&self, t: f32) -> Option<(f32, usize)> {
+        for (i, hold) in BURST_HOLDS.into_iter().enumerate() {
+            if (hold..BURSTS[i].0).contains(&t) && self.stance.down {
+                return Some((hold, 4 + i));
+            }
+        }
         // (The first dropped one not counted yet, once its moment is past.)
         let dropped = DROPS.get(self.used as usize).map(|start| start + HOLD_AFTER);
         if (PLANT_HOLD..PLANT).contains(&t) && !self.near {
@@ -282,6 +367,8 @@ impl Pursuit {
             aligned: false,
             clip_said: 0.,
             last_now: 0.,
+            stance: Stance::default(),
+            down_since: None,
         }
     }
 
@@ -447,6 +534,21 @@ impl Pursuit {
         self.actions(n, car, at, last, t)?;
         // mac (`PLANT_NEAR`): whether the player is at the first charge's point.
         self.near = (at[0] - PLANT_POINT[0]).hypot(at[1] - PLANT_POINT[1]) <= PLANT_NEAR;
+        // mac (`Stance`): whether he is on his feet, from the first charge on; said when it changes.
+        if t >= PLANT {
+            let down = self.stance.note(at, now);
+            match (down, self.down_since) {
+                (true, None) => {
+                    self.down_since = Some(now);
+                    tracing::info!(t, height = at[2], standing = ?self.stance.up, "Rush hour: the player is down");
+                }
+                (false, Some(since)) => {
+                    self.down_since = None;
+                    tracing::info!(t, height = at[2], seconds = now - since, "Rush hour: the player is up again");
+                }
+                _ => {}
+            }
+        }
         // mac: the clip as the volley goes, once a second.
         if (VOLLEY..68.8).contains(&t) && t - self.clip_said >= 1. {
             self.clip_said = t;
@@ -695,6 +797,45 @@ fn rush_hour_crossing_charges_fit_before_the_check() {
     assert!(third(1.8, true) > REDRAW);
     // (The source's one more button stood before the check, as ours do.)
     assert!(RETRY < REDRAW);
+}
+
+// mac (`Stance`): the fall of 22 December (2.44 to 1.64 m in a third of a
+// second, up again two seconds later) is "down" and then "up"; a run down a
+// slope, a step taken slowly and a run after a drop are not.
+#[test]
+fn rush_hour_knows_the_player_down_by_his_height() {
+    let mut stance = Stance::default();
+    let mut now = 0f32;
+    let mut at = [0f32, 0., 2.44];
+    let mut step = |stance: &mut Stance, dx: f32, dz: f32, ticks: usize| {
+        let mut down = false;
+        for _ in 0..ticks {
+            now += 0.05;
+            at[0] += dx;
+            at[2] += dz;
+            down = stance.note(at, now);
+        }
+        down
+    };
+    // Standing, then a run down a slope of one in five at 7 m/s: on his feet.
+    assert!(!step(&mut stance, 0., 0., 10));
+    assert!(!step(&mut stance, 0.35, -0.07, 40));
+    assert!(!step(&mut stance, 0., 0., 20));
+    // The fall: 0.8 m in 0.3 s, lying for 1.5 s.
+    assert!(step(&mut stance, 0.02, -0.8 / 6., 6));
+    assert!(step(&mut stance, 0., 0., 30));
+    // Up again: within a quarter of a metre of the standing height.
+    assert!(step(&mut stance, 0., 0.1, 5));
+    assert!(!step(&mut stance, 0., 0.1, 3));
+    // A step of 0.3 m down taken slowly, then standing: not down, and the height is taken after a second.
+    assert!(!step(&mut stance, 0.02, -0.1, 3));
+    assert!(!step(&mut stance, 0., 0., 25));
+    assert!(!step(&mut stance, 0.02, -0.1, 3));
+    // Thrown 0.7 m lower and running on from there: down, then on his feet after half a second of the run.
+    assert!(step(&mut stance, 0.05, -0.35, 2));
+    assert!(step(&mut stance, 0.35, 0., 9));
+    assert!(!step(&mut stance, 0.35, 0., 3));
+    assert!(BURST_HOLDS[0] > DETONATE && BURST_HOLDS[1] > SECOND && BURST_HOLDS[0] < BURSTS[0].0);
 }
 
 // mac: a charge's button waits for the title's count of the one before. The

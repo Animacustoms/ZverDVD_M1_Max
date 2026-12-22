@@ -58,13 +58,24 @@ const HOLD_MOST: f32 = 6.;
 // is held: for the boarding (both cars), and for the C4 charges.
 const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
-const HOLD_MOST_OF: [f32; 4] = [HOLD_MOST, 8., 1.5, 1.5];
-const HOLD_FOR: [&str; 4] = ["the boarding", "the C4 charges", "the pistol", "the first charge's place"];
-const HOLD_WHY: [&str; 4] = [
+// (And for the player on his feet before each of the two bursts, 2 s each:
+// an explosion sometimes throws him down; `pursuit::Stance`.)
+const HOLD_MOST_OF: [f32; 6] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2.];
+const HOLD_FOR: [&str; 6] = [
+    "the boarding",
+    "the C4 charges",
+    "the pistol",
+    "the first charge's place",
+    "the player on his feet before the first burst",
+    "the player on his feet before the second burst",
+];
+const HOLD_WHY: [&str; 6] = [
     "the player is not in the car yet",
     "the title has not counted the C4 charges yet",
     "the pistol is not in the hand with its clip read yet",
     "the player has not come to the first charge's point yet",
+    "the player is down (his height is more than 0.5 m under his standing height) before the first burst",
+    "the player is down (his height is more than 0.5 m under his standing height) before the second burst",
 ];
 
 /// mac: the moment of the schedule to hold at, at `t`, while the player is
@@ -734,7 +745,7 @@ pub(super) struct Run {
     // seconds in all, and the one going on (its moment, the sum before it).
     // (`held`: for the boarding, both cars, and for the C4 charges; the one
     // going on: its moment, that sum before it, and which of the two.)
-    held: [f32; 4],
+    held: [f32; 6],
     holding: Option<(f32, f32, usize)>,
     last: f32,
     next_check: f32,
@@ -777,7 +788,7 @@ impl Run {
             last_game: None,
             stood: 0.,
             stood_in_all: (0., 0),
-            held: [0.; 4],
+            held: [0.; 6],
             holding: None,
             last: -WARMUP,
             next_check: -WARMUP,
