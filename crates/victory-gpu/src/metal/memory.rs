@@ -543,7 +543,7 @@ pub(crate) fn wraps_reads_line(frames: u64) -> String {
         })
     });
     // mac (`VICTORY_ARGS_LEAN=3`, `=check`): the places worked out from a wrap's range.
-    let ranged: [u64; 5] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
+    let ranged: [u64; 6] = std::array::from_fn(|i| ROOTS_KEPT_SAID[kept_said::RANGE_FOUND + i].swap(0, Ordering::Relaxed));
     let kept = kept.map(|counts| (if keep == RootKeep::Bounds { 2 } else { 1 }, counts, ranged));
     wraps_reads_text(frames, reads, writes, held, epochs, kept)
 }
@@ -565,7 +565,7 @@ fn wraps_reads_text(
     writes: [u64; 2],
     held: [u64; 4],
     epochs: [u64; 2],
-    kept: Option<(u8, [u64; 6], [u64; 5])>,
+    kept: Option<(u8, [u64; 6], [u64; 6])>,
 ) -> String {
     let frames = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -578,17 +578,19 @@ fn wraps_reads_text(
         .map(|(name, &[range, root])| format!("{name}: ranges {}; root views {}", part(range), part(root)))
         .collect();
     let kept = kept.map_or_else(String::new, |(value, k, ranged)| {
-        let ranged = if ranged == [0; 5] {
+        let ranged = if ranged == [0; 6] {
             String::new()
         } else {
             format!(
                 "; root views' places worked out from a wrap's range (VICTORY_ARGS_LEAN=3, check): given {:.0} a frame; checked against the \
                  lookup: the same place {:.0} a frame, the same but for a pair's id given since {} in all, another object over the same memory {} in all, \
-                 another place in the same object or an object that went {} in all (given is counted with VICTORY_METAL_CORE_WAIT=1)",
+                 the object went while it was compared (the stamp another after the lookup) {} in all, another place in the same object \
+                 or an object that went, the stamp the same {} in all (given is counted with VICTORY_METAL_CORE_WAIT=1)",
                 ranged[0] as f64 / frames,
                 ranged[1] as f64 / frames,
                 ranged[4],
                 ranged[2],
+                ranged[5],
                 ranged[3]
             )
         };
@@ -814,6 +816,11 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     // The whole lookup is the answer; the place worked out is compared with it.
                     let whole = root_view_place(va).map(|(p, _)| p);
                     lazy_sections::settle();
+                    // The stamp once more, after the lookup: another by now, the object went between the look at
+                    // the stamp above and the lookup (which waited for that release's hold of the wraps' lock).
+                    // The place worked out was pinned and given under the first look, as a kept place is, and a
+                    // submission resolves anew when the places' epoch has stepped: counted apart, no error.
+                    let moved = root_stamp(keep) != stamp;
                     // (Another object, a span over the same memory, has a GPU address of its own: it is
                     // counted, not an error. The same object must give the same place.)
                     // A span gets its pair's id later with no step of an epoch: a place that differs in
@@ -821,6 +828,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     // from is still there over the address (a place out of an object that went is an error).
                     let said = match whole {
                         Some(w) if w == p => kept_said::RANGE_SAME,
+                        _ if moved => kept_said::RANGE_MOVED,
                         Some(w) if (Place { id: p.id, ..w }) == p => kept_said::RANGE_ID,
                         Some(w) if w.handle != p.handle && object_holds(&p, va) => kept_said::RANGE_OTHER,
                         _ => {
@@ -1116,7 +1124,9 @@ mod kept_said {
     pub(super) const RANGE_WRONG: usize = 7;
     /// `=check`: the same place but for the pair's id (a span's, given since).
     pub(super) const RANGE_ID: usize = 8;
-    pub(super) const COUNT: usize = 9;
+    /// `=check`: another place, and the stamp another after the lookup: the object went while it was compared.
+    pub(super) const RANGE_MOVED: usize = 9;
+    pub(super) const COUNT: usize = 10;
 }
 
 /// With `VICTORY_METAL_ROOT_KEEP=1` and `VICTORY_METAL_CORE_WAIT=1`: the
@@ -3643,7 +3653,7 @@ mod tests {
     #[test]
     fn the_wraps_lock_reads_line_ends_with_the_kept_root_views_when_they_are_kept() {
         let reads = [[[0u64; 4]; 2]; reads_from::COUNT];
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 5])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [0; 6])));
         assert!(
             line.ends_with(
                 "wraps or spans went 0.0 times a frame; root views kept between lists (VICTORY_METAL_ROOT_KEEP=2): found 3000 a \
@@ -3655,9 +3665,9 @@ mod tests {
         );
         // `VICTORY_ARGS_LEAN=3` and `=check`: the places worked out from a wrap's range, said only when there are any.
         assert!(!line.contains("worked out"), "{line}");
-        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0, 2])));
+        let line = wraps_reads_text(10, reads, [0; 2], [0; 4], [0; 2], Some((2, [30_000, 3000, 7, 125, 40, 15], [20_000, 5000, 3, 0, 2, 4])));
         assert!(
-            line.ends_with("checked against the lookup: the same place 500 a frame, the same but for a pair's id given since 2 in all, another object over the same memory 3 in all, another place in the same object or an object that went 0 in all (given is counted with VICTORY_METAL_CORE_WAIT=1)")
+            line.ends_with("checked against the lookup: the same place 500 a frame, the same but for a pair's id given since 2 in all, another object over the same memory 3 in all, the object went while it was compared (the stamp another after the lookup) 4 in all, another place in the same object or an object that went, the stamp the same 0 in all (given is counted with VICTORY_METAL_CORE_WAIT=1)")
                 && line.contains("(VICTORY_ARGS_LEAN=3, check): given 2000 a frame"),
             "{line}"
         );
