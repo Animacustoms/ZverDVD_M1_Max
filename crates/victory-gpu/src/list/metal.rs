@@ -185,6 +185,11 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
+    /// mac (`VICTORY_WIRE_OVERLAY`, `crate::metal::wire_overlay`): the wire draws it recorded, drawn again
+    /// after the next upscale in submission order (`metal::queue`).
+    pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
+    /// mac (`VICTORY_WIRE_OVERLAY`): it ends with an upscale; the wires kept so far are drawn over its output.
+    pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -671,6 +676,14 @@ pub(crate) fn upscale(this: This, asked: &Upscale) -> Result<[[u64; 3]; 5], &'st
     }
     let mut done = Err("the list has no recording");
     with(this, |r| done = r.upscale(asked));
+    // mac (`VICTORY_WIRE_OVERLAY`): a segment that ends with an upscale the wires are drawn after is closed
+    // here, outside `with`: that has put what the segment pinned back into it by now (closed inside, the
+    // segment would go without its pins, which would then lie in the next one).
+    with_state(this, |r| {
+        if r.current.wire_replay.is_some() {
+            r.close_with(Vec::new());
+        }
+    });
     done
 }
 
@@ -717,6 +730,25 @@ impl Recording {
         }
         let bytes: Vec<u8> = asked.constants.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.current.stream.upscale(handles, &bytes);
+        // mac (`VICTORY_WIRE_OVERLAY`): the wires kept so far are drawn over the output right after this
+        // upscale, in submission order (`metal::queue`), so before any pass recorded after it in this
+        // list: the segment ends here (closed by the caller, once this call's pins are back in it). Only
+        // with a plain 2D depth texture a shader may read and an output a shader may read and write.
+        let wire_replay = crate::metal::wire_overlay::on()
+            && textures[1].as_ref().is_some_and(|d| d.kind == kind::TWO && d.usage & 1 != 0 && d.resource_id != 0)
+            && textures[4].as_ref().is_some_and(|o| o.usage & 3 == 3);
+        if wire_replay && let Some(d) = &textures[1] {
+            let c = &asked.constants;
+            self.current.wire_replay = Some(crate::metal::wire_overlay::Target {
+                dst: handles[4],
+                depth_resource_id: d.resource_id,
+                input: [c[0], c[1]],
+                output: [c[2], c[3]],
+                jitter: [f32::from_bits(c[4]), f32::from_bits(c[5])],
+                reversed: c[8] & 2 != 0,
+                near: f32::from_bits(c[16]),
+            });
+        }
         self.current.keep.extend(textures.into_iter().flatten());
         Ok(said)
     }
@@ -2315,6 +2347,28 @@ impl Recording {
         self.bind_draw_rects(None)
     }
 
+    /// mac (`VICTORY_WIRE_OVERLAY`, one load of the pipeline's flag without it; from WinMac 0e60f97): keeps
+    /// a wire draw of `p` (its non-fragment arguments as just bound, and the draw `emit` records) on this
+    /// segment, to be drawn again after the upscale. The draw itself stays in the G-buffer. Call right
+    /// after the draw was bound (`stage_args` hold its arguments) and only for a draw that is not pulled.
+    /// The title addresses in the copy are resolved again at its replay, and what they name is pinned
+    /// then, as for any recorded command (the list's own pins hold them until the segment has run).
+    fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
+        let Some(overlay) = p.wire.clone() else {
+            return;
+        };
+        let heaps = self.heap_handles();
+        let mut s = crate::metal::Stream::default();
+        for (stage, args, fixes) in &self.stage_args[..p.stages.len().min(self.stage_args.len())] {
+            if *stage != RenderStage::Fragment {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
+        }
+        emit(&mut s);
+        self.current.wire_captures.push(Arc::new(crate::metal::wire_overlay::Capture { overlay, raster: p.raster, viewports: self.viewports.clone(), stream: s }));
+    }
+
     /// [`Recording::bind_draw`] for a mesh draw; `pullable`: the draw has a
     /// shape the pull path takes (direct with groups in x alone, indirect
     /// with one record and no count). Also whether it is recorded as a
@@ -3148,7 +3202,8 @@ impl Recording {
             return;
         };
         self.rect_draw = geometry.is_some() && self.rectangles_by_vertices();
-        let bound = self.bind_draw().is_some();
+        let bound_pipeline = self.bind_draw();
+        let bound = bound_pipeline.is_some();
         if std::mem::take(&mut self.rect_draw) {
             if bound && vertices >= 3 && instances > 0 {
                 self.current.stream.draw(3, 0, vertices / 3 * 6, instances, first_instance);
@@ -3159,6 +3214,10 @@ impl Recording {
                 None => {
                     self.current.stream.draw(kind, first, vertices, instances, first_instance);
                     self.repeat_at_parts(|s| s.draw(kind, first, vertices, instances, first_instance));
+                    // mac (`VICTORY_WIRE_OVERLAY`): a wire's draw is kept for after the upscale.
+                    if let Some(p) = bound_pipeline {
+                        self.capture_wire(p, &|s: &mut crate::metal::Stream| s.draw(kind, first, vertices, instances, first_instance));
+                    }
                 }
             }
         }
@@ -3211,7 +3270,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
+        if let Some(bound_pipeline) = r.bind_draw() {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -3229,6 +3288,8 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     };
                     draw(&mut r.current.stream);
                     r.repeat_at_parts(draw);
+                    // mac (`VICTORY_WIRE_OVERLAY`): a wire's draw is kept for after the upscale.
+                    r.capture_wire(bound_pipeline, &draw);
                 }
             }
         }
@@ -3249,6 +3310,13 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
                 r.merge_args();
             }
             r.current.stream.draw_mesh([x, y, z], p.threads);
+            // mac (`VICTORY_WIRE_OVERLAY`): a wire's mesh draw is kept for after the upscale (not a pulled
+            // one: its arguments are its pull variant's).
+            if !pulled {
+                r.capture_wire(p, &|s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads));
+            } else if p.wire.is_some() {
+                crate::metal::wire_overlay::pulled();
+            }
         }
     });
 }

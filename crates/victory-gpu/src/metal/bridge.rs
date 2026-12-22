@@ -19,7 +19,12 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 37;
+pub(crate) const ABI: u64 = 38;
+
+/// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
+/// coverage fragment program in place of the title's; not kept in the pipeline archive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]

@@ -22,6 +22,9 @@ pub(crate) mod poolheap;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
 pub(crate) mod pages;
+// mac: overhead wires drawn again at the output's size after the upscale (`VICTORY_WIRE_OVERLAY`, off by default).
+#[cfg(windows)]
+pub(crate) mod wire_overlay;
 pub(crate) mod queue;
 pub(crate) mod barrier_stats;
 pub(crate) mod clear_stats;
@@ -404,6 +407,48 @@ impl Metal {
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
         self.render_pipeline_as(first, fragment, targets, inputs, None)
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`, `wire_overlay`; from WinMac 0e60f97): a vertex (or, with `mesh`, a
+    /// mesh) program (a DXIL container carrying its root signature) with the library's wire coverage
+    /// fragment program (kind flag [`bridge::WIRE_OVERLAY`]): one `R16Float` target with additive
+    /// blending, no depth.
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        let one = 1; // MTLBlendFactorOne
+        let mut colors = [0; 8];
+        colors[0] = format::mtl::R16_FLOAT;
+        let mut blend = [0; 8];
+        blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        let mut a = bridge::GraphicsArgs {
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            first: first.as_ptr() as u64,
+            first_len: first.len() as u64,
+            geometry: 0,
+            geometry_len: 0,
+            fragment: 0,
+            fragment_len: 0,
+            colors,
+            depth: 0,
+            stencil: 0,
+            samples: 1,
+            alpha_to_coverage: 0,
+            topology,
+            blend,
+            inputs: 0,
+            input: [VertexInput::default(); 16],
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; the container outlives the call.
+        unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        if a.ok != 1 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.handle)
     }
 
     /// `VICTORY_METAL_NOBOUNDS_PS` (series 3's C2): the render pipeline
@@ -896,6 +941,10 @@ impl Metal {
             }
             // mac (`VICTORY_UNWRAP_BATCH=1`): mapped views gone in two steps, and the exclusive takes for them.
             if let Some(line) = memory::unwrap_batch_line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_WIRE_OVERLAY`): the wires kept and drawn again, and the pipelines taken for wires.
+            if let Some(line) = wire_overlay::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_LIGHT_SETS`, log only): what the light's chains read and write, and where they meet.

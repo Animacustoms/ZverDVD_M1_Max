@@ -382,6 +382,14 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac (`VICTORY_WIRE_OVERLAY`): wires no upscale drew this frame go, unless work held behind a wait may
+    // still bring its upscale.
+    if super::wire_overlay::on()
+        && let Ok(s) = STATE.try_lock()
+        && s.held.is_empty()
+    {
+        super::wire_overlay::presented();
+    }
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
     // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
@@ -582,6 +590,8 @@ fn pump(s: &mut State) {
         let _held = crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::Submission);
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
+            // mac (`VICTORY_WIRE_OVERLAY`): its wire draws, kept in submission order.
+            super::wire_overlay::submitted(&segment.wire_captures);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(super::Stream::BARRIER_WORD);
@@ -627,6 +637,29 @@ fn pump(s: &mut State) {
                     keep_bytes.push(b);
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
+                }
+                any_commands = true;
+            }
+            // mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): the wires kept so far, drawn over the output
+            // of the upscale this segment ends with. Their title addresses are resolved now and pinned with
+            // the submission's own.
+            if let Some(target) = segment.wire_replay
+                && let Some(mut overlay) = super::wire_overlay::replay(&super::wire_overlay::take(), &target)
+            {
+                let _from = super::memory::ReadsFrom::submission();
+                let (resolved, pins) = super::memory::collecting(|| {
+                    overlay.resolved(|va, len, root_view| if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) })
+                });
+                o.pins.extend_from(pins);
+                if any_commands {
+                    batch_words.push(super::Stream::BARRIER_WORD);
+                }
+                if let Some((w, b)) = resolved {
+                    batch_words.extend_from_slice(&w);
+                    keep_bytes.push(b);
+                } else {
+                    batch_words.extend_from_slice(overlay.sealed());
+                    keep_bytes.push(overlay.into_bytes());
                 }
                 any_commands = true;
             }

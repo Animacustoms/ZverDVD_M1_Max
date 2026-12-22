@@ -147,7 +147,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 37
+#define ABI 38
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5396,9 +5396,208 @@ static void rb_say(void)
             "(made since the last line %llu), set in place of the first %llu times\n",
             atomic_load(&rb_n), atomic_exchange(&rb_made, 0), atomic_exchange(&rb_sets, 0));
 }
+// VICTORY_WIRE_OVERLAY (victory-gpu `metal/wire_overlay.rs`; from WinMac 0e60f97, GPL-3.0, which names earlier
+// GPL-3.0-or-later projects as its source): overhead wires drawn again at the output's size after the temporal upscale.
+//
+// make_graphics with kind flag WIRE_OVERLAY_KIND builds the title's vertex or mesh program with the coverage fragment
+// program below in place of the title's: it tests the scene depth (the nearest of the 4 texels around the pixel, at
+// `(position - offset) * scale`; reversed when flags bit 0, else forward with k an absolute bias) and writes a
+// coverage weight, faded with view distance near / z when fade > 0. Its arguments are the fragment root arguments
+// (buffer 2). K_WIRE_RESOLVE then darkens the upscaled output by the coverage. (Bit 34 is K_BARRIER_BUFFERS in a
+// barrier's header: another command's flags, no meeting.)
+#define WIRE_OVERLAY_KIND (1ull << 34)
+
+static const char *WIRE_OVERLAY_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct WireIn { float4 pos [[position]]; };\n"
+    "struct WireArgs { depth2d<float, access::read> depth; float2 scale; float2 offset;\n"
+    "    float k; float near_z; float fade; float weight; uint flags; uint pad; };\n"
+    "fragment half4 victory_wire_overlay(WireIn in [[stage_in]], constant WireArgs &a [[buffer(2)]]) {\n"
+    "    bool rev = (a.flags & 1u) != 0u;\n"
+    "    float2 ip = (in.pos.xy - a.offset) * a.scale - 0.5f;\n"
+    "    int2 base = int2(floor(ip));\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    float nearest = rev ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 t = uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi));\n"
+    "        float d = a.depth.read(t);\n"
+    "        nearest = rev ? max(nearest, d) : min(nearest, d);\n"
+    "    }\n"
+    "    float z = in.pos.z;\n"
+    "    if (rev ? (z * a.k < nearest) : (z > nearest + a.k)) discard_fragment();\n"
+    "    float w = a.weight;\n"
+    "    if (a.fade > 0.0f && z > 0.0f) w *= saturate((a.fade - a.near_z / z) / (0.5f * a.fade));\n"
+    "    return half4(half(w), 0.0h, 0.0h, 0.0h);\n"
+    "}\n";
+
+static id<MTLFunction> wire_overlay_fragment(char *err, size_t errlen)
+{
+    static id<MTLFunction> fn;
+    static dispatch_once_t once;
+    static char why[200];
+    dispatch_once(&once, ^{
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion3_1;
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_OVERLAY_SOURCE) options:o error:&e];
+        fn = lib ? [lib newFunctionWithName:@"victory_wire_overlay"] : nil;
+        if (!fn) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+    });
+    if (!fn) snprintf(err, errlen, "%s", why);
+    return fn;
+}
+
+// The overlay's render pipeline: `first` (a vertex program, or a mesh program when `mesh`) with the coverage fragment
+// program, one R16Float target with additive blending (the caller's colors[0] and blend[0]), no depth. Built directly,
+// never through the pipeline archive.
+static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, int mesh, u64 topology, const u64 threads[3],
+                                                        u64 color, u64 blend, char *err, size_t errlen)
+{
+    id<MTLFunction> fragment = wire_overlay_fragment(err, errlen);
+    if (!fragment) return nil;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+    void (^target)(MTLRenderPipelineColorAttachmentDescriptor *) = ^(MTLRenderPipelineColorAttachmentDescriptor *c) {
+        c.pixelFormat = (MTLPixelFormat)color;
+        c.blendingEnabled = blend & 1;
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(blend >> 1 & 31);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(blend >> 6 & 31);
+        c.rgbBlendOperation = (MTLBlendOperation)(blend >> 11 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(blend >> 14 & 31);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(blend >> 19 & 31);
+        c.alphaBlendOperation = (MTLBlendOperation)(blend >> 24 & 7);
+        c.writeMask = (MTLColorWriteMask)(blend >> 27 & 15);
+    };
+    if (!mesh) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = first;
+        d.fragmentFunction = fragment;
+        target(d.colorAttachments[0]);
+        d.rasterSampleCount = 1;
+        d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)topology;
+        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    } else {
+        MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+        d.meshFunction = first;
+        d.fragmentFunction = fragment;
+        target(d.colorAttachments[0]);
+        d.rasterSampleCount = 1;
+        u64 n = threads[0] * (threads[1] ? threads[1] : 1) * (threads[2] ? threads[2] : 1);
+        if (n) d.maxTotalThreadsPerMeshThreadgroup = n;
+        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
+    }
+    if (!pipeline) snprintf(err, errlen, "wire overlay pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+    return pipeline;
+}
+
+// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage, blending in tone-mapped (Reinhard,
+// v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the title's tone mapping. The
+// output is a float format (ours after the sharpening: RGBA16Float), or RGB9E5 packed in R32Uint.
+static const char *WIRE_RESOLVE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct P { uint2 size; float gain; float pad; float4 color; };\n"
+    "static inline float3 blend_wire(float3 v, float3 target, float c) {\n"
+    "    float3 d = min(v, target);\n"
+    "    float3 vt = max(v, float3(0.0f));\n"
+    "    float3 tv = vt / (1.0f + vt);\n"
+    "    float3 td = max(d, float3(0.0f)) / (1.0f + max(d, float3(0.0f)));\n"
+    "    float3 tm = mix(tv, min(tv, td), c);\n"
+    "    return min(v, tm / max(1.0f - tm, 1e-4f));\n"
+    "}\n"
+    "static inline float3 unpack_rgb9e5(uint v) {\n"
+    "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
+    "    return float3(float(v & 511u), float((v >> 9u) & 511u), float((v >> 18u) & 511u)) * s;\n"
+    "}\n"
+    "static inline uint pack_rgb9e5(float3 v) {\n"
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
+    "    float max_c = max(c.r, max(c.g, c.b));\n"
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
+    "    float denom = exp2(float(exp_shared - 24));\n"
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n"
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
+    "}\n"
+    "kernel void wire_resolve(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = saturate(float(cov.read(p).r) * a.gain);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float4 v = dst.read(p);\n"
+    "    v.rgb = blend_wire(v.rgb, a.color.rgb, c);\n"
+    "    dst.write(v, p);\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = saturate(float(cov.read(p).r) * a.gain);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "    v = blend_wire(v, a.color.rgb, c);\n"
+    "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n";
+
+static float wire_f32(u64 bits) { uint32_t b = (uint32_t)bits; float f; memcpy(&f, &b, 4); return f; }
+
+struct wire_resolve_params { uint32_t size[2]; float gain, pad; float color[4]; };
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    static id<MTLComputePipelineState> pipelines[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
+        NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [lib newFunctionWithName:names[i]];
+            if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!pipelines[i]) fprintf(stderr, "victory_metal: wire overlay resolve (%s): %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return pipelines[packed ? 1 : 0];
+}
+
+// K_WIRE_RESOLVE's operands `o`: coverage texture, output texture, width | height << 32, gain | 0, red | green,
+// blue | 0 (float bits). Encoded on `compute`; 1 when dispatched.
+static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> dst, const u64 *o)
+{
+    if (!cov || !dst) return 0;
+    // The outputs it knows: RGB9E5 packed in R32Uint (the upscaler's with VICTORY_METAL_UPSCALER_PACK=bits), or a float format.
+    const MTLPixelFormat f = dst.pixelFormat;
+    if (f != MTLPixelFormatR32Uint && f != MTLPixelFormatRGBA16Float && f != MTLPixelFormatRGBA32Float && f != MTLPixelFormatRG11B10Float) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) fprintf(stderr, "victory_metal: wire overlay resolve: an output of format %lu is left as it is\n", (unsigned long)f);
+        return 0;
+    }
+    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(f == MTLPixelFormatR32Uint);
+    if (!pipeline) return 0;
+    struct wire_resolve_params wp = {
+        { (uint32_t)(o[2] & 0xffffffffull), (uint32_t)(o[2] >> 32) },
+        wire_f32(o[3] & 0xffffffffull), 0.0f,
+        { wire_f32(o[4] & 0xffffffffull), wire_f32(o[4] >> 32), wire_f32(o[5] & 0xffffffffull), 0.0f },
+    };
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:cov atIndex:0];
+    [compute setTexture:dst atIndex:1];
+    [compute setBytes:&wp length:sizeof(wp) atIndex:0];
+    [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    return 1;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // VICTORY_WIRE_OVERLAY: the title's first program with the coverage fragment program (kind bit 34).
+    const int wire = (a->kind & WIRE_OVERLAY_KIND) != 0;
+    a->kind &= ~WIRE_OVERLAY_KIND;
     // VICTORY_METAL_NOBOUNDS_PS: a second without the pixel program's bounds checks (kind bit 0x10).
     const int rb_second = (a->kind & 0x10) != 0;
     const u64 rb_of = rb_second ? a->handle : 0, rb_program = rb_second ? a->threads[0] : 0;
@@ -5414,6 +5613,20 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, 0, a->err, sizeof(a->err), &json);
+        // VICTORY_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
+        if (wire) {
+            if (!first || (a->kind != 1 && a->kind != 2)) {
+                if (first) SAY(a->err, "wire overlay: graphics kind %llu", a->kind);
+                return 0;
+            }
+            if (a->kind == 2) three(json, "num_threads", a->threads);
+            id<MTLRenderPipelineState> wire_pipeline = wire_overlay_pipeline(first, a->kind == 2, a->topology, a->threads, a->colors[0], a->blend[0], a->err, sizeof(a->err));
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!wire_pipeline) return 0;
+            a->handle = hand_out(wire_pipeline);
+            a->ok = 1;
+            return 0;
+        }
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -5707,6 +5920,8 @@ enum {
                      // context's number, largest render w h, largest output w h; then, for what follows the
                      // upscaler, the camera's near and far planes, vertical field of view and the frame's time
                      // in ms as float bits: 20 dwords, of which the upscaling reads the first 16)
+    K_WIRE_RESOLVE = 30, // VICTORY_WIRE_OVERLAY (`wire_resolve` below): coverage texture, output texture,
+                     // width | height << 32, gain | 0, red | green, blue | 0 (float bits)
 };
 
 // Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
@@ -9416,6 +9631,7 @@ static NTSTATUS submit(void *p)
             if (!bpx_open && kind != K_PASS && kind != K_END_PASS)
                 bpx_between |= kind == K_BARRIER ? 1u
                              : kind == K_DISPATCH || kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_CLEAR_UAV || kind == K_UPSCALE
+                               || kind == K_WIRE_RESOLVE
                                || (kind == K_INDIRECT && len == 17 && o[0] == 2) ? 2u
                              : kind == K_COPY || kind == K_FILL || kind == K_UPLOAD || kind == K_DOWNLOAD || kind == K_COPY_TEXTURE ? 4u : 8u;
             if (gt_cur && gt_cur->kind == 1 && render
@@ -11074,6 +11290,17 @@ static NTSTATUS submit(void *p)
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
                 if (mq_on) mq_note(MQ_DIRECT, o[0] * o[1] * o[2], o[3] * o[4] * o[5]);
+                break;
+            }
+            case K_WIRE_RESOLVE: {
+                // VICTORY_WIRE_OVERLAY: the upscaled output darkened by the wires' coverage.
+                if (len != 7) { ok = 0; break; }
+                if (!o[0] || !o[1]) break;
+                compute_cause = ENC_CLEAR_UAV;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (wire_resolve(compute, TOBJ(o[0]), TOBJ(o[1]), o)) compute_dirty = 0;
                 break;
             }
             case K_SYNC_DEPTH: {

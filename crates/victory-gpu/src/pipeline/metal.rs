@@ -41,6 +41,9 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// mac (`VICTORY_WIRE_OVERLAY`): opaque scene geometry the title draws with conservative
+    /// rasterization ([`scene_wire`]): overhead wires and the like, drawn again after the upscale.
+    pub(crate) scene_wire: bool,
 }
 
 /// A title pipeline on Metal.
@@ -81,6 +84,57 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline's overlay variant ([`WireOverlay`]); none for any
+    /// other pipeline, and without the switch.
+    pub(crate) wire: Option<Arc<WireOverlay>>,
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline's variant with the library's coverage fragment program
+/// in place of the title's pixel program (one `R16Float` target with additive blending, no depth), made
+/// with the pipeline (not at its first replay: that is inside a submission, under the queue's lock, where
+/// a build of tens of milliseconds would hold every submission; a review's finding). Shared with the wire
+/// draws kept for a replay (`crate::metal::wire_overlay::Capture`), which may outlive the title's
+/// pipeline: a draw is replayed after the upscale, a frame's work held behind a wait later still, and the
+/// title may release the pipeline meanwhile (both reviews' finding). Buried when the last of them goes.
+pub(crate) struct WireOverlay {
+    pub(crate) handle: Handle,
+}
+
+impl Drop for WireOverlay {
+    // Command buffers in flight may still use it: released frames on, as a pipeline's own.
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.handle);
+    }
+}
+
+/// Stencil operations a second draw of the same geometry repeats harmlessly: keep, zero, replace.
+fn replay_safe_stencil(f: &D3D12_DEPTH_STENCILOP_DESC) -> bool {
+    [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|op| matches!(op.0, 1..=3))
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`; the rule is WinMac's, 0e60f97): whether a pipeline draws opaque scene
+/// geometry with conservative rasterization: at least three colour targets and a depth target, no
+/// blending, and stencil off or only replay-safe ([`replay_safe_stencil`]). Apple GPUs have no
+/// conservative rasterization, so a wire thinner than a pixel of the render size loses most of its
+/// pixels there.
+fn scene_wire(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> bool {
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let d = &g.depth;
+    g.rasterizer.ConservativeRaster.0 != 0
+        && g.targets.NumRenderTargets >= 3
+        && g.depth_format.0 != 0
+        && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
+        && (0..(g.targets.NumRenderTargets as usize).min(8)).all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`, log only with it): pipelines made that the rule takes for wires, and of
+/// them those left out (a program that writes memory or a heap or has root UAVs, an input layout, a
+/// geometry program, a merged variant).
+static WIRE_PIPELINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (taken for wires, of them left out) so far.
+pub(crate) fn wire_pipelines() -> [u64; 2] {
+    [WIRE_PIPELINES[0].load(Ordering::Relaxed), WIRE_PIPELINES[1].load(Ordering::Relaxed)]
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -263,6 +317,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        scene_wire: scene_wire(g, &blend, stencil_on),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -367,6 +422,7 @@ impl MetalPipeline {
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
+                    wire: None,
                     raster: Raster::default(),
                     layout,
                     stages,
@@ -480,7 +536,38 @@ impl MetalPipeline {
         }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        // mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline with no input layout and no geometry program, whose
+        // programs write no memory, heap or root UAV (counters are not scene geometry), and that is no merged
+        // variant, gets its overlay variant here. Counted either way while the switch is on.
+        let mut raster = raster;
+        let mut wire = None;
+        if raster.scene_wire && crate::metal::wire_overlay::on() {
+            let writes = stages.iter().any(|(s, _)| s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty()));
+            WIRE_PIPELINES[0].fetch_add(1, Ordering::Relaxed);
+            let left_out = writes || !inputs.is_empty() || geometry.is_some() || merged;
+            let mut why = if left_out { "left out" } else { "kept" };
+            if !left_out {
+                let started = std::time::Instant::now();
+                match m.wire_overlay_pipeline(&containers[0], is_mesh, targets.topology) {
+                    Ok(handle) => {
+                        note_graphics(shaders, handle, "wires' coverage after the upscale", merged);
+                        tracing::info!(?shaders, mesh = is_mesh, build_ms = started.elapsed().as_millis() as u64, "VICTORY_WIRE_OVERLAY: overlay pipeline made");
+                        wire = Some(Arc::new(WireOverlay { handle }));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "VICTORY_WIRE_OVERLAY: overlay pipeline refused");
+                        why = "its overlay pipeline was refused";
+                    }
+                }
+            }
+            if wire.is_none() {
+                WIRE_PIPELINES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::info!(?shaders, why, writes, inputs = inputs.len(), "VICTORY_WIRE_OVERLAY: a pipeline of conservative rasterization over the scene's targets");
+        }
+        raster.scene_wire = wire.is_some();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+            wire,
             compute: false,
             mesh: is_mesh,
             handle: pipeline.handle,
@@ -803,6 +890,7 @@ impl PullPipeline {
             handle: compute.handle,
             threads: compute.threads,
             depth: 0,
+            wire: None,
             raster: Raster::default(),
             layout,
             stages: vec![(pull, Visibility::All)],
@@ -983,6 +1071,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         handle: p.handle,
         threads: p.threads,
         depth: 0,
+        wire: None,
         raster: Raster::default(),
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
