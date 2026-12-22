@@ -99,14 +99,19 @@ pub(super) struct Rush {
     /// While the scenario waits to begin: when its next line is due (us).
     wait_line_at: Option<u64>,
     /// The scenario's short presses going on, one a watched control ([`WATCHED`]).
-    presses: [Option<Press>; 2],
+    presses: [Option<Press>; 3],
 }
 
 /// The controls whose presses are short in the scenario: the D-pad's right
 /// (the detonation: one script tick) and the right trigger (a shot: 0.14 s).
-const WATCHED: [&str; 2] = ["D-pad right", "right trigger"];
+/// And X, a C4 charge's button (about half a second): two charges at the
+/// crossing were not placed in a run of 22 December, and whether the title
+/// had their buttons in its readings was not in the log.
+const WATCHED: [&str; 3] = ["D-pad right", "right trigger", "X (a C4 charge)"];
 const DPAD_RIGHT: u32 = 1 << 9;
-/// Presses longer than this are not said (us): they are not the ones at risk.
+const PAD_X: u32 = 1 << 4;
+/// Presses longer than this are not said (us): they are not the ones at
+/// risk. (A charge's button is said whatever its length.)
 const SHORT: u64 = 400_000;
 
 /// A press of the scenario's as the input side and the title saw it.
@@ -174,7 +179,7 @@ pub(super) fn at_the_read() -> bool {
 /// The line of a press that ended at `now`; `None` for a long one.
 fn said(what: &str, press: Press, now: u64) -> Option<String> {
     let held = now.saturating_sub(press.began);
-    (held <= SHORT).then(|| {
+    (held <= SHORT || what == WATCHED[2]).then(|| {
         let first = match press.first_read {
             Some(at) => format!("the first {:.1} ms after our poll saw it", at.saturating_sub(press.began) as f64 / 1e3),
             None => "NONE: the title did not see this press".to_owned(),
@@ -251,7 +256,7 @@ impl Rush {
                     return None;
                 }
                 self.real += u64::from(real);
-                self.watch(now, [pad.buttons & DPAD_RIGHT != 0, pad.right_trigger > 0.5]);
+                self.watch(now, [pad.buttons & DPAD_RIGHT != 0, pad.right_trigger > 0.5, pad.buttons & PAD_X != 0]);
                 Some(PadState {
                     buttons: pad.buttons,
                     left_trigger: pad.left_trigger,
@@ -311,7 +316,7 @@ impl Rush {
 
     /// A poll of ours while the scenario drives: which watched controls are
     /// down. A press that ends is said, if it was short.
-    fn watch(&mut self, now: u64, down: [bool; 2]) {
+    fn watch(&mut self, now: u64, down: [bool; 3]) {
         for (i, down) in down.into_iter().enumerate() {
             match (&mut self.presses[i], down) {
                 (Some(press), true) => press.polls += 1,
@@ -429,9 +434,9 @@ mod tests {
     fn a_short_press_says_whether_the_title_read_it() {
         let mut rush = Rush::default();
         let ms = 1_000;
-        rush.watch(100 * ms, [true, false]);
+        rush.watch(100 * ms, [true, false, false]);
         rush.title_read(103 * ms);
-        rush.watch(108 * ms, [true, false]);
+        rush.watch(108 * ms, [true, false, false]);
         rush.title_read(170 * ms);
         let press = rush.presses[0].expect("down");
         assert_eq!((press.polls, press.reads, press.first_read), (2, 2, Some(103 * ms)));
@@ -439,13 +444,20 @@ mod tests {
             said(WATCHED[0], press, 180 * ms).as_deref(),
             Some("rush: input: a press of D-pad right for 80 ms by our polls (2 of them): the title's gamepad readings that carried it: 2 (the first 3.0 ms after our poll saw it)")
         );
-        rush.watch(180 * ms, [false, true]);
+        rush.watch(180 * ms, [false, true, true]);
         assert!(rush.presses[0].is_none() && rush.presses[1].is_some());
         // The trigger's press ends with no reading of the title's in it.
         let lost = rush.presses[1].expect("down");
         assert!(said(WATCHED[1], lost, 250 * ms).unwrap().ends_with("that carried it: 0 (NONE: the title did not see this press)"));
         // A reading while nothing is down counts for nothing; a long press is not said.
-        rush.watch(250 * ms, [false, false]);
+        // A charge's button is said however long it was held, with the readings that carried it.
+        rush.title_read(240 * ms);
+        let charge = rush.presses[2].expect("down");
+        assert_eq!(
+            said(WATCHED[2], charge, 180 * ms + SHORT + 130 * ms).as_deref(),
+            Some("rush: input: a press of X (a C4 charge) for 530 ms by our polls (1 of them): the title's gamepad readings that carried it: 1 (the first 60.0 ms after our poll saw it)")
+        );
+        rush.watch(250 * ms, [false, false, false]);
         rush.title_read(260 * ms);
         assert!(rush.presses.iter().all(Option::is_none));
         assert_eq!(said(WATCHED[0], press, 100 * ms + SHORT + 1), None);
