@@ -2376,7 +2376,14 @@ impl Recording {
     /// render pipeline is the one set, and the draw has the compute form's
     /// arguments (`Stream::pull_args`) in place of the mesh stage's.
     fn bind_mesh(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
-        self.bind_draw_with(None, pullable)
+        self.bind_draw_with(None, pullable, false)
+    }
+
+    /// [`Recording::bind_mesh`] for a direct draw (`DispatchMesh`), the kind [`Recording::capture_wire`]
+    /// keeps. mac (`VICTORY_WIRE_OVERLAY=1`): a pipeline with an overlay variant is not pulled then
+    /// ([`may_pull`]), so its draw has the mesh stage's own arguments and is kept.
+    fn bind_mesh_direct(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        self.bind_draw_with(None, pullable, true)
     }
 
     /// `VICTORY_METAL_MESH_PULL`: the bound mesh pipeline's pull variant, if
@@ -2414,20 +2421,22 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_with(expand, false).map(|(p, _)| p)
+        self.bind_draw_with(expand, false, false).map(|(p, _)| p)
     }
 
+    /// `direct`: a direct mesh draw ([`Recording::bind_mesh_direct`]).
     fn bind_draw_with(
         &mut self,
         expand: Option<(u32, u32)>,
         pullable: bool,
+        direct: bool,
     ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
         let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute) else {
             // mac: counted for the frame line (`skipped_unmade`, `skipped_refused`).
             crate::pipeline::note_left_out(self.pipeline as This);
             return None;
         };
-        let pull = if pullable && p.mesh { self.pull_variant() } else { None };
+        let pull = if may_pull(pullable, p.mesh, direct, p.wire.is_some()) { self.pull_variant() } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles_lean();
         // (Tests: what is kept is what would be found.)
@@ -3244,6 +3253,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
     with(this, |r| r.draw(vertices, instances, first, first_instance));
 }
 
+/// Whether a draw may run as its pipeline's pull variant (`VICTORY_METAL_MESH_PULL`): a mesh draw of
+/// the shape the pull takes (`pullable`). mac (`VICTORY_WIRE_OVERLAY=1`): but for a direct draw of a
+/// pipeline that has an overlay variant (`wire`: only with that switch): pulled, its arguments would be
+/// the compute form's and its vertices would live in the scratch ring for its own pass alone, so it
+/// could not be kept and drawn again after the upscale (an owner's run of 22 December: the title's wires
+/// are 218 to 278 direct mesh draws a frame of one pipeline, all pulled, none kept). An indirect draw is
+/// pulled as ever: none is kept.
+fn may_pull(pullable: bool, mesh: bool, direct: bool, wire: bool) -> bool {
+    pullable && mesh && !(direct && wire)
+}
+
 /// Where in a pixel the draws of `VICTORY_METAL_LIGHT_TILES` are repeated: the
 /// `n` x `n` places from edge to edge, without its middle, which the draw
 /// itself has.
@@ -3300,7 +3320,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     super::count_masked(this);
     with(this, |r| {
-        if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1 && x <= 65535).filter(|(p, _)| p.mesh) {
+        if let Some((p, pulled)) = r.bind_mesh_direct(y == 1 && z == 1 && x <= 65535).filter(|(p, _)| p.mesh) {
             // mac: a direct draw gets its merged arguments too, so the bridge
             // can run a run of them as one draw (`merge_direct`). Groups in x
             // alone: the merged grid is one-dimensional.
@@ -3311,7 +3331,8 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             }
             r.current.stream.draw_mesh([x, y, z], p.threads);
             // mac (`VICTORY_WIRE_OVERLAY`): a wire's mesh draw is kept for after the upscale (not a pulled
-            // one: its arguments are its pull variant's).
+            // one: its arguments are its pull variant's; a wire pipeline's direct draw is not pulled,
+            // `may_pull`, so the count of those stays 0).
             if !pulled {
                 r.capture_wire(p, &|s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads));
             } else if p.wire.is_some() {
@@ -4839,6 +4860,20 @@ mod tests {
         assert_eq!(first_blend(true), [1.0; 4]);
         assert_eq!(first_blend(false), [0.0; 4]);
         assert_eq!(Recording::default().blend, [0.0; 4], "without the switch, as before");
+    }
+
+    /// `VICTORY_WIRE_OVERLAY=1`: a direct mesh draw of a pipeline with an overlay variant is not pulled
+    /// (it is kept instead); without a variant (so without the switch) every draw is pulled as before,
+    /// and an indirect one is with it too.
+    #[test]
+    fn a_wire_pipelines_direct_mesh_draw_is_not_pulled() {
+        for direct in [false, true] {
+            assert!(may_pull(true, true, direct, false), "no overlay variant: as before");
+            assert!(!may_pull(false, true, direct, false) && !may_pull(true, false, direct, false), "as before");
+            assert!(!may_pull(false, true, direct, true) && !may_pull(true, false, direct, true));
+        }
+        assert!(!may_pull(true, true, true, true), "a wire pipeline's direct draw");
+        assert!(may_pull(true, true, false, true), "its indirect draw: not kept, so pulled as ever");
     }
 
     /// Texture copies as the recorder records them, run on the GPU (under
