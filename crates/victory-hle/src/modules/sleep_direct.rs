@@ -11,9 +11,11 @@
 //! `Sleep(0)` does nothing else. On macOS a yield with every core busy
 //! depresses the thread's priority for up to a scheduler quantum (10 ms),
 //! real-time threads included. The source measured the title's mixer's
-//! `Sleep(2)` at exactly 10.0 ms again and again under CPU load. Here the
-//! title also waits for its reads in a loop of `Sleep(1)` (a review of
-//! 22 December): a sleep of 1 ms that takes 10 is a wait ten times as long.
+//! `Sleep(2)` at exactly 10.0 ms again and again under CPU load. Here, by
+//! a review of the image of 22 December, the title's loop that waits for
+//! its reads spins without a sleep and sleeps 1 ms only where a lock is
+//! busy (that the function it calls there is `Sleep` was not checked): what
+//! the title's sleeps of 1 ms really take, `log` says.
 //!
 //! With the switch a timed sleep is a wait with a time limit on an event
 //! nobody sets (no yield on the way), and `Sleep(0)` on an audio thread
