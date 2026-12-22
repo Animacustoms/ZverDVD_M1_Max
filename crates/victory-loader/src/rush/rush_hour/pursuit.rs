@@ -105,7 +105,7 @@ pub(super) fn hold_moments() -> impl Iterator<Item = f32> {
 /// for the charges at the crossing, at `t`, with `used` of them counted by
 /// the title: `HOLD_AFTER` after the moment of the first one not counted
 /// yet, from then until the source's check at `REDRAW` (the caller gives
-/// the wait 4 s in all), as for the charges by the car.
+/// the wait 3 s in all), as for the charges by the car.
 ///
 /// Why (a run of 22 December): the first button at 78.10 s reached the
 /// title and no charge was counted; its repeat was counted at 81.62 s, the

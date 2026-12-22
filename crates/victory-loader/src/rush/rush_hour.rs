@@ -60,8 +60,12 @@ const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
 // (And for the player on his feet before each of the two bursts, 2 s each:
 // an explosion sometimes throws him down; `pursuit::Stance`.)
-// (And for the charges at the crossing, 4 s in all: `pursuit::crossing_hold`.)
-const HOLD_MOST_OF: [f32; 7] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2., 4.];
+// (And for the charges at the crossing, 3 s in all, the owner's word of 22
+// December: `pursuit::crossing_hold`. One button the title does not count
+// takes 2.9 s of it, the repeat's 2.4 s and the count; the charges after it
+// then go by the schedule with no wait, and by the times of that day's run
+// the third is still counted 1.9 s before the source's check.)
+const HOLD_MOST_OF: [f32; 7] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2., 3.];
 const HOLD_FOR: [&str; 7] = [
     "the boarding",
     "the C4 charges",
@@ -153,6 +157,8 @@ fn rush_hour_a_long_tick_neither_ends_a_wait_nor_steps_over_it() {
     assert_eq!(held_at(Some(after), after, after + 0.13, pursuit::hold_moments(), crossing), Some((after, 6)));
     counted.set(1);
     assert_eq!(held_at(Some(after), after, after + 0.13, pursuit::hold_moments(), crossing), None);
+    // The crossing's wait may take 3 s in all (the owner's word), a limit of its own.
+    assert_eq!((HOLD_MOST_OF[6], HOLD_FOR[6]), (3., "the C4 charges at the crossing"));
 }
 
 /// mac: where to walk to get to the driver's door from `at`. The car stands
