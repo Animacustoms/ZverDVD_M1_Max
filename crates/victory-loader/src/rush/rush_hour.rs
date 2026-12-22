@@ -38,6 +38,55 @@ const BOARDING_CUTOFF: f32 = 15.4;
 // mac: how long the entry waits for the title to say the player sprints no
 // more (from `APPROACH_SPRINT_END`); then it is pressed as the source does.
 const SPRINT_WAIT_END: f32 = 14.2;
+// mac: the last sprint (from 11.1 s) ends this far from the driver's door,
+// if that comes before its time (`APPROACH_SPRINT_END`). In four runs of
+// 22 December the title went on saying "sprinting" for about 1.5 s of the
+// game's time after the sprint was let go, 2.9 to 3.3 m from the door: in
+// one of them the player, told to stand, ran 2.3 m past the door and ended
+// behind the car. 1.5 s at the 4.5 m/s he is moved at is 6.75 m.
+const SPRINT_OFF: f32 = 7.;
+// mac (`VICTORY_RUSH_CLOCK=game` alone): where the schedule waits for the
+// boarding, and for how long at most in all. Before the last moment a press
+// is taken while none was made (the player is still on his way to the
+// door), and before the drive while he is not in the car yet (the entry is
+// playing). The wait is taken out of the scenario's seconds
+// (`clock::Clock::hold`) and said, so the counted part stays 150 s of them.
+const HOLD_UNPRESSED: f32 = BOARDING_CUTOFF - 0.1;
+const HOLD_ENTRY: f32 = DEPARTURE - 0.1;
+const HOLD_MOST: f32 = 6.;
+
+/// mac: the moment of the schedule to hold at, at `t`, while the player is
+/// not in the car (`pressed`: the entry's button has been pressed).
+fn boarding_hold(t: f32, pressed: bool) -> Option<f32> {
+    if !pressed && t >= HOLD_UNPRESSED {
+        Some(HOLD_UNPRESSED)
+    } else if pressed && t >= HOLD_ENTRY {
+        Some(HOLD_ENTRY)
+    } else {
+        None
+    }
+}
+
+/// mac: where to walk to get to the driver's door from `at`. The car stands
+/// nose to the north with the driver's door on its west side; the player
+/// comes down that side from the north. Past the door and not out on the
+/// driver's side (behind the car, or close along it), the straight way to
+/// the door is through the car's corner (a run of 22 December ended there,
+/// at the boot): first out to the west of the door's line, then to the door.
+fn door_route(at: [f32; 3]) -> [f32; 3] {
+    if at[1] < DOOR[1] - 1. && at[0] > DOOR[0] - 0.6 {
+        [DOOR[0] - 1.3, at[1].max(DOOR[1] - 2.6), DOOR[2]]
+    } else {
+        DOOR
+    }
+}
+
+/// mac: whether `at` is at the driver's door: in the source's reach of it,
+/// and not on the car's side of the door's line (the boot is 2.9 m from the
+/// door, out of reach; this says it by the side as well).
+fn at_the_door(at: [f32; 3]) -> bool {
+    distance(at, DOOR) <= 1.35 && at[0] <= DOOR[0] + 0.6
+}
 const DEPARTURE: f32 = DRIVE as f32 - 0.2;
 const PARK: f32 = EXIT as f32 - 0.4;
 const STOP: [f32; 3] = [-446.9, -149., 2.2];
@@ -474,6 +523,8 @@ struct LookStick {
     vault: Option<f32>,
     boarding: Option<f32>,
     retrying: bool,
+    // mac: the last sprint was ended by the distance to the door (`SPRINT_OFF`).
+    walking: bool,
 }
 
 impl LookStick {
@@ -512,7 +563,7 @@ impl LookStick {
         if self.boarding.is_none()
             && !sprinting
             && (APPROACH_SPRINT_END..BOARDING_CUTOFF).contains(&t)
-            && distance(at, DOOR) <= 1.35
+            && at_the_door(at)
         {
             self.boarding = Some(t);
             tracing::info!(t, ?at, "Rush hour: pressing Y at the driver's door");
@@ -597,13 +648,22 @@ fn walk(
             velocity(n, ped, 0., 0.);
         }
     } else if stick.boarding.is_none() && t < BOARDING_CUTOFF {
+        // mac: past the door, round the car's corner (`door_route`).
         let to = if t >= APPROACH_SPRINT_END {
-            DOOR
+            door_route(at)
         } else {
             on_foot(t + 0.35)
         };
         let (dx, dy) = (to[0] - at[0], to[1] - at[1]);
-        let running = (-6.65..4.1).contains(&t) || (11.1..APPROACH_SPRINT_END).contains(&t);
+        // mac: the last sprint ends by the distance to the door too (`SPRINT_OFF`).
+        if !stick.walking && t >= 11.1 && distance(at, DOOR) <= SPRINT_OFF {
+            stick.walking = true;
+            if t < APPROACH_SPRINT_END {
+                reset_movement(n, ped);
+                tracing::info!(t, ?at, from_door = distance(at, DOOR), "Rush hour: the sprint ends by the distance to the door");
+            }
+        }
+        let running = (-6.65..4.1).contains(&t) || ((11.1..APPROACH_SPRINT_END).contains(&t) && !stick.walking);
         let scale = (dx.hypot(dy) / if running { 6. } else { 4.5 })
             .max(0.35)
             .recip();
@@ -658,6 +718,10 @@ pub(super) struct Run {
     last_game: Option<f32>,
     stood: f32,
     stood_in_all: (f32, u32),
+    // mac (`VICTORY_RUSH_CLOCK=game`): the schedule's holds for the boarding:
+    // seconds in all, and the one going on (its moment, the sum before it).
+    held: f32,
+    holding: Option<(f32, f32)>,
     last: f32,
     next_check: f32,
     settled: Option<Instant>,
@@ -699,6 +763,8 @@ impl Run {
             last_game: None,
             stood: 0.,
             stood_in_all: (0., 0),
+            held: 0.,
+            holding: None,
             last: -WARMUP,
             next_check: -WARMUP,
             settled: None,
@@ -887,10 +953,40 @@ impl Run {
         // schedule, the step the pad and the driver get, and what the caller
         // cuts the counted part by.
         let now = started.read();
-        let elapsed = now.elapsed;
-        let t = elapsed - WARMUP;
+        let (mut elapsed, mut t) = (now.elapsed, now.elapsed - WARMUP);
         traffic(n);
         let first = self.car.expect("the car is ready");
+        // mac (`VICTORY_RUSH_CLOCK=game` alone): the schedule waits for the
+        // boarding (`boarding_hold`): while the player is not in the car the
+        // scenario's seconds stand at the moment, `HOLD_MOST` s in all at
+        // most; then the schedule goes on as the source's ("Missed the
+        // driver's seat" where he is not in by the drive).
+        if started.by_the_game() && t < DRIVE as f32 {
+            let [a, b] = self.ped;
+            let pressed = self.stick.boarding.is_some();
+            let waits = boarding_hold(t, pressed)
+                .filter(|_| self.held < HOLD_MOST)
+                .filter(|_| call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) != first);
+            match waits {
+                Some(moment) => {
+                    let more = (t - moment).clamp(0., HOLD_MOST - self.held);
+                    if let Some(clock) = &mut self.started {
+                        clock.hold(more);
+                    }
+                    (elapsed, t) = (elapsed - more, t - more);
+                    if self.holding.is_none() {
+                        self.holding = Some((moment, self.held));
+                        tracing::info!(t = moment, pressed, "rush: schedule held: the player is not in the car yet ({HOLD_MOST} s in all at most; VICTORY_RUSH_CLOCK=game)");
+                    }
+                    self.held += more;
+                }
+                None => {
+                    if let Some((moment, before)) = self.holding.take() {
+                        tracing::info!(t = moment, seconds = self.held - before, in_all = self.held, "rush: schedule goes on after a hold for the boarding");
+                    }
+                }
+            }
+        }
         let car = if t >= APPROACH {
             self.getaway
                 .filter(|id| flag(n, Native::DoesEntityExist, id))
@@ -1133,6 +1229,43 @@ fn rush_hour_boarding_waits_for_the_door_and_presses_once() {
     assert!(!stick.enter_car(13.9, DOOR, false));
     assert!(!stick.enter_car(14.1, DOOR, false));
     assert!(!LookStick::default().enter_car(15.4, DOOR, false));
+}
+
+// mac: the places of the runs of 22 December. Past the door, close along the
+// car or behind it, the way is first out to the west of the door's line; the
+// button is pressed at the door alone, never behind the car.
+#[test]
+fn rush_hour_boarding_goes_round_the_cars_corner_and_presses_at_the_door_alone() {
+    // Coming down the driver's side from the north, and at the door: straight to it.
+    assert_eq!(door_route([-794.46, -15.18, 2.68]), DOOR);
+    assert_eq!(door_route([-794.04, -17.6, 2.65]), DOOR);
+    // Run past along the car (t3, 14.0 s) and behind it (t3 at 15.0 s, t4): out to the west first.
+    for past in [[-794.47, -19.63, 2.66], [-793.02, -19.86, 2.64], [-793.7, -19.7, 2.6]] {
+        let to = door_route(past);
+        assert_eq!((to[0], to[1]), (DOOR[0] - 1.3, past[1]), "{past:?}");
+        assert!(!at_the_door(past));
+        assert!(!LookStick::default().enter_car(14.5, past, false));
+    }
+    // Once out on the driver's side: to the door.
+    assert_eq!(door_route([-795.1, -19.6, 2.66]), DOOR);
+    // Far to the south the way out also comes back north.
+    assert_eq!(door_route([-794., -23., 2.6])[1], DOOR[1] - 2.6);
+    // Where the two runs that got in pressed.
+    assert!(at_the_door([-794.04, -17.6, 2.65]) && at_the_door([-794.53, -16.15, 2.67]));
+    // In reach by the distance, but on the car's side of the door's line.
+    assert!(!at_the_door([DOOR[0] + 0.9, DOOR[1], DOOR[2]]));
+}
+
+// mac: the schedule's holds for the boarding: before the last moment a press
+// is taken while none was made, before the drive while the entry plays.
+#[test]
+fn rush_hour_schedule_holds_where_the_boarding_is_late() {
+    assert_eq!(boarding_hold(15.2, false), None);
+    assert_eq!(boarding_hold(15.31, false), Some(HOLD_UNPRESSED));
+    assert_eq!(boarding_hold(15.31, true), None);
+    assert_eq!(boarding_hold(17.69, true), None);
+    assert_eq!(boarding_hold(17.72, true), Some(HOLD_ENTRY));
+    assert!(HOLD_UNPRESSED < BOARDING_CUTOFF && HOLD_ENTRY < DEPARTURE);
 }
 
 // mac: no entry starts while the title says the player sprints; it starts on

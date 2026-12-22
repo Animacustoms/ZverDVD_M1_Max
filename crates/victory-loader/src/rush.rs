@@ -674,13 +674,17 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
 /// frame=N"; after it, how long the counted part was by each clock
 /// (`wall_s`, `game_s`: with `VICTORY_RUSH_CLOCK=game` it is 150 s of the
 /// game's and longer by the wall clock, so windows of runs by different
-/// clocks are not to be compared second for second).
+/// clocks are not to be compared second for second), and `held_s`: how long
+/// the schedule waited for the boarding inside it (the game's clock alone;
+/// both lengths hold it, the scenario's 150 s do not).
 fn say_end(frame: u32, from: Option<clock::Reading>, to: Option<clock::Reading>) {
-    let (wall_s, game_s) = match (from, to) {
-        (Some(from), Some(to)) => (Some(to.wall - from.wall), to.game.zip(from.game).map(|(to, from)| to - from)),
-        _ => (None, None),
+    let (wall_s, game_s, held_s) = match (from, to) {
+        (Some(from), Some(to)) => {
+            (Some(to.wall - from.wall), to.game.zip(from.game).map(|(to, from)| to - from), Some(to.held - from.held))
+        }
+        _ => (None, None, None),
     };
-    tracing::info!(wall_s, game_s, "rush: measuring end frame={frame}");
+    tracing::info!(wall_s, game_s, held_s, "rush: measuring end frame={frame}");
 }
 
 impl State {
