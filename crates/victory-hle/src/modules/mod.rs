@@ -30,6 +30,9 @@ pub mod net;
 pub mod priority;
 pub mod read_stats;
 pub mod rpcrt4;
+/// mac (`VICTORY_SLEEP_DIRECT=audio|1|log`, off by default; from WinMac
+/// ab1d7f8): the title's `Sleep` without Wine's yield.
+pub mod sleep_direct;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
@@ -99,6 +102,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if victory_loader::amd::wake_mode() {
         victory_gpu::fence::on_moved(victory_loader::amd::fence_moved);
+    }
+    // mac (`VICTORY_SLEEP_DIRECT=audio|1|log`; from WinMac ab1d7f8): the
+    // title's Sleep is this module's only with the switch; without it the
+    // import goes to the host as ever.
+    #[cfg(windows)]
+    if sleep_direct::on() {
+        all.push(sleep_direct::module());
     }
     // `VICTORY_METAL_FRAME_THREAD=1` (log only): those waits by thread.
     #[cfg(windows)]

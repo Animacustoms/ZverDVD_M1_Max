@@ -309,6 +309,8 @@ struct State {
     scene_set: bool,
     /// mac: the counted part's lines said (1: its begin, 2: its end too).
     marks: u8,
+    /// mac: both clocks at the counted part's begin, for its end's line.
+    counted_from: Option<clock::Reading>,
     /// mac (`VICTORY_RUSH_SETTLE`): the extra wait's line is said.
     settling: bool,
 }
@@ -668,6 +670,23 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
     STATUS.store(FAILED, Ordering::Release);
 }
 
+/// mac: the line at the counted part's end. As before, "rush: measuring end
+/// frame=N"; after it, how long the counted part was by each clock
+/// (`wall_s`, `game_s`: with `VICTORY_RUSH_CLOCK=game` it is 150 s of the
+/// game's and longer by the wall clock, so windows of runs by different
+/// clocks are not to be compared second for second), and `held_s`: how long
+/// the schedule waited for the boarding inside it (the game's clock alone;
+/// both lengths hold it, the scenario's 150 s do not).
+fn say_end(frame: u32, from: Option<clock::Reading>, to: Option<clock::Reading>) {
+    let (wall_s, game_s, held_s) = match (from, to) {
+        (Some(from), Some(to)) => {
+            (Some(to.wall - from.wall), to.game.zip(from.game).map(|(to, from)| to - from), Some(to.held - from.held))
+        }
+        _ => (None, None, None),
+    };
+    tracing::info!(wall_s, game_s, held_s, "rush: measuring end frame={frame}");
+}
+
 impl State {
     /// mac (`VICTORY_RUSH=scene`): once the player is there and the world
     /// has been shown for 3 s (as a run waits before it prepares), the clock
@@ -752,12 +771,12 @@ impl State {
                         tracing::info!(frame, "rush: warmup started");
                     }
                     Ok(rush_hour::Step::Playing(t)) if t >= WARMUP + DURATION + COOLDOWN => {
-                        run.release(n);
-                        STATUS.store(COMPLETE, Ordering::Release);
                         if self.marks < 2 {
                             self.marks = 2;
-                            tracing::info!("rush: measuring end frame={frame}");
+                            say_end(frame, self.counted_from, run.clocks());
                         }
+                        run.release(n);
+                        STATUS.store(COMPLETE, Ordering::Release);
                         tracing::info!(frame, "rush: complete");
                         return Ok(());
                     }
@@ -765,11 +784,12 @@ impl State {
                         STATUS.store(MEASURING, Ordering::Release);
                         if self.marks == 0 {
                             self.marks = 1;
+                            self.counted_from = run.clocks();
                             tracing::info!("rush: measuring begin frame={frame}");
                         }
                         if self.marks == 1 && t >= WARMUP + DURATION {
                             self.marks = 2;
-                            tracing::info!("rush: measuring end frame={frame}");
+                            say_end(frame, self.counted_from, run.clocks());
                         }
                     }
                     Err(e) => {

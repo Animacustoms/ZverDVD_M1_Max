@@ -247,6 +247,8 @@ pub extern "system" fn XApuEnqueueCommand(
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    // mac (`VICTORY_SLEEP_DIRECT`; one load without it): an audio thread of the title's.
+    super::sleep_direct::mark_audio_thread();
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
@@ -404,6 +406,8 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     if handle.is_null() {
         return 0;
     }
+    // mac (`VICTORY_SLEEP_DIRECT`; one load without it): the title's mixer.
+    super::sleep_direct::mark_audio_thread();
     // SAFETY: a connection from `XApuConnect`.
     let state = lock(unsafe { &*handle });
     if !total.is_null() {

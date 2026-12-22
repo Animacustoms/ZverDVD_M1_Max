@@ -54,11 +54,11 @@ use std::time::Instant;
 pub const SWITCH: &str = "VICTORY_RUSH_CLOCK";
 
 /// The title's game timer (its time in ms is the first word).
-pub(super) const GAME_TIMER: usize = 0x0abb_ef40;
+pub(crate) const GAME_TIMER: usize = 0x0abb_ef40;
 /// The instruction that hands that timer to the timer update, in the
 /// frame's caller: `lea rcx, [rip + 0x89987f8]`. Compared before the timer
 /// is trusted.
-pub(super) const GAME_TIMER_SITE: (usize, [u8; 7]) = (0x0222_6741, [0x48, 0x8d, 0x0d, 0xf8, 0x87, 0x99, 0x08]);
+pub(crate) const GAME_TIMER_SITE: (usize, [u8; 7]) = (0x0222_6741, [0x48, 0x8d, 0x0d, 0xf8, 0x87, 0x99, 0x08]);
 
 /// Whether the bytes at [`GAME_TIMER_SITE`] were as expected ([`super::install`]).
 static GAME_TIMER_FOUND: AtomicBool = AtomicBool::new(false);
@@ -106,15 +106,21 @@ pub(super) struct Clock {
     /// Where the title's game timer is, and its time at the start (ms);
     /// `None` where the timer was not found (then only the wall clock).
     game: Option<(usize, u32)>,
+    /// How long the schedule was held in all (s): with the game's clock the
+    /// scenario's seconds are the timer's less this ([`Clock::hold`]).
+    held: f32,
 }
 
 /// Both clocks at a tick, in seconds from the start.
 #[derive(Clone, Copy)]
 pub(super) struct Reading {
-    /// The scenario's seconds: by the clock asked for.
+    /// The scenario's seconds: by the clock asked for (with the game's, less
+    /// what the schedule was held).
     pub(super) elapsed: f32,
     pub(super) wall: f32,
     pub(super) game: Option<f32>,
+    /// What the schedule was held so far (s).
+    pub(super) held: f32,
 }
 
 impl Clock {
@@ -124,7 +130,20 @@ impl Clock {
         // SAFETY: a word of the title's data, inside the image whose build
         // and whose bytes at the timer's update were checked at the start.
         let game = GAME_TIMER_FOUND.load(Ordering::Acquire).then(|| (at, unsafe { (at as *const u32).read_volatile() }));
-        Self { kind: kind(), wall: Instant::now(), game }
+        Self { kind: kind(), wall: Instant::now(), game, held: 0. }
+    }
+
+    /// Whether the scenario's seconds are the title's game timer's.
+    pub(super) fn by_the_game(&self) -> bool {
+        self.kind == Kind::Game && self.game.is_some()
+    }
+
+    /// Holds the schedule for `seconds` more (the game's clock alone): the
+    /// scenario's seconds fall that much behind the timer from here on.
+    pub(super) fn hold(&mut self, seconds: f32) {
+        if self.by_the_game() {
+            self.held += seconds.max(0.);
+        }
     }
 
     pub(super) fn read(&self) -> Reading {
@@ -134,11 +153,12 @@ impl Clock {
         Reading {
             // (`game` without the timer does not come to here: the scenario is not installed then.)
             elapsed: match (self.kind, game) {
-                (Kind::Game, Some(game)) => game,
+                (Kind::Game, Some(game)) => game - self.held,
                 _ => wall,
             },
             wall,
             game,
+            held: self.held,
         }
     }
 }
@@ -178,8 +198,8 @@ mod tests {
         // A timer of our own stands in for the title's: 12.5 s of the game.
         let mut timer: u32 = 40_000;
         let at = &raw mut timer as usize;
-        let game = Clock { kind: Kind::Game, wall: Instant::now(), game: Some((at, 40_000)) };
-        let wall = Clock { kind: Kind::Wall, ..game };
+        let game = Clock { kind: Kind::Game, wall: Instant::now(), game: Some((at, 40_000)), held: 0. };
+        let mut wall = Clock { kind: Kind::Wall, ..game };
         let none = Clock { kind: Kind::Game, game: None, ..game };
         // SAFETY: our own word, alive to the end of the test.
         unsafe { (at as *mut u32).write_volatile(52_500) };
@@ -189,5 +209,14 @@ mod tests {
         assert_eq!(w.game, Some(12.5));
         assert_eq!(w.elapsed, w.wall);
         assert_eq!((n.elapsed, n.game), (n.wall, None));
+        // A hold: the scenario's seconds fall behind the game timer by it;
+        // the timer's own reading stays; the wall clock is not held.
+        let mut held = game;
+        held.hold(1.5);
+        held.hold(-3.);
+        let h = held.read();
+        assert_eq!((h.elapsed, h.game, h.held), (11., Some(12.5), 1.5));
+        wall.hold(2.);
+        assert_eq!((wall.read().held, wall.by_the_game(), held.by_the_game()), (0., false, true));
     }
 }
