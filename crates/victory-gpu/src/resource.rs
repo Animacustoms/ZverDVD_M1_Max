@@ -747,6 +747,21 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
 
+/// mac (`VICTORY_XMEM_BATCH`): the same for every range of one copy of page
+/// mappings at once, `(to, from, len)` each, in the call's order; `None`:
+/// not this way (the switch is off, or the call is not one it takes), and
+/// the ranges go one by one as ever.
+pub type PageMapperMany = fn(&[(u64, u64, u64)]) -> Option<bool>;
+static PAGE_MAPPER_MANY: std::sync::OnceLock<PageMapperMany> = std::sync::OnceLock::new();
+
+pub fn use_page_mapper_many(mapper: PageMapperMany) {
+    let _ = PAGE_MAPPER_MANY.set(mapper);
+}
+
+pub(crate) fn page_mapper_many() -> Option<PageMapperMany> {
+    PAGE_MAPPER_MANY.get().copied()
+}
+
 /// Allocation attributes for resource memory: allocator id, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only

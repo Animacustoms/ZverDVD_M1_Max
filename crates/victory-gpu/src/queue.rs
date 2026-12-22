@@ -1102,7 +1102,40 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    for b in batches.into_iter().flatten() {
+    // mac (`VICTORY_XMEM_BATCH`; one load without it): every range of the
+    // call handed over at once, in the call's order, one page at many
+    // addresses as a range an address. `None` from the mapper (the switch
+    // is off, or the call is not one it takes), or a range that the loop
+    // below would refuse: the loop below, as ever.
+    let many = crate::resource::page_mapper_many().and_then(|many| {
+        let mut all: Vec<(u64, u64, u64)> = Vec::new();
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let mut at = b.destination;
+            for r in ranges {
+                let len = u64::from(r.count) * PAGE;
+                let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+                let source = pool + u64::from(r.start) * PAGE;
+                match r.kind {
+                    0 if inside(r.count) => all.push((at, source, len)),
+                    1 if inside(1) => all.extend((0..u64::from(r.count)).map(|k| (at + k * PAGE, source, PAGE))),
+                    2 => all.push((at, 0, len)),
+                    3 => {}
+                    _ => return None,
+                }
+                at += len;
+            }
+        }
+        many(&all)
+    });
+    if let Some(done) = many {
+        ok = done;
+    }
+    for b in batches.into_iter().flatten().filter(|_| many.is_none()) {
         if b.ranges.is_null() {
             continue;
         }

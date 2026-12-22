@@ -37,9 +37,18 @@ pub const COPY_STRETCH: usize = 1;
 pub const COPY_ONE_PAGE: usize = 2;
 pub const COPY_UNMAP: usize = 3;
 pub const COPY_SETTLE: usize = 4;
-const KINDS: usize = 5;
-const KIND_NAMES: [&str; KINDS] =
-    ["scatter", "copy, a stretch", "copy, one page at many addresses", "copy, unmap", "copy, the settle before"];
+/// A whole copy of page mappings gone by portions (`VICTORY_XMEM_BATCH`):
+/// its ranges are not told apart then; its runs are the portions.
+pub const COPY_PORTIONS: usize = 5;
+const KINDS: usize = 6;
+const KIND_NAMES: [&str; KINDS] = [
+    "scatter",
+    "copy, a stretch",
+    "copy, one page at many addresses",
+    "copy, unmap",
+    "copy, the settle before",
+    "copy, by portions",
+];
 
 /// A pause of the title's with a system pause of kind 2: its number, when it
 /// began and when it ended (`None`: it is on).
@@ -182,6 +191,7 @@ thread_local! {
     static SPANS: Cell<u32> = const { Cell::new(0) };
     static INNER: Cell<u64> = const { Cell::new(0) };
     static CUTS: Cell<u32> = const { Cell::new(0) };
+    static TAKES: Cell<u32> = const { Cell::new(0) };
     static LISTS: Cell<Lists> = const {
         Cell::new(Lists { bins: [[0; 16]; 2], sum: [0; 2], most: [0; 2], count: [0; 2] })
     };
@@ -209,6 +219,10 @@ pub fn stop(span: Option<Span>, part: Part) {
         parts[part as usize] += own;
         spent.set(parts);
     });
+    // (How many times the slots' lock was taken alone in the call.)
+    if matches!(part, Part::Building) {
+        TAKES.with(|n| n.set(n.get() + 1));
+    }
     INNER.with(|inner| inner.set(outer + whole));
 }
 
@@ -241,6 +255,8 @@ struct Sum {
     lists: Lists,
     /// Views longer than what went, taken out whole with the rest put back.
     views_cut: u64,
+    /// Takes of the slots' lock alone.
+    takes: u64,
 }
 
 impl Sum {
@@ -288,6 +304,9 @@ impl Sum {
             ms(self.total.saturating_sub(self.parts.iter().sum())),
             ms(self.spans * span_ns)
         );
+        if self.takes != 0 {
+            let _ = write!(text, "; the slots' lock taken alone {} times", self.takes);
+        }
         if self.views_cut != 0 {
             let _ = write!(text, "; {} views longer than what went were taken out whole and the rest put back", self.views_cut);
         }
@@ -348,6 +367,7 @@ pub fn call(kind: usize) -> Option<Call> {
     INNER.with(|inner| inner.set(0));
     LISTS.with(|lists| lists.set(Lists::default()));
     CUTS.with(|n| n.set(0));
+    TAKES.with(|n| n.set(0));
     Some(Call { kind, began: Instant::now() })
 }
 
@@ -386,16 +406,19 @@ impl Call {
                 }
                 all.pause = pause;
             }
-            let (lists, views_cut) = (LISTS.with(Cell::get), u64::from(CUTS.with(Cell::get)));
+            let (lists, views_cut, takes) =
+                (LISTS.with(Cell::get), u64::from(CUTS.with(Cell::get)), u64::from(TAKES.with(Cell::get)));
             if pause != 0 {
                 let sum = &mut all.in_pause.entry(thread).or_default()[self.kind];
                 sum.add_share(by_runs, pages, runs, total, parts, spans, share);
                 sum.lists.add(&lists);
                 sum.views_cut += views_cut;
+                sum.takes += takes;
             }
             all.window[self.kind].add(by_runs, pages, runs, total, parts, spans);
             all.window[self.kind].lists.add(&lists);
             all.window[self.kind].views_cut += views_cut;
+            all.window[self.kind].takes += takes;
             let since = *all.since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(5) {
                 let window = std::mem::take(&mut all.window);
