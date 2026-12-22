@@ -721,6 +721,55 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     all
 }
 
+/// mac (`VICTORY_PLANE_PROBE=1`, off by default; log only): what the title
+/// writes about each plane it presents, beside the resources: the step from
+/// one plane's description to the next, as found, and the word at +40 of
+/// each. For HDR output, which is not done here yet: by another port of the
+/// same console interface (Florida Driving Sim ab50149, GPL-3.0-or-later:
+/// its `queue.rs`) a plane is 72 bytes and that word its colour space, 12
+/// for HDR10 (BT.2020, PQ); with HDR off both planes are expected to say 0.
+/// Whether ours is laid out so is what this says, before anything is built
+/// on it. `read`: eight bytes of the title's memory, `None` where there are
+/// none. Gives the step (`None`: one plane, or none found) and the words.
+fn plane_layout(planes: u32, base: usize, read: impl Fn(usize) -> Option<u64>) -> (Option<usize>, Vec<Option<u32>>) {
+    if planes == 0 || base == 0 {
+        return (None, Vec::new());
+    }
+    let listed = |at: usize| read(at + 8).is_some_and(|count| (1..=16).contains(&(count as u32))) && read(at + 16).is_some_and(|r| r != 0);
+    let step = (planes > 1)
+        .then(|| read(base))
+        .flatten()
+        .and_then(|token| (24..=256).step_by(8).find(|&o| read(base + o) == Some(token) && listed(base + o)));
+    let count = if step.is_some() { planes.min(4) as usize } else { 1 };
+    let words = (0..count).map(|k| read(base + k * step.unwrap_or(0) + 40).map(|word| word as u32)).collect();
+    (step, words)
+}
+
+/// [`plane_layout`]'s line, when it changes (a few lines a run).
+#[cfg(windows)]
+fn log_plane_layout(planes: u32, plane: *const Plane) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_PROBE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let read = |at: usize| {
+        let mut b = [0u8; 8];
+        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
+    };
+    let now = (planes, plane_layout(planes, plane as usize, read));
+    static LAST: std::sync::Mutex<Option<(u32, (Option<usize>, Vec<Option<u32>>))>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() != Some(&now) {
+        tracing::info!(
+            planes,
+            step = ?now.1.0,
+            words_at_40 = ?now.1.1,
+            "plane probe: the title's plane descriptions (VICTORY_PLANE_PROBE=1; the step between planes as found, 72 expected; the word at +40 of each, its colour space by another port: 0 SDR, 12 HDR10)"
+        );
+        *last = Some(now);
+    }
+}
+
 /// Logs what the title presents whenever it changes: each plane's
 /// resources as (width, height, host format) (#15: the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
@@ -902,6 +951,9 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     let found = plane_resources(planes, plane_parameters);
+    // mac (`VICTORY_PLANE_PROBE=1`, log only; one load without it).
+    #[cfg(windows)]
+    log_plane_layout(planes, plane_parameters);
     #[cfg(windows)]
     let shown = shown_plane(&found);
     #[cfg(windows)]
@@ -1237,6 +1289,30 @@ static NEWER_FUNCTIONS: Table<48> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_PLANE_PROBE`): the step between two planes' descriptions
+    /// is found by the frame token and a list after it, and the word at +40
+    /// of each plane is read; one plane has no step; memory that is not
+    /// there gives no word.
+    #[test]
+    fn the_plane_probe_finds_the_step_and_the_words() {
+        // Two planes of 72 bytes at 0x1000: token 7, one resource each, colour space 0 and 12.
+        let memory = |at: usize| -> Option<u64> {
+            Some(match at {
+                0x1000 | 0x1048 => 7,
+                0x1008 | 0x1050 => 1,
+                0x1010 | 0x1058 => 0x9000,
+                0x1028 => 0,
+                0x1070 => 0xdead_0000_0000_000c,
+                0x2000.. => return None,
+                _ => 0,
+            })
+        };
+        assert_eq!(plane_layout(2, 0x1000, memory), (Some(72), vec![Some(0), Some(12)]));
+        assert_eq!(plane_layout(1, 0x1000, memory), (None, vec![Some(0)]));
+        assert_eq!(plane_layout(2, 0x3000, memory), (None, vec![None]));
+        assert_eq!(plane_layout(0, 0x1000, memory), (None, vec![]));
+    }
     use crate::object::slot;
 
     /// Which plane gets shown: the one `VICTORY_PRESENT_PLANE` names when
