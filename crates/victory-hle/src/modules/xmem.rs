@@ -928,7 +928,11 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 }
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the wait, for a page mapping's line.
+    let span = victory_gpu::map_time::start();
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::PageTable);
+    physical
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1430,8 +1434,298 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    // mac (`VICTORY_XMEM_STATS=1`, log only; one load without it): what the
+    // call takes (`scatter_stats`).
+    let began = scatter_stats::on().then(std::time::Instant::now);
+    // (And where its time goes, with the copies of mappings: `victory_gpu::map_time`.)
+    let timed = victory_gpu::map_time::call(victory_gpu::map_time::SCATTER);
+    let by_runs = n > 1 && scatter_batch::mode() != scatter_batch::Mode::Off;
+    let done = scatter(addresses, n, pages);
+    if let Some(began) = began {
+        // SAFETY: the title's `n` addresses and, unless null, `n` pages (read again, for the count alone).
+        let runs = unsafe { scatter_stats::runs(addresses, n, pages) };
+        if let Some(timed) = timed {
+            timed.end(n, runs, by_runs);
+        }
+        scatter_stats::note(n, runs, pages.is_null(), began.elapsed());
+    }
+    done
+}
+
+/// mac (`VICTORY_XMEM_STATS=1`, off by default; log only): the title's
+/// scatter mappings, a line every 5 s with one.
+///
+/// A pause of the world of 22 December stood in this call (the pause
+/// watch's looks at the stack of the thread that held the title's read
+/// lock): one page at a time, each unmapped and mapped with the graphics
+/// side's lock taken alone. The line says how many calls, how many pages a
+/// call (half of the calls have that many or fewer; the most), how many
+/// runs those pages would make if pages that follow one another, at
+/// addresses that follow one another, went as one piece (what mapping by
+/// runs could save), the time in the calls in all, and the longest. The
+/// waits for the graphics side's lock are in its own line ("building
+/// holds").
+mod scatter_stats {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_XMEM_STATS").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("VICTORY_XMEM_STATS=1: the title's scatter mappings of physical pages, a line every 5 s with one");
+            }
+            on
+        })
+    }
+
+    /// The runs `n` scatter entries make: an entry goes on a run when its
+    /// address and its page number both follow the entry before by one page.
+    ///
+    /// # Safety
+    /// `addresses` holds `n` addresses and `pages`, unless null, `n` page numbers.
+    pub(super) unsafe fn runs(addresses: *const *mut c_void, n: usize, pages: *const usize) -> usize {
+        if addresses.is_null() || n == 0 {
+            return 0;
+        }
+        // SAFETY: the caller's promise.
+        let (addresses, pages) = unsafe {
+            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
+        };
+        runs_of(addresses.iter().map(|a| *a as usize), pages)
+    }
+
+    pub(super) fn runs_of(addresses: impl Iterator<Item = usize>, pages: Option<&[usize]>) -> usize {
+        let mut before: Option<(usize, usize)> = None;
+        let mut runs = 0;
+        for (i, address) in addresses.enumerate() {
+            let page = pages.map_or(0, |pages| pages[i]);
+            let follows = before.is_some_and(|(a, p)| {
+                address == a + super::PAGE && if p == 0 { page == 0 } else { page == p + 1 }
+            });
+            runs += usize::from(!follows);
+            before = Some((address, page));
+        }
+        runs
+    }
+
+    /// Calls by the pages in them: bin `b` holds calls of `2^b` pages and up to twice that.
+    const BINS: usize = 24;
+    static BY_PAGES: [AtomicU64; BINS] = [const { AtomicU64::new(0) }; BINS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static UNMAPS: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    static TOOK_NS: AtomicU64 = AtomicU64::new(0);
+    static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
+    static LINE_AT: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note(pages: usize, runs: usize, unmap: bool, took: Duration) {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        UNMAPS.fetch_add(u64::from(unmap), Ordering::Relaxed);
+        PAGES.fetch_add(pages as u64, Ordering::Relaxed);
+        RUNS.fetch_add(runs as u64, Ordering::Relaxed);
+        MOST.fetch_max(pages as u64, Ordering::Relaxed);
+        BY_PAGES[(pages.max(1).ilog2() as usize).min(BINS - 1)].fetch_add(1, Ordering::Relaxed);
+        TOOK_NS.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        LONGEST_NS.fetch_max(took.as_nanos() as u64, Ordering::Relaxed);
+        let due = LINE_AT.load(Ordering::Relaxed);
+        if now >= due + 5_000 && LINE_AT.compare_exchange(due, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let take = |n: &AtomicU64| n.swap(0, Ordering::Relaxed);
+            let by_pages: Vec<u64> = BY_PAGES.iter().map(take).collect();
+            tracing::info!("{}", line(take(&CALLS), take(&UNMAPS), take(&PAGES), take(&RUNS), take(&MOST), &by_pages, take(&TOOK_NS), take(&LONGEST_NS)));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn line(calls: u64, unmaps: u64, pages: u64, runs: u64, most: u64, by_pages: &[u64], took_ns: u64, longest_ns: u64) -> String {
+        let mut seen = 0;
+        let half = by_pages
+            .iter()
+            .position(|n| {
+                seen += n;
+                seen * 2 >= calls
+            })
+            .unwrap_or(0);
+        format!(
+            "xmem scatter: {calls} calls ({unmaps} of them unmap), {pages} pages (half of the calls under {} pages, the most {most}), {runs} runs if pages in a row went as one; {:.1} ms in all, {:.1} us a page, the longest call {:.2} ms",
+            1u64 << (half + 1),
+            took_ns as f64 / 1e6,
+            took_ns as f64 / 1e3 / pages.max(1) as f64,
+            longest_ns as f64 / 1e6
+        )
+    }
+}
+
+/// mac (`VICTORY_XMEM_BATCH=1|check`, off by default): a scatter call's
+/// entries go by runs, not one page at a time. Step A of two.
+///
+/// From Florida Driving Sim ab50149 (`crates/fds-hle/src/modules/xmem.rs`,
+/// `XMemMapPhysicalPagesScatter`, GPL-3.0-or-later): the entries sorted by
+/// address, the last entry of an address winning (as the page-at-a-time way
+/// has it: a later entry maps over an earlier one), and entries at
+/// addresses in a row that all map or all unmap made one call of
+/// [`XMemMapPhysicalPages`], which takes the page table's lock once, unmaps
+/// the whole range once and maps one view a run of a section's pages. Their
+/// `scatter_direct_batch` (one hold of the graphics side's lock a call) is
+/// step B and is not here.
+///
+/// Ours: the switch and `check`; a run is cut before a page number the
+/// table does not know, so that the pages before it are mapped and the call
+/// fails at that page, as one page at a time does. (What differs on that
+/// failure: entries of lower addresses that came later in the call are
+/// mapped already.)
+///
+/// `check`: the runs are applied, and then every address of the call is
+/// looked at under the page table's lock: it must show its last entry's
+/// page, or nothing where that unmaps, which is what one page at a time
+/// leaves. A difference: a line, and the switch is off for the rest of the
+/// run. The check's own time is said apart, not to be taken for the
+/// mapping's.
+mod scatter_batch {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Mode {
+        Off,
+        On,
+        Check,
+    }
+
+    pub(super) fn parse(value: Option<&str>) -> Mode {
+        match value.map(str::trim) {
+            Some("1") => Mode::On,
+            Some("check") => Mode::Check,
+            _ => Mode::Off,
+        }
+    }
+
+    /// A check found a difference: off from then on.
+    pub(super) static FAILED: AtomicBool = AtomicBool::new(false);
+    /// `check`: calls, addresses looked at, and the time of the looks (ns).
+    pub(super) static CHECKED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+    pub(super) fn mode() -> Mode {
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            let value = std::env::var("VICTORY_XMEM_BATCH").ok();
+            let mode = parse(value.as_deref());
+            match (mode, value.as_deref().map(str::trim)) {
+                (Mode::Off, None | Some("" | "0")) => {}
+                (Mode::Off, Some(other)) => tracing::warn!("VICTORY_XMEM_BATCH={other}: unknown (1, check): off"),
+                _ => tracing::info!(
+                    ?mode,
+                    "VICTORY_XMEM_BATCH: a scatter mapping's entries go by runs of addresses in a row (check: and every address is looked at after the call)"
+                ),
+            }
+            mode
+        });
+        if FAILED.load(Ordering::Relaxed) { Mode::Off } else { mode }
+    }
+
+    /// The call's entries `(address, page number; 0 unmaps)` as what is to
+    /// be at each address after it, by address (the last entry of an
+    /// address wins), and those as runs: an address and the pages of the
+    /// addresses in a row from it, all mapping or all unmapping.
+    pub(super) fn runs(entries: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, Vec<usize>)>) {
+        let mut sorted: Vec<(usize, usize, usize)> = entries.iter().enumerate().map(|(i, &(address, page))| (address, i, page)).collect();
+        sorted.sort_unstable_by_key(|&(address, i, _)| (address, i));
+        let mut last: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (address, _, page) in sorted {
+            match last.last_mut() {
+                Some((before, its)) if *before == address => *its = page,
+                _ => last.push((address, page)),
+            }
+        }
+        let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &(address, page) in &last {
+            match runs.last_mut() {
+                Some((from, pages))
+                    if address == from.wrapping_add(pages.len() * super::PAGE) && (page == 0) == (pages[0] == 0) =>
+                {
+                    pages.push(page)
+                }
+                _ => runs.push((address, vec![page])),
+            }
+        }
+        (last, runs)
+    }
+}
+
+/// mac (`VICTORY_XMEM_BATCH`): a scatter call by runs ([`scatter_batch`]).
+fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
+    let (last, runs) = scatter_batch::runs(entries);
+    for (address, pages) in &runs {
+        let mut pages = &pages[..];
+        if pages[0] != 0 {
+            // (Cut before a page the table does not know: see the module.)
+            let known = {
+                let physical = physical();
+                pages.iter().take_while(|page| physical.pages.contains_key(page)).count()
+            };
+            if known < pages.len() {
+                if known != 0 && XMemMapPhysicalPages(*address as *mut c_void, known, pages.as_ptr()).is_null() {
+                    return 0;
+                }
+                // The unknown one, one page: it fails as it does one page at a time.
+                let at = address + known * PAGE;
+                pages = &pages[known..known + 1];
+                return BOOL::from(!XMemMapPhysicalPages(at as *mut c_void, 1, pages.as_ptr()).is_null());
+            }
+        }
+        let numbers = if pages[0] == 0 { std::ptr::null() } else { pages.as_ptr() };
+        if XMemMapPhysicalPages(*address as *mut c_void, pages.len(), numbers).is_null() {
+            return 0;
+        }
+    }
+    if check {
+        let began = std::time::Instant::now();
+        // (Its time apart in the mappings' line, not to be taken for the mapping's.)
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Check);
+        let wrong = {
+            let physical = physical();
+            last.iter()
+                .filter(|&&(address, page)| match page {
+                    0 => slice_at(&physical, address).is_some(),
+                    page => !physical.pages.get(&page).is_some_and(|slice| shows(&physical, address, slice)),
+                })
+                .count()
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        let calls = scatter_batch::CHECKED[0].fetch_add(1, Relaxed) + 1;
+        let looked = scatter_batch::CHECKED[1].fetch_add(last.len() as u64, Relaxed) + last.len() as u64;
+        let took = scatter_batch::CHECKED[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed) + began.elapsed().as_nanos() as u64;
+        if wrong != 0 {
+            scatter_batch::FAILED.store(true, Relaxed);
+            tracing::error!(
+                wrong,
+                of = last.len(),
+                "VICTORY_XMEM_BATCH=check: after a scatter call by runs, addresses do not show what one page at a time leaves; the switch is off from here on"
+            );
+        } else if calls.is_power_of_two() {
+            tracing::info!("VICTORY_XMEM_BATCH=check: {calls} scatter calls by runs, {looked} addresses looked at, none differed; the looks took {:.1} ms in all (not the mapping's time)", took as f64 / 1e6);
+        }
+    }
+    1
+}
+
+/// [`XMemMapPhysicalPagesScatter`]'s work.
+fn scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // mac (`VICTORY_XMEM_BATCH=1|check`; one load without it): by runs.
+    let batch = scatter_batch::mode();
+    if batch != scatter_batch::Mode::Off && n > 1 {
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        let entries: Vec<(usize, usize)> =
+            (0..n).map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
+        return scatter_by_runs(&entries, batch == scatter_batch::Mode::Check);
     }
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1671,7 +1965,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     {
         // SAFETY: `[base, base + len)` lies inside a direct Metal reservation
         // owned by the title; `slice` keeps `metal` alive until unmapped.
-        if !unsafe { metal.alias_view(base, slice.index * PAGE, len) } {
+        // mac (`VICTORY_XMEM_STATS=1`): the system's remap, timed for the mappings' line.
+        let span = victory_gpu::map_time::start();
+        let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
+        victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
+        if !aliased {
             tracing::warn!(
                 address = format_args!("{base:#x}"),
                 len,
@@ -1986,8 +2284,11 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             }
             victory_gpu::title_memory_remapped(lo, hi - lo);
             if detach {
+                // mac (`VICTORY_XMEM_STATS=1`): the system's remap, timed for the mappings' line.
+                let span = victory_gpu::map_time::start();
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { victory_gpu::metal_detach_view(lo, hi - lo) };
+                victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
@@ -2423,6 +2724,44 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_XMEM_BATCH`): the last entry of an address wins, as one
+    /// page at a time has it; addresses in a row that all map or all unmap
+    /// are one run, whatever the order they came in.
+    #[test]
+    fn scatter_runs_keep_the_last_entry_of_an_address() {
+        use scatter_batch::{Mode, parse, runs};
+        let at = |k: usize| 0x1000_0000 + k * PAGE;
+        assert_eq!((parse(Some("1")), parse(Some("check")), parse(Some("0")), parse(None)), (Mode::On, Mode::Check, Mode::Off, Mode::Off));
+        // Out of order, address 1 twice (7, then 9: 9 wins), an unmap at 3, a gap before 6.
+        let entries = [(at(2), 8), (at(1), 7), (at(0), 5), (at(1), 9), (at(3), 0), (at(4), 0), (at(6), 4)];
+        let (last, by_runs) = runs(&entries);
+        assert_eq!(last, [(at(0), 5), (at(1), 9), (at(2), 8), (at(3), 0), (at(4), 0), (at(6), 4)]);
+        assert_eq!(by_runs, [(at(0), vec![5, 9, 8]), (at(3), vec![0, 0]), (at(6), vec![4])]);
+        // An address mapped and then unmapped in one call: unmapped.
+        assert_eq!(runs(&[(at(0), 5), (at(0), 0)]).0, [(at(0), 0)]);
+        assert_eq!(runs(&[]).1, []);
+    }
+
+    /// mac (`VICTORY_XMEM_STATS=1`): pages in a row at addresses in a row
+    /// are one run; and the line's words.
+    #[test]
+    fn scatter_entries_in_a_row_are_one_run() {
+        let at = |k: usize| 0x1000_0000 + k * PAGE;
+        // Three in a row, a gap in the addresses, two in a row, a gap in the pages.
+        let addresses = [at(0), at(1), at(2), at(5), at(6), at(7)];
+        let pages = [10, 11, 12, 13, 14, 40];
+        assert_eq!(scatter_stats::runs_of(addresses.into_iter(), Some(&pages)), 3);
+        // An unmap (no pages): by the addresses alone.
+        assert_eq!(scatter_stats::runs_of(addresses.into_iter(), None), 2);
+        assert_eq!(scatter_stats::runs_of(std::iter::empty(), None), 0);
+        let mut by_pages = [0u64; 24];
+        (by_pages[0], by_pages[9]) = (3, 2);
+        assert_eq!(
+            scatter_stats::line(5, 1, 1_157, 40, 577, &by_pages, 180_000_000, 170_500_000),
+            "xmem scatter: 5 calls (1 of them unmap), 1157 pages (half of the calls under 2 pages, the most 577), 40 runs if pages in a row went as one; 180.0 ms in all, 155.6 us a page, the longest call 170.50 ms"
+        );
+    }
 
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
@@ -2966,6 +3305,36 @@ mod tests {
         let section = physical().pages[&other[0]].section.clone();
         assert!(!section.metal.as_ref().expect("Metal-backed").waits());
         assert_eq!(XMemFreePhysicalPages(8, other.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_XMEM_BATCH`): a scatter call by runs leaves at every
+    /// address what one page at a time leaves (its own check finds nothing):
+    /// pages out of order, an address twice, pages moved over mapped ones,
+    /// an unmap; and an unknown page fails the call with the pages before it
+    /// mapped.
+    #[test]
+    fn a_scatter_call_by_runs_leaves_what_one_page_at_a_time_leaves() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let at = |k: usize| base as usize + k * PAGE;
+        let shown = |k: usize| slice_at(&physical(), at(k)).map(|s| s.key(0));
+        let key = |page: usize| physical().pages[&page].key(0);
+        // Out of order, and address 1 twice: the last entry (page 3) wins.
+        assert_eq!(scatter_by_runs(&[(at(2), pages[2]), (at(1), pages[0]), (at(0), pages[1]), (at(1), pages[3])], true), 1);
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [Some(key(pages[1])), Some(key(pages[3])), Some(key(pages[2])), None]);
+        // Over mapped addresses: two swapped, one unmapped, one new.
+        assert_eq!(scatter_by_runs(&[(at(0), pages[3]), (at(1), pages[1]), (at(2), 0), (at(3), pages[0])], true), 1);
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [Some(key(pages[3])), Some(key(pages[1])), None, Some(key(pages[0]))]);
+        // An unknown page in a run: the call fails there; the page before it is mapped, the one after is as it was.
+        assert_eq!(scatter_by_runs(&[(at(0), pages[2]), (at(1), usize::MAX - 7), (at(2), pages[1])], true), 0);
+        assert_eq!([shown(0), shown(2)], [Some(key(pages[2])), None]);
+        assert!(!scatter_batch::FAILED.load(Ordering::Relaxed), "the check found a difference");
+        // All unmapped, in one run.
+        assert_eq!(scatter_by_runs(&[(at(0), 0), (at(1), 0), (at(2), 0), (at(3), 0)], true), 1);
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [None; 4]);
+        assert!(!scatter_batch::FAILED.load(Ordering::Relaxed), "the check found a difference");
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     #[test]

@@ -498,7 +498,10 @@ fn wraps_held(ns: u64) {
 /// [`WRAPS`] to write, the wait counted, and then the hold.
 fn wraps_write() -> WrapsWriting {
     let since = wraps_counting();
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the wait, for a page mapping's line.
+    let span = crate::map_time::start();
     let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    crate::map_time::stop(span, crate::map_time::Part::Wraps);
     let ns = wraps_waited(WrapsWait::Write, since);
     if ns >= WRAPS_LONG_NS {
         WRAPS_WRITES_LONG[0].fetch_add(1, Ordering::Relaxed);

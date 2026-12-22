@@ -103,7 +103,7 @@ const READ_LOCK_DEPTH: usize = 0x078f_6950;
 const NO_OWNER: u32 = u32::MAX;
 /// The owner's stack is looked at this many times a pause at most, this far
 /// apart (s), and not before the pause is this old (short ones are let be).
-const SHOTS: usize = 8;
+const SHOTS: usize = 16;
 const SHOTS_APART: f64 = 0.1;
 
 /// The period of the watch's look (ms).
@@ -118,6 +118,15 @@ const SLOW: f64 = 0.6;
 const SAID: f64 = 0.05;
 /// The slots named in a line, at most.
 const NAMED: usize = 24;
+
+/// The pause open now in which a system pause of kind 2 was seen: the number
+/// it will have if it is said (0: none, or the watch is off). For another
+/// part's line (`VICTORY_XMEM_STATS`), to count what falls in such a pause.
+static KIND2: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn kind2() -> u32 {
+    KIND2.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether the switch's value asks for the watch.
 pub fn wanted(value: Option<&str>) -> bool {
@@ -765,7 +774,8 @@ pub fn at_start(value: Option<&str>, build: &str, base: usize, size: u32) -> Opt
             }
             let Some(now) = sample(&mut reader, base, wall.as_secs_f64(), tracker.wants_slots()) else { continue };
             let at = wall.as_secs_f64();
-            if let Some(line) = tracker.look(&now) {
+            let said = tracker.look(&now);
+            if let Some(line) = &said {
                 tracing::info!("{line}");
                 if let Some((began, ended)) = tracker.ended.take() {
                     pending.push((tracker.said.0, began, ended));
@@ -784,7 +794,10 @@ pub fn at_start(value: Option<&str>, build: &str, base: usize, size: u32) -> Opt
                     tracing::info!("pause watch: pause {number} read lock owner: the looks at its stack stopped it for {:.2} ms in all", stood.as_secs_f64() * 1e3);
                     stood = std::time::Duration::ZERO;
                 }
-            } else if tracker.pause.is_none() {
+            }
+            let kind2 = tracker.pause.as_ref().is_some_and(|pause| pause.system & 2 != 0);
+            KIND2.store(if kind2 { tracker.said.0 + 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            if said.is_none() && tracker.pause.is_none() {
                 // (A pause too short to say: its looks go with it.)
                 shots.clear();
                 (unknown, stood) = (None, std::time::Duration::ZERO);

@@ -370,7 +370,10 @@ pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
     let why = why as usize;
     let waiting = Instant::now();
     WAITING[why].fetch_add(1, Relaxed);
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the wait, for a page mapping's line.
+    let span = crate::map_time::start();
     let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    crate::map_time::stop(span, crate::map_time::Part::Building);
     WAITING[why].fetch_sub(1, Relaxed);
     HOLDER.store(why as u8 + 1, Relaxed);
     let held = Instant::now();
