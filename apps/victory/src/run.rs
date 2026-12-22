@@ -484,6 +484,19 @@ pub fn run(
             println!("{line}");
         }
     }
+    // macOS port (`VICTORY_PAGER_ARENA`, off by default; from WinMac
+    // ab1d7f8): the first step of the title's streaming pager's replacement,
+    // which replaces nothing: the entries the table names are compared with
+    // the image and the pager's globals read, before the title runs, and one
+    // line says what matched (crate::pager).
+    #[cfg(windows)]
+    if crate::pager::asked() {
+        // SAFETY: the image stays mapped, readable for its whole size.
+        let line = unsafe {
+            crate::pager::at_start(image.base() as usize, image.info().size_of_image as usize, victory_game::pager::pager())
+        };
+        println!("{line}");
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.

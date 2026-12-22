@@ -6,6 +6,11 @@
 mod census;
 #[cfg(windows)]
 mod mips;
+// macOS port (`VICTORY_PAGER_ARENA`, off by default; from WinMac ab1d7f8):
+// the title's streaming pager's entries compared with the image (the
+// replacement's first step: nothing is replaced).
+#[cfg(windows)]
+mod pager;
 #[cfg(windows)]
 mod prebuild;
 #[cfg(windows)]
