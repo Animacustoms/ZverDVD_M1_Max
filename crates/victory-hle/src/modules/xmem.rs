@@ -928,7 +928,11 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 }
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the wait, for a page mapping's line.
+    let span = victory_gpu::map_time::start();
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::PageTable);
+    physical
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1433,10 +1437,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // mac (`VICTORY_XMEM_STATS=1`, log only; one load without it): what the
     // call takes (`scatter_stats`).
     let began = scatter_stats::on().then(std::time::Instant::now);
+    // (And where its time goes, with the copies of mappings: `victory_gpu::map_time`.)
+    let timed = victory_gpu::map_time::call(victory_gpu::map_time::SCATTER);
+    let by_runs = n > 1 && scatter_batch::mode() != scatter_batch::Mode::Off;
     let done = scatter(addresses, n, pages);
     if let Some(began) = began {
         // SAFETY: the title's `n` addresses and, unless null, `n` pages (read again, for the count alone).
         let runs = unsafe { scatter_stats::runs(addresses, n, pages) };
+        if let Some(timed) = timed {
+            timed.end(n, runs, by_runs);
+        }
         scatter_stats::note(n, runs, pages.is_null(), began.elapsed());
     }
     done
@@ -1675,6 +1685,8 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
     }
     if check {
         let began = std::time::Instant::now();
+        // (Its time apart in the mappings' line, not to be taken for the mapping's.)
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Check);
         let wrong = {
             let physical = physical();
             last.iter()
@@ -1953,7 +1965,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     {
         // SAFETY: `[base, base + len)` lies inside a direct Metal reservation
         // owned by the title; `slice` keeps `metal` alive until unmapped.
-        if !unsafe { metal.alias_view(base, slice.index * PAGE, len) } {
+        // mac (`VICTORY_XMEM_STATS=1`): the system's remap, timed for the mappings' line.
+        let span = victory_gpu::map_time::start();
+        let aliased = unsafe { metal.alias_view(base, slice.index * PAGE, len) };
+        victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
+        if !aliased {
             tracing::warn!(
                 address = format_args!("{base:#x}"),
                 len,
@@ -2268,8 +2284,11 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             }
             victory_gpu::title_memory_remapped(lo, hi - lo);
             if detach {
+                // mac (`VICTORY_XMEM_STATS=1`): the system's remap, timed for the mappings' line.
+                let span = victory_gpu::map_time::start();
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { victory_gpu::metal_detach_view(lo, hi - lo) };
+                victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {

@@ -1080,7 +1080,12 @@ extern "system" fn copy_page_mappings(
         let census = crate::sync_census::on();
         let held = census && held().holds_work(this as usize);
         let started = census.then(std::time::Instant::now);
+        // mac (`VICTORY_XMEM_STATS=1`; one load without it): the settle's time, for the mappings' line.
+        let timed = crate::map_time::call(crate::map_time::COPY_SETTLE);
         unwaited::settle(unwaited::By::Mapping);
+        if let Some(timed) = timed {
+            timed.end(0, 0, false);
+        }
         if let Some(started) = started {
             crate::sync_census::note_us(
                 crate::sync_census::Site::PageMappings,
@@ -1108,6 +1113,15 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
+            // mac (`VICTORY_XMEM_STATS=1`; one load without it): each range's
+            // time by its kind (a stretch goes as one mapping, one page at
+            // many addresses as a mapping an address, an unmap as one).
+            let timed = match r.kind {
+                0 => crate::map_time::call(crate::map_time::COPY_STRETCH),
+                1 => crate::map_time::call(crate::map_time::COPY_ONE_PAGE),
+                2 => crate::map_time::call(crate::map_time::COPY_UNMAP),
+                _ => None,
+            };
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
@@ -1115,6 +1129,10 @@ extern "system" fn copy_page_mappings(
                 3 => true,
                 _ => false,
             };
+            if let Some(timed) = timed {
+                let pages = r.count as usize;
+                timed.end(pages, if r.kind == 1 { pages } else { 1 }, false);
+            }
             at += len;
         }
     }

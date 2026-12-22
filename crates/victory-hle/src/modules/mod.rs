@@ -103,6 +103,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     if victory_loader::amd::wake_mode() {
         victory_gpu::fence::on_moved(victory_loader::amd::fence_moved);
     }
+    // mac (`VICTORY_XMEM_STATS=1`, log only): the mappings' line is told
+    // which pause of the title's is on by the pause watch, which the GPU
+    // side cannot see.
+    #[cfg(windows)]
+    victory_gpu::map_time::pause_from(victory_loader::pause_watch::kind2);
     // mac (`VICTORY_SLEEP_DIRECT=audio|1|log`; from WinMac ab1d7f8): the
     // title's Sleep is this module's only with the switch; without it the
     // import goes to the host as ever.

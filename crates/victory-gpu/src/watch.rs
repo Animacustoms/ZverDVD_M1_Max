@@ -2312,6 +2312,8 @@ pub(crate) fn page_state(page: usize) -> (bool, bool, bool, usize, usize) {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): this function's time, for a page mapping's line.
+    let _timed = crate::map_time::scoped(crate::map_time::Part::WatchGoes);
     forget_opened(at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // First (before the guard lock): a texture copy-back landing there now
     // is let finish, and none pending lands after (`crate::texback`).
@@ -2434,6 +2436,8 @@ fn mark_copies(g: &Guards, first: usize, last: usize) {
 /// too (a write through the new mapping must not go unseen by the trackers
 /// there).
 pub fn title_memory_aliased(at: usize, others: &[usize]) {
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): this function's time, for a page mapping's line.
+    let _timed = crate::map_time::scoped(crate::map_time::Part::WatchComes);
     let _as = crate::delivery_log::taking_as(crate::delivery_log::Who::Link);
     let mut g = guards();
     let page = at / PAGE;
