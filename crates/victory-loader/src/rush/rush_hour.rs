@@ -493,15 +493,18 @@ impl LookStick {
         }
     }
 
-    // mac: `sprinting` is what the title says of the player at this tick. The
-    // title takes no entry from a sprinting player (the "ignored Y press"
-    // above), and at 15 frames a second the player was still sprinting on
-    // the first in-range tick after the sprint was let go (a run of 22
-    // December 2026: Y at 13.22 s, 1.19 m from the door, ignored; the player
-    // ran 2 m past; the one retry, from the far side, sent him to another
-    // vehicle). So the entry starts on the first in-range tick on which the
-    // title says he sprints no more; the window and the deadline are as they
-    // were.
+    // mac: `sprinting` is what the title says of the player at this tick. In
+    // a run of 22 December 2026, at 15 frames a second, the title still said
+    // "sprinting" on the first in-range tick after the sprint was let go: Y
+    // at 13.22 s, 1.19 m from the door, started no entry and the player ran
+    // 2 m past; after the one retry (14.87 s) he walked 9 m off at 2.8 m/s.
+    // A guess, not a finding: the title takes no entry from a sprinting
+    // player (the "ignored Y press" above). Whether the second press chose
+    // another vehicle or the forced pace was never let go, that run does not
+    // say (the "boarding" lines are there to tell); a repeat without any
+    // change got in. So the entry starts on the first in-range tick on which
+    // the title says he sprints no more, for a bounded time; the window and
+    // the deadline are as they were.
     fn enter_car(&mut self, t: f32, at: [f32; 3], sprinting: bool) -> bool {
         // The sprint can reach the door at 13 s, then carry the player back
         // out of reach before 13.25 s. Start one normal entry on the first

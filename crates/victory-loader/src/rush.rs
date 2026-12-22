@@ -273,8 +273,9 @@ struct State {
 /// textures of the place; here the world after a teleport loads slowly, and
 /// a run of 22 December began among buildings without their textures. It
 /// comes before the warm-up, so the counted part's schedule does not move;
-/// the limit on the whole wait (120 s) is longer by as much.
-fn settle() -> Duration {
+/// the limit on the whole wait (120 s) is longer by as much, and so is the
+/// input side's limit on the whole scenario.
+pub fn settle() -> Duration {
     static SECONDS: OnceLock<u64> = OnceLock::new();
     Duration::from_secs(*SECONDS.get_or_init(|| {
         let asked = std::env::var("VICTORY_RUSH_SETTLE").ok().and_then(|v| v.trim().parse::<u64>().ok());

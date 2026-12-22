@@ -22,11 +22,24 @@
 //! What is not here, of the source's input side (its `benchmark.rs`): the
 //! arming (the scenario arms itself on the script thread, by the title's own
 //! functions), the press that leaves a vehicle (a save in a vehicle is an
-//! error the scenario says), the reading of the title's pad layout (nothing
-//! changes that layout here: the scenario's two rerouted buttons are put as
-//! the title's default layout has them, [`foot_buttons`]; its `Pad` and our
-//! `PadState` are the same seven fields and the same bits), the render-size
-//! and aim requirements.
+//! error the scenario says), the buttons' rerouting by the title's pad
+//! layout (the scenario's buttons go as they are: see below), the
+//! render-size and aim requirements.
+//!
+//! The buttons. The scenario is written for the layout in which the jump is
+//! `A`, the sprint the left stick's press and the crouch `B`: the source
+//! calls it Standard, and its input side reroutes two buttons (`A` to `X`,
+//! `X` to `B`, its `rush_buttons`) only where the title is on its other
+//! layout, where `A` sprints and `X` jumps. Here the title is on Standard
+//! (`gameinput`'s keyboard table: "the game's jump is A", "the game's
+//! sprint is the left stick press"), so nothing is rerouted: the scenario's
+//! `Pad` and our `PadState` are the same seven fields and the same bits.
+//! In the first two whole runs (22 December 2026) the vault at the gate,
+//! pressed as `A`, was a vault both times. (A rerouting was put in for one
+//! commit that day, 61be5c97, on a wrong reading of the source's test, and
+//! taken out before any run: with it `X` would have gone out at the gate.)
+//! The title's layout is not read: on its other layout the scenario would
+//! stop at the gate.
 //!
 //! The time limit, as theirs: 330 s from the scenario's first pad; past it
 //! the scenario is asked to stop (it lets go of what it holds on the script
@@ -49,20 +62,6 @@ const LIMIT: u64 = 330_000_000;
 const EXIT_AFTER: u64 = 5_000_000;
 /// The process's exit code after a scenario that failed (`VICTORY_RUSH_EXIT=1`).
 const FAILED_EXIT: u32 = 3;
-
-/// The scenario's buttons as the title's own on-foot layout has them: what the source's input side does
-/// (`rush_buttons` in its `benchmark.rs`) where the title's layout is the default one, as it is here. The
-/// scenario writes `A` for the button that jumps and vaults and `X` for the one beside it, as the source's own
-/// rerouted layout has them; on the title's default layout those are `X` and `B`. Only a state that is that one
-/// button alone is changed, as there; `Y` (into and out of a vehicle) and everything else go as they are.
-/// (Until 22 December 2026 the buttons went as they were: the scenario's vault at the gate was pressed as `A`.)
-fn foot_buttons(buttons: u32) -> u32 {
-    match buttons {
-        super::A => super::X,
-        super::X => super::B,
-        other => other,
-    }
-}
 
 /// Whether a host pad shows a touch of the player's: a button, a trigger
 /// past a tenth, or a stick past a quarter of its way (a stick at rest may
@@ -123,8 +122,10 @@ impl Rush {
             Phase::Waiting => None,
             Phase::Running(pad, _) => {
                 let began = *self.began.get_or_insert(now);
-                if now.saturating_sub(began) > LIMIT {
-                    let why = format!("timed out ({} s from its first pad)", LIMIT / 1_000_000);
+                // (Longer by the extra wait at the start, VICTORY_RUSH_SETTLE, which is inside it.)
+                let limit = LIMIT + victory_loader::rush::settle().as_micros() as u64;
+                if now.saturating_sub(began) > limit {
+                    let why = format!("timed out ({} s from its first pad)", limit / 1_000_000);
                     tracing::error!("rush: failed {why}");
                     victory_loader::rush::stop(&why);
                     self.end(now);
@@ -132,7 +133,7 @@ impl Rush {
                 }
                 self.real += u64::from(real);
                 Some(PadState {
-                    buttons: foot_buttons(pad.buttons),
+                    buttons: pad.buttons,
                     left_trigger: pad.left_trigger,
                     right_trigger: pad.right_trigger,
                     left_x: pad.left_x,
@@ -186,19 +187,6 @@ mod tests {
         assert_eq!((ours.buttons, ours.left_trigger, ours.right_y), (0x24, 0.25, -0.5));
         // GameInput's gamepad buttons: A 0x4, X 0x10, Y 0x20, D-pad right 0x200, left shoulder 0x400.
         assert_eq!(super::super::A, 1 << 2);
-    }
-
-    /// The scenario's two rerouted buttons on the title's default on-foot layout, as the source's test of its
-    /// `rush_buttons` has them for that layout; Y and any other state are unchanged.
-    #[test]
-    fn the_scenarios_buttons_follow_the_titles_foot_layout() {
-        use super::super::{A, B, X, Y};
-        assert_eq!(foot_buttons(A), X);
-        assert_eq!(foot_buttons(X), B);
-        assert_eq!(foot_buttons(Y), Y);
-        assert_eq!(foot_buttons(0), 0);
-        assert_eq!(foot_buttons(A | Y), A | Y);
-        assert_eq!(foot_buttons(1 << 9), 1 << 9);
     }
 
     /// A stick that drifts at rest is no touch; a button, a pulled trigger or
