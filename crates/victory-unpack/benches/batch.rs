@@ -7,14 +7,23 @@
 //! `VICTORY_UNPACK_THREADS` (default 1) callers at once,
 //! `VICTORY_UNPACK_BUSY` (default 0) more threads only spinning,
 //! `VICTORY_UNPACK_HELPER_THREADS` (default 4) threads of the helper's,
-//! `VICTORY_UNPACK_AHEAD` (default 8) jobs a caller has in flight at most,
-//! `VICTORY_UNPACK_ROUNDS` (default 3). A caller copies every job's bytes
-//! out of the shared memory, as the game's side would into its memory.
-//! Every byte is compared once with what this build unpacks.
+//! `VICTORY_UNPACK_AHEAD` (default 8) jobs a caller has out at most,
+//! `VICTORY_UNPACK_FROM` (default 0) bytes a stream unpacks to from which it
+//! goes to the helper (a smaller one is unpacked here, as in the game it
+//! would be), `VICTORY_UNPACK_ROUNDS` (default 5). A caller copies every
+//! job's bytes out of the shared memory, as the game's side would into its
+//! memory. Every byte is compared once with what this build unpacks.
+//!
+//! The last line of the table is every stream, in the order found. The
+//! delay of a stream is from when its caller comes to it (having fewer than
+//! `AHEAD` out) to its bytes being in the caller's buffer; unpacking here,
+//! from the end of the stream `AHEAD` before it to its own end.
 //!
 //! `VICTORY_UNPACK_KILL=<n>`: the helper is killed once n jobs are posted
-//! (a test of its death in the middle of a batch): the callers then unpack
-//! what is left by themselves, and the bytes must still be right.
+//! (its death in the middle of a batch): the callers then unpack what is
+//! left by themselves, and the bytes must still be right.
+//! `VICTORY_UNPACK_LEAVE=1`: this process exits without ending the helper,
+//! which must end by itself.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -25,89 +34,133 @@ fn main() {
     use victory_unpack::batch::{Client, Job, Taken};
     use victory_unpack::{KIND_ZLIB, streams};
 
+    /// A stream's size and its delay, ms.
+    type Delays = Vec<(usize, f32)>;
+
     let (Some(host), Ok(spec)) = (std::env::var_os("VICTORY_UNPACK_HOST"), std::env::var("VICTORY_UNPACK_SCAN")) else {
         println!("SKIPPED: VICTORY_UNPACK_HOST names no helper, or VICTORY_UNPACK_SCAN no file");
         return;
     };
     let count = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default);
-    let (rounds, threads, busy) = (count("VICTORY_UNPACK_ROUNDS", 3).max(1), count("VICTORY_UNPACK_THREADS", 1).max(1), count("VICTORY_UNPACK_BUSY", 0));
+    let (rounds, threads, busy) = (count("VICTORY_UNPACK_ROUNDS", 5).max(1), count("VICTORY_UNPACK_THREADS", 1).max(1), count("VICTORY_UNPACK_BUSY", 0));
     let (helpers, ahead, kill_at) = (count("VICTORY_UNPACK_HELPER_THREADS", 4).max(1), count("VICTORY_UNPACK_AHEAD", 8).max(1), count("VICTORY_UNPACK_KILL", 0));
+    let (from, leave) = (count("VICTORY_UNPACK_FROM", 0), count("VICTORY_UNPACK_LEAVE", 0) != 0);
     let all = streams::scan(&spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
     println!("this side {}, zlib streams found in {spec}, {rounds} rounds", std::env::consts::ARCH);
-    println!("{threads} callers at once, {busy} more threads spinning, the helper's threads {helpers}, {ahead} jobs ahead a caller");
+    println!("{threads} callers at once, {busy} more threads spinning, the helper's threads {helpers}, {ahead} jobs out a caller, to the helper from {from} bytes");
     let wait = Duration::from_secs(5);
     let client = Client::start(std::path::Path::new(&host), helpers, wait).unwrap_or_else(|e| panic!("the helper: {e}"));
     let file = client.file(&streams::file_of(&spec)).unwrap_or_else(|e| panic!("naming the file: {e}"));
+    let callers: Vec<u32> = (0..threads).map(|_| client.caller().expect("more callers than the exchange has")).collect();
     let largest = all.iter().map(|s| s.unpacked).max().unwrap_or(0);
     let options = Options { inflater: Inflater::Libdeflate, check_adler: true };
     let (stop, posted, by_ourselves, wrong) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
 
-    // One caller's pass over `chosen` through the helper: posts up to
-    // `ahead` jobs, takes what is done into `out` (compared with `expect`
-    // when given), unpacks by itself what the helper lost.
-    let pass = |chosen: &[&streams::Stream], out: &mut [u8], expect: Option<&mut [u8]>| {
-        let mut expect = expect;
-        let mut flying: VecDeque<(Job, usize)> = VecDeque::new();
-        let mut next = 0;
-        let settle = |job: Job, n: usize, out: &mut [u8], expect: &mut Option<&mut [u8]>| {
-            let stream = chosen[n];
-            let got = match client.look(&job) {
-                Taken::Running => return Some(job),
-                Taken::Done(bytes) => {
-                    out[..bytes.len()].copy_from_slice(bytes);
-                    Some(bytes.len())
-                }
-                Taken::Lost => {
-                    by_ourselves.fetch_add(1, Ordering::Relaxed);
-                    zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok()
-                }
-            };
-            client.done(job);
-            if let Some(expect) = expect.as_deref_mut() {
-                let here = zlib::inflate(&stream.source, &mut expect[..stream.unpacked], options).ok();
-                if here.is_none() || here != got || here.is_some_and(|len| expect[..len] != out[..len]) {
-                    wrong.fetch_add(1, Ordering::Relaxed);
-                }
+    // What a stream came to (`got` bytes in `out`) against unpacking it here.
+    let check = |stream: &streams::Stream, got: Option<usize>, out: &[u8], expect: &mut Option<&mut [u8]>| {
+        if let Some(expect) = expect.as_deref_mut() {
+            let here = zlib::inflate(&stream.source, &mut expect[..stream.unpacked], options).ok();
+            if here.is_none() || here != got || here.is_some_and(|len| expect[..len] != out[..len]) {
+                wrong.fetch_add(1, Ordering::Relaxed);
             }
-            None
-        };
+        }
+    };
+
+    // One caller's pass over `chosen` through the helper: has up to `ahead`
+    // jobs out, takes what is ended into `out` (compared with `expect` when
+    // given), unpacks by itself the small ones and what the helper lost.
+    let pass = |caller: u32, chosen: &[&streams::Stream], out: &mut [u8], mut expect: Option<&mut [u8]>| -> Delays {
+        let mut delays = Delays::with_capacity(chosen.len());
+        let mut flying: VecDeque<(Job, usize, Instant)> = VecDeque::new();
+        let mut next = 0;
         while next < chosen.len() || !flying.is_empty() {
-            // Post while there is room ahead.
+            let mut full = false;
             while next < chosen.len() && flying.len() < ahead {
                 let stream = chosen[next];
-                match client.post(KIND_ZLIB, 0, file, stream.offset, stream.source.len(), stream.unpacked) {
+                let came = Instant::now();
+                let ours = stream.unpacked >= from;
+                let job = if ours { client.post(caller, KIND_ZLIB, 0, file, stream.offset, stream.source.len(), stream.unpacked) } else { None };
+                match job {
                     Some(job) => {
-                        flying.push_back((job, next));
+                        flying.push_back((job, next, came));
                         if kill_at != 0 && posted.fetch_add(1, Ordering::Relaxed) + 1 == kill_at {
                             // SAFETY: a signal to a process of ours.
                             unsafe { kill(client.helper() as i32, 9) };
                         }
                     }
-                    // No slot or no room now, or the helper is gone.
-                    None if client.gone() || flying.is_empty() => {
-                        by_ourselves.fetch_add(1, Ordering::Relaxed);
-                        let got = zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok();
-                        if expect.is_some() && got.is_none() {
-                            wrong.fetch_add(1, Ordering::Relaxed);
-                        }
+                    // No slot or no room now: once something of ours is taken.
+                    None if ours && !client.gone() && !flying.is_empty() => {
+                        full = true;
+                        break;
                     }
-                    None => break,
+                    None => {
+                        if ours {
+                            by_ourselves.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let got = zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok();
+                        delays.push((stream.unpacked, came.elapsed().as_secs_f32() * 1e3));
+                        check(stream, got, out, &mut expect);
+                    }
                 }
                 next += 1;
             }
-            // Take what is done, the oldest first; wait only with nothing else to do.
-            let mut settled = false;
+            // Take what is ended, the oldest first; wait only with nothing else to do.
+            let mut taken = false;
             for _ in 0..flying.len() {
-                let (job, n) = flying.pop_front().expect("counted");
-                match settle(job, n, out, &mut expect) {
-                    Some(job) => flying.push_back((job, n)),
-                    None => settled = true,
-                }
+                let (job, n, came) = flying.pop_front().expect("counted");
+                let stream = chosen[n];
+                let got = match client.look(&job) {
+                    Taken::Running => {
+                        flying.push_back((job, n, came));
+                        continue;
+                    }
+                    Taken::Done(bytes) => {
+                        out[..bytes.len()].copy_from_slice(bytes);
+                        Some(bytes.len())
+                    }
+                    Taken::Lost => {
+                        by_ourselves.fetch_add(1, Ordering::Relaxed);
+                        zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok()
+                    }
+                };
+                client.done(job);
+                delays.push((stream.unpacked, came.elapsed().as_secs_f32() * 1e3));
+                check(stream, got, out, &mut expect);
+                taken = true;
             }
-            if !settled && !flying.is_empty() && (next >= chosen.len() || flying.len() >= ahead) {
-                client.wait(wait, || flying.iter().any(|(job, _)| !matches!(client.look(job), Taken::Running)));
+            if !taken
+                && (full || next >= chosen.len() || flying.len() >= ahead)
+                && let Some((oldest, _, _)) = flying.front()
+            {
+                client.wait(wait, oldest, flying.len());
             }
         }
+        delays
+    };
+
+    // The same pass, all of it here.
+    let here = |chosen: &[&streams::Stream], out: &mut [u8]| -> Delays {
+        let mut delays = Delays::with_capacity(chosen.len());
+        let mut ends: Vec<Instant> = Vec::with_capacity(chosen.len());
+        let started = Instant::now();
+        for (n, stream) in chosen.iter().enumerate() {
+            let _ = std::hint::black_box(zlib::inflate(&stream.source, &mut out[..stream.unpacked], options));
+            let end = Instant::now();
+            let came = if n >= ahead { ends[n - ahead] } else { started };
+            delays.push((stream.unpacked, (end - came).as_secs_f32() * 1e3));
+            ends.push(end);
+        }
+        delays
+    };
+
+    // The median and the 95th of a hundred of the delays of streams of `least` bytes and more.
+    let of = |delays: &Delays, least: usize| -> (f32, f32) {
+        let mut chosen: Vec<f32> = delays.iter().filter(|d| d.0 >= least).map(|d| d.1).collect();
+        if chosen.is_empty() {
+            return (0.0, 0.0);
+        }
+        chosen.sort_by(f32::total_cmp);
+        (chosen[chosen.len() / 2], chosen[(chosen.len() * 95 / 100).min(chosen.len() - 1)])
     };
 
     std::thread::scope(|scope| {
@@ -118,21 +171,22 @@ fn main() {
                 }
             });
         }
-        let sizes: [(&str, usize, usize); 6] = [
+        let sizes: [(&str, usize, usize); 7] = [
             ("under 16 KiB", 0, 16 << 10),
             ("16 to 64 KiB", 16 << 10, 64 << 10),
             ("64 to 256 KiB", 64 << 10, 256 << 10),
             ("256 KiB to 1 MiB", 256 << 10, 1 << 20),
             ("1 to 4 MiB", 1 << 20, 4 << 20),
             ("4 MiB and more", 4 << 20, usize::MAX),
+            ("all, as found", 0, usize::MAX),
         ];
         println!(
-            "{:<18} {:>7} {:>9} {:>11} {:>11} {:>7} {:>12} {:>12} {:>9} {:>7}",
-            "streams of", "streams", "MB out", "here MB/s", "helper MB/s", "times", "wakes there", "wakes back", "ourselves", "differ"
+            "{:<17} {:>7} {:>8} {:>9} {:>9} {:>6} {:>6} {:>6} {:>6} {:>6} {:>15} {:>15} {:>6}",
+            "streams of", "streams", "MB out", "here MB/s", "help MB/s", "best x", "med x", "wk to", "wk bk", "ours", "here ms 50/95", "help ms 50/95", "differ"
         );
         let mut buffers: Vec<(Vec<u8>, Vec<u8>)> = (0..threads).map(|_| (vec![0xa5u8; largest], vec![0xa5u8; largest])).collect();
-        for (name, from, below) in sizes {
-            let chosen: Vec<&streams::Stream> = all.iter().filter(|s| s.unpacked >= from && s.unpacked < below).collect();
+        for (name, least, below) in sizes {
+            let chosen: Vec<&streams::Stream> = all.iter().filter(|s| s.unpacked >= least && s.unpacked < below).collect();
             if chosen.is_empty() {
                 continue;
             }
@@ -140,52 +194,64 @@ fn main() {
             // The bytes, once, by the first caller.
             {
                 let (out, expect) = &mut buffers[0];
-                pass(&chosen, out, Some(expect));
+                pass(callers[0], &chosen, out, Some(expect));
             }
-            let (mut local, mut remote) = (Duration::MAX, Duration::MAX);
+            let (mut local, mut remote): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+            let (mut delays_here, mut delays_there) = (Delays::new(), Delays::new());
             let (wakes, ourselves) = (client.wakes(), by_ourselves.load(Ordering::Relaxed));
             for _ in 0..rounds {
                 let started = Instant::now();
-                std::thread::scope(|at_once| {
-                    for (out, _) in buffers.iter_mut() {
-                        let chosen = &chosen;
-                        at_once.spawn(move || {
-                            for stream in chosen {
-                                let _ = std::hint::black_box(zlib::inflate(&stream.source, &mut out[..stream.unpacked], options));
-                            }
-                        });
-                    }
+                delays_here = std::thread::scope(|at_once| {
+                    let running: Vec<_> = buffers.iter_mut().map(|(out, _)| at_once.spawn(|| here(&chosen, out))).collect();
+                    running.into_iter().flat_map(|r| r.join().expect("a caller")).collect()
                 });
-                local = local.min(started.elapsed());
+                local.push(started.elapsed().as_secs_f64());
                 let started = Instant::now();
-                std::thread::scope(|at_once| {
-                    for (out, _) in buffers.iter_mut() {
-                        let (chosen, pass) = (&chosen, &pass);
-                        at_once.spawn(move || pass(chosen, out, None));
-                    }
+                delays_there = std::thread::scope(|at_once| {
+                    let (pass, chosen) = (&pass, &chosen);
+                    let running: Vec<_> = buffers.iter_mut().zip(&callers).map(|((out, _), &caller)| at_once.spawn(move || pass(caller, chosen, out, None))).collect();
+                    running.into_iter().flat_map(|r| r.join().expect("a caller")).collect()
                 });
-                remote = remote.min(started.elapsed());
+                remote.push(started.elapsed().as_secs_f64());
             }
             let after = client.wakes();
+            local.sort_by(f64::total_cmp);
+            remote.sort_by(f64::total_cmp);
             // (Every caller unpacked all of it; the wakes are a thousand streams' share.)
             let mb = (written * threads) as f64 / 1e6;
             let per = 1000.0 / (chosen.len() * threads * rounds) as f64;
+            let (h, t) = (of(&delays_here, 0), of(&delays_there, 0));
             println!(
-                "{name:<18} {:>7} {:>9.1} {:>11.1} {:>11.1} {:>7.2} {:>12.0} {:>12.0} {:>9} {:>7}",
+                "{name:<17} {:>7} {:>8.1} {:>9.1} {:>9.1} {:>6.2} {:>6.2} {:>6.0} {:>6.0} {:>6} {:>15} {:>15} {:>6}",
                 chosen.len(),
                 written as f64 / 1e6,
-                mb / local.as_secs_f64(),
-                mb / remote.as_secs_f64(),
-                local.as_secs_f64() / remote.as_secs_f64(),
+                mb / local[0],
+                mb / remote[0],
+                local[0] / remote[0],
+                local[rounds / 2] / remote[rounds / 2],
                 (after[0] - wakes[0]) as f64 * per,
                 (after[1] - wakes[1]) as f64 * per,
                 by_ourselves.load(Ordering::Relaxed) - ourselves,
+                format!("{:.2}/{:.2}", h.0, h.1),
+                format!("{:.2}/{:.2}", t.0, t.1),
                 wrong.load(Ordering::Relaxed)
             );
+            if below == usize::MAX && least == 0 {
+                let ratios: Vec<String> = local.iter().zip(&remote).map(|(l, r)| format!("{:.2}", l / r)).collect();
+                println!("  rounds, the fastest of each side first: {}", ratios.join(" "));
+                for (what, least) in [("256 KiB and more", 256 << 10), ("1 MiB and more", 1 << 20)] {
+                    let (h, t) = (of(&delays_here, least), of(&delays_there, least));
+                    println!("  delay of streams of {what}, ms, 50/95: here {:.2}/{:.2}, the helper {:.2}/{:.2}", h.0, h.1, t.0, t.1);
+                }
+            }
         }
         stop.store(true, Ordering::Relaxed);
     });
     println!("unpacked by ourselves in all: {}; wrong bytes: {}; the helper gone: {}", by_ourselves.load(Ordering::Relaxed), wrong.load(Ordering::Relaxed), client.gone());
+    if leave {
+        println!("leaving the helper {} to end by itself", client.helper());
+        std::process::exit(0);
+    }
 
     unsafe extern "C" {
         fn kill(process: i32, signal: i32) -> i32;

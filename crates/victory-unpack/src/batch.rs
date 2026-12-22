@@ -3,7 +3,8 @@
 //! from the file themselves and unpack it into shared memory; the caller
 //! takes what is done when it comes back, and copies it where it belongs.
 //! Nobody sleeps for one stream: the helper is woken when a job comes while
-//! a thread of its is idle, a caller when a job is done while it waits.
+//! a thread of its is idle, a caller that waits when its oldest job is done
+//! or half of those it has out are.
 //!
 //! The shared memory (POSIX shared memory, unlinked once the helper has it):
 //! a header, [`SLOTS`] job slots, then the output area of [`AREA`] bytes.
@@ -42,6 +43,8 @@ pub const SLOTS: usize = 256;
 pub const AREA: usize = 512 << 20;
 /// What the area is given out in.
 const GRAIN: usize = 64 << 10;
+/// Callers at most (each is woken by itself).
+pub const CALLERS: usize = 64;
 
 unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
@@ -64,10 +67,13 @@ const FAILED: u32 = 4;
 struct Header {
     /// The helper's threads that found no job and are about to sleep, or do.
     idle: AtomicU32,
-    /// Callers that wait for a job to be done.
-    waiting: AtomicU32,
+    spare: AtomicU32,
     /// Wakes sent: to the helper, to the callers.
     woken: [AtomicU64; 2],
+    /// By caller: the jobs of its the helper has ended, in all.
+    ended: [AtomicU64; CALLERS],
+    /// By caller: the count of `ended` at which it wants to be woken.
+    wanted: [AtomicU64; CALLERS],
 }
 
 #[repr(C)]
@@ -76,6 +82,9 @@ struct Slot {
     kind: AtomicU32,
     bc: AtomicU32,
     file: AtomicU32,
+    /// Whose it is, and whether that caller waits for this very job.
+    caller: AtomicU32,
+    wake: AtomicU32,
     offset: AtomicU64,
     source: AtomicU64,
     at: AtomicU64,
@@ -141,6 +150,7 @@ pub struct Job {
     slot: usize,
     at: usize,
     room: usize,
+    caller: u32,
 }
 
 /// What became of a job.
@@ -166,8 +176,11 @@ pub struct Client {
     books: Mutex<Books>,
     to: Mutex<ChildStdin>,
     child: Mutex<Child>,
-    /// Counts the callers' wakes: a job was done, or the helper is gone.
-    turn: Arc<(Mutex<u64>, Condvar)>,
+    /// By caller, counts its wakes: what it waited for is done, or the helper is gone.
+    turns: Arc<Vec<(Mutex<u64>, Condvar)>>,
+    /// By caller: the jobs of its let go after the helper ended them.
+    settled: Vec<AtomicU64>,
+    callers: AtomicU32,
     gone: Arc<AtomicBool>,
 }
 
@@ -200,34 +213,37 @@ impl Client {
             }
         };
         let (to, mut from) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let (turn, gone) = (Arc::new((Mutex::new(0u64), Condvar::new())), Arc::new(AtomicBool::new(false)));
+        let turns: Arc<Vec<(Mutex<u64>, Condvar)>> = Arc::new((0..CALLERS).map(|_| (Mutex::new(0u64), Condvar::new())).collect());
+        let gone = Arc::new(AtomicBool::new(false));
         // The helper's first byte says the memory is mapped; every later one
-        // that a job is done while a caller waits; the end, that it is gone.
-        let (ready, said) = (Arc::new((Mutex::new(false), Condvar::new())), (turn.clone(), gone.clone()));
+        // names a caller to wake; the end says the helper is gone.
+        let (ready, said) = (Arc::new((Mutex::new(false), Condvar::new())), (turns.clone(), gone.clone()));
         let heard = ready.clone();
         std::thread::Builder::new().name("unpack replies".into()).spawn(move || {
-            let mut byte = [0u8; 64];
+            let mut bytes = [0u8; 64];
             let mut first = true;
             loop {
-                let n = match from.read(&mut byte) {
+                let n = match from.read(&mut bytes) {
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                if std::mem::take(&mut first) {
-                    *heard.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                    heard.1.notify_all();
-                    if n == 1 {
-                        continue;
+                for &byte in &bytes[..n] {
+                    if std::mem::take(&mut first) {
+                        *heard.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        heard.1.notify_all();
+                    } else if let Some(turn) = said.0.get(usize::from(byte)) {
+                        *turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                        turn.1.notify_all();
                     }
                 }
-                *said.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-                said.0.1.notify_all();
             }
             said.1.store(true, SeqCst);
-            *said.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-            said.0.1.notify_all();
+            for turn in said.0.iter() {
+                *turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                turn.1.notify_all();
+            }
             heard.1.notify_all();
         })?;
         let mapped = {
@@ -246,7 +262,9 @@ impl Client {
             books: Mutex::new(Books { slots: (0..SLOTS).rev().collect(), free: BTreeMap::from([(0, AREA)]), files: 0 }),
             to: Mutex::new(to),
             child: Mutex::new(child),
-            turn,
+            turns,
+            settled: (0..CALLERS).map(|_| AtomicU64::new(0)).collect(),
+            callers: AtomicU32::new(0),
             gone,
         })
     }
@@ -268,6 +286,13 @@ impl Client {
         Ok(id)
     }
 
+    /// A caller's number, for [`Client::post`] and [`Client::wait`]: one a
+    /// thread that posts. `None` past [`CALLERS`] of them.
+    pub fn caller(&self) -> Option<u32> {
+        let caller = self.callers.fetch_add(1, SeqCst);
+        ((caller as usize) < CALLERS).then_some(caller)
+    }
+
     /// Whether the helper is gone (then nothing is posted any more).
     pub fn gone(&self) -> bool {
         self.gone.load(SeqCst)
@@ -279,12 +304,13 @@ impl Client {
         [woken[0].load(SeqCst), woken[1].load(SeqCst)]
     }
 
-    /// Posts a job: `source` bytes at `offset` of file `file`, of `kind`
+    /// Posts a job of `caller`'s: `source` bytes at `offset` of file `file`, of `kind`
     /// (and block format `bc`), unpacking to `room` bytes. `None`: no slot or
     /// no room in the area now (take what is done and try again), or the
     /// job is more than the helper takes, or the helper is gone.
-    pub fn post(&self, kind: u32, bc: u32, file: u32, offset: u64, source: usize, room: usize) -> Option<Job> {
-        if self.gone() || source > SOURCE_MOST || room == 0 || room > AREA {
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(&self, caller: u32, kind: u32, bc: u32, file: u32, offset: u64, source: usize, room: usize) -> Option<Job> {
+        if self.gone() || caller as usize >= CALLERS || source > SOURCE_MOST || room == 0 || room > AREA {
             return None;
         }
         let need = room.next_multiple_of(GRAIN);
@@ -302,6 +328,8 @@ impl Client {
         s.kind.store(kind, SeqCst);
         s.bc.store(bc, SeqCst);
         s.file.store(file, SeqCst);
+        s.caller.store(caller, SeqCst);
+        s.wake.store(0, SeqCst);
         s.offset.store(offset, SeqCst);
         s.source.store(source as u64, SeqCst);
         s.at.store(at as u64, SeqCst);
@@ -317,7 +345,7 @@ impl Client {
                 self.gone.store(true, SeqCst);
             }
         }
-        Some(Job { slot, at, room })
+        Some(Job { slot, at, room, caller })
     }
 
     /// What became of `job`; it stays the caller's until [`Client::done`].
@@ -348,6 +376,7 @@ impl Client {
             return;
         }
         s.state.store(FREE, SeqCst);
+        self.settled[job.caller as usize].fetch_add(1, SeqCst);
         let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
         let (mut at, mut len) = (job.at, job.room.next_multiple_of(GRAIN));
         if let Some((&before, &size)) = books.free.range(..at).next_back()
@@ -363,28 +392,32 @@ impl Client {
         books.slots.push(job.slot);
     }
 
-    /// Waits until a job is done (any caller's) or the helper is gone, `wait`
-    /// at most; past that the helper is killed. `ready`: looked at again
-    /// once this caller counts as waiting (a job done just before is seen).
-    pub fn wait(&self, wait: Duration, ready: impl Fn() -> bool) {
-        let header = self.shared.header();
+    /// Waits, `wait` at most, until `oldest` (the oldest job its caller has
+    /// out) is ended, or half of the `out` jobs that caller has out are, or
+    /// the helper is gone; past `wait` the helper is killed.
+    pub fn wait(&self, wait: Duration, oldest: &Job, out: usize) {
+        let (header, caller, slot) = (self.shared.header(), oldest.caller as usize, self.shared.slot(oldest.slot));
+        // (Ended and not let go yet: `ended` less `settled`.)
+        let wanted = self.settled[caller].load(SeqCst) + out.div_ceil(2).max(1) as u64;
+        let ready = || !matches!(slot.state.load(SeqCst), POSTED | TAKEN) || header.ended[caller].load(SeqCst) >= wanted;
         let until = Instant::now() + wait;
-        let mut turn = self.turn.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turn = self.turns[caller].0.lock().unwrap_or_else(|e| e.into_inner());
         let seen = *turn;
-        header.waiting.fetch_add(1, SeqCst);
+        // Said before the look: the helper ends a job and then looks at
+        // these, so either it sees them or `ready` sees the job ended.
+        header.wanted[caller].store(wanted, SeqCst);
+        slot.wake.store(1, SeqCst);
         while !ready() && *turn == seen && !self.gone() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 drop(turn);
-                header.waiting.fetch_sub(1, SeqCst);
                 self.kill();
                 return;
             }
-            // (A job done between `ready` and the wait: the helper saw this
-            // caller waiting and sent its byte, which moves `turn`.)
-            turn = self.turn.1.wait_timeout(turn, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
+            turn = self.turns[caller].1.wait_timeout(turn, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
         }
-        header.waiting.fetch_sub(1, SeqCst);
+        slot.wake.store(0, SeqCst);
+        header.wanted[caller].store(0, SeqCst);
     }
 
     /// Ends the helper for good.
@@ -393,8 +426,10 @@ impl Client {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
         let _ = child.wait();
-        *self.turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.turn.1.notify_all();
+        for turn in self.turns.iter() {
+            *turn.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            turn.1.notify_all();
+        }
     }
 
     /// The helper's process id (for the test that kills it).
@@ -412,8 +447,9 @@ impl Drop for Client {
 /// The helper's whole run in this way of exchange: `name` is the shared
 /// memory's, `threads` its unpacking threads; messages come on `messages`
 /// (`W`: look at the slots; `F`, a number, a length and a path: a file to
-/// read from), a byte goes to `replies` when the memory is mapped and when
-/// a job is done while a caller waits. Ends when `messages` ends.
+/// read from), a byte goes to `replies` when the memory is mapped, and then
+/// a caller's number when what that caller waits for is ended. Ends when
+/// `messages` ends.
 pub fn serve(name: &str, threads: usize, mut messages: impl Read, replies: impl Write + Send + 'static) -> std::io::Result<()> {
     let c_name = CString::new(name).map_err(std::io::Error::other)?;
     // SAFETY: the object the client made.
@@ -464,10 +500,16 @@ pub fn serve(name: &str, threads: usize, mut messages: impl Read, replies: impl 
                 let written = unpack(&shared, &files, s, &mut source, &mut tables);
                 s.written.store(written.unwrap_or(0) as u64, SeqCst);
                 s.state.store(if written.is_some() { DONE } else { FAILED }, SeqCst);
-                if header.waiting.load(SeqCst) > 0 {
-                    header.woken[1].fetch_add(1, SeqCst);
-                    let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = replies.write_all(b"!").and_then(|()| replies.flush());
+                // The job is ended before its caller's wishes are looked at (see `Client::wait`).
+                let mut wake = s.wake.swap(0, SeqCst) != 0;
+                if let Some(caller) = u8::try_from(s.caller.load(SeqCst)).ok().filter(|&c| usize::from(c) < CALLERS) {
+                    let ended = header.ended[usize::from(caller)].fetch_add(1, SeqCst) + 1;
+                    wake |= ended == header.wanted[usize::from(caller)].load(SeqCst);
+                    if wake {
+                        header.woken[1].fetch_add(1, SeqCst);
+                        let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = replies.write_all(&[caller]).and_then(|()| replies.flush());
+                    }
                 }
             }
         })?;
