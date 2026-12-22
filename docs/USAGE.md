@@ -1,6 +1,6 @@
-# Using ForjaVI, step by step
+# Using ZverDVD, step by step
 
-Tested on a MacBook Pro with an **M2 Pro and 32 GB**, macOS 27.2. Everything happens in Terminal, from the ForjaVI folder.
+Tested on a MacBook Pro with an **M1 Max and 32 GB**, macOS 27.3 (the steps were first written for the project this one comes from, on an M2 Pro with macOS 27.2). Everything happens in Terminal, from the repository's folder.
 
 ## 1. What you need
 
@@ -36,17 +36,12 @@ sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ## 4. Play
 
 ```bash
-tools/macos/forjavi-play.sh recomendado 'Z:\Users\<your user>\Games\<title>\<executable>.exe'
+tools/macos/forjavi-play.sh zverdvd 'Z:\Users\<your user>\Games\<title>\<executable>.exe'
 ```
 
 The path is the executable as Wine sees it: `Z:` followed by your Mac path, with backslashes.
 
-| Profile | What it's for |
-|---|---|
-| `recomendado` | The best balance of smoothness and image quality. **Start here** |
-| `balanceado` | The same without the parallel effect and the sleeping waits |
-| `baja` | Half internal resolution and less distant detail |
-| `ultra-calidad` | 1080p and sharper textures; slower |
+There is one profile, `zverdvd`: its switches are the lines of `tools/macos/profile-zverdvd.txt`, and a switch you set yourself before the command wins over its line. It is made for a pad; for the keyboard with the mouse set `VICTORY_MOUSE=1`. The output is 1080p; for 720p set `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`.
 
 **The first launch** sits on a black or very slow screen for several minutes while shaders are translated. Later launches use the cache.
 
@@ -58,7 +53,7 @@ WINEPREFIX="$PWD/target/wineprefix-play" target/wine-cx/bin/wineserver -k
 
 ## 5. Checking how it runs
 
-The log goes to `runs/<profile>.log`. Every 5 seconds it writes a `metal frame summary` line with:
+The log goes to `runs/<yyyymmdd_hhmmss>_zverdvd.log`, and `runs/zverdvd.log` links to the newest one. Every 5 seconds it writes a `metal frame summary` line with:
 
 | Field | Meaning |
 |---|---|
@@ -71,16 +66,16 @@ The log goes to `runs/<profile>.log`. Every 5 seconds it writes a `metal frame s
 To see the latest ones:
 
 ```bash
-grep "metal frame summary" runs/recomendado.log | tail -5
+grep "metal frame summary" runs/zverdvd.log | tail -5
 ```
 
 ## 6. Troubleshooting
 
 | Symptom | What to do |
 |---|---|
-| Black world or garbled text | The profiles already set `VICTORY_METAL_MSC_APPLE10_FLAGS=1` and `VICTORY_EXPOSURE_REALTIME=0`; add them if you use another launcher |
+| Black world or garbled text | The profile already sets `VICTORY_METAL_MSC_APPLE10_FLAGS=1`; add it if you use another launcher |
 | Black silhouettes or coloured blocks after a long session | The GPU hit a memory fault (it shows up after about 45 minutes). Quit and relaunch; your save is safe |
 | Textures full of coloured noise | Don't use `VICTORY_METAL_UPLOAD_BUDGET_MB` or `VICTORY_NMT_PAGES` |
 | Black screen at the start | Normal on the first launch (shaders). Give it a few minutes |
 
-Measured results are in [BENCHMARKS-M2PRO.md](BENCHMARKS-M2PRO.md).
+Measured results of the project this one comes from, on an M2 Pro, are in [BENCHMARKS-M2PRO.md](BENCHMARKS-M2PRO.md) (history).

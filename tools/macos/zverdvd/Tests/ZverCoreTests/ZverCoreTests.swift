@@ -77,7 +77,7 @@ final class EnvNumberTests: XCTestCase {
                     XCTAssertFalse(EnvNumber.hasDecimalComma(v), "\(lang.rawValue): \(k)=\(v)")
                 }
                 let cmd = EnvBuilder.command(EnvBuilder.build(s, prefix: "/p", numeric: numeric, renderSizeOK: true),
-                                             profile: "recomendado", exe: "C:\\g.exe")
+                                             profile: ScriptProfile.name, exe: "C:\\g.exe")
                 XCTAssertNil(cmd.range(of: #"=\d+,\d"#, options: .regularExpression), cmd)
             }
         }
@@ -234,6 +234,8 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(s.flags, [:])
         XCTAssertEqual([s.output, s.uiSize, s.mipDrop], ["", "", ""])
         XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
+        // (One profile: whichever of the four an older launcher saved, it is zverdvd.)
+        XCTAssertEqual(s.profile, "zverdvd")
         XCTAssertFalse(s.dualSense)
         let pad = #"{"repoRoot":"/r","flags":{"VICTORY_DUALSENSE":"1","VICTORY_DS_HAPTICS":"1"}}"#
         let withPad = try JSONDecoder().decode(Settings.self, from: Data(pad.utf8))
@@ -250,93 +252,140 @@ final class CatalogTests: XCTestCase {
     }
 }
 
-/// The launch script is where the profiles are written down: the launcher reads them from it and sets none of
-/// their switches itself.
+/// The profile is written down in one place, tools/macos/profile-zverdvd.txt: the launch script, the launcher and
+/// sync-profile.py read that file, and the launcher sets none of its switches itself.
 final class ScriptProfileTests: XCTestCase {
     private var scriptURL: URL { launcher.deletingLastPathComponent().appendingPathComponent("forjavi-play.sh") }
+    private var listURL: URL { launcher.deletingLastPathComponent().appendingPathComponent("profile-zverdvd.txt") }
 
-    /// The script's forms: a block for one profile, the common settings, the branches of the case; the first
-    /// setting met wins, as `d` sets a switch only when it is not set; values the shell works out are left.
-    func testReadsTheScriptsForms() {
-        let p = ScriptProfile(script: """
-        case "$profile" in recomendado|baja) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
-        d() { eval "..." || export "$1=$2"; }
-        # d VICTORY_COMMENTED 1
-        if [ "$profile" = recomendado ]; then
-            d VICTORY_OUTPUT '1920x1080'
-            d VICTORY_LIST 'a,b'
-        fi
-        d WINEMSYNC 1
-        d VICTORY_OUTPUT 1280x720;            d VICTORY_TWO 2
-        d VICTORY_METAL_DLL "Z:$(pwd)"
-        case "$profile" in
-          recomendado)   d VICTORY_PIPES c5,e0
-                         d VICTORY_WAKE 1 ;;
-          baja)          d VICTORY_RENDER_SCALE 0.5;          d VICTORY_LOD_SCALE 0.5 ;;
-        esac
-        d VICTORY_AFTER 1
+    /// The list's form: NAME=value a line, the value everything after the first `=`; comments and empty lines
+    /// are skipped, a line that is not of the form too; the first line of a name wins.
+    func testReadsTheListsForm() {
+        let p = ScriptProfile(list: """
+        # a comment
+        VICTORY_OUTPUT=1920x1080
+
+        VICTORY_LIST=a,b=c
+        WINEMSYNC=1
+        not a line
+        victory_lower=1
+        VICTORY_OUTPUT=1280x720
         """)
-        XCTAssertEqual(p.values(for: "recomendado"), [
-            "VICTORY_OUTPUT": "1920x1080", "VICTORY_LIST": "a,b", "WINEMSYNC": "1", "VICTORY_TWO": "2",
-            "VICTORY_PIPES": "c5,e0", "VICTORY_WAKE": "1", "VICTORY_AFTER": "1",
-        ])
-        XCTAssertEqual(p.values(for: "baja"), [
-            "VICTORY_OUTPUT": "1280x720", "WINEMSYNC": "1", "VICTORY_TWO": "2", "VICTORY_RENDER_SCALE": "0.5",
-            "VICTORY_LOD_SCALE": "0.5", "VICTORY_AFTER": "1",
-        ])
-        XCTAssertEqual(p.profiles(setting: "VICTORY_PIPES"), ["recomendado"])
-        XCTAssertEqual(p.profiles(setting: "VICTORY_TWO"), [])
+        XCTAssertEqual(p.settings.map(\.name), ["VICTORY_OUTPUT", "VICTORY_LIST", "WINEMSYNC", "VICTORY_OUTPUT"])
+        XCTAssertEqual(p.values, ["VICTORY_OUTPUT": "1920x1080", "VICTORY_LIST": "a,b=c", "WINEMSYNC": "1"])
     }
 
-    /// The repository's script: the recommended profile's set is read whole (the measured set of 21 December
-    /// 2026 and its companions), and a pad's switches are not in it.
-    func testTheRepositorysRecommendedProfile() throws {
-        let p = try XCTUnwrap(ScriptProfile.load(from: scriptURL))
-        let v = p.values(for: "recomendado")
-        XCTAssertGreaterThanOrEqual(v.count, 90)
-        XCTAssertEqual(v["VICTORY_OUTPUT"], "1920x1080")
-        XCTAssertEqual(v["VICTORY_UI_SIZE"], "1920x1080")
-        XCTAssertEqual(v["VICTORY_THREAD_PRIORITY"], "record_all")
-        XCTAssertEqual(p.values(for: "baja")["VICTORY_OUTPUT"], "1280x720")
-        // The common defaults are every profile's (the script checks the profile's name in a case of one line).
-        XCTAssertEqual(p.values(for: "baja")["VICTORY_PIPELINE_WAIT_MS"], "50")
-        XCTAssertEqual(v["VICTORY_PIPELINE_WAIT_MS"], "5")
-        XCTAssertEqual(p.values(for: "baja")["WINEMSYNC"], "1")
-        for (name, _) in EnvBuilder.dualSense { XCTAssertNil(v[name], name) }
+    /// The script's rules, as the launcher repeats them: the mip drop on 24 GB and less (not where it is set
+    /// from outside), the budget on 32 GB and less, the title's compute queues off without the recording
+    /// threads, and the Series S line not set for Series X.
+    func testTheRulesBesideTheList() {
+        let p = ScriptProfile(list: "VICTORY_METAL_TEX_MIP_DROP=0\nVICTORY_RECORD_THREADS=6\nVICTORY_PRESENT_PLANE=0\nVICTORY_PRESENT_COMPOSITE=1\n")
+        let gib: UInt64 = 1_073_741_824
+        XCTAssertEqual(p.environment(memory: 64 * gib), ["VICTORY_METAL_TEX_MIP_DROP": "0", "VICTORY_RECORD_THREADS": "6", "VICTORY_PRESENT_PLANE": "0",
+                                                        "VICTORY_PRESENT_COMPOSITE": "1"])
+        XCTAssertEqual(p.environment(memory: 32 * gib)["VICTORY_METAL_BUDGET_GB"], "14.4")
+        XCTAssertEqual(p.environment(memory: 32 * gib)["VICTORY_METAL_TEX_MIP_DROP"], "0")
+        XCTAssertEqual(p.environment(memory: 24 * gib)["VICTORY_METAL_TEX_MIP_DROP"], "2")
+        XCTAssertNil(p.environment(memory: 24 * gib, outside: ["VICTORY_METAL_TEX_MIP_DROP": "1"])["VICTORY_METAL_TEX_MIP_DROP"])
+        XCTAssertNil(p.environment(memory: 64 * gib)["VICTORY_TITLE_ASYNC_COMPUTE"])
+        XCTAssertEqual(p.environment(memory: 64 * gib, outside: ["VICTORY_RECORD_THREADS": ""])["VICTORY_TITLE_ASYNC_COMPUTE"], "0")
+        XCTAssertEqual(p.environment(memory: 64 * gib, console: "series-x"), ["VICTORY_METAL_TEX_MIP_DROP": "0", "VICTORY_RECORD_THREADS": "6"])
     }
 
-    /// With nothing chosen the launcher passes no switch at all: the run is the script's profile. The DualSense
-    /// switch adds its eight and nothing else; 720p is the output and the interface's size; a switch set by
-    /// hand wins over the DualSense switch.
+    /// The repository's list: the set of 22 December 2026, whole; a pad's switches and what the script works
+    /// out are not lines of it; and the switches that need another one have it.
+    func testTheRepositorysProfile() throws {
+        let p = try XCTUnwrap(ScriptProfile.load(from: listURL))
+        let v = p.values
+        XCTAssertEqual(v.count, p.settings.count, "a name twice")
+        XCTAssertGreaterThanOrEqual(v.count, 130)
+        XCTAssertEqual([v["VICTORY_GPU"], v["VICTORY_OUTPUT"], v["VICTORY_UI_SIZE"], v["WINEMSYNC"]], ["metal", "1920x1080", "1920x1080", "1"])
+        // (The pad itself is the launcher's switch; the input switches a pad wants are lines of the list.)
+        for name in ["VICTORY_DUALSENSE", "VICTORY_DS_TRIGGERS", "VICTORY_DS_RUMBLE", "VICTORY_DS_HAPTICS"] { XCTAssertNil(v[name], name) }
+        XCTAssertEqual([v["VICTORY_KEYS"], v["VICTORY_PAD_RUMBLE"]], ["20:Enter,30:Enter,40:Enter", "0"])
+        for name in ["VICTORY_METAL_BUDGET_GB", "VICTORY_TITLE_ASYNC_COMPUTE", "VICTORY_METAL_DLL", "VICTORY_MSC_LIB", "VICTORY_CONSOLE",
+                     "VICTORY_DATA_DIR", "VICTORY_METAL_CACHE", "VICTORY_HELPER_DXC"] { XCTAssertNil(v[name], name) }
+        XCTAssertEqual(v["VICTORY_METAL_TEX_MIP_DROP"], "0")
+        // What needs what.
+        if v["VICTORY_ARGS_LEAN"] == "3" { XCTAssertEqual(v["VICTORY_METAL_ROOT_KEEP"], "2") }
+        if v["VICTORY_METAL_BG_NO_WAIT"] == "1" { XCTAssertEqual(v["VICTORY_METAL_BG_REFRESH"], "1") }
+        if v["VICTORY_METAL_NOBOUNDS_ALL"] == "1" { XCTAssertEqual(v["VICTORY_METAL_NULL_GUARD"], "1") }
+    }
+
+    /// With nothing chosen the launcher passes the two sizes and nothing else (both always, for 1080p and for
+    /// 720p: the size is never left to a default of the scripts): the run is the script's profile. The DualSense
+    /// switch adds its four; a switch set by hand wins over the profile.
     func testTheLauncherAddsOnlyWhatIsChosen() {
         var s = Settings()
         let build = { (s: Settings) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true) }
-        XCTAssertTrue(build(s).isEmpty, "\(build(s))")
+        let sizes = ["VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080"]
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes)
         s.dualSense = true
-        XCTAssertEqual(build(s).map(\.0), EnvBuilder.dualSense.map(\.0).sorted())
-        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), Dictionary(uniqueKeysWithValues: EnvBuilder.dualSense))
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes.merging(Dictionary(uniqueKeysWithValues: EnvBuilder.dualSense)) { a, _ in a })
         s.flags["VICTORY_MOUSE"] = "1"
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s))["VICTORY_MOUSE"], "1")
         s = Settings()
         s.output = "1280x720"
         s.uiSize = "1280x720"
         XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" }, ["VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
+        // (A size set by hand among the flags wins.)
+        s.flags["VICTORY_OUTPUT"] = "2560x1440"
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s))["VICTORY_OUTPUT"], "2560x1440")
     }
 
-    /// The script itself, run dry with an empty environment, gets what was read from its text; and run with
-    /// what the launcher passes for the DualSense switch it gets the same and those eight, nothing else differing.
-    /// Skipped where the script cannot run dry (no built checkout).
-    func testPlayRunsTheScriptsProfile() throws {
-        let read = try XCTUnwrap(ScriptProfile.load(from: scriptURL)).values(for: "recomendado")
-        guard let alone = dryRun([:]) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
-        for (k, v) in read { XCTAssertEqual(alone[k], v, k) }
+    /// What the script works out by itself and the launcher does not show with the profile: paths of the
+    /// checkout, the console named, and Wine's own variables but WINEMSYNC (a line of the list).
+    private static let workedOut: Set<String> = ["VICTORY_CONSOLE", "VICTORY_METAL_DLL", "VICTORY_MSC_LIB", "VICTORY_HELPER_DXC"]
+    private static func ofTheProfile(_ env: [String: String]) -> [String: String] {
+        env.filter { ($0.key.hasPrefix("VICTORY_") && !workedOut.contains($0.key)) || $0.key == "WINEMSYNC" }
+    }
+
+    /// Both ways: what Advanced shows as the profile (the list and the rules, for this Mac's memory and the
+    /// console chosen) is exactly what the script, run dry with an empty environment, gives the game, switch
+    /// for switch and value for value, on a Mac of 16, 24, 32 and 64 GB and for either console; and with what
+    /// the launcher passes for the DualSense switch and 720p the game gets the same and those, nothing else
+    /// differing. Skipped where the script cannot run dry (no built checkout).
+    func testWhatIsShownIsWhatRuns() throws {
+        let p = try XCTUnwrap(ScriptProfile.load(from: listURL))
+        let bin = try fakeSysctl()
+        defer { try? FileManager.default.removeItem(at: bin) }
         var s = Settings()
         s.dualSense = true
-        let passed = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
-        let with = try XCTUnwrap(dryRun(passed))
-        var want = alone
-        for (k, v) in EnvBuilder.dualSense { want[k] = v }
-        XCTAssertEqual(with, want)
+        s.output = "1280x720"
+        s.uiSize = "1280x720"
+        let chosen = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
+        for gib in [16, 24, 32, 48, 64] {
+            let memory = UInt64(gib) * 1_073_741_824
+            for console in ["series-s", "series-x"] {
+                for outside in [[:], chosen] {
+                    var extra = outside
+                    extra["ZVERDVD_TEST_MEM"] = String(memory)
+                    guard let ran = dryRun(extra, pathFirst: bin.path, console: console) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+                    var shown = p.environment(memory: memory, outside: outside, console: console)
+                    for (k, v) in outside { shown[k] = v }
+                    XCTAssertEqual(Self.ofTheProfile(ran), shown, "\(gib) GB, \(console), \(outside.count) from outside")
+                    XCTAssertEqual(ran["VICTORY_CONSOLE"], console)
+                }
+            }
+        }
+    }
+
+    /// The four profiles of before are refused, with words that say there is one now.
+    func testTheOldProfilesAreRefused() throws {
+        for old in ["recomendado", "balanceado", "baja", "ultra-calidad"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = [scriptURL.path, old, "C:\\dry.exe"]
+            p.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "FORJAVI_DRY_RUN": "1"]
+            let err = Pipe()
+            p.standardError = err
+            p.standardOutput = FileHandle.nullDevice
+            try p.run()
+            let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 2, old)
+            XCTAssertTrue(said.contains("there is one profile now, zverdvd"), said)
+        }
     }
 
     /// The instruments: switches that only log, count, dump or check (each without its VICTORY_ prefix), as
@@ -368,20 +417,78 @@ final class ScriptProfileTests: XCTestCase {
         instruments.contains(name) || name.hasPrefix("VICTORY_PROFILE") || instrumentEndings.contains { name.hasSuffix($0) }
     }
 
-    /// No instrument is on in what Play runs: the launch scripts' own defaults for the recommended profile, on
-    /// a Mac of 16, 24, 32 and 64 GB (the scripts branch by the memory), hold none; nor does what the launcher
-    /// adds with the DualSense switch or 720p. Skipped where the script cannot run dry.
-    func testNoInstrumentIsOnByDefault() throws {
+
+    /// The owner's rule for the profile (22 December 2026): only switches that matter to the game, no instrument
+    /// and no diagnostic. These names, whatever they are set to; names of these shapes; and the values an
+    /// instrument's mode has.
+    private static let notInTheProfile: [String] = [
+        "METAL_CPU_TIMES", "METAL_GPU_TIMES", "METAL_CORE_WAIT", "METAL_MEMLOG", "METAL_QUEUE_STATS", "METAL_FRAME_THREAD",
+        "METAL_DELIVERY_LOG", "DSTORAGE_STATS", "INPUT_WATCH", "MAPDATA_WATCH", "CPU_LOAD", "ENV_READS", "ARGS_STATS", "METAL_AB",
+        "METAL_TIMELINE", "METAL_LABELS", "METAL_ERROR_DETAIL", "METAL_SPLIT_FNV", "METAL_GPU_BY_PASS", "METAL_WRAP_CHECK",
+        "METAL_N00_COUNT", "METAL_SHOT", "METAL_MEMORY_LEDGER", "METAL_WIRED_WATCH", "MIRROR_COVER", "EXCEPTION_STATS", "FPS_OVERLAY",
+        "HEAP_SYNC_CACHE_CHECK",
+        // (Since: the scenario run, the fences' count and the wires' overlay are for runs that ask for them.)
+        "RUSH", "RUSH_EXIT", "METAL_FENCE_DEPS", "WIRE_OVERLAY",
+    ].map { "VICTORY_" + $0 }
+    private static let notInTheProfileShapes = [
+        "_STATS$", "_TIMES$", "_WATCH$", "_LOG$", "_COUNT$", "_CHECK$", "_DUMP", "MEMLOG", "LEDGER", "^VICTORY_PROFILE", "^VICTORY_TRACE_",
+        "BARRIER_RUNS", "CAPTURE", "PEEK",
+    ]
+
+    /// Why `name=value` may not be in the profile; nil if it may.
+    static func whyNotInTheProfile(_ name: String, _ value: String) -> String? {
+        if notInTheProfile.contains(name) { return "an instrument's name" }
+        if let shape = notInTheProfileShapes.first(where: { name.range(of: $0, options: .regularExpression) != nil }) { return "a name like \(shape)" }
+        if value == "check" || value == "count" || value.hasSuffix("_check") { return "an instrument's value" }
+        if value.isEmpty { return "an empty value" }
+        return isInstrument(name) ? "an instrument by the inventory of 21 December" : nil
+    }
+
+    /// No instrument is in what Play runs: the list itself, and the game's whole environment from a dry run on
+    /// a Mac of 16, 24, 32 and 64 GB (the script branches by the memory), with what the launcher adds for the
+    /// DualSense switch and 720p, hold none: not by name, not by the shape of a name, not by value, and no value
+    /// is empty. Skipped where the script cannot run dry.
+    func testTheProfileHasNoInstrument() throws {
         XCTAssertTrue(Self.isInstrument("VICTORY_METAL_MEMLOG") && Self.isInstrument("VICTORY_INPUT_WATCH") && Self.isInstrument("VICTORY_PROFILE_TOP"))
         XCTAssertFalse(Self.isInstrument("VICTORY_WATCH_RUNS") || Self.isInstrument("VICTORY_CENSUS_FAST") || Self.isInstrument("VICTORY_METAL_INIT_PROBE_RAYS"))
+        XCTAssertNotNil(Self.whyNotInTheProfile("VICTORY_ARGS_LEAN", "check"))
+        XCTAssertNotNil(Self.whyNotInTheProfile("VICTORY_METAL_WRAP_CACHE", "ring_check"))
+        XCTAssertNotNil(Self.whyNotInTheProfile("VICTORY_METAL_FENCE_DEPS", "count"))
+        XCTAssertNotNil(Self.whyNotInTheProfile("VICTORY_METAL_N00_COUNT", "1"))
+        XCTAssertNil(Self.whyNotInTheProfile("VICTORY_ARGS_LEAN", "3"))
+        XCTAssertNil(Self.whyNotInTheProfile("VICTORY_WATCH_RUNS", "1"))
+        let p = try XCTUnwrap(ScriptProfile.load(from: listURL))
+        for s in p.settings { XCTAssertNil(Self.whyNotInTheProfile(s.name, s.value), "\(s.name)=\(s.value)") }
         var s = Settings()
         s.dualSense = true
         s.output = "1280x720"
         s.uiSize = "1280x720"
         let passed = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
         XCTAssertEqual(passed.keys.filter(Self.isInstrument), [])
-        // A sysctl of the test's own answers the scripts' question about the memory.
-        let bin = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-sysctl-\(getpid())")
+        let bin = try fakeSysctl()
+        defer { try? FileManager.default.removeItem(at: bin) }
+        var budgets: [String] = []
+        var drops: [String] = []
+        for gib in [16, 24, 32, 48, 64] {
+            var extra = passed
+            extra["ZVERDVD_TEST_MEM"] = String(gib * 1_073_741_824)
+            guard let env = dryRun(extra, pathFirst: bin.path) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+            for (name, value) in env where name.hasPrefix("VICTORY_") {
+                XCTAssertNil(Self.whyNotInTheProfile(name, value), "\(gib) GB: \(name)=\(value)")
+            }
+            budgets.append(env["VICTORY_METAL_BUDGET_GB"] ?? "-")
+            drops.append(env["VICTORY_METAL_TEX_MIP_DROP"] ?? "-")
+        }
+        // (The memory asked was the test's: the budget is 45 % of it up to 32 GB, none above; the 2 finest mip
+        // levels are left out up to 24 GB, where the rule stands before the list's own line, 0, and wins.)
+        XCTAssertEqual(budgets, ["7.2", "10.8", "14.4", "-", "-"])
+        XCTAssertEqual(drops, ["2", "2", "0", "0", "0"])
+    }
+
+    /// A folder with a sysctl of the test's own, which answers the script's question about the memory with
+    /// ZVERDVD_TEST_MEM; the caller removes it.
+    private func fakeSysctl() throws -> URL {
+        let bin = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-sysctl-\(getpid())-\(UInt32.random(in: 0 ..< UInt32.max))")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         let fake = bin.appendingPathComponent("sysctl")
         let script = """
@@ -391,25 +498,15 @@ final class ScriptProfileTests: XCTestCase {
         """
         try script.write(to: fake, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
-        defer { try? FileManager.default.removeItem(at: bin) }
-        var budgets: [String] = []
-        for gib in [16, 24, 32, 64] {
-            var extra = passed
-            extra["ZVERDVD_TEST_MEM"] = String(gib * 1_073_741_824)
-            guard let env = dryRun(extra, pathFirst: bin.path) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
-            XCTAssertEqual(env.keys.filter(Self.isInstrument).sorted(), [], "\(gib) GB")
-            budgets.append(env["VICTORY_METAL_BUDGET_GB"] ?? "-")
-        }
-        // (The memory asked was the test's: the budget is 45 % of it up to 32 GB, none above.)
-        XCTAssertEqual(budgets, ["7.2", "10.8", "14.4", "-"])
+        return bin
     }
 
-    /// The switches the script's dry run prints for the recommended profile, given `extra` from outside
-    /// (`pathFirst`: a folder put first in its PATH).
-    private func dryRun(_ extra: [String: String], pathFirst: String? = nil) -> [String: String]? {
+    /// The variables the script's dry run prints for the game, given `extra` from outside (`pathFirst`: a
+    /// folder put first in its PATH).
+    private func dryRun(_ extra: [String: String], pathFirst: String? = nil, console: String = "series-s") -> [String: String]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptURL.path, "recomendado", "C:\\dry.exe"]
+        p.arguments = [scriptURL.path, ScriptProfile.name, "C:\\dry.exe", console]
         p.currentDirectoryURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let path = (pathFirst.map { $0 + ":" } ?? "") + "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
         var env = ["HOME": NSHomeDirectory(), "PATH": path, "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]
@@ -429,17 +526,15 @@ final class ScriptProfileTests: XCTestCase {
         return out.count > 50 ? out : nil
     }
 
-    /// flags.json repeats, for the switches it describes, what the script sets: the two agree
-    /// (tools/macos/zverdvd/sync-profile.py brings them in line).
-    func testTheCatalogueSaysWhatTheScriptSets() throws {
-        let p = try XCTUnwrap(ScriptProfile.load(from: scriptURL))
+    /// flags.json repeats, for the switches it describes, what the list sets: the two agree
+    /// (tools/macos/zverdvd/sync-profile.py brings them in line), and a switch the list does not name has no
+    /// script default; no switch is for some profiles only any more.
+    func testTheCatalogueSaysWhatTheListSets() throws {
+        let v = try XCTUnwrap(ScriptProfile.load(from: listURL)).values
         let c = try Catalog.load(from: launcher.appendingPathComponent("flags.json"))
-        let recommended = p.values(for: "recomendado")
         for f in c.flags {
-            guard let v = recommended[f.name] else { continue }
-            XCTAssertEqual(f.scriptDefault, v, "\(f.name): run sync-profile.py")
-            let only = p.settings.contains { $0.name == f.name && $0.profile == nil } ? nil : p.profiles(setting: f.name).sorted()
-            XCTAssertEqual(f.scriptProfiles, only, "\(f.name): run sync-profile.py")
+            XCTAssertEqual(f.scriptDefault, v[f.name], "\(f.name): run sync-profile.py")
+            XCTAssertNil(f.scriptProfiles, "\(f.name): run sync-profile.py")
         }
         // And the recommended preset sets nothing of its own.
         let r = c.resolved("recommended")

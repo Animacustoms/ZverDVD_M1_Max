@@ -1,5 +1,7 @@
 # ApplePickerVI
 
+> A document of the project this one comes from, kept as history: the scripts it names (`tools/macos/play-main-mac.sh` among them) are replaced by the one profile, `tools/macos/forjavi-play.sh zverdvd '<the game>'`, and `cargo xtask policy` is not a gate here.
+
 ApplePickerVI runs the Xbox Series build of a console title as a Windows program on Apple Silicon Macs. The program runs under CrossOver Wine (x86-64 code through Rosetta 2). The GPU work goes either through Apple's D3DMetal (the default path) or through our own **native Metal backend** (`VICTORY_GPU=metal`), which talks to Metal directly.
 
 **Source code only. Nothing from the game is in this repository.** You need your own copy of the game.

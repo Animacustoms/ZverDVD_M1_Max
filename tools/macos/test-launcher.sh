@@ -11,7 +11,10 @@ trap 'rm -rf "$t"' EXIT
 git clone -q --no-checkout "$R" "$t/repo" && git -C "$t/repo" checkout -q "$(git -C "$R" rev-parse HEAD)" || exit 1
 c="$t/repo"
 gc() { git -C "$c" -c user.name=test -c user.email=test@invalid "$@"; }
-for f in forjavi-play.sh victory.sh play-main-mac.sh; do cp "$R/tools/macos/$f" "$c/tools/macos/$f"; done
+# (The launchers and the profile's list as they are here, committed or not; a file removed here is removed there.)
+for f in forjavi-play.sh victory.sh profile-zverdvd.txt; do cp "$R/tools/macos/$f" "$c/tools/macos/$f"; done
+[ -e "$R/tools/macos/play-main-mac.sh" ] || rm -f "$c/tools/macos/play-main-mac.sh"
+gc add -A tools/macos
 gc commit -qam "the launchers under test" --allow-empty || exit 1
 mkdir -p "$t/wine/bin" "$t/wine/lib/external/D3DMetal.framework"
 printf '#!/bin/sh\n' > "$t/wine/bin/wine"; chmod +x "$t/wine/bin/wine"
@@ -30,7 +33,7 @@ fails=0
 # `run <name> <expected exit> <text the output must have> [<text it must not have>] [VAR=value ...]`
 run() {
     name=$1; want=$2; has=$3; hasnt=$4; shift 4
-    out=$(cd "$c" && env WINE="$t/wine/bin/wine" FORJAVI_DRY_RUN=1 "$@" sh tools/macos/forjavi-play.sh recomendado X 2>&1)
+    out=$(cd "$c" && env WINE="$t/wine/bin/wine" FORJAVI_DRY_RUN=1 "$@" sh tools/macos/forjavi-play.sh "${PROFILE:-zverdvd}" X 2>&1)
     got=$?
     if [ "$got" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$has" || { [ -n "$hasnt" ] && printf '%s' "$out" | grep -qF -- "$hasnt"; }; then
         echo "FAIL $name: exit $got (wanted $want), wanted \"$has\"${hasnt:+, not \"$hasnt\"}:"
@@ -70,4 +73,9 @@ run "no stamp, a source file newer: not started" 3 "victory.exe (2000-01-01 00:0
 rm -f "$so"
 run "no bridge: not started" 3 "victory_metal.so is missing" ""
 run "ZV_REBUILD=1 in a dry run: says it would build" 0 "ZV_REBUILD=1 would build" "NOT STARTED" ZV_REBUILD=1
+# One profile: the four of before are refused with words that say so, before anything else is looked at.
+for old in recomendado balanceado baja ultra-calidad; do
+    PROFILE=$old run "the profile \"$old\" of before is refused" 2 "there is one profile now, zverdvd" "forjavi-play: built"
+done
+PROFILE=nonesuch run "an unknown profile is refused" 2 "there is one profile, zverdvd" ""
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
