@@ -26,7 +26,7 @@ final class LauncherModel {
     var catalog: Catalog?
     var catalogURL: URL?
     var catalogError: String?
-    /// What the repository's forjavi-play.sh sets by itself, read from its text.
+    /// The profile's list (tools/macos/profile-zverdvd.txt), which the launch script reads too.
     var script: ScriptProfile?
     var running = false
     var output: [String] = []
@@ -37,7 +37,6 @@ final class LauncherModel {
     @ObservationIgnored private var pending = ""
     @ObservationIgnored private var locs: [Lang: Loc] = [:]
 
-    static let profiles = ["recomendado", "balanceado", "baja", "ultra-calidad"]
     static let modes = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"]
     /// Sizes of the modes' 16:9 shape offered for the render size (each checked against the output below).
     static let renderSizes = ["960x540", "1024x576", "1152x648", "1280x720", "1440x810", "1600x900", "1664x936",
@@ -113,7 +112,7 @@ final class LauncherModel {
     }
 
     func reloadCatalog() {
-        script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: scriptPath))
+        script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: inRepo(ScriptProfile.listPath)))
         let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/zverdvd/flags.json"),
                           Bundle.main.url(forResource: "flags", withExtension: "json")?.path].compactMap { $0 }
         for path in candidates where FileManager.default.fileExists(atPath: path) {
@@ -131,16 +130,17 @@ final class LauncherModel {
 
     // MARK: - Switch values
 
-    /// What the launch script sets for the profile chosen (empty without a repository).
-    var scriptValues: [String: String] { script?.values(for: settings.profile) ?? [:] }
+    /// What the launch script sets by itself on this Mac when nothing is set from outside: the profile's list
+    /// and the script's rules (empty without a repository). What Advanced shows; a test compares it with a dry
+    /// run of the script.
+    var scriptValues: [String: String] {
+        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console) ?? [:]
+    }
 
     func profileSetsIt(_ f: Catalog.Flag) -> Bool {
-        if scriptValues[f.name] != nil { return true }
-        // (The script's text knows it: a switch it sets for other profiles alone is not set for this one.)
-        if let script, !script.profiles(setting: f.name).isEmpty { return false }
-        guard f.scriptDefault != nil else { return false }
-        if let only = f.scriptProfiles { return only.contains(settings.profile) }
-        return true
+        if script != nil { return scriptValues[f.name] != nil }
+        // (Without a repository the catalogue's own record of the list stands in.)
+        return f.scriptDefault != nil
     }
 
     /// The value the scripts give a switch the launcher leaves alone (nil: not set at all).
@@ -243,24 +243,25 @@ final class LauncherModel {
         return scriptOutput
     }
 
-    /// The output the script's profile gives (1280x720 where it names none).
-    var scriptOutput: String { scriptValues["VICTORY_OUTPUT"] ?? "1280x720" }
-    var scriptMipDrop: String { scriptValues["VICTORY_METAL_TEX_MIP_DROP"] ?? "2" }
+    /// The output the profile gives (1920x1080 where the list is not at hand).
+    var scriptOutput: String { scriptValues["VICTORY_OUTPUT"] ?? "1920x1080" }
+    var scriptMipDrop: String { scriptValues["VICTORY_METAL_TEX_MIP_DROP"] ?? "0" }
 
-    /// The main screen's size switch. "1080p": nothing is passed and the script's profile gives its own
-    /// (1920x1080 for recomendado). "720p": the output and the interface's layout are both 1280x720, the only
+    /// The main screen's size switch. Both sizes are always passed. "1080p": the output and the interface's
+    /// layout are 1920x1080, as the profile's list has them. "720p": the output and the interface's layout are both 1280x720, the only
     /// two switches of the set that name a size (the render size follows the output by the title's 2/3; the
     /// textures' and the memory's switches do not go by it). "other": a size set in Advanced.
     var resolution: String {
         get {
-            if settings.output.isEmpty, settings.uiSize.isEmpty { return "1080p" }
-            if settings.output == "1280x720", settings.uiSize == "1280x720" { return "720p" }
+            let sizes = [settings.output, settings.uiSize].map { $0.isEmpty ? EnvBuilder.defaultSize : $0 }
+            if sizes == ["1920x1080", "1920x1080"] { return "1080p" }
+            if sizes == ["1280x720", "1280x720"] { return "720p" }
             return "other"
         }
         set {
             switch newValue {
             case "720p": settings.output = "1280x720"; settings.uiSize = "1280x720"
-            case "1080p": settings.output = ""; settings.uiSize = ""
+            case "1080p": settings.output = "1920x1080"; settings.uiSize = "1920x1080"
             default: break
             }
             if !settings.renderSize.isEmpty, !renderOptions.contains(settings.renderSize) { settings.renderSize = "" }
@@ -306,7 +307,7 @@ final class LauncherModel {
 
     /// The command for a terminal in the repository root, in the form the A/B runs are started with.
     var command: String {
-        EnvBuilder.command(environment, profile: settings.profile, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
+        EnvBuilder.command(environment, profile: ScriptProfile.name, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
     }
 
     // MARK: - Checks
@@ -413,7 +414,7 @@ final class LauncherModel {
         guard canPlay else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptPath, settings.profile, exeWine]
+        p.arguments = [scriptPath, ScriptProfile.name, exeWine]
         p.currentDirectoryURL = URL(fileURLWithPath: repo)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"

@@ -1,78 +1,92 @@
 import Foundation
 
-/// What tools/macos/forjavi-play.sh itself sets for a profile, read from the script's text: the one place the
-/// profiles are written down. The launcher shows these values and sets none of them.
+/// The profile's flat list, tools/macos/profile-zverdvd.txt: the one place the profile is written down. The
+/// launch script (tools/macos/forjavi-play.sh), the launcher, sync-profile.py and the tests all read this file;
+/// the launcher shows its values and sets none of them.
 ///
-/// The script sets a switch with `d NAME value` (only if it is not set yet, so the first one met wins):
-/// inside `if [ "$profile" = <name> ]; then … fi` and inside a branch of `case "$profile" in` for that profile
-/// alone, anywhere else for every profile. A value worked out by the shell (with `$` in it) is not taken.
+/// A line is `NAME=value`: the name of capitals, digits and `_`, the value everything after the first `=` as it
+/// is. Empty lines and lines that begin with `#` are skipped. There is one profile, zverdvd.
+///
+/// Besides the list the script has a few rules, which depend on the Mac or on another switch and so are not
+/// lines of it (`rules`): the launcher shows them with the list, and a test compares the two with what a dry
+/// run of the script really exports.
 public struct ScriptProfile: Sendable, Equatable {
-    /// The switches in the order the script sets them, each with the profile it is for (nil: every profile).
-    public var settings: [(profile: String?, name: String, value: String)]
+    /// The one profile's name: forjavi-play.sh's first argument.
+    public static let name = "zverdvd"
+    /// The list's file, from the repository's root.
+    public static let listPath = "tools/macos/profile-zverdvd.txt"
+
+    /// The list's lines that are the Series S profile's alone (the world's plane shown, the subtitles over it).
+    public static let seriesSOnly = ["VICTORY_PRESENT_PLANE", "VICTORY_PRESENT_COMPOSITE"]
+
+    /// The switches in the list's order.
+    public var settings: [(name: String, value: String)]
 
     public static func == (a: ScriptProfile, b: ScriptProfile) -> Bool {
         a.settings.count == b.settings.count
-            && zip(a.settings, b.settings).allSatisfy { $0.profile == $1.profile && $0.name == $1.name && $0.value == $1.value }
+            && zip(a.settings, b.settings).allSatisfy { $0.name == $1.name && $0.value == $1.value }
     }
 
-    public init(script text: String) {
-        var out: [(String?, String, String)] = []
-        var only: String?          // the profile of the `if` block or the `case` branch the line is in
-        var inCase = false
+    public init(list text: String) {
+        var out: [(name: String, value: String)] = []
         for raw in text.components(separatedBy: "\n") {
-            var line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("#") { continue }
-            if let m = Self.match(line, #"^if \[ "\$profile" = ([a-z-]+) \]; then$"#) {
-                only = m
-                continue
-            }
-            if line == "fi", !inCase { only = nil; continue }
-            // (A case written whole on one line, as the script's check of the profile's name, opens nothing.)
-            if line.hasPrefix(#"case "$profile" in"#) { inCase = !line.contains("esac"); continue }
-            if line == "esac" { inCase = false; only = nil; continue }
-            if inCase, let m = Self.match(line, #"^([a-z-]+)\)"#) {
-                only = m
-                line = String(line.drop { $0 != ")" }.dropFirst())
-            }
-            for part in line.components(separatedBy: ";") {
-                let words = part.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2).map(String.init)
-                guard words.count == 3, words[0] == "d", words[1].hasPrefix("VICTORY_") || words[1].hasPrefix("WINE") else { continue }
-                var value = words[2].trimmingCharacters(in: .whitespaces)
-                if value.contains("$") { continue }
-                if value.count >= 2, value.hasPrefix("'"), value.hasSuffix("'") { value = String(value.dropFirst().dropLast()) }
-                out.append((only, words[1], value))
-            }
-            if inCase, raw.contains(";;") { only = nil }
+            if raw.isEmpty || raw.hasPrefix("#") { continue }
+            guard let eq = raw.firstIndex(of: "=") else { continue }
+            let name = String(raw[..<eq])
+            let plain = name.unicodeScalars.allSatisfy { ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "_" }
+            guard !name.isEmpty, plain else { continue }
+            out.append((name: name, value: String(raw[raw.index(after: eq)...])))
         }
-        settings = out.map { (profile: $0.0, name: $0.1, value: $0.2) }
+        settings = out
     }
 
     public static func load(from url: URL) -> ScriptProfile? {
-        (try? String(contentsOf: url, encoding: .utf8)).map(ScriptProfile.init(script:))
+        (try? String(contentsOf: url, encoding: .utf8)).map(ScriptProfile.init(list:))
     }
 
-    /// What the script gives `profile`, by switch: the first setting that is for it.
-    public func values(for profile: String) -> [String: String] {
+    /// The list by switch (the first line of a name wins, as in the script, which sets only what is not set).
+    public var values: [String: String] {
         var v: [String: String] = [:]
-        for s in settings where s.profile == nil || s.profile == profile {
-            if v[s.name] == nil { v[s.name] = s.value }
-        }
+        for s in settings where v[s.name] == nil { v[s.name] = s.value }
         return v
     }
 
-    /// The profiles the script sets `name` for by name (empty: for every profile, or not at all).
-    public func profiles(setting name: String) -> [String] {
-        var seen: [String] = []
-        for s in settings where s.name == name {
-            if let p = s.profile, !seen.contains(p) { seen.append(p) }
+    /// The script's rules for a Mac with `memory` bytes: the switches they add, by name, given what is set from
+    /// outside and what the list sets.
+    /// - 24 GB or less: VICTORY_METAL_TEX_MIP_DROP=2, before the list (so it wins over the list's line);
+    /// - 32 GB or less: VICTORY_METAL_BUDGET_GB, 45% of the memory, one decimal;
+    /// - VICTORY_RECORD_THREADS unset or empty: VICTORY_TITLE_ASYNC_COMPUTE=0.
+    /// One more rule takes lines out and is in `environment`: VICTORY_PRESENT_PLANE and
+    /// VICTORY_PRESENT_COMPOSITE are the Series S profile's, and are not set for series-x.
+    public static func rules(memory: UInt64, outside: [String: String], list: [String: String])
+        -> (before: [String: String], after: [String: String])
+    {
+        var before: [String: String] = [:]
+        var after: [String: String] = [:]
+        if memory > 0, memory <= 25_769_803_776, outside["VICTORY_METAL_TEX_MIP_DROP"] == nil {
+            before["VICTORY_METAL_TEX_MIP_DROP"] = "2"
         }
-        return seen
+        func value(_ name: String) -> String? { outside[name] ?? before[name] ?? list[name] }
+        if value("VICTORY_METAL_BUDGET_GB") == nil, let budget = EnvBuilder.scriptBudget(memoryBytes: memory) {
+            after["VICTORY_METAL_BUDGET_GB"] = budget
+        }
+        if (value("VICTORY_RECORD_THREADS") ?? "").isEmpty, value("VICTORY_TITLE_ASYNC_COMPUTE") == nil {
+            after["VICTORY_TITLE_ASYNC_COMPUTE"] = "0"
+        }
+        return (before, after)
     }
 
-    private static func match(_ line: String, _ pattern: String) -> String? {
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), m.numberOfRanges > 1,
-              let r = Range(m.range(at: 1), in: line) else { return nil }
-        return String(line[r])
+    /// What a run gets from the profile on a Mac with `memory` bytes, for `console`, when `outside` is set
+    /// already: the list and the rules, without what `outside` names (the script leaves those as they are).
+    public func environment(memory: UInt64, outside: [String: String] = [:], console: String = "series-s") -> [String: String] {
+        var list = values
+        if console != "series-s" {
+            for name in Self.seriesSOnly { list.removeValue(forKey: name) }
+        }
+        let (before, after) = Self.rules(memory: memory, outside: outside, list: list)
+        var v = before
+        for (name, value) in list where outside[name] == nil && v[name] == nil { v[name] = value }
+        for (name, value) in after { v[name] = value }
+        return v
     }
 }

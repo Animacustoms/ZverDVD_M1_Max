@@ -369,52 +369,6 @@
         }
       }
     },
-    "console.profile": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Script profile"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Perfil do script"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Профиль скрипта"
-          }
-        }
-      }
-    },
-    "console.profile.help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The first argument of tools/macos/forjavi-play.sh: recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5) and ultra-calidad have defaults of their own."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Primeiro argumento do tools/macos/forjavi-play.sh: valores padrão próprios em recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Первый аргумент tools/macos/forjavi-play.sh: свои значения по умолчанию у recomendado (CONCURRENT_PIPES, MWAITX, HIGH_PRIORITY…), baja (RENDER_SCALE 0.5, LOD_SCALE 0.5), ultra-calidad."
-          }
-        }
-      }
-    },
     "console.title": {
       "extractionState": "manual",
       "localizations": {
@@ -1571,19 +1525,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turns on a DualSense over USB or Bluetooth: its triggers, motors and haptics, the pad's button prompts, a second look for the pad at start; the mouse and automatic driving are turned off beside it. Leave it off for another pad or the keyboard."
+            "value": "Turns on a DualSense over USB or Bluetooth: its triggers, motors and haptics. The pad's button prompts, a second look for the pad at start, and no mouse or automatic driving beside it are in the profile already. Leave it off for another pad."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ativa um DualSense por USB ou Bluetooth: gatilhos, motores e resposta tátil, os ícones dos botões do controle, uma segunda busca pelo controle na partida; o mouse e a condução automática ficam desligados. Deixe desligado para outro controle ou para o teclado."
+            "value": "Ativa um DualSense por USB ou Bluetooth: gatilhos, motores e resposta tátil. Os ícones dos botões do controle, a segunda busca pelo controle na partida e o mouse e a condução automática desligados já estão no perfil. Deixe desligado para outro controle."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Включает DualSense по USB или Bluetooth: курки, моторы и тактильную отдачу, подсказки с кнопками пада, повторный поиск пада на старте; мышь и автоматическое вождение при этом выключаются. Для другого геймпада или клавиатуры оставьте выключенным."
+            "value": "Включает DualSense по USB или Bluetooth: курки, моторы и тактильную отдачу. Подсказки с кнопками пада, повторный поиск пада на старте, выключенные мышь и автоматическое вождение уже стоят в профиле. Для другого геймпада оставьте выключенным."
           }
         }
       }
@@ -1617,19 +1571,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "The launch script's «%@» profile sets %d switches by itself; ZverDVD adds only what is chosen here. The command below is exactly what Play runs."
+            "value": "The «%@» profile sets %d switches by itself (its list and the launch script's rules for this Mac); ZverDVD adds the two sizes and what is chosen here. The command below is exactly what Play runs."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O perfil «%@» do script de execução define %d opções por conta própria; o ZverDVD só acrescenta o que for escolhido aqui. O comando abaixo é exatamente o que Jogar executa."
+            "value": "O perfil «%@» define %d opções por conta própria (a lista e as regras do script de execução para este Mac); o ZverDVD acrescenta os dois tamanhos e o que for escolhido aqui. O comando abaixo é exatamente o que Jogar executa."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Профиль «%@» скрипта запуска сам ставит %d ключей; ZverDVD добавляет только выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
+            "value": "Профиль «%@» сам ставит %d ключей (список и правила скрипта запуска для этого Mac); ZverDVD добавляет два размера и выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
           }
         }
       }
@@ -1640,19 +1594,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "What the «%@» profile sets (%d switches, read from the script)"
+            "value": "What the «%@» profile sets on this Mac (%d switches: the list and the script's rules)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O que o perfil «%@» define (%d opções, lidas do script)"
+            "value": "O que o perfil «%@» define neste Mac (%d opções: a lista e as regras do script)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Что ставит профиль «%@» (%d ключей, прочитано из скрипта)"
+            "value": "Что ставит профиль «%@» на этом Mac (%d ключей: список и правила скрипта)"
           }
         }
       }
@@ -1732,19 +1686,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "1080p: the profile as it is, 1920x1080. This is the set the numbers were measured with on an M1 Max."
+            "value": "1080p: the output and the interface are set to 1920x1080, as the profile's list has them. This is the size the numbers were measured at on an M1 Max."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "1080p: o perfil como está, 1920x1080. É o conjunto com que os números foram medidos num M1 Max."
+            "value": "1080p: a saída e a interface ficam em 1920x1080, como na lista do perfil. É o tamanho em que os números foram medidos num M1 Max."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "1080p: профиль как есть, 1920x1080. Это набор, на котором сняты цифры на M1 Max."
+            "value": "1080p: вывод и интерфейс ставятся в 1920x1080, как в списке профиля. На этом размере сняты цифры на M1 Max."
           }
         }
       }
@@ -1755,19 +1709,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p is being checked."
+            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p was not measured."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p está em verificação."
+            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p não foi medido."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p проверяется."
+            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p не измерялся."
           }
         }
       }

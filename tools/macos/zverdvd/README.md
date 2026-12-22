@@ -90,7 +90,7 @@ Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
 
-Version 0.2.0 (21 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
+Version 0.3.0 (22 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
 
 ### The main screen
 
@@ -98,11 +98,13 @@ Version 0.2.0 (21 December 2026) has a short main screen; everything else is und
 |---|---|
 | **Repository** | The built checkout (the folder with `tools/macos/forjavi-play.sh`). |
 | **Game** | Your copy of the game's executable. |
-| **Picture: 1080p / 720p** | 1080p passes nothing: the script's profile gives 1920x1080, the set the numbers were measured with. 720p passes `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`, the only two switches of the set that name a size; the rest of the profile is the same. The set was measured at 1920x1080; 720p (and any other size, under Advanced) is being checked: no run of 18 to 21 December was made at it. |
-| **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1 VICTORY_PAD_REARM=1 VICTORY_PROMPTS=auto VICTORY_MOUSE=0 VICTORY_AUTO_DRIVE=0`. Leave it off for another pad or the keyboard. |
+| **Picture: 1080p / 720p** | Both sizes are always passed: `VICTORY_OUTPUT` and `VICTORY_UI_SIZE`, 1920x1080 for 1080p (what the profile's list has too) or 1280x720 for 720p. They are the only two switches of the set that name a size; the rest of the profile is the same. The set was measured at 1920x1080; 720p (and any other size, under Advanced) was not measured. |
+| **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1`; what else a pad wants (`VICTORY_PAD_REARM=1`, `VICTORY_PROMPTS=auto`, `VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`) is in the profile. Leave it off for another pad. An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile (a guard against a hang of the input). |
 | **Play**, **Stop**, **Copy the command** | As before; the command shown is exactly what Play runs. |
 
-**One place for the set.** ZverDVD sets no switch by default. The set of switches is the `recomendado` profile of `tools/macos/forjavi-play.sh`; ZverDVD reads the profile from the script's text to show it (**Advanced → What the profile sets**) and passes only what you choose in the window. A run from ZverDVD with nothing chosen is `tools/macos/forjavi-play.sh recomendado '<the game>'`, switch for switch; a test runs the script dry both ways and compares. Settings saved by version 0.1.0 carried a set of their own (24 switches, an output size and a texture level): they are dropped when 0.2.0 first loads them, the paths stay.
+**One place for the set.** ZverDVD sets no switch of the set itself. The set is the one profile, `zverdvd`: a flat list, `tools/macos/profile-zverdvd.txt`, which the launch script and ZverDVD both read, and a few rules of the script that depend on the Mac's memory. ZverDVD shows both (**Advanced → What the profile sets**) and passes only what you choose in the window. A run from ZverDVD is `tools/macos/forjavi-play.sh zverdvd '<the game>'` with the two sizes, switch for switch; a test runs the script dry and compares what is shown with what the game gets, both ways. The profile has no instrument in it (a switch that only logs, counts or checks); a test looks for any. Settings saved by versions 0.1.0 and 0.2.0 load: a set of their own (0.1.0) is dropped and a profile chosen among the four of before (0.2.0) becomes `zverdvd`; the paths stay.
+
+**The profile presses Enter by itself** 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty, under Advanced) turns that off. **It is made for a pad:** the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`); for the keyboard with the mouse set `VICTORY_MOUSE=1`.
 
 **The first run after updating the checkout translates every shader again** (minutes of stutter, once): judge the second run.
 
@@ -119,9 +121,6 @@ The runtime can present itself as either console. The two differ in how much mem
 | **Xbox Series S** (default) | Nothing: the script passes `--console series-s` itself. | All measured runs use it. |
 | **Xbox Series X** | `VICTORY_CONSOLE=series-x` | More title memory (10 + 3.5 GiB) and 52 compute units. Not tested on the M1 Max, so treat it as experimental. |
 
-**Script profile** is the script's first argument:
-- `recomendado` is the default and the one measured.
-- `balanceado`, `baja` and `ultra-calidad` each bring defaults of their own.
 
 ### Graphics
 
@@ -130,7 +129,7 @@ The runtime can present itself as either console. The two differ in how much mem
 | Output | `VICTORY_OUTPUT` | Only the title's own modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160. |
 | Interface | `VICTORY_UI_SIZE` | The size the HUD and subtitles are laid out for. Usually the same as the output. |
 | Render | `VICTORY_RENDER_SIZE` | The same shape as the output, 0.5–2.0 times its size, at most 3840x2160. Experimental, not measured. |
-| Textures | `VICTORY_METAL_TEX_MIP_DROP` | 0–3: large textures lose that many of their most detailed levels. 1 is "High". |
+| Textures | `VICTORY_METAL_TEX_MIP_DROP` | 0–3: large textures lose that many of their most detailed levels. 1 is "High". Left alone it is 0 (every level) on a Mac with more than 24 GB and 2 on 24 GB or less (the script's rule). |
 
 ### Game-time slow-down
 
@@ -173,7 +172,7 @@ Presets:
 
 | Preset | What it is |
 |---|---|
-| **Recommended** (default) | Nothing set by ZverDVD: the script's profile as it is (the measured set of 21 December 2026 on an M1 Max). |
+| **Recommended** (default) | Nothing set by ZverDVD: the `zverdvd` profile as it is, with no diagnostics. |
 | **Stable** | For now the same as Recommended. |
 | **Diagnostics** | Recommended plus the CPU/GPU timing lines the measurements are read from. |
 | **Custom** | Whatever you set yourself. |
@@ -183,7 +182,7 @@ Presets:
 - switches that are dead on Metal or empty are hidden until you tick **Show «dead on Metal» and «empty»**.
 
 How a switch reaches the run:
-- **No value in ZverDVD:** the switch is not passed. The script's value (shown in grey as "script: …") or the program's own default applies.
+- **No value in ZverDVD:** the switch is not passed. The script's value (shown in grey as "script: …": the profile's) or the program's own default applies.
 - **Turning off a switch the script sets:** ZverDVD passes `=0`, or an empty value for lists. The scripts treat an empty value as set.
 - **Grouped switches:** a group with a main switch (`MESH_PULL`, `STREAM_FAST`, the heap sync) is switched as a whole. Parts of `STREAM_FAST` follow it unless set themselves.
 - **Numbers:** they always go into the environment with a decimal point, whatever the interface language. `14,4` typed into a field is passed as `14.4`.
@@ -205,7 +204,7 @@ The catalogue is read from `tools/macos/zverdvd/flags.json` in the repository. T
 
 ## Logs
 
-Every run writes one log to `runs/` in the repository, named `<yyyymmdd_hhmmss>_<profile>.log`. **Open the logs folder** opens it.
+Every run writes one log to `runs/` in the repository, named `<yyyymmdd_hhmmss>_zverdvd.log`. **Open the logs folder** opens it.
 
 The log begins with a header:
 - the commit;

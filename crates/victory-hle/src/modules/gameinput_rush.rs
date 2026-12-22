@@ -22,10 +22,24 @@
 //! What is not here, of the source's input side (its `benchmark.rs`): the
 //! arming (the scenario arms itself on the script thread, by the title's own
 //! functions), the press that leaves a vehicle (a save in a vehicle is an
-//! error the scenario says), the buttons' remapping by the title's layout
-//! (nothing changes that layout here: the scenario's buttons go as they
-//! are; its `Pad` and our `PadState` are the same seven fields and the same
-//! bits), the render-size and aim requirements.
+//! error the scenario says), the buttons' rerouting by the title's pad
+//! layout (the scenario's buttons go as they are: see below), the
+//! render-size and aim requirements.
+//!
+//! The buttons. The scenario is written for the layout in which the jump is
+//! `A`, the sprint the left stick's press and the crouch `B`: the source
+//! calls it Standard, and its input side reroutes two buttons (`A` to `X`,
+//! `X` to `B`, its `rush_buttons`) only where the title is on its other
+//! layout, where `A` sprints and `X` jumps. Here the title is on Standard
+//! (`gameinput`'s keyboard table: "the game's jump is A", "the game's
+//! sprint is the left stick press"), so nothing is rerouted: the scenario's
+//! `Pad` and our `PadState` are the same seven fields and the same bits.
+//! In the first two whole runs (22 December 2026) the vault at the gate,
+//! pressed as `A`, was a vault both times. (A rerouting was put in for one
+//! commit that day, 61be5c97, on a wrong reading of the source's test, and
+//! taken out before any run: with it `X` would have gone out at the gate.)
+//! The title's layout is not read: on its other layout the scenario would
+//! stop at the gate.
 //!
 //! The time limit, as theirs: 330 s from the scenario's first pad; past it
 //! the scenario is asked to stop (it lets go of what it holds on the script
@@ -34,6 +48,10 @@
 //! suspended title is ended (the compiled pipelines are kept first): the
 //! scenario itself ends 2 s after its counted part, so the frame summaries,
 //! one every 5 s, have 7 s to put the count's last window into the log.
+//! A scenario that failed is not a crash, and the end must not look like
+//! one: its reason is said once more, loud, in the log and on the console,
+//! right before the process ends, and the process's exit code is 3 then
+//! (0 after a scenario that ran to its end).
 
 use super::PadState;
 use victory_loader::rush::Phase;
@@ -42,6 +60,8 @@ use victory_loader::rush::Phase;
 const LIMIT: u64 = 330_000_000;
 /// From the scenario's end to the process's, with `VICTORY_RUSH_EXIT=1` (us).
 const EXIT_AFTER: u64 = 5_000_000;
+/// The process's exit code after a scenario that failed (`VICTORY_RUSH_EXIT=1`).
+const FAILED_EXIT: u32 = 3;
 
 /// Whether a host pad shows a touch of the player's: a button, a trigger
 /// past a tenth, or a stick past a quarter of its way (a stick at rest may
@@ -81,8 +101,20 @@ impl Rush {
         if self.over {
             if self.exit_at.is_some_and(|at| now >= at) {
                 self.exit_at = None;
-                tracing::info!("rush: the process ends (VICTORY_RUSH_EXIT=1)");
-                super::super::lifecycle::end();
+                match victory_loader::rush::failure() {
+                    Some(why) => {
+                        let line = format!(
+                            "rush: ==== THE SCENARIO FAILED (this is not a crash of the game): {why}. The process ends now because VICTORY_RUSH_EXIT=1 says so; exit code {FAILED_EXIT} ===="
+                        );
+                        tracing::error!("{line}");
+                        eprintln!("{line}");
+                        super::super::lifecycle::end_with(FAILED_EXIT);
+                    }
+                    None => {
+                        tracing::info!("rush: the scenario ran to its end; the process ends (VICTORY_RUSH_EXIT=1)");
+                        super::super::lifecycle::end_with(0);
+                    }
+                }
             }
             return None;
         }
@@ -90,9 +122,12 @@ impl Rush {
             Phase::Waiting => None,
             Phase::Running(pad, _) => {
                 let began = *self.began.get_or_insert(now);
-                if now.saturating_sub(began) > LIMIT {
-                    tracing::error!("rush: failed timed out ({} s from its first pad)", LIMIT / 1_000_000);
-                    victory_loader::rush::stop();
+                // (Longer by the extra wait at the start, VICTORY_RUSH_SETTLE, which is inside it.)
+                let limit = LIMIT + victory_loader::rush::settle().as_micros() as u64;
+                if now.saturating_sub(began) > limit {
+                    let why = format!("timed out ({} s from its first pad)", limit / 1_000_000);
+                    tracing::error!("rush: failed {why}");
+                    victory_loader::rush::stop(&why);
                     self.end(now);
                     return None;
                 }

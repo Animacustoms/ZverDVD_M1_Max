@@ -35,6 +35,9 @@ const APPROACH_SPRINT_END: f32 = 12.95;
 // 15.02 s. Keep steering and accepting Y until 15.4 s, leaving 2.4 s for
 // normal entry without shifting the drive or forcing a seat change.
 const BOARDING_CUTOFF: f32 = 15.4;
+// mac: how long the entry waits for the title to say the player sprints no
+// more (from `APPROACH_SPRINT_END`); then it is pressed as the source does.
+const SPRINT_WAIT_END: f32 = 14.2;
 const DEPARTURE: f32 = DRIVE as f32 - 0.2;
 const PARK: f32 = EXIT as f32 - 0.4;
 const STOP: [f32; 3] = [-446.9, -149., 2.2];
@@ -490,11 +493,24 @@ impl LookStick {
         }
     }
 
-    fn enter_car(&mut self, t: f32, at: [f32; 3]) -> bool {
+    // mac: `sprinting` is what the title says of the player at this tick. In
+    // a run of 22 December 2026, at 15 frames a second, the title still said
+    // "sprinting" on the first in-range tick after the sprint was let go: Y
+    // at 13.22 s, 1.19 m from the door, started no entry and the player ran
+    // 2 m past; after the one retry (14.87 s) he walked 9 m off at 2.8 m/s.
+    // A guess, not a finding: the title takes no entry from a sprinting
+    // player (the "ignored Y press" above). Whether the second press chose
+    // another vehicle or the forced pace was never let go, that run does not
+    // say (the "boarding" lines are there to tell); a repeat without any
+    // change got in. So the entry starts on the first in-range tick on which
+    // the title says he sprints no more, for a bounded time; the window and
+    // the deadline are as they were.
+    fn enter_car(&mut self, t: f32, at: [f32; 3], sprinting: bool) -> bool {
         // The sprint can reach the door at 13 s, then carry the player back
         // out of reach before 13.25 s. Start one normal entry on the first
         // in-range tick after releasing sprint. Keep the fixed seat deadline.
         if self.boarding.is_none()
+            && !sprinting
             && (APPROACH_SPRINT_END..BOARDING_CUTOFF).contains(&t)
             && distance(at, DOOR) <= 1.35
         {
@@ -548,6 +564,14 @@ fn walk(
     let yaw = stick.follow(t, dt, forward, &mut input);
     let shots = [6.22, 8.02, 9.8, 10.35];
     let aim = (5.32..6.85).contains(&t) || (7.23..8.6).contains(&t) || (9.06..10.8).contains(&t);
+    // mac: asked only in the window an entry may start in, while none has (see
+    // `LookStick::enter_car`), and only up to `SPRINT_WAIT_END`: in the run of
+    // 22 December the title said "sprinting" from the sprint's end to the
+    // drive, so the wait for it to end is bounded; past the bound the button
+    // is pressed in range as the source presses it (never worse than it).
+    let sprinting = stick.boarding.is_none()
+        && (APPROACH_SPRINT_END..SPRINT_WAIT_END).contains(&t)
+        && call(n, Native::IsSprinting, &ped, 1)[0] & 255 != 0;
     if at[0] <= -757.7 && t < -0.6 && stick.vault.is_none() {
         stick.vault = Some(t);
         tracing::info!(?at, t, "Vaulting the gate");
@@ -561,11 +585,18 @@ fn walk(
         if shots.into_iter().any(|at| (at..at + 0.21).contains(&t)) {
             input.right_trigger = 1.;
         }
-    } else if stick.enter_car(t, at) {
+    } else if stick.enter_car(t, at, sprinting) {
         input.buttons |= PAD_Y;
     }
 
-    if stick.boarding.is_none() && t < BOARDING_CUTOFF {
+    // mac: at the door but still sprinting (see `enter_car`): stand, no stick
+    // and no speed, until the title says the sprint is over, so that the
+    // player does not run past the door; nothing else is commanded.
+    if sprinting && stick.boarding.is_none() && distance(at, DOOR) <= 1.35 {
+        if !aim {
+            velocity(n, ped, 0., 0.);
+        }
+    } else if stick.boarding.is_none() && t < BOARDING_CUTOFF {
         let to = if t >= APPROACH_SPRINT_END {
             DOOR
         } else {
@@ -624,6 +655,9 @@ pub(super) struct Run {
     stick: LookStick,
     lights: Lights,
     pursuit: Pursuit,
+    // mac: the boarding lines: the press they were last said for (its start;
+    // NaN: none yet), when, and when the nearest vehicles were last said.
+    boarding_said: Option<(f32, f32, f32)>,
 }
 
 impl Run {
@@ -661,6 +695,54 @@ impl Run {
                 ..Lights::default()
             },
             pursuit: Pursuit::new(n, ped),
+            boarding_said: None,
+        }
+    }
+
+    // mac: so that a missed seat can be read from the log. From the sprint's
+    // end to the drive, about ten times a second: which vehicle the title
+    // says the player uses (none, ours, another), his speed, and whether the
+    // title says he sprints or runs (the run of 22 December: was the press
+    // not taken, the forced pace not let go, or another vehicle chosen?).
+    // And at each press of the button that enters, then once a second: the
+    // four vehicles nearest to him (how far, where, which is ours); after
+    // the press the scenario commands the player nothing, so where he goes
+    // then is the title's own choice. Only asks; calls of the kinds the
+    // once-a-second line already makes.
+    fn say_boarding(&mut self, n: &Natives<'_>, car: Ped, t: f32, at: [f32; 3]) {
+        if t < APPROACH_SPRINT_END - 0.05 {
+            return;
+        }
+        let pressed = self.stick.boarding;
+        let (of, last, last_near) = self.boarding_said.unwrap_or((f32::NAN, f32::MIN, f32::MIN));
+        let new_press = pressed.is_some_and(|start| start != of);
+        if !new_press && t - last < 0.1 {
+            return;
+        }
+        let near_due = pressed.is_some() && (new_press || t - last_near >= 1.);
+        self.boarding_said = Some((pressed.unwrap_or(f32::NAN), t, if near_due { t } else { last_near }));
+        let [a, b] = self.ped;
+        let using = call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2);
+        let [v, _] = call(n, Native::GetEntityVelocity, &[a, b, u32::MAX as u64], 2);
+        tracing::info!(
+            t,
+            since_press = pressed.map(|start| t - start),
+            from_door = distance(at, DOOR),
+            uses = if using == [0, 0] { "none" } else if using == car { "ours" } else { "another" },
+            speed = f32::from_bits(v as u32).hypot(f32::from_bits((v >> 32) as u32)),
+            sprinting = call(n, Native::IsSprinting, &self.ped, 1)[0] & 255 != 0,
+            running = call(n, Native::IsRunning, &self.ped, 1)[0] & 255 != 0,
+            "Rush hour: boarding"
+        );
+        if near_due {
+            let mut near: Vec<(f32, [f32; 3], bool)> = Vec::new();
+            nearby(n, self.ped, Native::NearbyVehicles, |other| {
+                let p = n.coords(other);
+                near.push((distance(p, at), p, other == car));
+            });
+            near.sort_by(|x, y| x.0.total_cmp(&y.0));
+            near.truncate(4);
+            tracing::info!(t, ?at, nearest = ?near, "Rush hour: boarding: the nearest vehicles (m, place, ours)");
         }
     }
 
@@ -838,6 +920,7 @@ impl Run {
                 call(n, Native::GetVehiclePedIsUsing, &[a, b, 0], 2) == car
             });
             walk(n, self.ped, t, at, &mut self.stick, dt, forward);
+            self.say_boarding(n, car, t, at);
             on_foot(t)
         } else if (PARK..LAUNCH).contains(&t) {
             self.pursuit.tick(n, first, at, last, t)?;
@@ -974,23 +1057,42 @@ fn rush_hour_boarding_rechecks_until_drive_without_forcing_entry() {
 #[test]
 fn rush_hour_boarding_waits_for_the_door_and_presses_once() {
     let mut stick = LookStick::default();
-    assert!(!stick.enter_car(12.94, DOOR));
-    assert!(!stick.enter_car(13.3, START));
-    assert!(stick.enter_car(13.35, DOOR));
-    assert!(stick.enter_car(13.6, CAR));
-    assert!(!stick.enter_car(13.9, DOOR));
-    assert!(!stick.enter_car(14.1, DOOR));
-    assert!(!LookStick::default().enter_car(15.4, DOOR));
+    assert!(!stick.enter_car(12.94, DOOR, false));
+    assert!(!stick.enter_car(13.3, START, false));
+    assert!(stick.enter_car(13.35, DOOR, false));
+    assert!(stick.enter_car(13.6, CAR, false));
+    assert!(!stick.enter_car(13.9, DOOR, false));
+    assert!(!stick.enter_car(14.1, DOOR, false));
+    assert!(!LookStick::default().enter_car(15.4, DOOR, false));
+}
+
+// mac: no entry starts while the title says the player sprints; it starts on
+// the first in-range tick after, once, within the same window (the run of 22
+// December 2026: at the door at 13.22 s and still sprinting).
+#[test]
+fn rush_hour_boarding_waits_for_the_sprint_to_end() {
+    let mut stick = LookStick::default();
+    assert!(!stick.enter_car(13.22, DOOR, true));
+    assert!(!stick.enter_car(13.6, DOOR, true));
+    assert!(stick.boarding.is_none());
+    assert!(stick.enter_car(13.67, DOOR, false));
+    assert_eq!(stick.boarding, Some(13.67));
+    // (Once started, what the title says of the sprint is not asked again.)
+    assert!(stick.enter_car(13.9, DOOR, true));
+    assert!(!stick.enter_car(14.1, DOOR, false));
+    let mut late = LookStick::default();
+    assert!(!late.enter_car(15.39, DOOR, true));
+    assert!(!late.enter_car(15.4, DOOR, false));
 }
 
 #[test]
 fn rush_hour_boarding_keeps_walking_for_a_late_first_pass() {
     let mut stick = LookStick::default();
-    assert!(!stick.enter_car(13.035, [-794.1031, -15.75107, 2.65]));
-    assert!(!stick.enter_car(14.037, [-795.72784, -15.521678, 2.70]));
-    assert!(stick.enter_car(15.025, [-795.3038, -16.793278, 2.68]));
-    assert!(stick.enter_car(15.41, DOOR));
-    assert!(!stick.enter_car(15.5, DOOR));
+    assert!(!stick.enter_car(13.035, [-794.1031, -15.75107, 2.65], false));
+    assert!(!stick.enter_car(14.037, [-795.72784, -15.521678, 2.70], false));
+    assert!(stick.enter_car(15.025, [-795.3038, -16.793278, 2.68], false));
+    assert!(stick.enter_car(15.41, DOOR, false));
+    assert!(!stick.enter_car(15.5, DOOR, false));
     assert_eq!(DEPARTURE, 17.8);
 }
 
@@ -998,33 +1100,33 @@ fn rush_hour_boarding_keeps_walking_for_a_late_first_pass() {
 fn rush_hour_boarding_catches_the_first_pass_before_overshoot() {
     // Recorded approach where the old window missed the driver entirely.
     let mut stick = LookStick::default();
-    assert!(stick.enter_car(13.03, [-794.0086, -16.162008, 2.6540675]));
-    assert!(stick.enter_car(13.25, DOOR));
-    assert!(!stick.enter_car(14.0, [-794.3563, -14.589182, 2.6752453]));
-    assert!(!stick.enter_car(14.1, DOOR));
+    assert!(stick.enter_car(13.03, [-794.0086, -16.162008, 2.6540675], false));
+    assert!(stick.enter_car(13.25, DOOR, false));
+    assert!(!stick.enter_car(14.0, [-794.3563, -14.589182, 2.6752453], false));
+    assert!(!stick.enter_car(14.1, DOOR, false));
 }
 
 #[test]
 fn rush_hour_boarding_recovers_once_after_recoil() {
     let mut stick = LookStick::default();
     let recoil = [-793.3222, -14.802937, 2.6471198];
-    assert!(!stick.enter_car(12.965, [-794.01, -16.03, 2.65]));
-    assert!(stick.enter_car(13.01, DOOR));
+    assert!(!stick.enter_car(12.965, [-794.01, -16.03, 2.65], false));
+    assert!(stick.enter_car(13.01, DOOR, false));
     stick.recover_boarding(13.47, recoil, || panic!("too early"));
     stick.recover_boarding(13.62, DOOR, || panic!("still at door"));
     stick.recover_boarding(13.63, recoil, || true);
     assert!(stick.boarding.is_some());
     stick.recover_boarding(13.65, recoil, || false);
     assert!(stick.boarding.is_none());
-    assert!(!stick.enter_car(13.66, recoil));
-    assert!(stick.enter_car(13.94, DOOR));
+    assert!(!stick.enter_car(13.66, recoil, false));
+    assert!(stick.enter_car(13.94, DOOR, false));
     stick.recover_boarding(14.6, recoil, || panic!("already retried"));
-    assert!(!stick.enter_car(14.61, DOOR));
+    assert!(!stick.enter_car(14.61, DOOR, false));
 
     let mut late = LookStick::default();
-    assert!(late.enter_car(13.0, DOOR));
+    assert!(late.enter_car(13.0, DOOR, false));
     late.recover_boarding(14.6, recoil, || false);
-    assert!(late.enter_car(15.1, DOOR));
+    assert!(late.enter_car(15.1, DOOR, false));
     late.recover_boarding(15.8, recoil, || panic!("too late"));
 }
 

@@ -769,11 +769,18 @@ pub fn wait_for_previous() {
 
 // (macOS port: also how a scenario run ends the process, `VICTORY_RUSH_EXIT=1`: gameinput_rush.rs.)
 pub(crate) fn end() {
+    end_with(0)
+}
+
+/// [`end`] with the process's exit code (macOS port: 3 after a scenario run
+/// that failed, so that the launch script can tell it from a run that ended
+/// as it should).
+pub(crate) fn end_with(code: u32) {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {

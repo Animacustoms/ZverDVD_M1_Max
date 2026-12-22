@@ -1,11 +1,12 @@
 #!/bin/sh
-# Plays with a ForjaVI profile (native Metal, Series S, 720p).
-# Usage: tools/macos/forjavi-play.sh <profile> '<Windows path of the game executable>' [series-s|series-x]
-#   profiles: recomendado (default), balanceado, baja, ultra-calidad
+# Plays with the ZverDVD profile (native Metal).
+# Usage: tools/macos/forjavi-play.sh zverdvd '<Windows path of the game executable>' [series-s|series-x]
+#   the profile: there is one, zverdvd (tools/macos/profile-zverdvd.txt: a flat list, a switch a line)
 #   the console: the third argument, else VICTORY_CONSOLE, else series-s
 # Run from the repository root after the build and bridge steps of docs/USAGE.md. It builds nothing itself unless
 # ZV_REBUILD=1, and does not start a stale build unless ZV_ALLOW_STALE=1 (see "What runs is what was built" below).
-# Any switch you set yourself before running this wins over the profile's (set to nothing counts as set).
+# Any switch you set yourself before running this wins over the profile's (set to nothing counts as set): the
+# output size (VICTORY_OUTPUT and VICTORY_UI_SIZE, 1280x720 for 720p), a pad's switches, anything else.
 # The log is runs/<date>_<time>_<profile>[_<tag>].log, and runs/<profile>.log links to the newest one.
 #   FORJA_LOG_DIR=<folder> writes the logs there instead of runs/; FORJA_TAG=<word> names the run in the file name.
 # It begins with what was run: the commit, when victory.exe and the Metal bridge were built, the switches given
@@ -14,137 +15,61 @@
 # FORJAVI_BRIDGE (the bridge's folder in target/, metal-forja) are taken from outside too.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
-profile=${1:-recomendado}; exe=$2
-[ -n "$exe" ] || { sed -n 3,13p "$0"; exit 2; }
-case "$profile" in recomendado|balanceado|baja|ultra-calidad) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
+profile=${1:-zverdvd}; exe=$2
+[ -n "$exe" ] || { sed -n 3,15p "$0"; exit 2; }
+case "$profile" in
+    zverdvd) ;;
+    recomendado|balanceado|baja|ultra-calidad)
+        echo "forjavi-play: profile \"$profile\" is gone: there is one profile now, zverdvd (the output size and a pad's switches are set from outside: see the head of this script)" >&2; exit 2 ;;
+    *) echo "forjavi-play: unknown profile: $profile (there is one profile, zverdvd)" >&2; exit 2 ;;
+esac
 console=${3:-${VICTORY_CONSOLE:-series-s}}
 case "$console" in series-s|series-x) ;; *) echo "unknown console: $console (series-s or series-x)"; exit 2 ;; esac
-# The switches given from outside, for the log, before any default below is added.
+# The switches given from outside, for the log, before the profile is added.
 given=$(env | grep '^VICTORY_' | sort | tr '\n' ' ')
-# Sets a variable unless it is set already (as play-main-mac.sh does).
+# Sets a variable unless it is set already.
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
-# The measured set of 21 December 2026 on an M1 Max (sessions 7 to 9: what the best run of session 9 ran with,
-# its counters and instruments left out). First here, so that a value of the set wins over the common defaults below
-# (the output size, the mip drop, the pipeline wait); any switch set from outside still wins over these. The first run
-# after a change of build translates every shader again (minutes of stutter): see README.md.
-# A pad's and the controls' switches are not in the set (README.md: "For a DualSense add").
-if [ "$profile" = recomendado ]; then
-    d VICTORY_AMBIENT_FLOOR '0.3'
-    d VICTORY_AMBIENT_SKY '0.36,0.05,0.4'
-    d VICTORY_AUDIO_STEADY '1'
-    d VICTORY_BCPACK_FAST '1'
-    d VICTORY_BUILDING_SHORT '1'
-    d VICTORY_CONSERVATIVE_HIZ '1'
-    d VICTORY_DSTORAGE_BATCH '1'
-    d VICTORY_DSTORAGE_BCPACK_DIRECT '1'
-    d VICTORY_DSTORAGE_INFLATE_CACHE '0'
-    d VICTORY_DSTORAGE_INFLATE 'libdeflate'
-    d VICTORY_F16_HOST '1'
-    d VICTORY_FAST_KEYS '1'
-    d VICTORY_FAST_MINMAX '1'
-    d VICTORY_FLOAT_EMU 'plain'
-    d VICTORY_GATHER_CLAMP '1'
-    d VICTORY_GUARD_WRITING_LEAN '1'
-    d VICTORY_HALVES_FAST_FIRST '1'
-    d VICTORY_HALVES_GROUP_SKIP '1'
-    d VICTORY_HALVES_SITE_SLOTS '1'
-    d VICTORY_HEAP_SYNC_CACHE 'thread2'
-    d VICTORY_HOST_DAZ '1'
-    d VICTORY_KEPT_MIPS_MB '1024'
-    d VICTORY_LEGACY_MUL 'plain'
-    d VICTORY_MED3_NAN '1'
-    d VICTORY_METAL_ALIAS_LAZY '1'
-    d VICTORY_METAL_ALIAS_SHARE '1'
-    d VICTORY_METAL_BARRIER_AFTER_PIPES 'd511f57ab09c0a90'
-    d VICTORY_METAL_BG_REFRESH '1'
-    d VICTORY_METAL_BLEND_ONES '1'
-    d VICTORY_METAL_CLAMP_NO_SPLIT '1'
-    d VICTORY_METAL_CLEAR_PAST_BARRIER '1'
-    d VICTORY_METAL_COPIES_IN_COMPUTE '1'
-    d VICTORY_METAL_DETILE_FAST '1'
-    d VICTORY_METAL_DIRECT_READ '1'
-    d VICTORY_METAL_HOLD_RELEASE '1'
-    d VICTORY_METAL_INIT_PROBE_RAYS '1'
-    d VICTORY_METAL_LAZY_WRAPS 'cpu,large'
-    d VICTORY_METAL_MERGE_PASSES '1'
-    d VICTORY_METAL_MESH_PULL_AHEAD '1'
-    d VICTORY_METAL_MESH_PULL_MORE 'clip,linked'
-    d VICTORY_METAL_MESH_PULL '1'
-    d VICTORY_METAL_MSC_FLAGS '0x487'
-    d VICTORY_METAL_NOBOUNDS_ALL '1'
-    d VICTORY_METAL_NOBOUNDS_PS '017e20bf5d2a2258,01999631eaafe981,0e44bcc54eaebe5f,144249440a4b420e,15c34c906ac8b908,1702071f810bed34,1b14318ca02eeada,1cd9bc634417a981,21da915f3071c7a5,21e71a8255a23fba,2b12548ea9a26733,2c8d50980febb198,2df9f97cd6586068,31d25b75128c30a0,4208aa08680e120d,47072c7c53d05ebc,48e74d16cbfa45e3,4f09104daf5ba5ca,5034b73086ccafec,509c6f5687ee4a8a,54d209e7e321ba05,5681f3efec027bb3,5970ee6dbc47ec61,5a53c4e2b9144bea,5ad3a82b1c3cc63a,60aa3af524b8e3d4,611b6752059e35b4,612df2975f0911b8,6318f669e4f17d65,64952657564ac80b,6779f6d8f122374e,677ea27c05f1a634,68f05ab862676b0d,785ec243988600c6,78a7a69c077ecfdc,7b53bfb908e600dc,7c649c422f6208e4,7e39ed4b99383eeb,801757b6b310456b,81e89c94c362212c,823fb4575dcee101,8dc057ff021fc7f1,8e7bd6d0b2ecdc6f,92ef2381790a1276,95088e9dd85295fd,9727fc3c51b2f11c,98c5128c42d140fe,9ae1a9dbf3fb93b7,a36c8b6617d1f517,a4d6fe2c1450281b,a944b2f732760372,a9a0b814cd938ec0,b2b24814c181f319,b83c0eb36755cd84,b9bc79bfd0277e66,bd8c9aae0855b150,be640574342f9145,be9c4e3519c1360a,c18de7d104e56b65,c486b5b0998694d8,c78c88091754e7c2,cfa481f13ee33032,d45b2b89640bf050,e3bcc5316b65b7b0,e5a6ec7657990b89,e719b4c6e4da60b5,e9dc7a3acfe9caae,eb85ee57dc64978f,ebe3cfbb7f589b5a,f51f10b884794568,f7856b17a664eb79'
-    d VICTORY_METAL_NOBOUNDS '922e1d0ee1e19a85,be6ce5d849d51127,ab5455fc6abb804f,191ecaed66eea3b1'
-    d VICTORY_METAL_NULL_GUARD '1'
-    d VICTORY_METAL_PHYS_LAZY 'map'
-    d VICTORY_METAL_PRESENT_ONE_PASS '1'
-    d VICTORY_METAL_PULL_LEAN 'reads,f16'
-    d VICTORY_METAL_PULL_ONE_ENC '1'
-    d VICTORY_METAL_RECT_VERTEX '1'
-    d VICTORY_METAL_ROOT_KEEP '2'
-    d VICTORY_METAL_RR_FRAG_WAIT '3'
-    d VICTORY_METAL_RT_LAZY_USAGE '1'
-    d VICTORY_METAL_SERIAL_COMPUTE '0'
-    d VICTORY_METAL_SKIP_DISPATCH '00e6aef268b1ef81,0a5d4f9047b3dce4,0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,24da8a76ee9d2bda,2781ba7ca7d68e34,27eda70a9b51b1b7,29cb081b31c4db70,2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,36f04a4ed0ad1d9b,3a3c2b3f2364d207,3ead96ab96fd6411,4a1a6cda9de2974b,4fcf26015f70eecf,52e4d3db5aca7758,5964b734c70b91eb,5a51983c7d66607b,5b659025dbf3781d,5ed77e9e8f084dea,5ff1c28eb25904c0,6200a2bc2cf0e9e8,655606bde02cfb00,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,76c35de1c2444e67,7ec32976ba4a1227,7f29f243f0128590,81560230fcde2b0a,8463df89f38deca1,93fb87bdc7295d2b,a119712dc08b0171,a53a7977fe762268,aab1b3c7248ee5de,ad20c49d82b0501b,b0dacb40e18deaeb,b2efa9e53e9aa087,b58eb3ca6ee46427,b80cd30e37e3fa05,ba4e20a2fd348338,ba8d7e9186d13c60,be14e72d86362031,bf59ac28a62312e6,c519f7a7946e3702,ca7946cd9fb13845,cf7a9d328289d2a8,cfd83392ec9ae408,d1644714f77a1cc1,d2b169b82f67ec5b,da2fdff4709c3189,dd300c5b7ad5fad2,e07a678d3f79d4cd,e127e3469993ae80,e947e7be26d05c57,efc24eb5fd16cf7a,f607780aa8e502d0,fb351395fc26d2d8'
-    d VICTORY_METAL_STREAM_FAST '1'
-    d VICTORY_METAL_TAKE_DIRTY_BATCH '1'
-    d VICTORY_METAL_TEX_MIP_COPY_REMADE '1'
-    d VICTORY_METAL_TEX_MIP_DROP '0'
-    d VICTORY_METAL_TILE16 '1'
-    d VICTORY_METAL_UNORM_CLEARS '1'
-    d VICTORY_METAL_UPSCALER_PACK 'bits'
-    d VICTORY_METAL_UPSCALER 'metalfx'
-    d VICTORY_METAL_VIEWED_FAST '1'
-    d VICTORY_MIPS_ON_CARD '1'
-    d VICTORY_MIRROR_PUT_OFF '1'
-    d VICTORY_MSC_COMPUTE_UNORM '1'
-    d VICTORY_MSC_STAGE_FLAGS '1'
-    d VICTORY_NOFENCE '1'
-    d VICTORY_OUTPUT '1920x1080'
-    d VICTORY_PIPELINE_WAIT_MS '5'
-    d VICTORY_PUT_OFF_CLOSE_LEAVES '1'
-    d VICTORY_RANGE_ALLOCATOR_FIX '1'
-    d VICTORY_RCP_FAST '1'
-    d VICTORY_RECORD_THREADS '6'
-    d VICTORY_RECORDING_CHEAP 'used,counts,shapes'
-    d VICTORY_SHADOW_TYPED_EVICT '120'
-    d VICTORY_SHADOW_TYPED_REFILL '1'
-    d VICTORY_SLEEP_PLAIN '1'
-    d VICTORY_SLOT_DIRECT '1'
-    d VICTORY_SLOT_MOVES_LEAN '1'
-    d VICTORY_THREAD_PRIORITY 'record_all'
-    d VICTORY_TITLE_ASYNC_COMPUTE '0'
-    d VICTORY_TLS_DIRECT '1'
-    d VICTORY_TURN_LIMIT_PATCH '1'
-    d VICTORY_UI_SIZE '1920x1080'
-    d VICTORY_VIEW_SHAPE_PADDING '2'
-    d VICTORY_WINDOW_CLIENT '1'
-    d VICTORY_XMA_FAST '1'
+# The profile: one flat list, a switch a line with its value written out, nothing layered and no instrument in it
+# (a switch that only logs, counts or checks: tools/macos/zverdvd's tests look for any). A switch set from outside
+# wins over its line. The first run after a change of build translates every shader again (minutes of stutter): see
+# README.md.
+list="$R/tools/macos/profile-zverdvd.txt"
+[ -r "$list" ] || { echo "forjavi-play: the profile's list is not there: $list" >&2; exit 2; }
+mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+# Rules, not lines of the list: what depends on this Mac or on another switch.
+# - 24 GB or less: the 2 finest mip levels of large sampled textures are left out (the world's textures otherwise
+#   fill the GPU working set); above, as the list says. Before the list, so that it wins over the list's line.
+[ "$mem" -le 0 ] || [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    name=${line%%=*}
+    case "$name" in
+        ''|*[!A-Z0-9_]*|"$line") echo "forjavi-play: $list: not NAME=value: $line" >&2; exit 2 ;;
+        # - The world's plane shown, with the subtitles drawn over it, is the Series S profile's: these two lines are
+        #   not for series-x.
+        VICTORY_PRESENT_PLANE|VICTORY_PRESENT_COMPOSITE) [ "$console" = series-s ] || continue ;;
+    esac
+    d "$name" "${line#*=}"
+done < "$list"
+# - 32 GB or less: empty Metal heaps go back once the device holds more than 45% of the Mac's memory. (LC_ALL=C: in
+#   a locale with a decimal comma awk wrote "14,4", which the bridge's atof read as 14.)
+if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
+    d VICTORY_METAL_BUDGET_GB "$(LC_ALL=C awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
 fi
-d WINEMSYNC 1
-d VICTORY_PIPELINE_WAIT_MS 50;            d VICTORY_METAL_MSC_APPLE10_FLAGS 1
-d VICTORY_EXPOSURE_REALTIME 0;            d VICTORY_METAL_RESIDENCY_BATCH 1
-d VICTORY_METAL_WRITABLE_ALIAS 1;         d VICTORY_METAL_SERIAL_NO_BARRIER 1
-d VICTORY_PATCH_AMD wait
-# The console the game is told (its --console below), in the environment for the log and play-main-mac.sh.
+# - Without the recording threads (VICTORY_RECORD_THREADS unset or empty) the title's own compute queues are not
+#   run beside them: VICTORY_TITLE_ASYNC_COMPUTE=0.
+[ -n "${VICTORY_RECORD_THREADS:-}" ] || d VICTORY_TITLE_ASYNC_COMPUTE 0
+# - 48 GB or more: runs may slow down partway until the limit of wired memory is raised (needs root, so only said).
+[ "$mem" -lt 51539607552 ] || [ "$(sysctl -n vm.global_user_wire_limit 2>/dev/null || echo 0)" -ge 68719476736 ] ||
+    echo "forjavi-play: on 48 GB and more a run may slow down partway: sudo sysctl vm.global_user_wire_limit=68719476736 before it (till the next restart)" >&2
+# The console the game is told (its --console below), in the environment for the log.
 export VICTORY_CONSOLE="$console"
 B=${FORJAVI_BRIDGE:-metal-forja}
-case "$profile" in
-  recomendado)   d VICTORY_METAL_CONCURRENT_PIPES c52d2de583aa484a,e09a85fc9ec0122c
-                 d VICTORY_MWAITX_WAKE 1;             d VICTORY_MWAITX_US 250
-                 d VICTORY_METAL_HIGH_PRIORITY 1;     d VICTORY_PIPELINE_WAITED_FAST 1
-                 d VICTORY_METAL_ASYNC_RESIDENCY 1 ;;
-  baja)          d VICTORY_RENDER_SCALE 0.5;          d VICTORY_LOD_SCALE 0.5 ;;
-  ultra-calidad) d VICTORY_OUTPUT 1920x1080;          d VICTORY_METAL_TEX_MIP_DROP 1
-                 d VICTORY_METAL_CONCURRENT_PIPES c52d2de583aa484a ;;
-esac
 cd "$R"
-d VICTORY_GPU metal
-d VICTORY_OUTPUT 1280x720
-d VICTORY_METAL_TEX_MIP_DROP 2
+# Paths of this checkout's build (not the profile's).
 d VICTORY_METAL_DLL "Z:$(echo "$R" | tr '/' '\\')\\target\\$B\\x86_64-windows\\victory_metal.dll"
 export WINEDLLPATH="$R/target/$B:${WINEDLLPATH:-}"
 d VICTORY_MSC_LIB "$R/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
-d VICTORY_NATIVE_CLEAR_LOOPS 1;           d VICTORY_NATIVE_SSE4A 1
 
 # What runs is what was built (mac). Nothing is built here unless ZV_REBUILD=1: then victory.exe (through
 # tools/macos/victory.sh, FORJAVI_BUILD_ONLY=1, as a run builds it) and the Metal bridge, before the log begins; each
@@ -264,7 +189,7 @@ if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
     fi
     [ "${VICTORY_CPU_LOAD:-0}" != 1 ] || echo "forjavi-play: dry run: VICTORY_CPU_LOAD=1 would start tools/macos/cpu-load.py beside the game (nice 19)"
     export FORJAVI_NO_BUILD=1
-    exec tools/macos/play-main-mac.sh "$exe" --console "$console"
+    exec tools/macos/victory.sh run --execute "$exe" --console "$console"
 fi
 
 # The run before must be gone, not only told to go: a victory.exe still unloading keeps its GPU memory counted, and a
@@ -310,4 +235,4 @@ echo "ForjaVI ($profile). Log: $log"
 if [ "${VICTORY_CPU_LOAD:-0}" = 1 ]; then
     nice -n 19 python3 tools/macos/cpu-load.py "$log" $$ < /dev/null > /dev/null 2>> "$log" &
 fi
-exec tools/macos/play-main-mac.sh "$exe" --console "$console" >> "$log" 2>&1
+exec tools/macos/victory.sh run --execute "$exe" --console "$console" >> "$log" 2>&1
