@@ -246,9 +246,74 @@ final class CatalogTests: XCTestCase {
         mine.output = "1280x720"
         let again = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(mine))
         XCTAssertEqual(again, mine)
-        XCTAssertEqual(s.language, "system")
+        XCTAssertEqual(s.language, "en-GB")
         XCTAssertEqual(s.timeStep, TimeStep.defaultID)
         XCTAssertEqual(s.console, "series-s")
+    }
+
+    /// The defaults a new user gets: English whatever the system's language is, and Xbox Series S (the console
+    /// the profile is measured on). "As the system" is a choice, not the default.
+    func testTheDefaultsAreEnglishAndSeriesS() {
+        let s = Settings()
+        XCTAssertEqual(s.language, "en-GB")
+        for preferred in [["ru-RU"], ["pt-BR"], ["de-DE"], []] {
+            XCTAssertEqual(Lang.resolve(s.language, preferred: preferred), .enGB, "\(preferred)")
+        }
+        XCTAssertEqual(Lang.resolve("system", preferred: ["ru-RU"]), .ru)
+        XCTAssertEqual(s.console, "series-s")
+        // Nothing is passed for the console then: the script names series-s itself.
+        XCTAssertNil(Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))["VICTORY_CONSOLE"])
+    }
+
+    /// The system's own parts follow the app's language through the arguments' domain of the defaults (this
+    /// process only, nothing stored); "system" leaves them to the system.
+    func testTheSystemsPartsFollowTheAppsLanguage() {
+        let d = UserDefaults.standard
+        let before = d.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { d.setVolatileDomain(before, forName: UserDefaults.argumentDomain) }
+        Lang.applyToSystemParts(Settings().language)
+        XCTAssertEqual(d.volatileDomain(forName: UserDefaults.argumentDomain)["AppleLanguages"] as? [String], ["en-GB"])
+        XCTAssertEqual(d.stringArray(forKey: "AppleLanguages"), ["en-GB"])
+        Lang.applyToSystemParts("ru")
+        XCTAssertEqual(d.stringArray(forKey: "AppleLanguages"), ["ru"])
+        Lang.applyToSystemParts("system")
+        XCTAssertNil(d.volatileDomain(forName: UserDefaults.argumentDomain)["AppleLanguages"])
+    }
+
+    /// One who updates gets the same defaults as a new user: settings of 0.3.0 and older (version 3, 2 or none)
+    /// lose a saved Series X and a language that followed the system; a language chosen by name, the paths and
+    /// what was set by hand in 0.2.0 and 0.3.0 stay. Settings of this version are kept as they are.
+    func testAnUpdateBringsTheConsoleAndTheLanguageBack() throws {
+        let saved = #"{"repoRoot":"/r","exePath":"/g/game.exe","console":"series-x","language":"system","dualSense":true,"flags":{"VICTORY_HOST_DAZ":"0"},"settingsVersion":3}"#
+        let s = try JSONDecoder().decode(Settings.self, from: Data(saved.utf8))
+        XCTAssertEqual([s.console, s.language], ["series-s", "en-GB"])
+        XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
+        XCTAssertTrue(s.dualSense)
+        XCTAssertEqual(s.flags, ["VICTORY_HOST_DAZ": "0"])
+        XCTAssertEqual(s.settingsVersion, 4)
+        let older = #"{"repoRoot":"/r","console":"series-x","language":"ru"}"#
+        let o = try JSONDecoder().decode(Settings.self, from: Data(older.utf8))
+        XCTAssertEqual([o.console, o.language], ["series-s", "ru"])
+        // Chosen anew in this version: kept.
+        var mine = Settings()
+        mine.console = "series-x"
+        mine.language = "system"
+        let again = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(mine))
+        XCTAssertEqual([again.console, again.language], ["series-x", "system"])
+    }
+
+    /// A saved folder is a checkout to run only if it has the profile's list.
+    func testAFolderWithoutTheProfilesListIsNoCheckout() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-checkout-\(getpid())-\(UInt32.random(in: 0 ..< UInt32.max))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        XCTAssertFalse(ScriptProfile.isCheckout(""))
+        XCTAssertFalse(ScriptProfile.isCheckout(root.path), "an older checkout: no list")
+        XCTAssertFalse(ScriptProfile.isCheckout(root.path + "-gone"))
+        try "VICTORY_GPU=metal\n".write(to: root.appendingPathComponent(ScriptProfile.listPath), atomically: true, encoding: .utf8)
+        XCTAssertTrue(ScriptProfile.isCheckout(root.path))
+        // (This repository's own.)
+        XCTAssertTrue(ScriptProfile.isCheckout(launcher.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path))
     }
 }
 
@@ -318,7 +383,8 @@ final class ScriptProfileTests: XCTestCase {
     func testTheLauncherAddsOnlyWhatIsChosen() {
         var s = Settings()
         let build = { (s: Settings) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true) }
-        let sizes = ["VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080"]
+        // (And the launcher's own Metal cache folder, where none is chosen: without one the bridge keeps nothing.)
+        let sizes = ["VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080", "VICTORY_METAL_CACHE": EnvBuilder.metalCacheDefault]
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes)
         s.dualSense = true
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes.merging(Dictionary(uniqueKeysWithValues: EnvBuilder.dualSense)) { a, _ in a })
@@ -327,7 +393,8 @@ final class ScriptProfileTests: XCTestCase {
         s = Settings()
         s.output = "1280x720"
         s.uiSize = "1280x720"
-        XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" }, ["VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
+        XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" },
+                       ["VICTORY_METAL_CACHE=\(EnvBuilder.metalCacheDefault)", "VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
         // (A size set by hand among the flags wins.)
         s.flags["VICTORY_OUTPUT"] = "2560x1440"
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s))["VICTORY_OUTPUT"], "2560x1440")
@@ -368,6 +435,106 @@ final class ScriptProfileTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// The data folder chosen in the window is the game's: VICTORY_DATA_DIR of the launcher's environment is that
+    /// folder as Wine names it, and the script, run dry with that environment, gives the game the same value;
+    /// with the field empty the switch is not passed at all (the game then keeps its data in the prefix).
+    func testTheDataFolderChosenReachesTheGame() throws {
+        let folder = "/Users/someone/game data"
+        var s = Settings()
+        s.dataDir = folder
+        let chosen = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))
+        XCTAssertEqual(chosen["VICTORY_DATA_DIR"], "Z:\\Users\\someone\\game data")
+        XCTAssertNil(Dictionary(uniqueKeysWithValues: EnvBuilder.build(Settings(), prefix: "/p", numeric: [], renderSizeOK: true))["VICTORY_DATA_DIR"])
+        // (Inside the prefix it is named by drive C.)
+        s.dataDir = "/p/drive_c/data"
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true))["VICTORY_DATA_DIR"], "C:\\data")
+        guard let ran = dryRun(chosen), let bare = dryRun([:]) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        XCTAssertEqual(ran["VICTORY_DATA_DIR"], chosen["VICTORY_DATA_DIR"])
+        XCTAssertNil(bare["VICTORY_DATA_DIR"])
+    }
+
+    /// The Wine prefix and the Metal cache folder chosen under Advanced are the run's: WINEPREFIX and
+    /// VICTORY_METAL_CACHE of the launcher's environment are those folders, the script run dry with it names the
+    /// same two, and paths inside the chosen prefix are named by drive C. With the fields empty neither is
+    /// passed: the prefix is the scripts' own in the repository and the bridge gets no Metal cache folder.
+    func testThePrefixAndTheMetalCacheChosenReachTheRun() throws {
+        var s = Settings()
+        XCTAssertEqual(EnvBuilder.prefix(of: s, repo: "/r"), "/r/target/wineprefix-play")
+        let none = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: EnvBuilder.prefix(of: s, repo: "/r"), numeric: [], renderSizeOK: true))
+        XCTAssertNil(none["WINEPREFIX"])
+        // No Metal cache folder chosen: the launcher's own, so that Metal shaders are not compiled at every run.
+        XCTAssertTrue(EnvBuilder.metalCacheDefault.hasSuffix("/Library/Caches/ZverDVD/metal"))
+        XCTAssertEqual(none["VICTORY_METAL_CACHE"], EnvBuilder.metalCacheDefault)
+        guard let byDefault = dryRun(none) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        XCTAssertEqual(byDefault["VICTORY_METAL_CACHE"], EnvBuilder.metalCacheDefault)
+        // A cache folder outside the prefix: the bridge keeps its Metal cache there, nothing is passed. One
+        // inside the prefix goes as C:\…, which the bridge cannot use: the launcher's own folder again.
+        var caches = s
+        caches.cacheDir = "/Users/someone/caches"
+        XCTAssertNil(Dictionary(uniqueKeysWithValues: EnvBuilder.build(caches, prefix: "/r/p", numeric: [], renderSizeOK: true))["VICTORY_METAL_CACHE"])
+        caches.cacheDir = "/r/p/drive_c/caches"
+        let inside = Dictionary(uniqueKeysWithValues: EnvBuilder.build(caches, prefix: "/r/p", numeric: [], renderSizeOK: true))
+        XCTAssertEqual([inside["VICTORY_CACHE_DIR"], inside["VICTORY_METAL_CACHE"]], ["C:\\caches", EnvBuilder.metalCacheDefault])
+        s.winePrefix = "/Users/someone/my prefix/"
+        s.metalCacheDir = "/Users/someone/metal cache"
+        s.dataDir = "/Users/someone/my prefix/drive_c/data"
+        let prefix = EnvBuilder.prefix(of: s, repo: "/r")
+        XCTAssertEqual(prefix, "/Users/someone/my prefix")
+        let built = EnvBuilder.build(s, prefix: prefix, numeric: [], renderSizeOK: true)
+        let chosen = Dictionary(uniqueKeysWithValues: built)
+        XCTAssertEqual(chosen["WINEPREFIX"], "/Users/someone/my prefix")
+        XCTAssertEqual(chosen["VICTORY_METAL_CACHE"], "/Users/someone/metal cache")
+        XCTAssertEqual(chosen["VICTORY_DATA_DIR"], "C:\\data")
+        // (The command shown quotes them for a shell.)
+        XCTAssertTrue(EnvBuilder.command(built, profile: ScriptProfile.name, exe: "C:\\g.exe").hasPrefix("WINEPREFIX='/Users/someone/my prefix' "))
+        // (Set by hand among the flags, the Metal cache wins over the field.)
+        var hand = s
+        hand.flags["VICTORY_METAL_CACHE"] = "/elsewhere"
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: EnvBuilder.build(hand, prefix: prefix, numeric: [], renderSizeOK: true))["VICTORY_METAL_CACHE"], "/elsewhere")
+        guard let ran = dryRun(chosen), let bare = dryRun([:]) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        XCTAssertEqual(ran["WINEPREFIX"], "/Users/someone/my prefix")
+        XCTAssertEqual(ran["VICTORY_METAL_CACHE"], "/Users/someone/metal cache")
+        XCTAssertNil(bare["VICTORY_METAL_CACHE"])
+        XCTAssertTrue(bare["WINEPREFIX"]?.hasSuffix("/target/wineprefix-play") ?? false, bare["WINEPREFIX"] ?? "none")
+        // Settings saved before the fields existed load with both empty.
+        let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"repoRoot":"/r","settingsVersion":4}"#.utf8))
+        XCTAssertEqual([old.winePrefix, old.metalCacheDir], ["", ""])
+    }
+
+    /// A rule of the catalogue is shown only where it is about a switch the user set by hand: one that holds by
+    /// the profile's own switches is the profile's property (the window nobody touched showed one in red).
+    func testARuleOfTheProfileAloneIsNoWarning() throws {
+        let c = try Catalog.load(from: launcher.appendingPathComponent("flags.json"))
+        let serial = try XCTUnwrap(c.rules.first { $0.names.contains("VICTORY_METAL_CONCURRENT_PIPES") })
+        XCTAssertEqual(serial.names, ["VICTORY_METAL_SERIAL_COMPUTE", "VICTORY_METAL_CONCURRENT_PIPES", "VICTORY_METAL_CONCURRENT_RUN", "VICTORY_METAL_SERIAL_NO_BARRIER"])
+        XCTAssertFalse(serial.concerns(setByHand: []))
+        XCTAssertFalse(serial.concerns(setByHand: ["VICTORY_MOUSE"]))
+        XCTAssertTrue(serial.concerns(setByHand: ["VICTORY_METAL_CONCURRENT_RUN"]))
+        for r in c.rules { XCTAssertFalse(r.names.isEmpty) }
+        // The preset's caption carries no date.
+        let text = try XCTUnwrap(c.preset("recommended")).description
+        for lang in Lang.allCases { XCTAssertNil(text(lang).range(of: "2026"), text(lang)) }
+    }
+
+    /// Save files are counted, not folders: a data folder the game has only just made (saves/<user id>/, empty)
+    /// has none, and a folder with no saves folder at all is told apart from it.
+    func testSavesAreCountedAsFiles() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("zverdvd-data-\(getpid())-\(UInt32.random(in: 0 ..< UInt32.max))")
+        defer { try? fm.removeItem(at: base) }
+        XCTAssertNil(DataFolder.saves(in: base.path), "not there")
+        try fm.createDirectory(at: base.appendingPathComponent("0000AAAA/storage"), withIntermediateDirectories: true)
+        XCTAssertNil(DataFolder.saves(in: base.path), "no saves folder")
+        let user = base.appendingPathComponent("0000AAAA/saves/0009000000000001")
+        try fm.createDirectory(at: user, withIntermediateDirectories: true)
+        XCTAssertEqual(DataFolder.saves(in: base.path), 0, "as the game leaves it at its first start")
+        try fm.createDirectory(at: user.appendingPathComponent("slot"), withIntermediateDirectories: true)
+        for name in ["a", "slot/b", ".DS_Store"] { try Data([1]).write(to: user.appendingPathComponent(name)) }
+        try fm.createDirectory(at: base.appendingPathComponent("0000BBBB/saves"), withIntermediateDirectories: true)
+        try Data([1]).write(to: base.appendingPathComponent("0000BBBB/saves/c"))
+        XCTAssertEqual(DataFolder.saves(in: base.path), 3)
     }
 
     /// The four profiles of before are refused, with words that say there is one now.

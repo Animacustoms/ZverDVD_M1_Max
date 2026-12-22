@@ -1,9 +1,13 @@
 name: CI
 
+# Run by hand only (the owner's decision of 22 December 2026): the check does not pass as the tree stands, and a red
+# mark on every push would say nothing new. Why: the test of the repository's rules (`repository_passes_policy`,
+# `cargo xtask policy`) fails on the size of one file, crates/victory-shader/src/emit/lower.rs (530 kB against a
+# limit of 512 kB); and clippy with warnings as errors has not been run on this tree (`cargo check` has 3 warnings,
+# 7 with the tests). To bring back: once that file is split, put `pull_request:` and `push:` (branches: [main])
+# back here.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

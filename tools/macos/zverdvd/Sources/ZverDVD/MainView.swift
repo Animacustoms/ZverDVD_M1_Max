@@ -51,6 +51,20 @@ struct MainView: View {
                         placeholder: t("paths.exe.placeholder")) {
                     model.choose(file: true, start: model.settings.exePath, types: ["exe"])
                 }
+                // The data folder (the saves): on the main screen, with the folder a run would really use and the
+                // saves found there, so that a run does not start the game from its beginning unnoticed.
+                PathRow(t: t, title: t("main.data"), path: $model.settings.dataDir,
+                        wine: model.settings.dataDir.isEmpty ? "" : Wine.path(model.settings.dataDir, prefix: model.prefix),
+                        placeholder: t("paths.data.placeholder")) {
+                    model.choose(file: false, start: model.settings.dataDir)
+                }
+                if let n = model.saves, n > 0 {
+                    Text(t("main.data.note", model.dataFolder, n))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(t("main.data.none", model.dataFolder))
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 16) {
                     Picker(t("main.resolution"), selection: Binding(get: { model.resolution }, set: { model.resolution = $0 })) {
                         Text("1080p").tag("1080p")
@@ -166,37 +180,35 @@ struct MainView: View {
     private func pathsBox(_ t: Loc) -> some View {
         GroupBox(t("paths.title")) {
             VStack(alignment: .leading, spacing: 8) {
-                PathRow(t: t, title: t("paths.data"), path: $model.settings.dataDir,
-                        wine: model.settings.dataDir.isEmpty ? "" : Wine.path(model.settings.dataDir, prefix: model.prefix),
-                        placeholder: t("paths.data.placeholder")) {
-                    model.choose(file: false, start: model.settings.dataDir)
-                }
-                Text(dataNote(t)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 PathRow(t: t, title: t("paths.cache"), path: $model.settings.cacheDir,
                         wine: model.settings.cacheDir.isEmpty ? "" : Wine.path(model.settings.cacheDir, prefix: model.prefix),
                         placeholder: t("paths.cache.placeholder")) {
                     model.choose(file: false, start: model.settings.cacheDir)
                 }
                 Text(t("paths.cache.note")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                // The Metal cache of the bridge (VICTORY_METAL_CACHE): a folder kept between runs.
+                PathRow(t: t, title: t("paths.metal_cache"), path: $model.settings.metalCacheDir, wine: "",
+                        placeholder: t("paths.metal_cache.placeholder")) {
+                    model.choose(file: false, start: model.settings.metalCacheDir)
+                }
+                Text(metalCacheNote(t)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                // The Wine prefix: the one a run uses is named, and whether it is there yet.
+                PathRow(t: t, title: t("paths.prefix"), path: $model.settings.winePrefix, wine: "",
+                        placeholder: t("paths.prefix.placeholder")) {
+                    model.choose(file: false, start: model.settings.winePrefix)
+                }
+                Text(t(model.prefixExists ? "paths.prefix.note" : "paths.prefix.new", model.prefix))
+                    .font(.caption).foregroundStyle(model.prefixExists ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func dataNote(_ t: Loc) -> String {
-        let base = model.settings.dataDir.isEmpty ? (model.defaultLocalAppData as NSString).appendingPathComponent("data") : model.settings.dataDir
-        // The data folder holds one <title id>/{saves, storage, temp} per title: count the saves of all of them.
-        let fm = FileManager.default
-        let titles = (try? fm.contentsOfDirectory(atPath: base))?.filter { !$0.hasPrefix(".") } ?? []
-        var found = false
-        var n = 0
-        for title in titles {
-            let saves = ((base as NSString).appendingPathComponent(title) as NSString).appendingPathComponent("saves")
-            if let files = try? fm.contentsOfDirectory(atPath: saves) {
-                found = true
-                n += files.filter { !$0.hasPrefix(".") }.count
-            }
-        }
-        return found ? t("paths.data.saves", n) : t("paths.data.no_saves")
+    /// Where the bridge's Metal cache is: the folder chosen, the launcher's own, or the cache folder above.
+    private func metalCacheNote(_ t: Loc) -> String {
+        if !model.settings.metalCacheDir.isEmpty { return t("paths.metal_cache.note") }
+        return EnvBuilder.bridgeUsesCaches(of: model.settings, prefix: model.prefix)
+            ? t("paths.metal_cache.in_caches") : t("paths.metal_cache.default", EnvBuilder.metalCacheDefault)
     }
 
     // MARK: Preset

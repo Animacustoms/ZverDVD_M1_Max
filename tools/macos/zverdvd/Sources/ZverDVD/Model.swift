@@ -45,6 +45,9 @@ final class LauncherModel {
     init(snapshot: Bool = false) {
         snapshotMode = snapshot
         settings = (snapshot ? nil : Settings.load()) ?? Settings()
+        // A saved folder that is not a checkout of the one profile (an older checkout, a place that is gone) is
+        // dropped, so that the folder is found or asked for anew instead of failing at Play.
+        if !snapshot, !settings.repoRoot.isEmpty, !ScriptProfile.isCheckout(settings.repoRoot) { settings.repoRoot = "" }
         if settings.repoRoot.isEmpty, let found = LauncherModel.findRepo() { settings.repoRoot = found }
         reloadCatalog()
         if Settings.load() == nil || snapshot, let catalog, settings.flags.isEmpty {
@@ -54,7 +57,8 @@ final class LauncherModel {
 
     // MARK: - Language
 
-    /// The interface language: the app's own setting, else the system's when it is one of the three, else en-GB.
+    /// The interface language: the app's own setting (English unless another is chosen; "system" follows the
+    /// system where it is one of the three, else en-GB).
     var lang: Lang { Lang.resolve(settings.language) }
 
     /// The strings of the interface language (the compiled Localizable.xcstrings in the app's Resources).
@@ -94,7 +98,10 @@ final class LauncherModel {
 
     var repo: String { settings.repoRoot }
     func inRepo(_ rel: String) -> String { (repo as NSString).appendingPathComponent(rel) }
-    var prefix: String { inRepo("target/wineprefix-play") }
+    /// The Wine prefix a run uses: the one chosen under Advanced, else target/wineprefix-play of the repository.
+    var prefix: String { EnvBuilder.prefix(of: settings, repo: repo) }
+    /// Whether it is there already (else Wine makes a new, empty one at the first run).
+    var prefixExists: Bool { FileManager.default.fileExists(atPath: (prefix as NSString).appendingPathComponent("drive_c")) }
     var scriptPath: String { inRepo("tools/macos/forjavi-play.sh") }
     var logFolder: String { settings.logDir.isEmpty ? inRepo("runs") : settings.logDir }
 
@@ -110,6 +117,14 @@ final class LauncherModel {
         let user = names.contains("crossover") ? "crossover" : (names.first ?? "crossover")
         return (users as NSString).appendingPathComponent("\(user)/AppData/Local/victory")
     }
+
+    /// The data folder a run would use: the one chosen, else the game's own in the launcher's prefix.
+    var dataFolder: String {
+        settings.dataDir.isEmpty ? (defaultLocalAppData as NSString).appendingPathComponent("data") : settings.dataDir
+    }
+
+    /// The save files in it (nil: no saves folder there).
+    var saves: Int? { DataFolder.saves(in: dataFolder) }
 
     func reloadCatalog() {
         script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: inRepo(ScriptProfile.listPath)))
@@ -379,7 +394,8 @@ final class LauncherModel {
     var warnings: [Warning] {
         guard let catalog else { return [] }
         var out: [Warning] = []
-        for rule in catalog.rules where rule.when.allSatisfy(holds) {
+        let byHand = Set(settings.flags.filter { !$0.value.isEmpty }.keys)
+        for rule in catalog.rules where rule.concerns(setByHand: byHand) && rule.when.allSatisfy(holds) {
             out.append(Warning(message: rule.message(lang), info: rule.level == "info"))
         }
         for f in catalog.flags where isActive(f.name) && !["dead", "empty"].contains(f.status) {
@@ -419,6 +435,9 @@ final class LauncherModel {
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         for (k, v) in environment { env[k] = v }
+        // Always the prefix the window shows: a WINEPREFIX of the launcher's own environment (the app started
+        // from a terminal) would else reach the scripts while the window showed another prefix's saves.
+        env["WINEPREFIX"] = prefix
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe

@@ -41,7 +41,9 @@
 //! The title's layout is not read: on its other layout the scenario would
 //! stop at the gate.
 //!
-//! The time limit, as theirs: 330 s from the scenario's first pad; past it
+//! The time limit, as theirs: 330 s from the scenario's first pad (660 s
+//! with `VICTORY_RUSH_CLOCK=game`, where the scenario's seconds are the
+//! game's and take longer by the wall clock); past it
 //! the scenario is asked to stop (it lets go of what it holds on the script
 //! thread) and the run is failed. With `VICTORY_RUSH_EXIT=1` (the launch
 //! script sets it) the process ends 5 s after the scenario does, the way a
@@ -122,8 +124,12 @@ impl Rush {
             Phase::Waiting => None,
             Phase::Running(pad, _) => {
                 let began = *self.began.get_or_insert(now);
-                // (Longer by the extra wait at the start, VICTORY_RUSH_SETTLE, which is inside it.)
-                let limit = LIMIT + victory_loader::rush::settle().as_micros() as u64;
+                // (Longer by the extra wait at the start, VICTORY_RUSH_SETTLE, which is inside it.
+                // And twice as long by the game's clock, VICTORY_RUSH_CLOCK=game: the scenario's
+                // 160 s are then the game's, which the wall clock outruns where frames are longer
+                // than the title's step limit; the limit itself stays the wall clock's.)
+                let by_the_game = victory_loader::rush::clock::kind() == victory_loader::rush::clock::Kind::Game;
+                let limit = LIMIT * if by_the_game { 2 } else { 1 } + victory_loader::rush::settle().as_micros() as u64;
                 if now.saturating_sub(began) > limit {
                     let why = format!("timed out ({} s from its first pad)", limit / 1_000_000);
                     tracing::error!("rush: failed {why}");

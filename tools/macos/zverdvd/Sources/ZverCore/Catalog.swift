@@ -160,6 +160,16 @@ public struct Catalog: Decodable, Sendable {
         public var when: [Condition]
         public var level: String?
         public var message: LText
+
+        /// The switches the rule speaks of.
+        public var names: Set<String> {
+            Set(when.flatMap { ($0.flag.map { [$0] } ?? []) + ($0.anyActive ?? []) })
+        }
+
+        /// Whether the rule is about what the user set: one of its switches is among those set by hand. A rule
+        /// that holds by the profile's own switches alone is a property of the profile, not a warning to the
+        /// user, and is not shown (0.3.2 showed one in red on a window nobody had touched).
+        public func concerns(setByHand: Set<String>) -> Bool { !names.isDisjoint(with: setByHand) }
     }
 
     public struct Preset: Decodable, Hashable, Identifiable, Sendable {

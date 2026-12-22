@@ -19,6 +19,12 @@ public struct ScriptProfile: Sendable, Equatable {
     /// The list's lines that are the Series S profile's alone (the world's plane shown, the subtitles over it).
     public static let seriesSOnly = ["VICTORY_PRESENT_PLANE", "VICTORY_PRESENT_COMPOSITE"]
 
+    /// Whether `root` is a checkout this launcher can run: one that has the profile's list. A folder saved by an
+    /// older launcher that has none (an older checkout, or a place that is gone) is not, and is asked for anew.
+    public static func isCheckout(_ root: String) -> Bool {
+        !root.isEmpty && FileManager.default.fileExists(atPath: (root as NSString).appendingPathComponent(listPath))
+    }
+
     /// The switches in the list's order.
     public var settings: [(name: String, value: String)]
 

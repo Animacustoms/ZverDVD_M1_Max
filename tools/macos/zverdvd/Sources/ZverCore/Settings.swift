@@ -5,10 +5,12 @@ public struct Settings: Codable, Equatable, Sendable {
     /// The repository checkout (the folder with tools/macos/forjavi-play.sh); empty: found from where the app is.
     public var repoRoot: String = ""
     /// "system", "ru", "pt-BR" or "en-GB".
-    public var language: String = "system"
+    /// The interface language: English unless another is chosen (since 0.3.1: before it the system's language was
+    /// taken where it was one of the three). "system" follows the system, and is a choice like the others.
+    public var language: String = Lang.enGB.rawValue
     /// series-s (the scripts' default, not passed) or series-x (VICTORY_CONSOLE=series-x).
     public var console: String = "series-s"
-    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3.0, 22 December 2026: before it one of four
+    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3, 22 December 2026: before it one of four
     /// could be chosen); the field stays so that older settings still load, and what they chose is not kept.
     public var profile: String = ScriptProfile.name
     /// VICTORY_OUTPUT; empty: the script's profile's.
@@ -27,6 +29,14 @@ public struct Settings: Codable, Equatable, Sendable {
     public var exePath: String = ""
     public var dataDir: String = ""
     public var cacheDir: String = ""
+    /// WINEPREFIX, as a macOS path; empty: <repo>/target/wineprefix-play (the scripts' own). The prefix holds the
+    /// game's data and caches where the fields above are empty, so a run in another prefix starts cold.
+    public var winePrefix: String = ""
+    /// VICTORY_METAL_CACHE, as a macOS path (the bridge is a Mac library: it takes the path as it is); empty: the
+    /// launcher's own folder (`EnvBuilder.metalCacheDefault`), or, where a cache folder outside the prefix is
+    /// chosen above, not passed (the bridge then keeps its Metal cache in that folder, as it did before the
+    /// field existed).
+    public var metalCacheDir: String = ""
     /// FORJA_LOG_DIR; empty: <repo>/runs.
     public var logDir: String = ""
     /// FORJA_TAG.
@@ -42,8 +52,10 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Whether "Advanced" is open on the main screen.
     public var advancedOpen: Bool = false
     /// 3 since the launcher sets no switch of its own by default (0.2.0, 21 December 2026: the script's
-    /// recomendado profile is the set); settings without it are an older launcher's.
-    public var settingsVersion: Int = 3
+    /// profile is the set); 4 since there is one profile, the console is Series S unless chosen anew and the
+    /// language English unless chosen (0.3.1, 22 December 2026). Settings with a lower number, or none, are an
+    /// older launcher's.
+    public var settingsVersion: Int = 4
 
     public init() {}
 
@@ -71,6 +83,8 @@ public struct Settings: Codable, Equatable, Sendable {
         dataDir = try c.decodeIfPresent(String.self, forKey: .dataDir) ?? d.dataDir
         cacheDir = try c.decodeIfPresent(String.self, forKey: .cacheDir) ?? d.cacheDir
         logDir = try c.decodeIfPresent(String.self, forKey: .logDir) ?? d.logDir
+        winePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? d.winePrefix
+        metalCacheDir = try c.decodeIfPresent(String.self, forKey: .metalCacheDir) ?? d.metalCacheDir
         tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? d.tag
         preset = try c.decodeIfPresent(String.self, forKey: .preset) ?? d.preset
         flags = try c.decodeIfPresent([String: String].self, forKey: .flags) ?? d.flags
@@ -90,6 +104,14 @@ public struct Settings: Codable, Equatable, Sendable {
             uiSize = d.uiSize
             mipDrop = d.mipDrop
             preset = d.preset
+        }
+        // Before version 4 (0.3.0 and older): the console goes back to Series S, the one the profile is measured
+        // on (an older launcher kept Series X where it had once been chosen, and the one profile is not for it),
+        // and a language that followed the system becomes English; a language chosen by name stays. So a new
+        // user and one who updates start from the same working defaults.
+        if (try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 2) < 4 {
+            console = d.console
+            if Lang(rawValue: language) == nil { language = d.language }
         }
         settingsVersion = d.settingsVersion
     }
@@ -142,8 +164,37 @@ public enum Wine {
 
 /// The variables the launcher gives tools/macos/forjavi-play.sh.
 public enum EnvBuilder {
+    /// The Wine prefix a run uses: the one chosen, else the scripts' own in the repository.
+    public static func prefix(of s: Settings, repo: String) -> String {
+        s.winePrefix.isEmpty ? (repo as NSString).appendingPathComponent("target/wineprefix-play")
+            : (s.winePrefix as NSString).standardizingPath
+    }
+
     /// - numeric: the switches whose values are numbers (written with a point whatever was typed).
     /// - renderSizeOK: whether `renderSize` fits the output (else it is not passed).
+    /// Where the bridge's Metal cache is kept when no folder is chosen: without any folder the bridge keeps
+    /// nothing between runs, and every run compiles its Metal shaders and pipelines again (since 0.3.3; the
+    /// bridge makes the folder at the first run).
+    public static var metalCacheDefault: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/ZverDVD/metal")
+    }
+
+    /// Whether the bridge keeps its Metal cache in the cache folder chosen (VICTORY_CACHE_DIR) when it is given
+    /// no folder of its own: only a folder outside the prefix. The bridge is a Mac library and takes a Mac path
+    /// or a `Z:\…` one; a folder inside the prefix goes to the game as `C:\…`, which the bridge drops without
+    /// a word, keeping nothing.
+    public static func bridgeUsesCaches(of s: Settings, prefix: String) -> Bool {
+        !s.cacheDir.isEmpty && Wine.path(s.cacheDir, prefix: prefix).hasPrefix("Z:")
+    }
+
+    /// The folder passed as VICTORY_METAL_CACHE: the one chosen, else the launcher's own; nil where a cache
+    /// folder the bridge can use is chosen (it keeps its Metal cache there then, and passing ours would move it).
+    public static func metalCache(of s: Settings, prefix: String) -> String? {
+        if !s.metalCacheDir.isEmpty { return (s.metalCacheDir as NSString).standardizingPath }
+        return bridgeUsesCaches(of: s, prefix: prefix) ? nil : metalCacheDefault
+    }
+
+    /// - prefix: the Wine prefix the run uses (`prefix(of:repo:)`), to name paths inside it by drive C.
     public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool) -> [(String, String)] {
         var env: [String: String] = [:]
         for (k, v) in s.flags where k != "VICTORY_TIME_STEP_MAX" {
@@ -165,7 +216,11 @@ public enum EnvBuilder {
         if s.console != "series-s", !s.console.isEmpty { env["VICTORY_CONSOLE"] = s.console }
         if !s.dataDir.isEmpty { env["VICTORY_DATA_DIR"] = Wine.path(s.dataDir, prefix: prefix) }
         if !s.cacheDir.isEmpty { env["VICTORY_CACHE_DIR"] = Wine.path(s.cacheDir, prefix: prefix) }
+        // (A Metal cache set by hand among the flags wins over the field.)
+        if env["VICTORY_METAL_CACHE"] == nil, let folder = metalCache(of: s, prefix: prefix) { env["VICTORY_METAL_CACHE"] = folder }
         var out = env.sorted { $0.key < $1.key }
+        // The prefix chosen: the scripts take WINEPREFIX from outside (theirs is target/wineprefix-play).
+        if !s.winePrefix.isEmpty { out.insert(("WINEPREFIX", (s.winePrefix as NSString).standardizingPath), at: 0) }
         if !s.logDir.isEmpty { out.insert(("FORJA_LOG_DIR", s.logDir), at: 0) }
         if !s.tag.isEmpty { out.insert(("FORJA_TAG", s.tag), at: 0) }
         return out
@@ -176,7 +231,7 @@ public enum EnvBuilder {
 
     /// What the DualSense switch sets: the pad itself, its triggers, motors and haptics. (The second look for a
     /// pad, the pad's prompts, and no mouse or automatic driving beside it are lines of the profile since
-    /// 0.3.0: the profile is made for a pad.)
+    /// 0.3: the profile is made for a pad.)
     public static let dualSense: [(String, String)] = [
         ("VICTORY_DUALSENSE", "1"), ("VICTORY_DS_TRIGGERS", "1"), ("VICTORY_DS_RUMBLE", "1"), ("VICTORY_DS_HAPTICS", "1"),
     ]

@@ -5,7 +5,15 @@ import SwiftUI
 @main
 struct ZverDVDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @State private var model = LauncherModel(snapshot: Snapshot.folder != nil)
+    @State private var model: LauncherModel
+
+    init() {
+        // First of all, before anything asks for a localised text: the menu bar and the file dialog in the
+        // app's language (the settings are read the way the model reads them, the update's resets included).
+        let snapshot = Snapshot.folder != nil
+        Lang.applyToSystemParts(((snapshot ? nil : ZverCore.Settings.load()) ?? ZverCore.Settings()).language)
+        _model = State(initialValue: LauncherModel(snapshot: snapshot))
+    }
 
     var body: some Scene {
         Window("ZverDVD", id: "main") {
@@ -96,10 +104,13 @@ enum Snapshot {
     static var folder: String? { argument("--snapshot") }
     /// `--snapshot-exe <path>` fills the exe field for the picture.
     static var exe: String? { argument("--snapshot-exe") }
+    /// `--snapshot-advanced` draws the main window with Advanced open.
+    static var advanced: Bool { CommandLine.arguments.contains("--snapshot-advanced") }
 
     @MainActor
     static func take(model: LauncherModel, into dir: String) async {
         if let exe { model.settings.exePath = exe }
+        if advanced { model.settings.advancedOpen = true }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? await Task.sleep(for: .milliseconds(400))
         // What "Copy the command" gives for the default (Recommended) settings, to check against a dry run.

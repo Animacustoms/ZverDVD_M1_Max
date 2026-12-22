@@ -2,9 +2,9 @@
  "version": 3,
  "updated": "2026-12-22",
  "provisional_note": {
-  "ru": "Каталог для v0.3.0. Набор ключей задаёт профиль zverdvd — один плоский список tools/macos/profile-zverdvd.txt, который читают и скрипт запуска, и лаунчер (набор 22 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
-  "pt-BR": "Catálogo da v0.3.0. O conjunto de opções é o perfil zverdvd — uma lista única, tools/macos/profile-zverdvd.txt, lida pelo script de execução e pelo launcher (conjunto de 22 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
-  "en-GB": "Catalogue for v0.3.0. The set of switches is the zverdvd profile: one flat list, tools/macos/profile-zverdvd.txt, which the launch script and the launcher both read (the set of 22 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
+  "ru": "Каталог для v0.3.3. Набор ключей задаёт профиль zverdvd — один плоский список tools/macos/profile-zverdvd.txt, который читают и скрипт запуска, и лаунчер (набор 22 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.3.3. O conjunto de opções é o perfil zverdvd — uma lista única, tools/macos/profile-zverdvd.txt, lida pelo script de execução e pelo launcher (conjunto de 22 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.3.3. The set of switches is the zverdvd profile: one flat list, tools/macos/profile-zverdvd.txt, which the launch script and the launcher both read (the set of 22 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {
@@ -2682,9 +2682,9 @@
     "en-GB": "Recommended"
    },
    "description": {
-    "ru": "Профиль скрипта как есть: лаунчер не ставит ни одного ключа, весь набор (21 декабря 2026, M1 Max) задаёт tools/macos/forjavi-play.sh.",
-    "pt-BR": "O perfil do script como está: o launcher não define nenhuma opção, todo o conjunto (21 de dezembro de 2026, M1 Max) vem de tools/macos/forjavi-play.sh.",
-    "en-GB": "The script's profile as it is: the launcher sets no switch, the whole set (21 December 2026, M1 Max) is that of tools/macos/forjavi-play.sh."
+    "ru": "Профиль zverdvd как есть, измерен на M1 Max: лаунчер не ставит ни одного ключа, весь набор задают список tools/macos/profile-zverdvd.txt и правила tools/macos/forjavi-play.sh.",
+    "pt-BR": "O perfil zverdvd como está, medido em um M1 Max: o launcher não define nenhuma opção, todo o conjunto vem da lista tools/macos/profile-zverdvd.txt e das regras de tools/macos/forjavi-play.sh.",
+    "en-GB": "The zverdvd profile as it is, measured on an M1 Max: the launcher sets no switch, the whole set is that of the list tools/macos/profile-zverdvd.txt and the rules of tools/macos/forjavi-play.sh."
    },
    "provisional": false,
    "graphics": {
