@@ -315,9 +315,8 @@ struct State {
     settling: bool,
     /// mac: the line of the camera set at the place is said.
     camera_said: bool,
-    /// mac: when the start's hour was last set at the place (`None`: its
-    /// hour, weather and rain are not set there yet).
-    world_set: Option<Instant>,
+    /// mac: the start's hour, weather and rain are set at the place.
+    world_set: bool,
 }
 
 /// mac (`VICTORY_RUSH_SETTLE=<seconds>`, 0 to 120; unset: 0, as the source):
@@ -859,26 +858,29 @@ impl State {
                 // start are set here, once, at the arrival, not only when the
                 // scenario prepares: the title changed the time of day at the
                 // very start of the test and the first scene's frames were
-                // slower for it (the owner, 22 December). The scenario has no
-                // native that reads the title's clock or stops it, so the hour
-                // is set again every second through the wait: it stays at the
-                // start's minute, and the scenario's own setting of it when it
-                // prepares (the same call, left as it was) moves it by less
-                // than a minute. At the count the clock is where it was before
-                // this change: as long after that last setting.
-                if self.world_set.is_none() {
-                    let (hour, minute) = rush_hour::start_world(n);
-                    self.world_set = Some(now);
+                // slower for it (the owner, 22 December: set at the arrival
+                // only, once, and not again before the test). The title's
+                // clock goes on through the wait, and the scenario has no
+                // native that reads it or stops it: so the hour is set earlier
+                // by what the clock is taken to pass from here to the count
+                // (`rush_hour::hour_at_arrival`), to show the scenario's hour
+                // about when the count begins. The clock's rate is an
+                // assumption, and the line says so.
+                if !self.world_set {
+                    self.world_set = true;
+                    let ahead = rush_hour::ARRIVAL_TO_COUNT + settle().as_secs_f32();
+                    let (hour, minute) = rush_hour::start_world(n, ahead);
                     tracing::info!(
                         frame,
                         hour,
                         minute,
-                        "rush: the hour, the weather and the rain of the scenario's start are set at the arrival (the hour again every second until \
-                         the scenario prepares, which sets all three once more as before; the title's clock cannot be read from here)"
+                        "rush: the hour, the weather and the rain of the scenario's start are set here, at the arrival, once: the clock to \
+                         {hour:02}:{minute:02}, to show {:02}:{:02} about when the count begins, {ahead:.0} s from here (an assumption: a minute \
+                         of the title's clock lasts {} s; the title's clock cannot be read from here)",
+                        BENCHMARK_CLOCK.0,
+                        BENCHMARK_CLOCK.1,
+                        rush_hour::SECONDS_A_GAME_MINUTE
                     );
-                } else if self.world_set.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1)) {
-                    rush_hour::start_clock(n);
-                    self.world_set = Some(now);
                 }
                 if !self.camera_said {
                     self.camera_said = true;
