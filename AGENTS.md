@@ -1,6 +1,6 @@
 # Notes for AI coding agents
 
-- **What this is:** VIctory (a runtime that runs the title's Xbox Series build) built as a Windows program, run on Apple Silicon under Wine and Rosetta 2; the picture goes to Metal through a bridge of our own (`VICTORY_GPU=metal`, `tools/macos/metal-bridge.sh`; Apple's D3DMetal is installed for its shader converter). Rust workspace. The working branch is `release/1221`.
+- **What this is:** VIctory (a runtime that runs the title's Xbox Series build) built as a Windows program, run on Apple Silicon under Wine and Rosetta 2; the picture goes to Metal through a bridge of our own (`VICTORY_GPU=metal`, `tools/macos/metal-bridge.sh`; Apple's D3DMetal is installed for its shader converter). Rust workspace. The working branch is `development`.
 - **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (VIctory's design).
 - **Code map:**
   - `crates/victory-loader`: maps and patches the game image.

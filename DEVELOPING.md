@@ -4,7 +4,7 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 ## Branch
 
-- `release/1221` is the working line of this repository (ZverDVD). It grows by new commits only: nothing in it is rewritten.
+- `development` is the working line of this repository (ZverDVD). It grows by new commits only: nothing in it is rewritten.
 - It comes from the `main-mac` line of VIctory for macOS (itself from that project's `main`, 25 November 2026), with fixes taken from the Windows forks and from other Mac ports; each commit taken names its source.
 
 ## Rules the code follows
