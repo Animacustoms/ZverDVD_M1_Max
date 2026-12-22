@@ -49,12 +49,15 @@ fn main() {
     println!("this side {}, zlib streams found in {spec}, {rounds} rounds", std::env::consts::ARCH);
     println!("{threads} callers at once, {busy} more threads spinning, the helper's threads {helpers}, {ahead} jobs out a caller, to the helper from {from} bytes");
     let wait = Duration::from_secs(5);
-    let client = Client::start(std::path::Path::new(&host), helpers, wait).unwrap_or_else(|e| panic!("the helper: {e}"));
+    let shared = std::env::temp_dir().join(format!("victory-unpack-{}.shared", std::process::id()));
+    let client = Client::start(std::path::Path::new(&host), helpers, wait, &shared, shared.as_os_str()).unwrap_or_else(|e| panic!("the helper: {e}"));
     let file = client.file(&streams::file_of(&spec)).unwrap_or_else(|e| panic!("naming the file: {e}"));
     let callers: Vec<u32> = (0..threads).map(|_| client.caller().expect("more callers than the exchange has")).collect();
     let largest = all.iter().map(|s| s.unpacked).max().unwrap_or(0);
     let options = Options { inflater: Inflater::Libdeflate, check_adler: true };
     let (stop, posted, by_ourselves, wrong) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    // What the spinning threads got done (turns of their loop, all of them together).
+    let spun = AtomicUsize::new(0);
 
     // What a stream came to (`got` bytes in `out`) against unpacking it here.
     let check = |stream: &streams::Stream, got: Option<usize>, out: &[u8], expect: &mut Option<&mut [u8]>| {
@@ -132,7 +135,10 @@ fn main() {
                 && (full || next >= chosen.len() || flying.len() >= ahead)
                 && let Some((oldest, _, _)) = flying.front()
             {
-                client.wait(wait, oldest, flying.len());
+                // (Here a helper that keeps a stream that long is taken for dead.)
+                if !client.wait(wait, oldest, flying.len()) {
+                    client.kill();
+                }
             }
         }
         delays
@@ -167,10 +173,19 @@ fn main() {
         for _ in 0..busy {
             scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
+                    for _ in 0..4096 {
+                        std::hint::spin_loop();
+                    }
+                    spun.fetch_add(4096, Ordering::Relaxed);
                 }
             });
         }
+        // The spinning threads by themselves: their turns a second.
+        let alone = {
+            let (before, started) = (spun.load(Ordering::Relaxed), Instant::now());
+            std::thread::sleep(Duration::from_millis(if busy == 0 { 0 } else { 1000 }));
+            (spun.load(Ordering::Relaxed) - before) as f64 / started.elapsed().as_secs_f64().max(1e-9)
+        };
         let sizes: [(&str, usize, usize); 7] = [
             ("under 16 KiB", 0, 16 << 10),
             ("16 to 64 KiB", 16 << 10, 64 << 10),
@@ -197,15 +212,20 @@ fn main() {
                 pass(callers[0], &chosen, out, Some(expect));
             }
             let (mut local, mut remote): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+            // The spinning threads' turns and the seconds they had: while unpacking here, and through the helper.
+            let mut neighbours = [(0usize, 0f64); 2];
             let (mut delays_here, mut delays_there) = (Delays::new(), Delays::new());
             let (wakes, ourselves) = (client.wakes(), by_ourselves.load(Ordering::Relaxed));
             for _ in 0..rounds {
+                let before = spun.load(Ordering::Relaxed);
                 let started = Instant::now();
                 delays_here = std::thread::scope(|at_once| {
                     let running: Vec<_> = buffers.iter_mut().map(|(out, _)| at_once.spawn(|| here(&chosen, out))).collect();
                     running.into_iter().flat_map(|r| r.join().expect("a caller")).collect()
                 });
                 local.push(started.elapsed().as_secs_f64());
+                let turns = spun.load(Ordering::Relaxed);
+                neighbours[0] = (neighbours[0].0 + turns - before, neighbours[0].1 + local[local.len() - 1]);
                 let started = Instant::now();
                 delays_there = std::thread::scope(|at_once| {
                     let (pass, chosen) = (&pass, &chosen);
@@ -213,6 +233,7 @@ fn main() {
                     running.into_iter().flat_map(|r| r.join().expect("a caller")).collect()
                 });
                 remote.push(started.elapsed().as_secs_f64());
+                neighbours[1] = (neighbours[1].0 + spun.load(Ordering::Relaxed) - turns, neighbours[1].1 + remote[remote.len() - 1]);
             }
             let after = client.wakes();
             local.sort_by(f64::total_cmp);
@@ -239,6 +260,17 @@ fn main() {
             if below == usize::MAX && least == 0 {
                 let ratios: Vec<String> = local.iter().zip(&remote).map(|(l, r)| format!("{:.2}", l / r)).collect();
                 println!("  rounds, the fastest of each side first: {}", ratios.join(" "));
+                if neighbours[0].0 != 0 {
+                    let rate = |n: (usize, f64)| n.0 as f64 / n.1;
+                    // (For the same streams: a shorter pass leaves the neighbours the cores sooner.)
+                    println!(
+                        "  the spinning threads' turns a second against theirs alone: here {:.2}, through the helper {:.2}; their turns lost to a pass, M: here {:.0}, through the helper {:.0}",
+                        rate(neighbours[0]) / alone,
+                        rate(neighbours[1]) / alone,
+                        (neighbours[0].1 * alone - neighbours[0].0 as f64) / 1e6 / rounds as f64,
+                        (neighbours[1].1 * alone - neighbours[1].0 as f64) / 1e6 / rounds as f64
+                    );
+                }
                 for (what, least) in [("256 KiB and more", 256 << 10), ("1 MiB and more", 1 << 20)] {
                     let (h, t) = (of(&delays_here, least), of(&delays_there, least));
                     println!("  delay of streams of {what}, ms, 50/95: here {:.2}/{:.2}, the helper {:.2}/{:.2}", h.0, h.1, t.0, t.1);

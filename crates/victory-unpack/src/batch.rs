@@ -1,4 +1,5 @@
-//! The exchange by batches (macOS): a caller posts a job and goes on to its
+//! The exchange by batches (the helper: macOS; the client: macOS, and
+//! Windows as Wine on a Mac gives it): a caller posts a job and goes on to its
 //! next one; the helper's threads take jobs as they come, read the stream
 //! from the file themselves and unpack it into shared memory; the caller
 //! takes what is done when it comes back, and copies it where it belongs.
@@ -6,8 +7,9 @@
 //! a thread of its is idle, a caller that waits when its oldest job is done
 //! or half of those it has out are.
 //!
-//! The shared memory (POSIX shared memory, unlinked once the helper has it):
-//! a header, [`SLOTS`] job slots, then the output area of [`AREA`] bytes.
+//! The shared memory (a file the client makes and maps, which the helper
+//! maps and removes; a file because the client under Wine has no other
+//! memory to share with a process of the host): a header, [`SLOTS`] job slots, then the output area of [`AREA`] bytes.
 //! The helper is told what to do through the slots and woken through its
 //! standard input; it names files only as the client named them to it
 //! ([`Client::file`]), opens them for reading, and writes nowhere but the
@@ -21,40 +23,43 @@
 //! wrote late stays in the shared area, which nobody reads then.
 
 use std::collections::BTreeMap;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use victory_formats::bcpack::{self, Tables};
-use victory_formats::zlib::{self, Inflater, Options};
-
-use crate::{KIND_BCPACK, KIND_ZLIB, SOURCE_MOST};
+use crate::SOURCE_MOST;
 
 /// Jobs in flight at most.
 pub const SLOTS: usize = 256;
-/// The output area: what the jobs in flight unpack to, together.
-pub const AREA: usize = 512 << 20;
+/// The output area: what the jobs in flight unpack to, together. (Its
+/// pages are a file's: the fewer of them are written, the less the system
+/// writes behind; the area is given out from its beginning.)
+pub const AREA: usize = 128 << 20;
 /// What the area is given out in.
 const GRAIN: usize = 64 << 10;
 /// Callers at most (each is woken by itself).
 pub const CALLERS: usize = 64;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
-    fn shm_open(name: *const c_char, flags: i32, ...) -> i32;
-    fn shm_unlink(name: *const c_char) -> i32;
 }
 
-const O_RDWR: i32 = 2;
-const O_CREAT_EXCL: i32 = 0x200 | 0x800;
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> *mut c_void;
+    fn MapViewOfFile(mapping: *mut c_void, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
+    fn UnmapViewOfFile(at: *const c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
 
 /// A slot's state.
 const FREE: u32 = 0;
@@ -109,12 +114,39 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    fn map(fd: i32) -> std::io::Result<Shared> {
-        // SAFETY: a shared mapping of memory of ours, of the size it was given.
-        let at = unsafe { mmap(std::ptr::null_mut(), SIZE, 1 | 2, 1, fd, 0) };
+    /// Maps `file` (of [`SIZE`] bytes, open for reading and writing), shared.
+    #[cfg(unix)]
+    fn map(file: &File) -> std::io::Result<Shared> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a shared mapping of a file of ours, of the size it has.
+        let at = unsafe { mmap(std::ptr::null_mut(), SIZE, 1 | 2, 1, file.as_raw_fd(), 0) };
         if at as isize == -1 {
             return Err(std::io::Error::last_os_error());
         }
+        Ok(Shared { at: at.cast() })
+    }
+
+    /// Maps `file` (of [`SIZE`] bytes, open for reading and writing), shared.
+    #[cfg(windows)]
+    fn map(file: &File) -> std::io::Result<Shared> {
+        use std::os::windows::io::AsRawHandle;
+        const PAGE_READWRITE: u32 = 4;
+        const FILE_MAP_ALL_ACCESS: u32 = 0xf001f;
+        // SAFETY: a mapping of a file of ours, all of it; the view outlives
+        // the mapping's handle, as the system allows.
+        let at = unsafe {
+            let mapping = CreateFileMappingW(file.as_raw_handle().cast(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+            if mapping.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let at = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
+            let error = std::io::Error::last_os_error();
+            CloseHandle(mapping);
+            if at.is_null() {
+                return Err(error);
+            }
+            at
+        };
         Ok(Shared { at: at.cast() })
     }
 
@@ -140,8 +172,63 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `map`.
-        unsafe { munmap(self.at.cast(), SIZE) };
+        #[cfg(unix)]
+        unsafe {
+            munmap(self.at.cast(), SIZE);
+        }
+        // SAFETY: the view made in `map`.
+        #[cfg(windows)]
+        unsafe {
+            UnmapViewOfFile(self.at.cast());
+        }
     }
+}
+
+/// The name on the host of a file this side names `wide` (NUL-terminated),
+/// as Wine's own export gives it; none where there is no Wine, or no such
+/// name.
+#[cfg(windows)]
+pub fn host_name_wide(wide: &[u16]) -> Option<std::ffi::OsString> {
+    use std::ffi::{CStr, c_char};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapFree(heap: *mut c_void, flags: u32, memory: *mut c_void) -> i32;
+    }
+    if wide.last() != Some(&0) {
+        return None;
+    }
+    // SAFETY: kernel32 is loaded in every process; Wine's is
+    // `char * CDECL wine_get_unix_file_name(LPCWSTR)`, whose answer is a
+    // NUL-terminated string from the process heap, ours to free.
+    unsafe {
+        let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if kernel32.is_null() {
+            return None;
+        }
+        let get = GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast());
+        if get.is_null() {
+            return None;
+        }
+        let get: unsafe extern "C" fn(*const u16) -> *mut c_char = std::mem::transmute(get);
+        let name = get(wide.as_ptr());
+        if name.is_null() {
+            return None;
+        }
+        let text = CStr::from_ptr(name).to_str().ok().map(std::ffi::OsString::from);
+        HeapFree(GetProcessHeap(), 0, name.cast());
+        text
+    }
+}
+
+/// [`host_name_wide`] of a path.
+#[cfg(windows)]
+pub fn host_name_of(path: &Path) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    host_name_wide(&wide)
 }
 
 /// A job a caller posted.
@@ -174,7 +261,7 @@ struct Books {
 pub struct Client {
     shared: Arc<Shared>,
     books: Mutex<Books>,
-    to: Mutex<ChildStdin>,
+    to: Mutex<TcpStream>,
     child: Mutex<Child>,
     /// By caller, counts its wakes: what it waited for is done, or the helper is gone.
     turns: Arc<Vec<(Mutex<u64>, Condvar)>>,
@@ -182,29 +269,54 @@ pub struct Client {
     settled: Vec<AtomicU64>,
     callers: AtomicU32,
     gone: Arc<AtomicBool>,
+    /// Jobs given up and still the helper's, the oldest first, and when each was given up.
+    abandoned: Mutex<Vec<(Job, Instant)>>,
 }
 
 impl Client {
-    /// Starts `program batch <name> <threads>` and waits for it to map the memory.
-    pub fn start(program: &Path, threads: usize, wait: Duration) -> std::io::Result<Client> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("/vunpack{}-{}", std::process::id(), NEXT.fetch_add(1, SeqCst));
-        let c_name = CString::new(name.clone()).map_err(std::io::Error::other)?;
-        // SAFETY: a new shared memory object under a name of ours.
-        let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR | O_CREAT_EXCL, 0o600) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the descriptor just made, ours alone.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let unlink = || {
-            // SAFETY: the name made above.
-            unsafe { shm_unlink(c_name.as_ptr()) };
+    /// Makes the shared file `shared` (it must not be there), starts
+    /// `program batch <helper's name of the file> <threads> <port> <word>`
+    /// and waits for the helper to connect, say the word and map the file;
+    /// the helper removes the file once it has it. `named`: the file as the
+    /// helper is to name it (the same path here; under Wine, the host's).
+    ///
+    /// The two talk over a connection of this machine to itself (Wine
+    /// gives a process of the host neither our pipes, without a console,
+    /// nor a handle to end it by): it ends with either of them, however
+    /// that one ends.
+    pub fn start(program: &Path, threads: usize, wait: Duration, shared: &Path, named: &OsStr) -> std::io::Result<Client> {
+        use std::hash::{BuildHasher, Hasher};
+        let until = Instant::now() + wait;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        // A word nobody else on this machine knows: the first to connect and say it is the helper.
+        let word: [u8; 16] = {
+            let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+            let mut word = [0u8; 16];
+            word[..8].copy_from_slice(&random().to_le_bytes());
+            word[8..].copy_from_slice(&random().to_le_bytes());
+            word
         };
-        let made = file.set_len(SIZE as u64).and_then(|()| Shared::map(file.as_raw_fd())).and_then(|shared| {
-            let child = Command::new(program).args(["batch", &name, &threads.max(1).to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let said: String = word.iter().map(|b| format!("{b:02x}")).collect();
+        let file = File::options().read(true).write(true).create_new(true).open(shared)?;
+        let unlink = || {
+            let _ = std::fs::remove_file(shared);
+        };
+        let made = file.set_len(SIZE as u64).and_then(|()| Shared::map(&file)).and_then(|shared| {
+            let port = listener.local_addr()?.port();
+            let child = Command::new(program)
+                .arg("batch")
+                .arg(named)
+                .arg(threads.max(1).to_string())
+                .arg(port.to_string())
+                .arg(&said)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()?;
             Ok((shared, child))
         });
+        drop(file);
         let (shared, mut child) = match made {
             Ok(made) => made,
             Err(e) => {
@@ -212,7 +324,32 @@ impl Client {
                 return Err(e);
             }
         };
-        let (to, mut from) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
+        let connected = loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut heard = [0u8; 16];
+                    let right = stream.set_nonblocking(false).and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(1)))).and_then(|()| stream.read_exact(&mut heard)).is_ok() && heard == word;
+                    if right {
+                        break stream.set_read_timeout(None).and_then(|()| stream.set_nodelay(true)).map(|()| stream);
+                    }
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break Err(e),
+                Err(_) => {}
+            }
+            if Instant::now() >= until {
+                break Err(std::io::Error::other("the helper did not connect in time"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let (to, mut from) = match connected.and_then(|stream| Ok((stream.try_clone()?, stream))) {
+            Ok(both) => both,
+            Err(e) => {
+                unlink();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
         let turns: Arc<Vec<(Mutex<u64>, Condvar)>> = Arc::new((0..CALLERS).map(|_| (Mutex::new(0u64), Condvar::new())).collect());
         let gone = Arc::new(AtomicBool::new(false));
         // The helper's first byte says the memory is mapped; every later one
@@ -248,11 +385,12 @@ impl Client {
         })?;
         let mapped = {
             let guard = ready.0.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = ready.1.wait_timeout_while(guard, wait, |ready| !*ready && !gone.load(SeqCst)).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = ready.1.wait_timeout_while(guard, until.saturating_duration_since(Instant::now()), |ready| !*ready && !gone.load(SeqCst)).unwrap_or_else(|e| e.into_inner());
             *guard
         };
         unlink();
         if !mapped {
+            let _ = to.shutdown(std::net::Shutdown::Both);
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::other("the helper did not map the shared memory in time"));
@@ -266,6 +404,7 @@ impl Client {
             settled: (0..CALLERS).map(|_| AtomicU64::new(0)).collect(),
             callers: AtomicU32::new(0),
             gone,
+            abandoned: Mutex::new(Vec::new()),
         })
     }
 
@@ -394,8 +533,9 @@ impl Client {
 
     /// Waits, `wait` at most, until `oldest` (the oldest job its caller has
     /// out) is ended, or half of the `out` jobs that caller has out are, or
-    /// the helper is gone; past `wait` the helper is killed.
-    pub fn wait(&self, wait: Duration, oldest: &Job, out: usize) {
+    /// the helper is gone. `false`: `wait` passed with none of that (the
+    /// caller's to say what then: [`Client::abandon`], [`Client::kill`]).
+    pub fn wait(&self, wait: Duration, oldest: &Job, out: usize) -> bool {
         let (header, caller, slot) = (self.shared.header(), oldest.caller as usize, self.shared.slot(oldest.slot));
         // (Ended and not let go yet: `ended` less `settled`.)
         let wanted = self.settled[caller].load(SeqCst) + out.div_ceil(2).max(1) as u64;
@@ -407,22 +547,49 @@ impl Client {
         // these, so either it sees them or `ready` sees the job ended.
         header.wanted[caller].store(wanted, SeqCst);
         slot.wake.store(1, SeqCst);
+        let mut in_time = true;
         while !ready() && *turn == seen && !self.gone() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                drop(turn);
-                self.kill();
-                return;
+                in_time = false;
+                break;
             }
             turn = self.turns[caller].1.wait_timeout(turn, left.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
         }
         slot.wake.store(0, SeqCst);
         header.wanted[caller].store(0, SeqCst);
+        in_time
+    }
+
+    /// Gives `job` up: its caller unpacks the stream by itself and takes
+    /// nothing of what the helper makes of it. Its slot and its part of the
+    /// area stay taken until the helper has ended it ([`Client::reap`]), so
+    /// that a late answer is written where nobody else's bytes are.
+    pub fn abandon(&self, job: Job) {
+        self.abandoned.lock().unwrap_or_else(|e| e.into_inner()).push((job, Instant::now()));
+    }
+
+    /// Lets go the abandoned jobs the helper has ended since. Returns how
+    /// long ago the oldest still with the helper was abandoned (none: none
+    /// is).
+    pub fn reap(&self) -> Option<Duration> {
+        let ended: Vec<Job> = {
+            let mut abandoned = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+            let (ended, running): (Vec<_>, Vec<_>) = abandoned.drain(..).partition(|(job, _)| matches!(self.shared.slot(job.slot).state.load(SeqCst), DONE | FAILED));
+            *abandoned = running;
+            ended.into_iter().map(|(job, _)| job).collect()
+        };
+        for job in ended {
+            self.done(job);
+        }
+        self.abandoned.lock().unwrap_or_else(|e| e.into_inner()).first().map(|(_, at)| at.elapsed())
     }
 
     /// Ends the helper for good.
     pub fn kill(&self) {
         self.gone.store(true, SeqCst);
+        // The connection's end ends the helper (under Wine there is nothing else to end it by).
+        let _ = self.to.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both);
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
         let _ = child.wait();
@@ -444,25 +611,23 @@ impl Drop for Client {
     }
 }
 
-/// The helper's whole run in this way of exchange: `name` is the shared
-/// memory's, `threads` its unpacking threads; messages come on `messages`
-/// (`W`: look at the slots; `F`, a number, a length and a path: a file to
-/// read from), a byte goes to `replies` when the memory is mapped, and then
-/// a caller's number when what that caller waits for is ended. Ends when
-/// `messages` ends.
-pub fn serve(name: &str, threads: usize, mut messages: impl Read, replies: impl Write + Send + 'static) -> std::io::Result<()> {
-    let c_name = CString::new(name).map_err(std::io::Error::other)?;
-    // SAFETY: the object the client made.
-    let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor just opened, ours alone.
-    let file = unsafe { File::from_raw_fd(fd) };
+/// The helper's whole run in this way of exchange: `shared` is the shared
+/// file (removed here once it is mapped), `threads` its unpacking threads;
+/// messages come on `messages` (`W`: look at the slots; `F`, a number, a
+/// length and a path: a file to read from), a byte goes to `replies` when
+/// the memory is mapped, and then a caller's number when what that caller
+/// waits for is ended. Ends when `messages` ends.
+#[cfg(unix)]
+pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: impl Write + Send + 'static) -> std::io::Result<()> {
+    use victory_formats::bcpack::Tables;
+    let file = File::options().read(true).write(true).open(shared)?;
     if file.metadata()?.len() != SIZE as u64 {
-        return Err(std::io::Error::other("the shared memory is not of the size agreed"));
+        return Err(std::io::Error::other("the shared file is not of the size agreed"));
     }
-    let shared = Arc::new(Shared::map(file.as_raw_fd())?);
+    let mapped = Shared::map(&file);
+    // Mapped or not, the file has no further use: its pages live while the two mappings do.
+    let _ = std::fs::remove_file(shared);
+    let shared = Arc::new(mapped?);
     drop(file);
     let files: Arc<Mutex<BTreeMap<u32, Arc<File>>>> = Arc::default();
     let turn = Arc::new((Mutex::new(0u64), Condvar::new()));
@@ -550,7 +715,19 @@ pub fn serve(name: &str, threads: usize, mut messages: impl Read, replies: impl 
 
 /// One job, by what its slot says: the bytes written, or none (a number
 /// beyond what is agreed, a file not named, a read that fails, a bad stream).
-fn unpack(shared: &Shared, files: &Mutex<BTreeMap<u32, Arc<File>>>, s: &Slot, source: &mut Vec<u8>, tables: &mut Option<Result<Tables, &'static str>>) -> Option<usize> {
+#[cfg(unix)]
+fn unpack(
+    shared: &Shared,
+    files: &Mutex<BTreeMap<u32, Arc<File>>>,
+    s: &Slot,
+    source: &mut Vec<u8>,
+    tables: &mut Option<Result<victory_formats::bcpack::Tables, &'static str>>,
+) -> Option<usize> {
+    use std::os::unix::fs::FileExt;
+    use victory_formats::bcpack::{self, Tables};
+    use victory_formats::zlib::{self, Inflater, Options};
+
+    use crate::{KIND_BCPACK, KIND_ZLIB};
     let len = usize::try_from(s.source.load(SeqCst)).ok().filter(|&n| n <= SOURCE_MOST)?;
     let room = s.room.load(SeqCst);
     let into = shared.part(s.at.load(SeqCst), room)?;

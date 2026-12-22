@@ -21,7 +21,7 @@
 //!
 //! On other systems the crate is empty.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod batch;
 #[cfg(target_os = "macos")]
 mod mac;
