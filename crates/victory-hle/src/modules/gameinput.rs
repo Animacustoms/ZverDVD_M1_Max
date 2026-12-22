@@ -33,6 +33,10 @@ mod menu;
 #[cfg(any(windows, test))]
 #[path = "gameinput_ds.rs"]
 mod ds;
+// macOS port: `VICTORY_RUSH=1`, the scenario run's pad in place of every real input.
+#[cfg(windows)]
+#[path = "gameinput_rush.rs"]
+mod rush;
 
 /// `VICTORY_DUALSENSE=1`: PlayStation pads are read over HID.
 #[cfg(windows)]
@@ -437,6 +441,9 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    /// macOS port (`VICTORY_RUSH=1`): the scenario run as the input sees it.
+    #[cfg(windows)]
+    rush: rush::Rush,
     /// The mouse's part of the stand-in pad, from the last read.
     mouse: PadState,
     /// Driving (W/S as triggers), toggled by [`DRIVE_KEY`]; and whether
@@ -498,6 +505,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                #[cfg(windows)]
+                rush: rush::Rush::default(),
                 mouse: PadState::default(),
                 driving: false,
                 drive_key: false,
@@ -610,6 +619,16 @@ impl State {
             self.seen_input[slot].then_some(pad)
         });
         self.mac.dead_zones(&mut pads);
+        // macOS port (`VICTORY_RUSH=1`; one load without it): while the
+        // scenario drives, its pad is the title's first pad and nothing else
+        // reaches the title; real input is counted, not let through.
+        #[cfg(windows)]
+        {
+            let real = !keys.is_empty() || pads.iter().flatten().any(rush::touched);
+            if let Some(pad) = self.rush.drive(now, real) {
+                return self.poll_scenario(devices, pad, one_pad, now, events);
+            }
+        }
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
         }
@@ -682,6 +701,35 @@ impl State {
             self.auto_driving = auto;
             tracing::info!(driving = auto, "keyboard: driving switched by the trigger rumble");
         }
+    }
+
+    /// macOS port (`VICTORY_RUSH=1`): [`State::poll`] while the scenario
+    /// drives (gameinput_rush.rs). `pad` is the title's one pad: where the
+    /// title sees the host slots, the first of them; with `VICTORY_ONE_PAD`,
+    /// where it sees only the keyboard's stand-in, that one. Every other
+    /// pad device is empty, and the keyboard device has no key down. The
+    /// scenario's pad goes as it is, past the latch (`VICTORY_INPUT_LATCH`):
+    /// the scenario sets a state once a frame of the title and holds it
+    /// till the next, so a single press is neither lost nor kept longer
+    /// than the scenario means; the latches are emptied as for a device
+    /// that is not there, so nothing of the real pads comes back after.
+    #[cfg(windows)]
+    fn poll_scenario(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pad: PadState,
+        one_pad: bool,
+        now: u64,
+        mut events: Vec<Event>,
+    ) -> Vec<Event> {
+        let shown = if one_pad { FALLBACK } else { 0 };
+        for index in (0..PADS).chain([FALLBACK]) {
+            let _ = self.mac.latch(index, None, now);
+            let value = (index == shown).then_some(Value::Pad(pad));
+            self.update(devices, index, value, now, &mut events);
+        }
+        self.update(devices, KEYBOARD, Some(Value::Keys(Vec::new())), now, &mut events);
+        events
     }
 
     /// macOS port: [`State::poll`] with `VICTORY_ONE_PAD` (gameinput_mac.rs):

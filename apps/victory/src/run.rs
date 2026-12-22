@@ -508,6 +508,22 @@ pub fn run(
     ) {
         println!("postfx         {line}");
     }
+    // macOS port: the scenario run (victory_loader::rush; from vodka-macos
+    // ee7f16f); only with `VICTORY_RUSH=check|scene|1`. After the image's
+    // patches above: it compares the bytes it hooks as they have left them
+    // (the pool watch further on has a switch of its own and is elsewhere).
+    // SAFETY: the image is mapped as its info says; no title thread runs yet.
+    if let Some(line) = unsafe {
+        victory_loader::rush::at_start(
+            std::env::var(victory_loader::rush::SWITCH).ok().as_deref(),
+            &hash,
+            image.base(),
+            image.info(),
+            &cfg.data_dir,
+        )
+    } {
+        println!("scenario run   {line}");
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

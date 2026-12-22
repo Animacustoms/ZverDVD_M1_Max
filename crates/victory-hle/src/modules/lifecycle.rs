@@ -767,7 +767,8 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
+// (macOS port: also how a scenario run ends the process, `VICTORY_RUSH_EXIT=1`: gameinput_rush.rs.)
+pub(crate) fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
