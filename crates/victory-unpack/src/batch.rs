@@ -271,6 +271,7 @@ pub struct Client {
     settled: Vec<AtomicU64>,
     callers: AtomicU32,
     gone: Arc<AtomicBool>,
+    native: Arc<AtomicBool>,
     /// Jobs given up and still the helper's, the oldest first, and when each was given up.
     abandoned: Mutex<Vec<(Job, Instant)>>,
 }
@@ -356,6 +357,8 @@ impl Client {
         };
         let turns: Arc<Vec<(Mutex<u64>, Condvar)>> = Arc::new((0..CALLERS).map(|_| (Mutex::new(0u64), Condvar::new())).collect());
         let gone = Arc::new(AtomicBool::new(false));
+        let native = Arc::new(AtomicBool::new(false));
+        let told = native.clone();
         // The helper's first byte says the memory is mapped; every later one
         // names a caller to wake; the end says the helper is gone.
         let (ready, said) = (Arc::new((Mutex::new(false), Condvar::new())), (turns.clone(), gone.clone()));
@@ -372,6 +375,7 @@ impl Client {
                 };
                 for &byte in &bytes[..n] {
                     if std::mem::take(&mut first) {
+                        told.store(byte == b'a', SeqCst);
                         *heard.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                         heard.1.notify_all();
                     } else if let Some(turn) = said.0.get(usize::from(byte)) {
@@ -408,6 +412,7 @@ impl Client {
             settled: (0..CALLERS).map(|_| AtomicU64::new(0)).collect(),
             callers: AtomicU32::new(0),
             gone,
+            native,
             abandoned: Mutex::new(Vec::new()),
         })
     }
@@ -434,6 +439,12 @@ impl Client {
     pub fn caller(&self) -> Option<u32> {
         let caller = self.callers.fetch_add(1, SeqCst);
         ((caller as usize) < CALLERS).then_some(caller)
+    }
+
+    /// Whether the helper says it is built for Apple silicon (one built for
+    /// x86-64 unpacks no faster than its client does).
+    pub fn native(&self) -> bool {
+        self.native.load(SeqCst)
     }
 
     /// Whether the helper is gone (then nothing is posted any more).
@@ -700,7 +711,8 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
     {
         // The memory is mapped and the threads are there.
         let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
-        replies.write_all(b"!").and_then(|()| replies.flush())?;
+        // (The byte says what this helper is built for: see `Client::native`.)
+        replies.write_all(if cfg!(target_arch = "aarch64") { b"a" } else { b"x" }).and_then(|()| replies.flush())?;
     }
     loop {
         let mut kind = [0u8; 1];

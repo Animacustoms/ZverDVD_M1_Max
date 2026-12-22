@@ -28,7 +28,7 @@
 //!
 //! `VICTORY_DSTORAGE_UNPACK_HOST`: the helper's file as Wine names it
 //! (default: `victory-unpack-host` beside this program);
-//! `VICTORY_DSTORAGE_UNPACK_THREADS`: its threads (default 6).
+//! `VICTORY_DSTORAGE_UNPACK_THREADS`: its threads (default 10).
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -86,7 +86,10 @@ fn settings() -> &'static Settings {
         let settings = Settings {
             mode,
             from: number("VICTORY_DSTORAGE_UNPACK_FROM", 256 << 10, victory_unpack::batch::AREA),
-            threads: number("VICTORY_DSTORAGE_UNPACK_THREADS", 6, 64),
+            // (Ten: of 4, 6 and 10 measured outside the game with the cores
+            // taken, the only number with which the reads were faster and
+            // the other threads lost less than without the helper.)
+            threads: number("VICTORY_DSTORAGE_UNPACK_THREADS", 10, 64),
             wait: Duration::from_millis(number("VICTORY_DSTORAGE_UNPACK_WAIT_MS", 250, 60_000) as u64),
         };
         if mode != Mode::Off {
@@ -209,6 +212,10 @@ fn begin() -> Result<State, String> {
     let _ = std::fs::remove_file(&shared);
     let named = host_name_of(&shared).ok_or("the shared file has no name on the host")?;
     let client = Client::start(&program, settings().threads, Duration::from_secs(5), &shared, &named).map_err(|e| format!("{}: {e}", program.display()))?;
+    if !client.native() {
+        // (Dropped here: its connection closes, and it ends.)
+        return Err(format!("{}: not built for Apple silicon, it would unpack no faster than we do", program.display()));
+    }
     let caller = client.caller().ok_or("no caller's number")?;
     Ok(State { client, caller, posted: Mutex::new(VecDeque::new()), come: Condvar::new() })
 }
