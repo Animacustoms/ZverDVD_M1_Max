@@ -140,6 +140,8 @@ mod thread_counts;
 mod put_off;
 // mac: how many of rayon's workers a heap sync shares its slots among.
 mod sync_workers;
+// mac: what the sharing out of a heap sync gives (`VICTORY_HEAP_SYNC_STATS=1`, log only).
+mod sync_split;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
 #[cfg(windows)]
 mod exception_stats;

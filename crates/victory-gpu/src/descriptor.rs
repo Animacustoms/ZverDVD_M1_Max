@@ -618,10 +618,18 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         };
                         if parts.len() > 1 {
                             use rayon::prelude::*;
+                            // mac (`VICTORY_HEAP_SYNC_STATS=1`, `crate::sync_split`; log only, `None`
+                            // without it): what the sharing out gives.
+                            let split = crate::sync_split::begin(parts.len());
                             parts.par_iter().for_each(|slice| {
+                                let _part = split.as_ref().map(crate::sync_split::Split::part);
                                 twin.sync_ranges(slice, start, step);
                             });
+                            if let Some(split) = split {
+                                split.end();
+                            }
                         } else if !ranges.is_empty() {
+                            crate::sync_split::alone(slots_n < par_min);
                             twin.sync_ranges(&ranges, start, step);
                         }
                         stats::since(Stat::SyncNs, syncing);

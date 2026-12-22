@@ -939,6 +939,10 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_HEAP_SYNC_STATS=1`): the heap syncs shared out among the pool's threads.
+            if let Some(line) = crate::sync_split::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_UNWRAP_BATCH=1`): mapped views gone in two steps, and the exclusive takes for them.
             if let Some(line) = memory::unwrap_batch_line(frames as f64) {
                 tracing::info!("metal: {line}");
