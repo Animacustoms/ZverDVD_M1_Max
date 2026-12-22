@@ -499,23 +499,46 @@ pub fn run(
         // `=check` (the port's step 6): the title's own pager runs and the
         // allocator is asked the same requests beside it. Only where the five
         // entries are this build's by their first 24 bytes.
-        if crate::pager::check::asked() {
-            // SAFETY: the image stays mapped, readable for its whole size.
-            let bytes = unsafe { std::slice::from_raw_parts(image.base() as *const u8, image.info().size_of_image as usize) };
-            let differ = crate::pager::signatures_differ(bytes, victory_game::pager::pager());
-            let done = if differ.is_empty() {
-                // SAFETY: the entries are this build's (just compared), and nothing of the image has run yet.
-                unsafe { crate::pager::check::install(image.base() as usize, victory_game::pager::pager()) }
-            } else {
-                Err(format!("not this build's code at its first 24 bytes: {}", differ.join(", ")))
-            };
-            match done {
-                Ok(()) => println!(
-                    "pager check    {}=check: the title's pager's allocation and release of a resource map are wrapped; the allocator shadows them (a \"pager check\" line every 5 s)",
-                    crate::pager::SWITCH
-                ),
-                Err(why) => println!("pager check    not placed: {why}"),
+        // One reading of the switch decides between the check and the replacement (never both).
+        let asked = crate::pager::asked_for(std::env::var(crate::pager::SWITCH).ok().as_deref());
+        // SAFETY: the image stays mapped, readable for its whole size.
+        let bytes = unsafe { std::slice::from_raw_parts(image.base() as *const u8, image.info().size_of_image as usize) };
+        let differ = crate::pager::signatures_differ(bytes, victory_game::pager::pager());
+        let this_build =
+            || if differ.is_empty() { Ok(()) } else { Err(format!("not this build's code at its first 24 bytes: {}", differ.join(", "))) };
+        match asked {
+            crate::pager::Asked::Check => {
+                // SAFETY: the entries are this build's (compared), and nothing of the image has run yet.
+                let done = this_build().and_then(|()| unsafe { crate::pager::check::install(image.base() as usize, victory_game::pager::pager()) });
+                match done {
+                    Ok(()) => println!(
+                        "pager check    {}=check: the title's pager's allocation and release of a resource map are wrapped; the allocator shadows them (a \"pager check\" line every 5 s)",
+                        crate::pager::SWITCH
+                    ),
+                    Err(why) => println!("pager check    not placed: {why}"),
+                }
             }
+            // `=1` (the port's step 5): the title's pager's entry points replaced whole. Refused, before
+            // anything is written into the image, without what it stands on.
+            crate::pager::Asked::Replace => {
+                let keep = std::env::var("VICTORY_METAL_RESIDENCY_KEEP").ok();
+                let done = match crate::pager::arena::refused(victory_gpu::mips::on(), keep.as_deref()) {
+                    Some(why) => Err(why),
+                    // SAFETY: as above.
+                    None => this_build().and_then(|()| unsafe { crate::pager::arena::install(image.base() as usize, victory_game::pager::pager()) }),
+                };
+                match done {
+                    Ok(()) => println!(
+                        "pager arena    {}=1: the title's pager's init, a map's allocation and release and the span's encoding are replaced by the layer's allocator; no pool is made",
+                        crate::pager::SWITCH
+                    ),
+                    Err(why) => println!("pager arena    NOT REPLACED, the title's own pager runs: {why}"),
+                }
+            }
+            crate::pager::Asked::Other => {
+                println!("pager arena    {}: a value that is neither 1 nor check: the comparison above is all that is done", crate::pager::SWITCH);
+            }
+            crate::pager::Asked::Nothing => {}
         }
     }
     // macOS port: on a Series S the title's upscaler choice returns its own
