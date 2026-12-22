@@ -646,7 +646,12 @@ pub(super) struct Run {
     waiting_for: Option<&'static str>,
     car: Option<Ped>,
     getaway: Option<Ped>,
-    started: Option<Instant>,
+    // mac (`VICTORY_RUSH_CLOCK`): the scenario's clock from here on is
+    // `super::clock::Clock` (the wall clock, as the source's `Instant`, or
+    // the title's game timer); `last_wall` is the wall clock at the last
+    // tick, for the line about a gap between ticks.
+    started: Option<super::clock::Clock>,
+    last_wall: f32,
     last: f32,
     next_check: f32,
     settled: Option<Instant>,
@@ -684,6 +689,7 @@ impl Run {
             car: None,
             getaway: None,
             started: None,
+            last_wall: 0.,
             last: -WARMUP,
             next_check: -WARMUP,
             settled: None,
@@ -831,7 +837,7 @@ impl Run {
                 }
                 tracing::info!(player=?n.coords(self.ped), car=?n.coords(car), "Rush hour ready");
                 rain(n, 0.);
-                self.started = Some(Instant::now());
+                self.started = Some(super::clock::Clock::start(n.title_base()));
                 return Ok(Step::Started);
             }
         } else if self.spawn.is_some() {
@@ -861,7 +867,12 @@ impl Run {
             traffic(n);
             return self.load(n);
         };
-        let elapsed = started.elapsed().as_secs_f32();
+        // mac (`VICTORY_RUSH_CLOCK`): the seconds of the clock asked for (the
+        // wall clock unless `game`); everything below goes by them: the
+        // schedule, the step the pad and the driver get, and what the caller
+        // cuts the counted part by.
+        let now = started.read();
+        let elapsed = now.elapsed;
         let t = elapsed - WARMUP;
         traffic(n);
         let first = self.car.expect("the car is ready");
@@ -897,8 +908,14 @@ impl Run {
         }
         let last = self.last;
         let dt = t - last;
-        if last >= 0. && dt > 0.15 {
-            tracing::info!(t, dt, "Rush hour: gap between script ticks");
+        // mac: a gap between ticks is told by the wall clock whatever the
+        // scenario's clock is (the game timer steps 1/15 s at most, and
+        // would never show one); with the wall clock the line is the
+        // source's, `dt` the same number.
+        let wall_dt = now.wall - self.last_wall;
+        self.last_wall = now.wall;
+        if last >= 0. && wall_dt > 0.15 {
+            tracing::info!(t, dt = wall_dt, clock_dt = dt, "Rush hour: gap between script ticks");
         }
         self.last = t;
         if last < 42. && t >= 42. {
@@ -961,6 +978,11 @@ impl Run {
             let driving = (DRIVE as f32..PARK).contains(&t) || t >= LAUNCH;
             tracing::info!(
                 t,
+                // mac: both clocks on the schedule's scale (seconds from
+                // the count's start), whichever the scenario goes by; the
+                // game's is absent where its timer was not found.
+                wall = now.wall - WARMUP,
+                game = now.game.map(|g| g - WARMUP),
                 ?at,
                 ?target,
                 ?camera,

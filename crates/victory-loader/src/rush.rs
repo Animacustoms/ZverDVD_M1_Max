@@ -22,6 +22,10 @@
 //! and the game runs as without the switch. The bytes at the interpreter's
 //! entry are compared after every other patch of the image (the app calls
 //! [`at_start`] last).
+//!
+//! mac: `VICTORY_RUSH_CLOCK=game` makes the schedule go by the title's game
+//! timer instead of the wall clock ([`clock`]); unset, the source's clock.
+pub mod clock;
 mod downtown;
 mod native;
 mod rush_hour;
@@ -189,6 +193,18 @@ pub unsafe fn at_start(
     if build != KNOWN {
         return Some(format!("{SWITCH}: not applied: its addresses are of another build of the title"));
     }
+    // mac (`VICTORY_RUSH_CLOCK`): a value that is not a clock stops the
+    // scenario before anything is installed (a run by a clock nobody asked
+    // for is worse than no run).
+    let clock = match clock::wanted(std::env::var(clock::SWITCH).ok().as_deref()) {
+        Ok(kind) => kind,
+        Err(other) => {
+            return Some(format!(
+                "{SWITCH}: off: {}={other}: unknown (wall, game); the game runs as without the switch",
+                clock::SWITCH
+            ));
+        }
+    };
     if mode != Mode::Check && !data_dir.join(COPY_MARK).is_file() {
         return Some(format!(
             "{SWITCH}: off: the data folder {} has no {COPY_MARK}: a scenario run changes the world the save keeps, and runs only on a copy of the data folder made for it; the game runs as without the switch",
@@ -214,7 +230,13 @@ pub unsafe fn at_start(
                     "{SWITCH}=scene: {handlers} script handlers verified, the interpreter's entry hooked; the clock ({:02}:{:02}), the weather ({BENCHMARK_WEATHER}) and the traffic's density are set once the world is shown; nothing else is touched",
                     BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1
                 ),
-                Mode::Full => format!("{SWITCH}=1: {handlers} script handlers verified, the interpreter's entry hooked; the scenario begins once the world has been shown for 3 s"),
+                Mode::Full => format!(
+                    "{SWITCH}=1: {handlers} script handlers verified, the interpreter's entry hooked; the scenario begins once the world has been shown for 3 s; its clock: {}",
+                    match clock {
+                        clock::Kind::Wall => format!("the wall clock ({} unset or wall: as the source)", clock::SWITCH),
+                        clock::Kind::Game => format!("the title's game timer ({}=game)", clock::SWITCH),
+                    }
+                ),
             }
         }
         Err(why) => format!("{SWITCH}: not applied: {why:#}"),
@@ -430,6 +452,19 @@ unsafe fn install(base: usize, info: &victory_pe::ImageInfo) -> Result<usize> {
             "mismatched Rush Hour handler {native:?}"
         );
     }
+    // mac (`VICTORY_RUSH_CLOCK`): the title's game timer is read only where
+    // the frame's caller hands that very address to the timer update; with
+    // `game` asked for and other bytes there, nothing is installed.
+    let (site, expected) = clock::GAME_TIMER_SITE;
+    let timer = site >= start
+        && text.get(site - start..site - start + expected.len()) == Some(&expected[..])
+        && size >= clock::GAME_TIMER + 4;
+    ensure!(
+        timer || clock::kind() == clock::Kind::Wall,
+        "unexpected bytes where the frame updates the game timer ({}=game)",
+        clock::SWITCH
+    );
+    clock::found(timer);
     ensure!(
         HOOK.set(Hook {
             base,
