@@ -652,6 +652,12 @@ pub(super) struct Run {
     // tick, for the line about a gap between ticks.
     started: Option<super::clock::Clock>,
     last_wall: f32,
+    // mac: where the title's game timer stood while the wall clock went
+    // (with either clock): the timer at the last tick, the standing going
+    // on (s by the wall clock), and all of them ended (s, how many).
+    last_game: Option<f32>,
+    stood: f32,
+    stood_in_all: (f32, u32),
     last: f32,
     next_check: f32,
     settled: Option<Instant>,
@@ -690,6 +696,9 @@ impl Run {
             getaway: None,
             started: None,
             last_wall: 0.,
+            last_game: None,
+            stood: 0.,
+            stood_in_all: (0., 0),
             last: -WARMUP,
             next_check: -WARMUP,
             settled: None,
@@ -786,6 +795,12 @@ impl Run {
             tracing::info!(program, "Rush hour: creating car");
         }
         Ok(())
+    }
+
+    // mac: both clocks now (`None` until the run is ready), for the caller's
+    // line at the counted part's end.
+    pub(super) fn clocks(&self) -> Option<super::clock::Reading> {
+        self.started.map(|clock| clock.read())
     }
 
     fn needs_car(&self) -> bool {
@@ -917,6 +932,27 @@ impl Run {
         if last >= 0. && wall_dt > 0.15 {
             tracing::info!(t, dt = wall_dt, clock_dt = dt, "Rush hour: gap between script ticks");
         }
+        // mac: a standing of the title's game timer (it did not move from
+        // the last tick to this one; the wall clock did): by the game's
+        // clock the schedule stands with it, without a limit of its own and
+        // with the once-a-second line silent, so each standing is said when
+        // it ends, with its length by the wall clock (one of a quarter of a
+        // second or more; shorter ones are in the sum alone), and the sum is
+        // said when the run lets go (`release`). With the wall clock the
+        // same lines say where the game stood under a schedule that went on.
+        if let Some(game) = now.game {
+            let stands = self.last_game.is_some_and(|before| game <= before);
+            self.last_game = Some(game);
+            if stands {
+                self.stood += wall_dt;
+            } else if self.stood > 0. {
+                if self.stood >= 0.25 {
+                    tracing::info!(t, seconds = self.stood, "rush: clock stood (the title's game timer, by the wall clock)");
+                }
+                self.stood_in_all = (self.stood_in_all.0 + self.stood, self.stood_in_all.1 + 1);
+                self.stood = 0.;
+            }
+        }
         self.last = t;
         if last < 42. && t >= 42. {
             n.max_wanted_level(5);
@@ -1036,6 +1072,17 @@ impl Run {
     }
 
     pub(super) fn release(&mut self, n: &Natives<'_>) {
+        // mac: the standings of the title's game timer, in all (one still
+        // going on is counted in).
+        if self.started.is_some() {
+            let going = self.stood > 0.;
+            tracing::info!(
+                seconds = self.stood_in_all.0 + self.stood,
+                times = self.stood_in_all.1 + u32::from(going),
+                at = self.last,
+                "rush: clock stood in all (the title's game timer, by the wall clock; the scenario's time when let go)"
+            );
+        }
         controls(None);
         for id in self.lights.active.iter().flatten() {
             call(n, Native::ResetJunction, &[*id], 0);
