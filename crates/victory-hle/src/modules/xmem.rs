@@ -1915,6 +1915,12 @@ fn by_portions(entries: Vec<(usize, Option<Slice>)>, check: bool) -> bool {
     true
 }
 
+/// mac (`VICTORY_XMEM_BATCH`): whether the switch asks for anything (read
+/// once; a check that turned it off later is not looked at here).
+pub fn batch_asked() -> bool {
+    scatter_batch::mode() != scatter_batch::Mode::Off
+}
+
 /// mac ([`portions`]): whether any page a range of the call copies from lies
 /// at an address the call maps to (`(to, from, len)` each; `from` 0 unmaps).
 fn source_is_destination(ranges: &[(u64, u64, u64)]) -> bool {
