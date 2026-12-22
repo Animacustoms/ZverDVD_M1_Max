@@ -62,6 +62,14 @@ mod tls;
 mod clzero;
 #[cfg(windows)]
 pub mod detour;
+/// mac (`VICTORY_RUSH`): a hook at a title function's entry that leaves no
+/// frame of ours under it (from vodka-macos ee7f16f, itself from Darner).
+#[cfg(windows)]
+pub mod callhook;
+/// mac (`VICTORY_RUSH=check|scene|1`, off by default): the scenario run
+/// (from vodka-macos ee7f16f, itself from PengVIn 786830e6).
+#[cfg(windows)]
+pub mod rush;
 /// mac (`VICTORY_RECORD_THREADS=6..8`): something of ours right after one
 /// call of the title's returns.
 #[cfg(windows)]
