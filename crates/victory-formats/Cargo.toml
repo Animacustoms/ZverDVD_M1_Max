@@ -12,5 +12,11 @@ miniz_oxide.workspace = true
 libdeflate-sys.workspace = true
 fast-bcpack.workspace = true
 
+# mac: the unpack microtest (benches/unpack.rs): one build's speed on the
+# title's streams, for comparing targets on one Mac.
+[[bench]]
+name = "unpack"
+harness = false
+
 [lints]
 workspace = true
