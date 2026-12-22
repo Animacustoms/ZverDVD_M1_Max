@@ -82,6 +82,33 @@ pub fn mapped_metal(
     }
 }
 
+/// mac (`VICTORY_XMEM_WRAPS`, [`crate::metal::memory::many`]): a view of
+/// [`mapped_metal`], kept until its portion's views enter together: `at`,
+/// `len`, `handle`, `base_offset`, `gpu`, `section`, `index`.
+#[cfg(windows)]
+pub type MetalView = (usize, usize, u64, usize, u64, usize, usize);
+
+/// mac (`VICTORY_XMEM_WRAPS`): [`mapped_metal`] for every view of `views`,
+/// their wraps entered under one hold of the wraps' lock; then, for each,
+/// what `mapped_metal` does after its wrap, in its order.
+#[cfg(windows)]
+pub fn mapped_metal_many(views: &[MetalView]) {
+    if crate::metal::on() {
+        let wraps: Vec<crate::metal::memory::many::View> =
+            views.iter().map(|&(at, len, handle, base_offset, gpu, _, _)| (at, len, handle, base_offset, gpu)).collect();
+        crate::metal::memory::many::wrap_many(&wraps);
+    }
+    for &(at, len, _, _, _, section, index) in views {
+        if counting() {
+            VIEWS_NOW.fetch_add(1, Relaxed);
+        }
+        crate::native_metal::view_mapped(at, len, section, index * PAGE);
+        if on() {
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, section, index));
+        }
+    }
+}
+
 /// `xmem` unmapped the view at `at`.
 pub fn unmapped(at: usize) {
     if counting() {

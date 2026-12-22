@@ -7346,6 +7346,112 @@ mod tests {
         }
     }
 
+    /// mac (`VICTORY_XMEM_WRAPS`, `metal::memory::many`): the views of a
+    /// portion enter the wraps together and leave them together, and what
+    /// stands after is what one view at a time leaves: a view entered is
+    /// found with its own slice; one that is there already is left; one
+    /// over whose addresses a wrap lies takes its place the exclusive way;
+    /// the views that went are found no more while one beside them stays;
+    /// other pages enter at their addresses at once (their second step run
+    /// first); and a slot made from a view that went is made again from the
+    /// one that came.
+    #[test]
+    fn a_portions_views_go_and_enter_together_as_one_at_a_time_would() {
+        use crate::metal::memory::many::{unwrap_many, wrap_holding, wrap_many};
+        use crate::metal::memory::{UNWRAP_BATCH_TEST, VIEW_NOLOCK_TEST, leave, leave_now, translate, wrap_slice};
+        let name = "a_portions_views_go_and_enter_together_as_one_at_a_time_would";
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        // SAFETY: fresh allocations of ours; the views' addresses are reserved only (nothing reads them here).
+        let alloc = |kind, len: usize| unsafe { VirtualAlloc(std::ptr::null(), len, kind, PAGE_READWRITE) } as u64;
+        let (backing, records, views) = (alloc(MEM_RESERVE | MEM_COMMIT, 8 * PAGE), alloc(MEM_RESERVE | MEM_COMMIT, PAGE), alloc(MEM_RESERVE, 8 * PAGE));
+        assert!(backing != 0 && records != 0 && views != 0);
+        let section = m.wrap(backing as *const u8, 8 * PAGE).expect("a buffer over the pages");
+        let (handle, gpu) = (section.handle, section.gpu);
+        // (The view at address page `a` of the section's page `p`.)
+        let at = |a: usize| views as usize + a * PAGE;
+        let view = |a: usize, p: usize| (at(a), PAGE, handle, p * PAGE, gpu + (p * PAGE) as u64);
+        let holds = |a: usize| wrap_holding(at(a) + 0x100).map(|(start, len, h, offset, g)| (start, len, h == handle, offset, g));
+        let page = |a: usize, p: usize| Some((at(a), PAGE, true, p * PAGE, gpu + (p * PAGE) as u64));
+        UNWRAP_BATCH_TEST.store(true, Ordering::Relaxed);
+        VIEW_NOLOCK_TEST.store(true, Ordering::Relaxed);
+
+        // Four views enter together.
+        wrap_many(&[view(0, 0), view(1, 1), view(2, 2), view(3, 3)]);
+        for a in 0..4 {
+            assert_eq!(holds(a), page(a, a), "view {a} entered");
+            assert_eq!(translate(at(a) as u64 + 0x100, 1).map(|place| place.gpu), Some(gpu + (a * PAGE) as u64 + 0x100));
+        }
+        // One that is there already is left as it is; one of no length or no buffer is not entered.
+        let id = translate(at(1) as u64, 1).expect("in").wrap_id;
+        wrap_many(&[view(1, 1), (at(5), 0, handle, 0, gpu), (at(6), PAGE, 0, 0, gpu)]);
+        assert_eq!(translate(at(1) as u64, 1).expect("still in").wrap_id, id, "the same view was entered anew");
+        assert_eq!((holds(5), holds(6)), (None, None));
+
+        // A slot made from view 2.
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        let [i, generation] = super::super::inline::words(&View::Constant(at(2) as u64 + 0x100, 256), false).expect("named whole");
+        // SAFETY: inside `records` and the heap's entries.
+        unsafe { (records as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        let entry_at = |slot: usize| unsafe { heap.entries.add(slot).read() };
+        heap.sync_ranges(&[(0, 8)], records, 16);
+        heap.sync_forgotten(records, 16);
+        assert_eq!(entry_at(0).gpu, gpu + (2 * PAGE) as u64 + 0x100, "made from view 2");
+
+        // Three go together; the one beside them stays.
+        let waits = unwrap_many(&[(at(0), PAGE), (at(1), PAGE), (at(2), PAGE)]);
+        assert_eq!(waits.len(), 3);
+        for a in 0..3 {
+            assert_eq!(holds(a), None, "view {a} went");
+            assert!(translate(at(a) as u64 + 0x100, 1).is_none());
+        }
+        assert_eq!(holds(3), page(3, 3));
+        // Nothing where nothing is: no number, and nothing changed.
+        assert_eq!(unwrap_many(&[(at(0), PAGE), (at(7), PAGE)]), vec![None, None]);
+
+        // Other pages at the same addresses, together: the views still leaving are let go first, and the
+        // slot is made again from the page that came.
+        wrap_many(&[view(0, 4), view(1, 5), view(2, 6)]);
+        for a in 0..3 {
+            assert_eq!(holds(a), page(a, a + 4), "address {a} has its new page");
+        }
+        heap.sync_forgotten(records, 16);
+        assert_eq!(entry_at(0).gpu, gpu + (6 * PAGE) as u64 + 0x100, "the slot is made from the page that came");
+
+        // A view over whose addresses a wrap lies (two pages at 3, where one page stands) takes its place.
+        wrap_many(&[(at(3), 2 * PAGE, handle, 0, gpu), view(5, 7)]);
+        assert_eq!(wrap_holding(at(4)).map(|(start, len, _, offset, _)| (start, len, offset)), Some((at(3), 2 * PAGE, 0)));
+        assert_eq!(holds(5), page(5, 7));
+
+        // As one at a time leaves the same: the table of a second set of addresses entered by `wrap_slice`.
+        let _ = unwrap_many(&[(at(0), PAGE), (at(1), PAGE), (at(2), PAGE), (at(3), 2 * PAGE), (at(5), PAGE)]);
+        leave_now(leave::SUBMISSION);
+        for a in 0..8 {
+            assert_eq!(holds(a), None, "address {a} is free at the end");
+        }
+        wrap_slice(at(0), PAGE, handle, 0, gpu);
+        let one = wrap_holding(at(0));
+        let _ = unwrap_many(&[(at(0), PAGE)]);
+        leave_now(leave::SUBMISSION);
+        wrap_many(&[view(0, 0)]);
+        assert_eq!(wrap_holding(at(0)), one, "entered together, a view is the wrap it is entered alone");
+        let _ = unwrap_many(&[(at(0), PAGE)]);
+        leave_now(leave::SUBMISSION);
+
+        UNWRAP_BATCH_TEST.store(false, Ordering::Relaxed);
+        VIEW_NOLOCK_TEST.store(false, Ordering::Relaxed);
+        drop(heap);
+        m.release(handle);
+        for at in [backing, records, views] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     /// mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`): a view may enter at any step of
     /// a slot that found no wrap for its memory, since nothing keeps the
     /// two apart any more; whichever step it is, the slot is made from the

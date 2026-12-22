@@ -423,7 +423,12 @@ impl Call {
             if since.elapsed() >= Duration::from_secs(5) {
                 let window = std::mem::take(&mut all.window);
                 all.since = Some(Instant::now());
-                lines.push(format!("xmem time (5 s, all threads): {}", words_of(&window, span_ns)));
+                // mac (`VICTORY_XMEM_WRAPS`; empty without it): the portions' holds of the wraps' lock.
+                #[cfg(windows)]
+                let wraps = crate::metal::memory::many::words();
+                #[cfg(not(windows))]
+                let wraps = String::new();
+                lines.push(format!("xmem time (5 s, all threads): {}{}", words_of(&window, span_ns), wraps.trim_end_matches(';')));
             }
         }
         // (Said outside the lock.)
