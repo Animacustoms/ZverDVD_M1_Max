@@ -8268,6 +8268,10 @@ static int gt_enabled(void)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
         }
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES and VICTORY_METAL_GPU_BY_PASS unset, or not supported)");
+        // (VICTORY_METAL_FENCE_DEPS=count takes none itself: without them it has nothing to count from.)
+        const char *fd_v = getenv("VICTORY_METAL_FENCE_DEPS");
+        if (!on && fd_v && strcmp(fd_v, "count") == 0)
+            fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: no GPU timestamps per encoder (VICTORY_METAL_GPU_TIMES=1 or VICTORY_METAL_GPU_BY_PASS=1 takes them): nothing is counted\n");
     }
     return on;
 }
@@ -8494,6 +8498,195 @@ static int cp_note(int half, char *line, size_t size)
     cp_mixed = cp_none = 0;
     return 1;
 }
+// VICTORY_METAL_FENCE_DEPS=count (off by default; log only; step 0a of "fences by dependencies"): what a command
+// buffer's schedule on the GPU would be if the title's compute encoders did not wait for the shading of the passes
+// before them, worked out from the encoders' measured times. It takes no timestamp itself: VICTORY_METAL_GPU_TIMES=1
+// or VICTORY_METAL_GPU_BY_PASS=1 must be taking them, and the model of today's waits is that of
+// VICTORY_METAL_RR_FRAG_WAIT=3 (the fences `fence`, everything in order, and `gfence`, the compute and blit work in
+// order); without either it says so once and counts nothing. Nothing of a frame is changed.
+// Today (the model): a compute encoder waits for `fence` and updates both fences; a pass prep or mesh pull one
+// right after a pass waits for and updates `gfence` alone; a blit waits for `fence` and updates both; a pass right
+// after a pass or after such a `gfence`-only encoder has its geometry wait for `gfence` and its shading for `fence`,
+// any other pass waits for `fence` before every stage; a pass updates `fence` after its shading.
+// Each encoder keeps its measured duration (a pass: its geometry's and its shading's, where all four samples are
+// there; else the whole pass is shading) and its measured lag: its start less the moment the model says its waits
+// were over (a lag below zero is taken as zero and counted: how far the model is off). Three schedules are made
+// from those: as now (the check: it should give the measured span back); "direction 1": a title compute encoder
+// (ENC_TITLE) that has a pass between it and the compute or blit encoder before it waits for and updates `gfence`
+// alone, and what follows it waits for both fences; "both directions", a ceiling: besides, no title compute encoder
+// updates `fence`, and a pass's geometry and a `gfence`-only encoder wait only for the compute and blit work that is
+// not the title's (so copies and pass prep that may in fact read what title compute wrote are let go too: not a gain
+// to expect). Compute encoders stay one after another in all three. An upper bound: work beside other work is taken
+// to run as fast as alone (a probe of 22 December: 1.0 to 1.3 times slower). An encoder with no timestamps (a stage
+// that did not run) is taken as absent; a command buffer with more encoders than are timed is left out.
+static int fd_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_FENCE_DEPS");
+        on = v && strcmp(v, "count") == 0;
+        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count), off\n", v);
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: the schedule without the waits of title compute for shading, "
+                                "from the encoders' measured times (the \"fence deps\" line, every 5 s; log only)\n");
+    }
+    return on;
+}
+// Under gt_lock. `s0`, `d1`: a compute or blit encoder's start and duration, a pass's geometry's; `s2`, `d2`: a
+// pass's shading's; ms from the command buffer's first sample. `cs`, `ce`: where the walk at hand put a compute
+// encoder, or a pass's shading.
+static struct fd_enc { int kind, title, prep, there; double s0, d1, s2, d2, lag1, lag2, cs, ce; } fd_e[GT_MAX];
+static struct { u64 cbs, used, over, absent, rel_n, d2_n, early_n, edge; double ms, used_ms, span[4], rel_ms, under[2], early_ms; } fd;
+static int fd_last_kind = -1;
+static u64 fd_presents_seen;
+#define FD_NONE (-1.0)   // no encoder of the command buffer yet: below every time
+static double fd_max(double a, double b) { return a > b ? a : b; }
+static double fd_lag(double start, double ready)
+{
+    if (ready < 0) return 0;
+    if (start < ready) { fd.early_n++; fd.early_ms += ready - start; return 0; }
+    return start - ready;
+}
+// One walk over the command buffer's `n` encoders in the order they were encoded; gives its span (first start to
+// last end, ms). `measure`: the measured times by today's waits, keeping each encoder's lag. Else the times the
+// schedule `mode` gives (0 as now, 1 direction 1, 2 both directions), counting what it lets go.
+static double fd_walk(int n, int mode, int measure)
+{
+    double F = FD_NONE, G = FD_NONE, Gnt = FD_NONE, Gq = FD_NONE, lo = FD_NONE, hi = FD_NONE;
+    int prev_kind = -1, prev_gonly = 0, prev_title = 0, prev_rel = 0, pass_since = 0;
+    for (int i = 0; i < n; i++) {
+        struct fd_enc *e = &fd_e[i];
+        if (!e->there) { prev_kind = e->kind; prev_gonly = prev_title = prev_rel = 0; continue; }
+        double start, end;
+        if (e->kind == 1) {
+            // (`g`: the pass's geometry waits for `gfence`, its shading for `fence`.)
+            const int g = prev_kind == 1 || prev_gonly || prev_rel;
+            const double rv = mode == 2 ? (g || prev_title ? Gnt : F) : (g ? G : F);
+            const double vs = measure || rv < 0 ? e->s0 : rv + e->lag1;
+            if (measure) e->lag1 = fd_lag(vs, rv);
+            const double ve = vs + e->d1, rf = fd_max(F, ve);
+            const double fs = measure ? e->s2 : rf + e->lag2;
+            if (measure) e->lag2 = fd_lag(fs, rf);
+            start = vs; end = fs + e->d2;
+            e->cs = fs; e->ce = end;
+            F = fd_max(F, end);
+            if (!measure && mode == 2 && prev_title) fd.d2_n++;
+            prev_kind = 1; prev_gonly = prev_title = prev_rel = 0; pass_since = 1;
+        } else {
+            const int blit = e->kind == 2, title = !blit && e->title;
+            const int gonly = !blit && e->prep && prev_kind == 1;
+            const int rel = mode >= 1 && title && pass_since;
+            const int quiet = rel || (mode == 2 && title);
+            // (In the ceiling a title compute encoder that is not let go still follows every compute and blit encoder before it.)
+            const double r = gonly ? (mode == 2 ? Gnt : G) : rel ? (G < 0 ? 0 : G) : fd_max(F, mode == 2 && title ? G : Gq);
+            start = measure || r < 0 ? e->s0 : r + e->lag1;
+            if (measure) e->lag1 = fd_lag(start, r);
+            end = start + e->d1;
+            e->cs = start; e->ce = end;
+            G = fd_max(G, end);
+            if (quiet) Gq = fd_max(Gq, end);
+            else if (!gonly) F = fd_max(F, end);
+            if (!title) Gnt = fd_max(Gnt, end);
+            if (!measure && mode == 1 && rel) { fd.rel_n++; fd.rel_ms += e->d1; }
+            prev_kind = e->kind; prev_gonly = gonly; prev_title = title; prev_rel = rel; pass_since = 0;
+        }
+        if (lo < 0 || start < lo) lo = start;
+        if (end > hi) hi = end;
+    }
+    return lo < 0 ? 0 : hi - lo;
+}
+// After a walk: the shading that ran while a title compute encoder did, ms (the passes' shadings come one after
+// another in every schedule, so the passes next to the encoder on either side are all there is to look at).
+static double fd_under(int n)
+{
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        const struct fd_enc *c = &fd_e[i];
+        if (!c->there || c->kind != 0 || !c->title) continue;
+        for (int side = -1; side <= 1; side += 2) {
+            for (int j = i + side, seen = 0; j >= 0 && j < n && seen < 64; j += side) {
+                const struct fd_enc *p = &fd_e[j];
+                if (!p->there || p->kind != 1) continue;
+                seen++;
+                if (side < 0 ? p->ce <= c->cs : p->cs >= c->ce) break;
+                const double from = fd_max(p->cs, c->cs), to = p->ce < c->ce ? p->ce : c->ce;
+                if (to > from) sum += to - from;
+            }
+        }
+    }
+    return sum;
+}
+// A completed command buffer's encoders (`t`: their samples, `gt_q` each) into the sums.
+static void fd_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q, int untimed, double cb_ms, double ns_per_tick)
+{
+    static int said;
+    if (rr_frag_level() < 3) {
+        if (!said) { said = 1; fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: its model of the waits is that of VICTORY_METAL_RR_FRAG_WAIT=3, which is not on: nothing is counted\n"); }
+        return;
+    }
+    if (n <= 0) return;
+    fd.cbs++; fd.ms += cb_ms;
+    // (A wait across command buffers, which no schedule here counts: title compute first, after a pass last.)
+    if (rec[0].kind == 0 && rec[0].cause == ENC_TITLE && fd_last_kind == 1) fd.edge++;
+    fd_last_kind = (int)rec[n - 1].kind;
+    if (untimed > 0 || n > GT_MAX) { fd.over++; return; }
+    #define FD_OK(x_) ((x_) && (x_) != ~0ull)
+    uint64_t base = ~0ull;
+    for (int i = 0; i < GT_AT(n); i++) if (FD_OK(t[i]) && t[i] < base) base = t[i];
+    #define FD_MS(x_) ((double)((x_) - base) * ns_per_tick / 1e6)
+    for (int i = 0; i < n; i++) {
+        struct fd_enc *e = &fd_e[i];
+        const uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
+        memset(e, 0, sizeof *e);
+        e->kind = (int)rec[i].kind;
+        e->title = rec[i].kind == 0 && rec[i].cause == ENC_TITLE;
+        e->prep = rec[i].kind == 0 && (rec[i].cause == ENC_PASS_PREP || rec[i].cause == ENC_MESH_PULL);
+        const int whole = FD_OK(a) && FD_OK(b) && b >= a;
+        if (e->kind != 1) {
+            if (whole) { e->there = 1; e->s0 = FD_MS(a); e->d1 = FD_MS(b) - e->s0; }
+        } else {
+            const uint64_t ve = gt_q == 4 ? t[GT_AT(i) + 2] : 0, fs = gt_q == 4 ? t[GT_AT(i) + 3] : 0;
+            if (whole && FD_OK(ve) && FD_OK(fs) && ve >= a && fs >= a && fs <= b) {
+                e->there = 1; e->s0 = FD_MS(a); e->d1 = FD_MS(ve) - e->s0; e->s2 = FD_MS(fs); e->d2 = FD_MS(b) - e->s2;
+            } else if (whole) {
+                e->there = 1; e->s0 = e->s2 = FD_MS(a); e->d2 = FD_MS(b) - e->s0;
+            } else if (FD_OK(fs) && FD_OK(b) && b >= fs) {
+                // (No vertex stage: the pass is its shading.)
+                e->there = 1; e->s0 = e->s2 = FD_MS(fs); e->d2 = FD_MS(b) - e->s0;
+            }
+        }
+        if (!e->there) fd.absent++;
+    }
+    #undef FD_OK
+    #undef FD_MS
+    fd.used++; fd.used_ms += cb_ms;
+    fd.span[0] += fd_walk(n, 0, 1);
+    fd.span[1] += fd_walk(n, 0, 0);
+    fd.span[2] += fd_walk(n, 1, 0);
+    fd.under[0] += fd_under(n);
+    fd.span[3] += fd_walk(n, 2, 0);
+    fd.under[1] += fd_under(n);
+}
+// The line, every 5 s (before `bp_say`, which takes the window's presents when VICTORY_METAL_GPU_BY_PASS is on).
+static void fd_say(void)
+{
+    const u64 all = atomic_load(&bp_presents);
+    u64 presents = bp_on() ? all : all - fd_presents_seen;
+    fd_presents_seen = bp_on() ? 0 : all;
+    const double f = presents ? (double)presents : 1.0;
+    fprintf(stderr, "victory_metal: fence deps (VICTORY_METAL_FENCE_DEPS=count, 5 s, %llu presents): command buffers counted %llu of %llu "
+            "(%.1f of %.1f ms of their GPU time; left out for more encoders than are timed %llu), encoders with no timestamps taken as absent %llu; "
+            "the command buffers' spans, first start to last end, ms a frame: measured %.3f, as now by the model %.3f, "
+            "title compute not waiting for the shading before it %.3f, and a ceiling, neither passes nor their prep waiting for title compute %.3f; "
+            "title compute encoders with a pass before them %.1f a frame, %.3f ms a frame of their own time (the waits the first schedule takes away); "
+            "passes right after a title compute encoder %.1f a frame (the waits the ceiling takes away besides); "
+            "shading that would run while title compute does %.3f and %.3f ms a frame; "
+            "encoders that began before the model's wait was over %llu (%.3f ms a frame: how far the model of today's waits is off); "
+            "title compute first in a command buffer after a pass last in the one before %.1f a frame (in no schedule)\n",
+            presents, fd.used, fd.cbs, fd.used_ms, fd.ms, fd.over, fd.absent, fd.span[0] / f, fd.span[1] / f, fd.span[2] / f, fd.span[3] / f,
+            (double)fd.rel_n / f, fd.rel_ms / f, (double)fd.d2_n / f, fd.under[0] / f, fd.under[1] / f, fd.early_n, fd.early_ms / f,
+            (double)fd.edge / f);
+    memset(&fd, 0, sizeof fd);
+}
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
 {
     const u64 own0 = now_ns();
@@ -8670,6 +8863,8 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 }
             }
         }
+        // VICTORY_METAL_FENCE_DEPS=count: the command buffer's schedule without the waits of title compute for shading.
+        if (fd_on()) fd_note(t, rec, n, gt_q, untimed, cb_ms, gt.ns_per_tick);
     }
     // What ran beside what (`beside_ms`): each timed encoder against the twelve encoded after it. A pass's
     // vertex stage is [start, vertex end] and its fragment stage [fragment start, end] when all four samples
@@ -8809,6 +9004,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 fprintf(stderr, "%s\n", brk);
             }
         }
+        if (fd_on() && gt.last_ns) fd_say();
         if (bp_on()) bp_say(gt.last_ns ? now - gt.last_ns : 0);
         if (gt.last_ns && gp_n) {
             // The GP_TOP costliest (with their container's hash, as "compute pipeline ... fnv" gives it), then
