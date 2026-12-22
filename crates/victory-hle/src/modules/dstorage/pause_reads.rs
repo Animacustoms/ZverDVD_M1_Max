@@ -93,6 +93,8 @@ struct State {
     by_entry: HashMap<usize, u64>,
     /// The last pause said.
     said: u32,
+    /// When the status entries were last gone through for old ones ([`State::forget`]).
+    forgot: Option<Instant>,
 }
 
 /// How long records are kept.
@@ -133,8 +135,31 @@ pub(super) fn done(seq: u64, taken: Instant, what: Done) {
         if let Some((ours, lane, class)) = state.open.remove(&seq) {
             state.reads.push_back(Read { lane, seq, class, ours, taken, done: now, disk, what });
         }
+        state.forget(now);
     });
     tick(now);
+}
+
+impl State {
+    /// Records older than [`KEPT`] go: at every read done, whether a pause
+    /// comes or not (a review's finding: forgotten only when a pause was
+    /// said, a run with no pause kept every read, a thousand or two a
+    /// second, and its first pause went through them all under the lock).
+    /// The reads from the front, as they came; the status entries and
+    /// their addresses once a second.
+    fn forget(&mut self, now: Instant) {
+        while self.reads.front().is_some_and(|read| now.saturating_duration_since(read.done) > KEPT) {
+            self.reads.pop_front();
+        }
+        if self.forgot.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return;
+        }
+        self.forgot = Some(now);
+        self.batches.retain(|_, batch| now.saturating_duration_since(batch.sent) <= KEPT);
+        self.open.retain(|_, (ours, ..)| now.saturating_duration_since(*ours) <= KEPT);
+        let batches = &self.batches;
+        self.by_entry.retain(|_, seq| batches.contains_key(seq));
+    }
 }
 
 /// The status entry `seq` is written.
@@ -173,14 +198,8 @@ fn tick(now: Instant) {
             return Vec::new();
         }
         state.said = number;
-        let lines = lines(number, from, to, state);
-        while state.reads.front().is_some_and(|read| now.saturating_duration_since(read.done) > KEPT) {
-            state.reads.pop_front();
-        }
-        state.batches.retain(|_, batch| now.saturating_duration_since(batch.sent) <= KEPT);
-        let batches = &state.batches;
-        state.by_entry.retain(|_, seq| batches.contains_key(seq));
-        lines
+        state.forget(now);
+        lines(number, from, to, state)
     });
     for line in lines {
         tracing::info!("{line}");
@@ -391,6 +410,27 @@ mod tests {
              file + 160 the rest; zlib 512 to 4096 KiB, normal, batch #14; 90 ms = 5 waiting for a worker + 20 file + 65 the rest; zlib 64 to \
              256 KiB, normal, batch #12; 50 ms = 10 waiting for a worker + 10 file + 30 the rest; zlib 64 to 256 KiB, normal, batch #12"
         );
+    }
+
+    /// Old records go at a read done, with no pause said: the reads older
+    /// than a minute, and with them the status entries and their addresses.
+    #[test]
+    fn old_records_go_without_a_pause() {
+        let zero = Instant::now();
+        let what = Done { source: 1, written: 1, bcpack: 0, zlib: false, place: None };
+        let read = |seq: u64, at: Instant| Read { lane: 1, seq, class: 1, ours: at, taken: at, done: at, disk: Duration::ZERO, what };
+        let mut state = State::default();
+        let late = zero + KEPT + Duration::from_secs(5);
+        state.reads.extend([read(1, zero), read(2, zero + Duration::from_secs(10)), read(4, late)]);
+        state.batches.insert(3, Batch { lane: 1, sent: zero, written: None, seen: None });
+        state.batches.insert(5, Batch { lane: 1, sent: late, written: None, seen: None });
+        state.by_entry.extend([(0x10, 3), (0x20, 5)]);
+        state.open.insert(9, (zero, 1, 1));
+        state.forget(late + Duration::from_secs(6));
+        assert_eq!(state.reads.iter().map(|read| read.seq).collect::<Vec<_>>(), [4]);
+        assert_eq!(state.batches.keys().copied().collect::<Vec<_>>(), [5]);
+        assert_eq!(state.by_entry.len(), 1);
+        assert!(state.open.is_empty());
     }
 
     /// A pause with nothing in it says so in both lines.
