@@ -2,6 +2,14 @@
 
 **Console runtime for Apple Silicon, tuned and measured on the MacBook Pro M1 Max.**
 
+> **A word from the author**
+>
+> I work on this alone, and I do not manage to test everything. I have one computer; I work alone, test alone, look for ways to make it faster alone and fix the bugs alone.
+>
+> So please tell me about the bugs of the launcher and of the game itself WHEN you find them: open an issue in this repository and say what you did, what happened, which Mac you have and which version of macOS. It helps the project a great deal, because what I am after first of all is a steady 30 fps in every mode of the game.
+>
+> Thank you to everyone who has tested the port so far. If you have not tested it yet, please do, and write what you see.
+
 Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 22 December 2026 · License: GPL-3.0-or-later
 
 ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The title runs as a Windows program under Wine and Rosetta 2, and its GPU work goes through a native Metal bridge. It is tuned on one machine, the **MacBook Pro 16" with M1 Max (32-core GPU, 32 GB)**; every number below was measured there.

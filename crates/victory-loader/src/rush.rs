@@ -25,10 +25,15 @@
 //!
 //! mac: `VICTORY_RUSH_CLOCK=game` makes the schedule go by the title's game
 //! timer instead of the wall clock ([`clock`]); unset, the source's clock.
+//!
+//! mac: while the whole scenario waits to begin, the input side says every
+//! 5 s what it waits for, and gives it up 90 s after the interpreter's first
+//! pass ([`wait`], [`waiting`], [`give_up`]); the source waits in silence.
 pub mod clock;
 mod downtown;
 mod native;
 mod rush_hour;
+pub mod wait;
 mod world;
 
 use anyhow::{Result, ensure};
@@ -142,6 +147,25 @@ pub fn stop(why: &str) {
     STOP.store(true, Ordering::Release);
 }
 
+/// mac: what the whole scenario waits for before it begins, for the input
+/// side's line "rush: waiting: …" ([`wait`]); `None` unless it is installed
+/// (`VICTORY_RUSH=1`) and has not begun.
+pub fn waiting() -> Option<wait::Waiting> {
+    (MODE.load(Ordering::Acquire) == MODE_FULL && STATUS.load(Ordering::Acquire) == WAITING).then(wait::report)
+}
+
+/// mac: the input side gives up a scenario that has not begun (the limit on
+/// the wait, [`wait::LIMIT`]): it is failed, for `why`, and the tick does
+/// nothing from then on (nothing is prepared before the scenario begins, so
+/// there is nothing to let go). `false`: it began meanwhile, and goes on.
+pub fn give_up(why: &str) -> bool {
+    let gave = STATUS.compare_exchange(WAITING, FAILED, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    if gave {
+        failed(why);
+    }
+    gave
+}
+
 /// mac: why the scenario failed (the first reason said), kept for the last
 /// line before the process ends: a failed scenario is not a crash, and must
 /// not look like one.
@@ -231,7 +255,9 @@ pub unsafe fn at_start(
                     BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1
                 ),
                 Mode::Full => format!(
-                    "{SWITCH}=1: {handlers} script handlers verified, the interpreter's entry hooked; the scenario begins once the world has been shown for 3 s; its clock: {}",
+                    "{SWITCH}=1: {handlers} script handlers verified, the interpreter's entry hooked; the scenario begins once the world has been shown for 3 s (while it waits, \"rush: waiting: …\" every {} s; {} s after the interpreter's first pass it is given up: \"rush: failed did not arm: …\"); its clock: {}",
+                    wait::EVERY.as_secs(),
+                    wait::LIMIT.as_secs(),
                     match clock {
                         clock::Kind::Wall => format!("the wall clock ({} unset or wall: as the source)", clock::SWITCH),
                         clock::Kind::Game => format!("the title's game timer ({}=game)", clock::SWITCH),
@@ -496,31 +522,58 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
         return;
     }
     let Some(hook) = HOOK.get() else { return };
+    // mac: while the whole scenario waits to begin, where a pass ends before
+    // the readiness check is counted for the line "rush: waiting" ([`wait`]).
+    let waiting = mode == MODE_FULL && status == WAITING;
+    let out = move |which: wait::Out, frame: u32| {
+        if waiting {
+            wait::out(which, frame);
+        }
+    };
     // SAFETY: checked title frame counter. Most interpreter entries have
     // nothing left to do. Avoid touching TLS and the mutex on this path.
     let frame = unsafe { ((hook.base + FRAME_NUMBER) as *const u32).read_volatile() };
     if hook.completed_frame.load(Ordering::Relaxed) == frame {
+        out(wait::Out::SameFrame, frame);
         return;
     }
     // Nested calls must never run the controller or wait for an in-flight tick.
     let Ok(mut state) = hook.state.try_lock() else {
+        out(wait::Out::InFlight, frame);
         return;
     };
     static FIRST: std::sync::Once = std::sync::Once::new();
     let block = title_block();
-    FIRST
-        .call_once(|| tracing::info!(frame, tls = block.is_some(), "Rush Hour interpreter active"));
-    let Some(tls) = block else { return };
+    FIRST.call_once(|| {
+        wait::active();
+        tracing::info!(frame, tls = block.is_some(), "Rush Hour interpreter active")
+    });
+    let Some(tls) = block else {
+        out(wait::Out::NoBlock, frame);
+        return;
+    };
     // SAFETY: callhook passes its own register frame. Only the verified
     // interpreter's outer entry with matching TLS owns the VM and player.
     let (thread, playing) = unsafe {
         let thread = (*regs).rcx as usize;
-        if thread == 0
-            || ((tls + 0xf48) as *const u8).read() == 0
-            || ((tls + TLS_SCRIPT_THREAD) as *const usize).read() != thread
-            || ((thread + 0x60) as *const u32).read() != 1
-            || ((thread + 8) as *const usize).read() == 0
-        {
+        // mac: the source's one condition, taken apart in its own order (the
+        // same reads, each only after the ones before it held), so that the
+        // way out can be named.
+        let not_it = if thread == 0 {
+            Some(wait::Out::NoThread)
+        } else if ((tls + 0xf48) as *const u8).read() == 0 {
+            Some(wait::Out::Flag)
+        } else if ((tls + TLS_SCRIPT_THREAD) as *const usize).read() != thread {
+            Some(wait::Out::NotOurs)
+        } else if ((thread + 0x60) as *const u32).read() != 1 {
+            Some(wait::Out::NotOne)
+        } else if ((thread + 8) as *const usize).read() == 0 {
+            Some(wait::Out::NoWord)
+        } else {
+            None
+        };
+        if let Some(which) = not_it {
+            out(which, frame);
             return;
         }
         (
@@ -668,7 +721,10 @@ impl State {
             return Ok(false);
         }
         // (The source's own order of asking, `downtown::scene_wait`: see `scene`.)
-        if !playing || downtown::scene_wait(n).is_some() {
+        // mac: what is lacking is left for the line "rush: waiting" ([`wait`]).
+        let lacking = if playing { downtown::scene_wait(n) } else { Some("the player's ped (the title has none yet)") };
+        wait::checked(frame, lacking, self.stable);
+        if lacking.is_some() {
             self.stable = None;
             return Ok(false);
         }
