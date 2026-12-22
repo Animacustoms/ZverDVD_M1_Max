@@ -2189,7 +2189,10 @@ fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, bas
     // targets' pool that still waits for the GPU carries it, as a lazy wrap
     // does its buffer (one load while there are none).
     let lazy = lazy_sections::waiting_pool(handle);
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): its time, for a page mapping's line.
+    let span = crate::map_time::start();
     let id = super::pages::added(at as u64, len as u64, gpu, lazy.clone());
+    crate::map_time::stop(span, crate::map_time::Part::Pages);
     map.insert(
         at,
         Wrap {

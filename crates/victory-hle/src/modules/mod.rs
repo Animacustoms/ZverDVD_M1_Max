@@ -107,7 +107,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     // which pause of the title's is on by the pause watch, which the GPU
     // side cannot see.
     #[cfg(windows)]
-    victory_gpu::map_time::pause_from(victory_loader::pause_watch::kind2);
+    victory_gpu::map_time::pause_from(victory_loader::pause_watch::kind2_span);
     // mac (`VICTORY_SLEEP_DIRECT=audio|1|log`; from WinMac ab1d7f8): the
     // title's Sleep is this module's only with the switch; without it the
     // import goes to the host as ever.

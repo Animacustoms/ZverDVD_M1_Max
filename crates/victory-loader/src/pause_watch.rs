@@ -128,6 +128,15 @@ pub fn kind2() -> u32 {
     KIND2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// That pause, or the last one: its number, when it began, and when it ended
+/// (`None`: it is on). For the same line, which cuts a call's time at the
+/// pause's ends.
+static KIND2_SPAN: std::sync::Mutex<Option<(u32, std::time::Instant, Option<std::time::Instant>)>> = std::sync::Mutex::new(None);
+
+pub fn kind2_span() -> Option<(u32, std::time::Instant, Option<std::time::Instant>)> {
+    *KIND2_SPAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether the switch's value asks for the watch.
 pub fn wanted(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
@@ -208,8 +217,9 @@ struct Pause {
     /// The wanted slots without the flags at the first look that read them.
     lacking: Option<Vec<(u32, u16)>>,
     /// Who held the title's read lock at the looks with a system pause of
-    /// kind 2 set (the owner, how many looks), and the most depth.
-    owners: Vec<(u32, u32)>,
+    /// kind 2 set (the owner, how many looks, the ms since the look before
+    /// each summed), and the most depth.
+    owners: Vec<(u32, u32, f32)>,
     depth_most: u32,
     /// Of those, the ones that got the flags (`true`) or left the list, and when (ms into the pause).
     settled: Vec<(u32, bool, f64)>,
@@ -399,9 +409,11 @@ impl Tracker {
             pause.by_timer |= by_timer;
             pause.by_place |= by_place;
             if now.system & 2 != 0 {
-                match pause.owners.iter().position(|(owner, _)| *owner == now.owner) {
-                    Some(i) => pause.owners[i].1 += 1,
-                    None if pause.owners.len() < 8 => pause.owners.push((now.owner, 1)),
+                // (With the time since the look before: the looks are not evenly apart.)
+                let since = ((now.wall - before.wall) * 1e3) as f32;
+                match pause.owners.iter().position(|(owner, _, _)| *owner == now.owner) {
+                    Some(i) => (pause.owners[i].1, pause.owners[i].2) = (pause.owners[i].1 + 1, pause.owners[i].2 + since),
+                    None if pause.owners.len() < 8 => pause.owners.push((now.owner, 1, since)),
                     None => {}
                 }
                 pause.depth_most = pause.depth_most.max(now.depth);
@@ -511,7 +523,9 @@ impl Pause {
             let held = self
                 .owners
                 .iter()
-                .map(|&(owner, looks)| if owner == NO_OWNER { format!("nobody at {looks} looks") } else { format!("thread {owner} at {looks} looks") })
+                .map(|&(owner, looks, ms)| {
+                    if owner == NO_OWNER { format!("nobody at {looks} looks ({ms:.0} ms)") } else { format!("thread {owner} at {looks} looks ({ms:.0} ms)") }
+                })
                 .collect::<Vec<_>>();
             let _ = write!(
                 text,
@@ -797,6 +811,19 @@ pub fn at_start(value: Option<&str>, build: &str, base: usize, size: u32) -> Opt
             }
             let kind2 = tracker.pause.as_ref().is_some_and(|pause| pause.system & 2 != 0);
             KIND2.store(if kind2 { tracker.said.0 + 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            {
+                let seconds = |s: f64| start + std::time::Duration::from_secs_f64(s.max(0.));
+                let mut span = KIND2_SPAN.lock().unwrap_or_else(|e| e.into_inner());
+                match tracker.pause.as_ref().filter(|pause| pause.system & 2 != 0) {
+                    Some(pause) => *span = Some((tracker.said.0 + 1, seconds(pause.began), None)),
+                    // (Over: it ended at the last look that said "paused", the grace before now.)
+                    None => {
+                        if let Some((_, _, ended @ None)) = span.as_mut() {
+                            *ended = Some(seconds(at - GRACE));
+                        }
+                    }
+                }
+            }
             if said.is_none() && tracker.pause.is_none() {
                 // (A pause too short to say: its looks go with it.)
                 shots.clear();

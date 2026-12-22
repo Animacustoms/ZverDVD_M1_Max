@@ -1981,6 +1981,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         // SAFETY: splits the placeholder around the range (failing harmlessly
         // when the range is the whole placeholder), then maps the section
         // there; both act only on placeholders.
+        // mac (`VICTORY_XMEM_STATS=1`): timed for the mappings' line.
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Address);
         let view = unsafe {
             VirtualFree(
                 base as *mut c_void,
@@ -2041,6 +2043,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         // Pages shown elsewhere already: guarded here too if they are there.
+        // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the list's length, for the mappings' line.
+        victory_gpu::map_time::shown(shown.len(), false);
         victory_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
         if counting {
@@ -2269,6 +2273,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 }
                 if let Some(addresses) = physical.shown.get_mut(&key) {
                     let before = addresses.len();
+                    victory_gpu::map_time::shown(before, true);
                     addresses.retain(|&a| a != page);
                     if counting {
                         let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
@@ -2289,6 +2294,12 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { victory_gpu::metal_detach_view(lo, hi - lo) };
                 victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
+            }
+            // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): a
+            // view longer than what goes is taken out whole and what is left
+            // of it put back: counted for the mappings' line.
+            if at < lo || hi < at + size {
+                victory_gpu::map_time::cut_view();
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
@@ -2359,6 +2370,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             }
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 let before = addresses.len();
+                victory_gpu::map_time::shown(before, true);
                 addresses.retain(|&a| a != page);
                 if counting {
                     let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
@@ -2373,6 +2385,8 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             victory_gpu::physical_shown_changed(twice);
         }
         victory_gpu::title_memory_remapped(at, size);
+        // mac (`VICTORY_XMEM_STATS=1`): the system's unmap of the view, timed for the mappings' line.
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Address);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
