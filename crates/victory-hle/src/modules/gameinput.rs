@@ -624,7 +624,7 @@ impl State {
         // reaches the title; real input is counted, not let through.
         #[cfg(windows)]
         {
-            let real = !keys.is_empty() || pads.iter().flatten().any(|pad| *pad != PadState::default());
+            let real = !keys.is_empty() || pads.iter().flatten().any(rush::touched);
             if let Some(pad) = self.rush.drive(now, real) {
                 return self.poll_scenario(devices, pad, one_pad, now, events);
             }

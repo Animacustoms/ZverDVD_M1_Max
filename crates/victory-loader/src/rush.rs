@@ -69,9 +69,11 @@ const ACTIVE: u8 = 1;
 const MEASURING: u8 = 2;
 const COMPLETE: u8 = 3;
 const FAILED: u8 = 4;
-/// mac: asked to stop from outside ([`stop`]); the tick lets go of what the run holds, then FAILED.
-const STOPPING: u8 = 5;
 static STATUS: AtomicU8 = AtomicU8::new(WAITING);
+/// mac: a stop asked for from outside ([`stop`]). A flag of its own, not a
+/// status: the tick writes the status as the run goes (MEASURING every
+/// frame of the count), and would write over a stop asked for meanwhile.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOOK: OnceLock<Hook> = OnceLock::new();
 
 /// mac: the switch.
@@ -120,6 +122,8 @@ pub fn phase() -> Option<Phase> {
     }
     Some(match STATUS.load(Ordering::Acquire) {
         WAITING => Phase::Waiting,
+        // (A stop asked for: failed for the input side at once; the tick lets go at its next turn.)
+        ACTIVE | MEASURING if STOP.load(Ordering::Acquire) => Phase::Failed,
         s @ (ACTIVE | MEASURING) => Phase::Running(rush_hour::driver_pad().unwrap_or_default(), s == MEASURING),
         COMPLETE => Phase::Complete,
         _ => Phase::Failed,
@@ -130,7 +134,7 @@ pub fn phase() -> Option<Phase> {
 /// next tick on the title's script thread lets go of what the run holds
 /// (as an error of the run does) and the scenario is failed.
 pub fn stop() {
-    let _ = STATUS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| matches!(s, ACTIVE | MEASURING).then_some(STOPPING));
+    STOP.store(true, Ordering::Release);
 }
 
 /// mac: the mode the switch's value asks for: `None` when it asks for
@@ -411,7 +415,7 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
         if CHECK_SAID.load(Ordering::Acquire) {
             return;
         }
-    } else if !scene && !(mode == MODE_FULL && matches!(status, WAITING | ACTIVE | MEASURING | STOPPING)) {
+    } else if !scene && !(mode == MODE_FULL && matches!(status, WAITING | ACTIVE | MEASURING)) {
         return;
     }
     let Some(hook) = HOOK.get() else { return };
@@ -495,8 +499,9 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
         hook.completed_frame.store(frame, Ordering::Relaxed);
         return;
     }
-    if status == STOPPING {
-        // (What an error of the run does: the run lets go, on this thread.)
+    if STOP.load(Ordering::Acquire) {
+        // (Looked at before the run's own turn, which writes the status.
+        // What an error of the run does: the run lets go, on this thread.)
         let let_go = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if playing && let Some(run) = &mut state.run {
                 run.release(&n);
@@ -539,7 +544,11 @@ impl State {
             return;
         }
         if !self.scene_set {
-            if !n.collision_loaded() || !downtown::visible(n, false) {
+            // (The source's own order of asking, `downtown::scene_wait`: the
+            // loading screen and the transitions first, the collision around
+            // the player only once the world is shown: nothing is asked of
+            // the player's surroundings under a loading screen.)
+            if downtown::scene_wait(n).is_some() {
                 self.stable = None;
                 return;
             }
@@ -576,7 +585,8 @@ impl State {
         if self.frame.replace(frame) == Some(frame) {
             return Ok(false);
         }
-        if !playing || !n.collision_loaded() || !downtown::visible(n, true) {
+        // (The source's own order of asking, `downtown::scene_wait`: see `scene`.)
+        if !playing || downtown::scene_wait(n).is_some() {
             self.stable = None;
             return Ok(false);
         }

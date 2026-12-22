@@ -6,11 +6,14 @@
 //! the pad it wants. While it drives, that state is the title's first pad
 //! and nothing else reaches the title: every host pad is dropped whole, the
 //! keyboard's stand-in pad and the keyboard device get nothing, the mouse
-//! and scripted keys are not mixed in ([`State::poll`] and
-//! [`State::poll_one_pad`] ask [`Rush::drive`] first). A touch of a real pad
-//! or key would spoil the run: it is not let through, but counted, and the
-//! line at the run's end says how many polls saw one (a disturbance: such a
-//! run is a measurement of its own, not one to compare).
+//! and scripted keys are not mixed in (`State::poll` asks [`Rush::drive`]
+//! in one place, before it forks to `poll_one_pad`: both ways of polling
+//! pass it). A touch of a real pad or key would spoil the run: it is not
+//! let through, but counted, and the line at the run's end says how many
+//! polls saw one (a disturbance: such a run is a measurement of its own,
+//! not one to compare). What counts as a touch is [`touched`], with a
+//! threshold of its own: a stick that drifts at rest is none, whatever
+//! `VICTORY_STICK_DEADZONE` is.
 //!
 //! Before the scenario begins and after it ends the input is the player's,
 //! as without the switch. Without `VICTORY_RUSH=1` nothing here does
@@ -27,8 +30,10 @@
 //! The time limit, as theirs: 330 s from the scenario's first pad; past it
 //! the scenario is asked to stop (it lets go of what it holds on the script
 //! thread) and the run is failed. With `VICTORY_RUSH_EXIT=1` (the launch
-//! script sets it) the process ends 2 s after the scenario does, the way a
-//! suspended title is ended (the compiled pipelines are kept first).
+//! script sets it) the process ends 5 s after the scenario does, the way a
+//! suspended title is ended (the compiled pipelines are kept first): the
+//! scenario itself ends 2 s after its counted part, so the frame summaries,
+//! one every 5 s, have 7 s to put the count's last window into the log.
 
 use super::PadState;
 use victory_loader::rush::Phase;
@@ -36,7 +41,17 @@ use victory_loader::rush::Phase;
 /// The most a scenario may take, from its first pad (us).
 const LIMIT: u64 = 330_000_000;
 /// From the scenario's end to the process's, with `VICTORY_RUSH_EXIT=1` (us).
-const EXIT_AFTER: u64 = 2_000_000;
+const EXIT_AFTER: u64 = 5_000_000;
+
+/// Whether a host pad shows a touch of the player's: a button, a trigger
+/// past a tenth, or a stick past a quarter of its way (a stick at rest may
+/// read a few hundredths off the middle).
+pub(super) fn touched(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger > 0.1
+        || pad.right_trigger > 0.1
+        || [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|axis| axis.abs() > 0.25)
+}
 
 /// The scenario as the input sees it; one in the input's state.
 #[derive(Default)]
@@ -137,6 +152,17 @@ mod tests {
         assert_eq!((ours.buttons, ours.left_trigger, ours.right_y), (0x24, 0.25, -0.5));
         // GameInput's gamepad buttons: A 0x4, X 0x10, Y 0x20, D-pad right 0x200, left shoulder 0x400.
         assert_eq!(super::super::A, 1 << 2);
+    }
+
+    /// A stick that drifts at rest is no touch; a button, a pulled trigger or
+    /// a moved stick is.
+    #[test]
+    fn a_stick_at_rest_is_no_touch() {
+        let rest = PadState { left_x: 0.04, left_y: -0.06, right_x: 0.2, right_trigger: 0.05, ..PadState::default() };
+        assert!(!touched(&PadState::default()) && !touched(&rest));
+        assert!(touched(&PadState { buttons: super::super::A, ..rest }));
+        assert!(touched(&PadState { right_trigger: 0.5, ..rest }));
+        assert!(touched(&PadState { left_y: -0.3, ..PadState::default() }));
     }
 
     /// Without the scenario installed nothing is driven and nothing counted.
