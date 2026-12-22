@@ -60,22 +60,25 @@ const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
 // (And for the player on his feet before each of the two bursts, 2 s each:
 // an explosion sometimes throws him down; `pursuit::Stance`.)
-const HOLD_MOST_OF: [f32; 6] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2.];
-const HOLD_FOR: [&str; 6] = [
+// (And for the charges at the crossing, 4 s in all: `pursuit::crossing_hold`.)
+const HOLD_MOST_OF: [f32; 7] = [HOLD_MOST, 8., 1.5, 1.5, 2., 2., 4.];
+const HOLD_FOR: [&str; 7] = [
     "the boarding",
     "the C4 charges",
     "the pistol",
     "the first charge's place",
     "the player on his feet before the first burst",
     "the player on his feet before the second burst",
+    "the C4 charges at the crossing",
 ];
-const HOLD_WHY: [&str; 6] = [
+const HOLD_WHY: [&str; 7] = [
     "the player is not in the car yet",
     "the title has not counted the C4 charges yet",
     "the pistol is not in the hand with its clip read yet",
     "the player has not come to the first charge's point yet",
     "the player is down (his height is more than 0.5 m under his standing height) before the first burst",
     "the player is down (his height is more than 0.5 m under his standing height) before the second burst",
+    "the title has not counted the C4 charges at the crossing yet",
 ];
 
 /// mac: the moment of the schedule to hold at, at `t`, while the player is
@@ -140,7 +143,16 @@ fn rush_hour_a_long_tick_neither_ends_a_wait_nor_steps_over_it() {
     let both = |t: f32| if t < 10.05 { Some((10., 1)) } else { Some((10.1, 2)) };
     assert_eq!(held_at(None, 9.9, 10.3, [10.1, 10.].into_iter(), both), Some((10., 1)));
     // Every moment a wait of the charges, the pistol and the bursts begins at is among the moments.
-    assert!(pursuit::hold_moments().count() >= 8);
+    assert!(pursuit::hold_moments().count() >= 12);
+    // The crossing's first charge, not counted: a tick of 0.13 s over its moment begins the wait, and
+    // one of 0.13 s in the hold does not end it; counted, the wait is over at once.
+    let after = pursuit::CROSSING_FIRST_HOLD;
+    let counted = std::cell::Cell::new(0u64);
+    let crossing = |t: f32| pursuit::crossing_wait(t, counted.get());
+    assert_eq!(held_at(None, after - 0.05, after + 0.08, pursuit::hold_moments(), crossing), Some((after, 6)));
+    assert_eq!(held_at(Some(after), after, after + 0.13, pursuit::hold_moments(), crossing), Some((after, 6)));
+    counted.set(1);
+    assert_eq!(held_at(Some(after), after, after + 0.13, pursuit::hold_moments(), crossing), None);
 }
 
 /// mac: where to walk to get to the driver's door from `at`. The car stands
@@ -329,6 +341,13 @@ fn velocity(n: &Natives<'_>, [a, b]: Ped, x: f32, y: f32) -> f32 {
     f32::from_bits(xy_before as u32).hypot(f32::from_bits((xy_before >> 32) as u32))
 }
 
+/// The camera of the scenario's start: behind the player as the source
+/// sets it while it settles (the same call, from one place). mac: also
+/// from the arrival at the place on (`super::State`'s wait).
+pub(super) fn start_camera(n: &Natives<'_>) {
+    n.cam_relative(turn(FRAC_PI_2 - n.player_heading()), -0.06, 0.);
+}
+
 fn turn(radians: f32) -> f32 {
     (radians + PI).rem_euclid(TAU) - PI
 }
@@ -341,13 +360,6 @@ fn nearby(n: &Natives<'_>, ped: Ped, kind: Native, mut visit: impl FnMut(Ped)) {
     call(n, kind, &args[..count], 0);
     let array = result.0[0];
     let mut header = [0u8; 40];
-/// The camera of the scenario's start: behind the player as the source
-/// sets it while it settles (the same call, from one place). mac: also
-/// from the arrival at the place on (`super::State`'s wait).
-pub(super) fn start_camera(n: &Natives<'_>) {
-    n.cam_relative(turn(FRAC_PI_2 - n.player_heading()), -0.06, 0.);
-}
-
     if !read(array, &mut header) {
         return;
     }
@@ -805,7 +817,7 @@ pub(super) struct Run {
     // seconds in all, and the one going on (its moment, the sum before it).
     // (`held`: for the boarding, both cars, and for the C4 charges; the one
     // going on: its moment, that sum before it, and which of the two.)
-    held: [f32; 6],
+    held: [f32; 7],
     holding: Option<(f32, f32, usize)>,
     last: f32,
     next_check: f32,
@@ -848,7 +860,7 @@ impl Run {
             last_game: None,
             stood: 0.,
             stood_in_all: (0., 0),
-            held: [0.; 6],
+            held: [0.; 7],
             holding: None,
             last: -WARMUP,
             next_check: -WARMUP,
@@ -1012,6 +1024,8 @@ impl Run {
             "a vehicle script"
         };
         self.settled = None;
+        // mac: the camera stays the start's while the scenario's own things load (as from the arrival on).
+        start_camera(n);
         if self.waiting_for != Some(resource) {
             self.waiting_for = Some(resource);
             tracing::info!(resource, "Rush hour: waiting");
@@ -1024,8 +1038,6 @@ impl Run {
 
     pub(super) fn tick(&mut self, n: &Natives<'_>, playing: bool) -> Result<Step, String> {
         if !playing || n.player() != self.ped {
-        // mac: the camera stays the start's while the scenario's own things load (as from the arrival on).
-        start_camera(n);
             return Err("The player left gameplay".into());
         }
         if let Some(error) = self.spawn_error.take() {
