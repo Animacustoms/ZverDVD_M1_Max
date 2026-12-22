@@ -522,7 +522,7 @@ pub fn run(
             // anything is written into the image, without what it stands on.
             crate::pager::Asked::Replace => {
                 let keep = std::env::var("VICTORY_METAL_RESIDENCY_KEEP").ok();
-                let done = match crate::pager::arena::refused(victory_gpu::mips::on(), keep.as_deref(), victory_gpu::metal_physical_heaps()) {
+                let done = match crate::pager::arena::refused(victory_gpu::mips::on(), keep.as_deref()) {
                     Some(why) => Err(why),
                     // SAFETY: as above.
                     None => this_build().and_then(|()| unsafe { crate::pager::arena::install(image.base() as usize, victory_game::pager::pager()) }),

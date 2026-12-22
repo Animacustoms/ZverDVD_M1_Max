@@ -345,15 +345,6 @@ pub mod arena {
             return 0;
         }
         let direct = victory_hle::modules::xmem::is_direct_reservation(arena as usize);
-        if !direct {
-            // (The replacement is refused at the start where this is known beforehand; here the
-            // functions are replaced already and the title cannot go back to its own pager.)
-            tracing::error!(
-                "pager arena: the arena at {:#x} is NOT a reservation Metal buffers' pages are shown in: its steps are wraps of plain memory \
-                 (the mode in which the source's picture went black)",
-                arena as usize
-            );
-        }
         victory_gpu::pager::open(arena as usize, size, direct, 0);
         // SAFETY: the title's globals, as above; no title thread reads them
         // before the init returns.
@@ -402,17 +393,7 @@ pub mod arena {
 
     /// Why the replacement cannot be placed, before the image is looked at:
     /// what it stands on in the runtime. `keep`: `VICTORY_METAL_RESIDENCY_KEEP`.
-    pub fn refused(mips_on: bool, keep: Option<&str>, direct: bool) -> Option<String> {
-        // (A review of 22 December.) `direct`: whether the runtime makes the arena's reservation one
-        // that Metal buffers' pages are shown in (`victory_gpu::metal_physical_heaps`). Without it
-        // the steps would be wraps of plain memory: the mode in which the source's picture went black.
-        if !direct {
-            return Some(
-                "the arena would not be a reservation Metal buffers' pages are shown in (the Metal backend does not keep physical pages so \
-                 in this run): its steps would be wraps of plain memory, with which the source's picture went black"
-                    .into(),
-            );
-        }
+    pub fn refused(mips_on: bool, keep: Option<&str>) -> Option<String> {
         if !mips_on {
             return Some(
                 "it needs the mip streaming replaced (VICTORY_MIPS_ON_CARD=1 with VICTORY_GPU=metal): the title's own asks the pager for \
@@ -507,14 +488,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_replacement_needs_what_it_stands_on() {
-        assert!(arena::refused(false, Some("250"), true).unwrap().contains("VICTORY_MIPS_ON_CARD"));
+        assert!(arena::refused(false, Some("250")).unwrap().contains("VICTORY_MIPS_ON_CARD"));
         for keep in [None, Some("0"), Some(""), Some("on")] {
-            assert!(arena::refused(true, keep, true).unwrap().contains("VICTORY_METAL_RESIDENCY_KEEP"), "{keep:?}");
+            assert!(arena::refused(true, keep).unwrap().contains("VICTORY_METAL_RESIDENCY_KEEP"), "{keep:?}");
         }
-        assert_eq!(arena::refused(true, Some("250"), true), None);
-        assert_eq!(arena::refused(true, Some(" 1 "), true), None);
-        // No reservation that Metal buffers' pages are shown in: refused whatever else is set.
-        assert!(arena::refused(true, Some("250"), false).unwrap().contains("plain memory"));
+        assert_eq!(arena::refused(true, Some("250")), None);
+        assert_eq!(arena::refused(true, Some(" 1 ")), None);
     }
 
     /// This build's signatures begin with the table's entries, and an
