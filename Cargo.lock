@@ -900,6 +900,7 @@ dependencies = [
  "victory-gpu",
  "victory-loader",
  "victory-pe",
+ "victory-unpack",
  "windows",
  "windows-core",
  "windows-sys",

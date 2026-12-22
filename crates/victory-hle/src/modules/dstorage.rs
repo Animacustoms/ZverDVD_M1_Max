@@ -33,6 +33,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
+mod arm;
 mod enqueue;
 mod inflate_cache;
 mod stats;
@@ -161,7 +162,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // mac (`VICTORY_DSTORAGE_STORE`): the file as the store tells it apart.
     let id = store::asked().and_then(|_| store::FileId::of(&name, &file));
     let file =
-        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation, id });
+        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation, id, helper: OnceLock::new() });
     put(out, file)
 }
 
@@ -303,6 +304,9 @@ struct File {
     /// mac: its path, size and modification time, for the store
     /// (`VICTORY_DSTORAGE_STORE`); none without it.
     id: Option<store::FileId>,
+    /// mac (`VICTORY_DSTORAGE_UNPACK`): its number with the helper process,
+    /// named to it at the first read sent there; none if it could not be.
+    helper: OnceLock<Option<u32>>,
 }
 
 /// The last [`File::generation`] given.
@@ -833,6 +837,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 "dstorage: workers (VICTORY_DSTORAGE_WORKERS: the burst workers, below normal priority, work while {pile} reads or more wait)"
             ),
         }
+        // mac (`VICTORY_DSTORAGE_UNPACK`): the helper process and its collector.
+        arm::start(scheduler);
     });
     Some(scheduler)
 }
@@ -872,26 +878,51 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
         let started = std::time::Instant::now();
         // `VICTORY_MIPS_ON_CARD`: a mip handle is no memory to write; a request
         // that names one fails.
-        let result = if names_handle(&job.request) { Err(E_INVALIDARG) } else { execute(&job.request, &mut input) };
-        // A read into a mip handle's transient buffer: its bytes are in (or
-        // failed), and the buffer it completes is detiled and its upload
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose upload is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = take_hold(&job.request) {
-            victory_gpu::mips::landed(into, result.is_ok());
-        }
+        let (job, result) = if names_handle(&job.request) {
+            (job, Err(E_INVALIDARG))
+        } else {
+            // mac (`VICTORY_DSTORAGE_UNPACK`): a large zlib read goes to the
+            // helper process; its collector ends it (`complete`), and this
+            // worker takes its next read.
+            match arm::offer(job, started) {
+                Ok(()) => {
+                    lanes = scheduler.lock();
+                    continue;
+                }
+                Err(job) => {
+                    let result = execute(&job.request, &mut input);
+                    (job, result)
+                }
+            }
+        };
         // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): its priority as macOS has it, for the line.
         super::priority::feed_tick();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        lanes = complete(scheduler, &job, result, started);
     }
+}
+
+/// Ends a read that was run: by its worker, or (`VICTORY_DSTORAGE_UNPACK`)
+/// by the collector of what the helper process unpacked. Returns with the
+/// scheduler's lock held.
+fn complete(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>, started: std::time::Instant) -> MutexGuard<'static, Lanes> {
+    // A read into a mip handle's transient buffer: its bytes are in (or
+    // failed), and the buffer it completes is detiled and its upload
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose upload is not queued. Its hold on the buffer's
+    // memory goes with it.
+    if let Some(into) = take_hold(&job.request) {
+        victory_gpu::mips::landed(into, result.is_ok());
+    }
+    arm::tick();
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    lanes.count(job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
 }
 
 impl Lanes {
