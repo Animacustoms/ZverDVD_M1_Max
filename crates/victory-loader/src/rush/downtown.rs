@@ -185,6 +185,8 @@ fn resolve_strong(handle: u32) -> Option<u64> {
 pub(super) struct Spawning {
     holder: Option<Box<[u64; 4]>>,
     since: Instant,
+    /// mac: the 2 s spans of the wait said so far ([`Spawning::says_wait`]).
+    said: u64,
 }
 
 impl Drop for Spawning {
@@ -238,10 +240,39 @@ pub(super) fn spawn_vehicle(
     Ok(Spawning {
         holder: Some(holder),
         since: Instant::now(),
+        said: 0,
     })
 }
 
 impl Spawning {
+    /// mac (the run w5 of 22 December: the second car was asked for and
+    /// never made, and nothing said why): a line every 2 s a vehicle is
+    /// waited for, with what the wait stands on: whether the asking script
+    /// thread is the one that runs now (`same_thread`; the task is asked only
+    /// on it), and the task's status byte (5 is done; "none" when the task's
+    /// holder no longer leads to a task). The log alone; nothing waits for it.
+    pub(super) fn says_wait(&mut self, same_thread: bool) {
+        let span = self.since.elapsed().as_secs() / 2;
+        if span <= self.said {
+            return;
+        }
+        self.said = span;
+        let mut q = [0u8; 64];
+        let status = self
+            .holder
+            .as_ref()
+            .and_then(|holder| resolve_strong(holder[0] as u32))
+            .filter(|&at| read(at, &mut q))
+            .map(|_| q[0x12]);
+        tracing::info!(
+            waited_s = self.since.elapsed().as_secs_f32(),
+            limit_s = SPAWN_WAIT.as_secs(),
+            same_thread,
+            ?status,
+            "Rush hour: creating car: still waited for (the task's status byte, 5 when done; asked only on the script thread that began it)"
+        );
+    }
+
     /// The vehicle, once made. Task layout: status byte +0x12 (5 done),
     /// +0x20 error (0 when none), +0x28 the entity reference.
     pub(super) fn poll(&mut self, n: &Natives<'_>) -> Step<Option<Entity>> {

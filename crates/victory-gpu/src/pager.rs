@@ -1985,7 +1985,17 @@ pub mod shadow {
         pub(super) const STEPS_GONE: usize = 13;
         /// Maps asked for before the title's windows had a size: not shadowed.
         pub(super) const EARLY: usize = 14;
-        pub(super) const COUNT: usize = 15;
+        /// Releases of a part of a chunk that stands: its end (given to ours as such), not its end; of a block's (not given to ours).
+        pub(super) const TAILS: usize = 15;
+        pub(super) const MIDDLES: usize = 16;
+        pub(super) const BLOCK_PARTS: usize = 17;
+        /// Releases of a chunk with another size than it was handed out with.
+        pub(super) const RESIZED: usize = 18;
+        /// Physical chunks the title's map named by an address in window A.
+        pub(super) const PHYSICAL_IN_A: usize = 19;
+        /// The title's inner release of a block called from outside the map's allocation and release.
+        pub(super) const INNER: usize = 20;
+        pub(super) const COUNT: usize = 21;
     }
     /// Since the start (the line gives the totals).
     static N: [AtomicU64; n::COUNT] = [const { AtomicU64::new(0) }; n::COUNT];
@@ -2082,6 +2092,19 @@ pub mod shadow {
         pub frame: u64,
     }
 
+    /// Who called the function that asks: up to three return addresses
+    /// above it (the system's walk of the stack; 0 where it finds none).
+    #[inline(never)]
+    pub fn callers() -> [usize; 3] {
+        let mut back = [std::ptr::null_mut::<core::ffi::c_void>(); 3];
+        #[cfg(windows)]
+        // SAFETY: three places for three frames.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 3, back.as_mut_ptr(), std::ptr::null_mut());
+        }
+        back.map(|at| at as usize)
+    }
+
     /// The calling thread's number, for [`Titles::thread`].
     pub fn this_thread() -> u32 {
         #[cfg(windows)]
@@ -2158,7 +2181,14 @@ pub mod shadow {
             for i in 0..count {
                 N[n::CHUNKS].fetch_add(1, Relaxed);
                 let (at, size, gpu) = (field(&theirs, i, 1), field(&theirs, i, 2), i >= virtuals);
-                let window = if gpu { t.windows.1 } else { t.windows.0 };
+                // The window the address lies in (the run w5 of 22 December: the title's map names a
+                // physical chunk by its address in window A too, and the shadow took it from window B's
+                // start: every physical chunk was "not of our shape", 0xfffffffc40b00000 from the start).
+                let within = |w: u64| at.wrapping_sub(w) < t.window_size;
+                let window = if within(t.windows.0) { t.windows.0 } else { t.windows.1 };
+                if gpu && within(t.windows.0) && t.windows.0 != t.windows.1 {
+                    N[n::PHYSICAL_IN_A].fetch_add(1, Relaxed);
+                }
                 let from = at.wrapping_sub(window);
                 let shaped = if size >= BIG {
                     from % ((PAGE as u64) << order_for(round64k(size))) == 0
@@ -2197,44 +2227,143 @@ pub mod shadow {
     pub unsafe fn releasing(map: *const u8) {
         // SAFETY: the caller's.
         let theirs = unsafe { copy_of(map) };
+        N[n::RELEASES].fetch_add(1, Relaxed);
+        release_of(&theirs);
+    }
+
+    /// The title's inner release of one block (`back`: who called, as offsets
+    /// in the title's image, nearest first; 0 where not known) was called from
+    /// outside the map's allocation and release: a way round the two wrapped
+    /// entries (a review of 22 December found its callers in the image). It is
+    /// counted, the first few said, and the shadow follows it as a release of
+    /// one chunk: `at` is the block's address in window A, `size` its bytes.
+    pub fn inner_release(at: u64, size: u64, back: [usize; 3]) {
+        let gpu = {
+            let shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(shadow) = shadow.as_ref() else { return };
+            let holder = shadow.ranges.range(..=at).next_back().filter(|&(_, &end)| end > at).map(|(&start, _)| start);
+            holder.and_then(|start| shadow.live.get(&start)).is_some_and(|&(_, _, gpu)| gpu)
+        };
+        differs(
+            n::INNER,
+            format_args!(
+                "the title's inner release of a block, not from a map's allocation or release: {size} bytes at {at:#x}, called from title+{:#x} \
+                 (then +{:#x}, +{:#x})",
+                back[0], back[1], back[2]
+            ),
+        );
+        let mut one = vec![0u8; 16 + 24];
+        one[usize::from(gpu)] = 1;
+        set_destination(&mut one, 0, at);
+        one[16 + 16..16 + 24].copy_from_slice(&size.to_le_bytes());
+        release_of(&one);
+    }
+
+    /// A release of the chunks of `theirs` (a map of the title's shape) followed by the shadow.
+    fn release_of(theirs: &[u8]) {
         let mut shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
         let Some(shadow) = shadow.as_mut() else { return };
-        N[n::RELEASES].fetch_add(1, Relaxed);
         let count = usize::from(theirs[0]) + usize::from(theirs[1]);
         let kept = u16::from_le_bytes([theirs[2], theirs[3]]);
         if kept != 0 {
             N[n::TRIMS].fetch_add(1, Relaxed);
         }
-        // The same map with ours in the destinations' places.
-        let mut ours = theirs.clone();
-        let mut known = true;
-        for i in 0..count {
-            let at = field(&theirs, i, 1);
-            match shadow.live.remove(&at) {
-                Some((mine, _, _)) if mine != 0 => set_destination(&mut ours, i, mine),
-                Some(_) => known = false,
-                None => {
-                    known = false;
-                    differs(
-                        n::UNKNOWN,
-                        format_args!(
-                            "a release of chunk {i} of {count} at {at:#x} ({} bytes), which was not seen handed out",
-                            field(&theirs, i, 2)
-                        ),
-                    );
+        // Whether every chunk is one seen handed out, whole and of the size it had then.
+        let whole = (0..count).all(|i| shadow.live.get(&field(&theirs, i, 1)).is_some_and(|&(mine, size, _)| mine != 0 && size == field(&theirs, i, 2)));
+        if whole {
+            // The same map with ours in the destinations' places.
+            let mut ours = theirs.to_vec();
+            for i in 0..count {
+                let at = field(&theirs, i, 1);
+                if let Some((mine, _, _)) = shadow.live.remove(&at) {
+                    set_destination(&mut ours, i, mine);
                 }
+                shadow.ranges.remove(&at);
             }
-            shadow.ranges.remove(&at);
-        }
-        if !known {
+            let before = BREACHES.load(Relaxed);
+            // SAFETY: a map of the title's shape, ours for the call, with what ours handed out.
+            let _ = unsafe { free_map_locked(ours.as_mut_ptr(), Locked::of(shadow.title)) };
+            let broke = BREACHES.load(Relaxed) - before;
+            if broke != 0 {
+                differs(n::BREACHED, format_args!("a release of a map of {count} chunks broke {broke} of the allocator's own invariants"));
+            }
             return;
         }
-        let before = BREACHES.load(Relaxed);
-        // SAFETY: a map of the title's shape, ours for the call, with what ours handed out.
-        let _ = unsafe { free_map_locked(ours.as_mut_ptr(), Locked::of(shadow.title)) };
-        let broke = BREACHES.load(Relaxed) - before;
-        if broke != 0 {
-            differs(n::BREACHED, format_args!("a release of a map of {count} chunks broke {broke} of the allocator's own invariants"));
+        // Not so (the run w5 of 22 December: the title gives back a part of a chunk it was handed, its
+        // last slots, as a map of its own, and is handed those slots again while the chunk's head
+        // stands): each chunk by itself, as a map of one chunk given to ours.
+        let virtuals = usize::from(theirs[0]);
+        for i in 0..count {
+            let (at, size, gpu) = (field(&theirs, i, 1), field(&theirs, i, 2), i >= virtuals);
+            // What of ours this is: the chunk itself, or a part of one that stands and holds it.
+            let mine = match shadow.live.get(&at).copied() {
+                Some((mine, had, _)) => {
+                    if had != size {
+                        differs(
+                            n::RESIZED,
+                            format_args!("a release of chunk {i} of {count} at {at:#x} with {size} bytes, which was handed out with {had}"),
+                        );
+                    }
+                    shadow.live.remove(&at);
+                    shadow.ranges.remove(&at);
+                    // (No more than stands of it: its end may have gone back already, and been handed out again.)
+                    (mine, size.min(had))
+                }
+                None => {
+                    let holds = shadow.ranges.range(..at).next_back().filter(|&(_, &end)| end > at).map(|(&start, &end)| (start, end));
+                    let Some((start, end)) = holds else {
+                        differs(n::UNKNOWN, format_args!("a release of chunk {i} of {count} at {at:#x} ({size} bytes), which was not seen handed out"));
+                        continue;
+                    };
+                    let Some(&(head, had, _)) = shadow.live.get(&start) else { continue };
+                    let tail = at + size.max(1) >= end || slots_for(had) <= ((at - start) / SLOT as u64) as u32 + slots_for(size);
+                    differs(
+                        if tail { n::TAILS } else { n::MIDDLES },
+                        format_args!(
+                            "a release of chunk {i} of {count} at {at:#x} ({size} bytes): a part of the chunk handed out at {start:#x} with {had} \
+                             bytes, {}",
+                            if tail { "its end" } else { "not its end" }
+                        ),
+                    );
+                    // The chunk that stands is its head from now on (where the part was its end).
+                    if tail {
+                        shadow.ranges.insert(start, at);
+                        shadow.live.insert(start, (head, at - start, gpu));
+                    }
+                    if head == 0 || had >= BIG {
+                        // (Ours handed nothing out for it, or it is a block: ours gives no part of a block back.)
+                        if had >= BIG {
+                            differs(
+                                n::BLOCK_PARTS,
+                                format_args!(
+                                    "a release of a part of a block with no trim asked: {size} bytes at {at:#x}, of the block handed out at \
+                                     {start:#x} with {had} bytes (kept {kept})"
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    (head + (at - start), size)
+                }
+            };
+            let (mine, size) = mine;
+            if mine == 0 {
+                continue;
+            }
+            let mut one = vec![0u8; 16 + 24];
+            one[usize::from(gpu)] = 1;
+            set_destination(&mut one, 0, mine);
+            one[16 + 16..16 + 24].copy_from_slice(&size.to_le_bytes());
+            let before = BREACHES.load(Relaxed);
+            // SAFETY: a map of the title's shape with one chunk, ours for the call.
+            let _ = unsafe { free_map_locked(one.as_mut_ptr(), Locked::of(shadow.title)) };
+            let broke = BREACHES.load(Relaxed) - before;
+            if broke != 0 {
+                differs(
+                    n::BREACHED,
+                    format_args!("a release of chunk {i} of {count} at {at:#x} ({size} bytes) broke {broke} of the allocator's own invariants"),
+                );
+            }
         }
     }
 
@@ -2253,7 +2382,10 @@ pub mod shadow {
         Some(format!(
             "pager check (since the start): maps asked {}, chunks handed out {}; refused by the title's pager {}, by ours {}, by one and not \
              the other {}; hand-outs of the title's not of our shapes {}, over another standing {}; maps at which the two used counts grew \
-             differently {}; releases {} (with a trim {}), of chunks not seen handed out {}, that broke an invariant of ours {}; ours now: \
+             differently {}; releases {} (with a trim {}), of chunks not seen handed out {}, of a part of a chunk that stands {} at its end \
+             and {} not at its end ({} of them of a block's, not given to ours), with another size than handed out {}, that broke an \
+             invariant of ours {}; physical chunks named by an address in window A {}; the title's inner releases of a \
+             block from outside a map's allocation and release {}; ours now: \
              {:.1} MB in use, {} chunks standing, {} steps of 32 MiB made and {} given back (ours does not see the title's releases of \
              single slots: after trims its small pages stay and its count runs above the title's; not an error); maps asked for before \
              the title's windows had a size, not shadowed: {}; the threads that asked: {}",
@@ -2268,7 +2400,13 @@ pub mod shadow {
             c(n::RELEASES),
             c(n::TRIMS),
             c(n::UNKNOWN),
+            c(n::TAILS),
+            c(n::MIDDLES),
+            c(n::BLOCK_PARTS),
+            c(n::RESIZED),
             c(n::BREACHED),
+            c(n::PHYSICAL_IN_A),
+            c(n::INNER),
             used as f64 / (1 << 20) as f64,
             shadow.live.len(),
             c(n::STEPS),
@@ -2347,6 +2485,52 @@ pub mod shadow {
         unsafe { allocated(first.as_ptr(), true, early) };
         assert_eq!((count(n::EARLY), count(n::MAPS)), (1, 0));
         assert!(SHADOW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        reset();
+    }
+
+    /// The run w5 of 22 December: the title gives back the end of a small
+    /// chunk as a map of its own and is handed those slots again while the
+    /// chunk's head stands; and it releases a block round the map's release.
+    /// The shadow follows both, and the allocator takes them with no
+    /// invariant broken.
+    #[cfg(test)]
+    #[test]
+    fn the_shadow_follows_a_chunks_end_given_back_and_the_inner_release() {
+        let _turn = super::tests::turn();
+        reset();
+        let a = 0x10_0000_0000u64;
+        let titles = |used: (u64, u64)| Titles { used, budget: 1 << 29, windows: (a, a + (1 << 34)), window_size: 1 << 30, thread: 7, frame: 3 };
+        let map = |at: u64, size: u64, physical: bool| {
+            let mut m = vec![0u8; 16 + 24];
+            m[usize::from(physical)] = 1;
+            m[24..32].copy_from_slice(&at.to_le_bytes());
+            m[32..40].copy_from_slice(&size.to_le_bytes());
+            m
+        };
+        let standing = || SHADOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.live.len());
+        // Three slots; a physical block named by its address in window A (not off its shape for that).
+        let chunk = map(a + 0x4_3000, 0x2bc0, false);
+        let block = map(a + 0x10_0000, 0x2_0000, true);
+        // SAFETY: maps of ours, of the title's shape.
+        unsafe { allocated(chunk.as_ptr(), true, titles((0, 0x1_0000))) };
+        unsafe { allocated(block.as_ptr(), true, titles((0x1_0000, 0x3_0000))) };
+        assert_eq!((count(n::SHAPES), count(n::PHYSICAL_IN_A), count(n::BUDGET)), (0, 1, 0));
+        // Its last two slots go back, and are handed out again: over nothing that stands.
+        let end = map(a + 0x4_4000, 0x1010, false);
+        unsafe { releasing(end.as_ptr()) };
+        assert_eq!((count(n::TAILS), count(n::UNKNOWN), count(n::BREACHED), standing()), (1, 0, 0, 2));
+        unsafe { allocated(end.as_ptr(), true, titles((0x3_0000, 0x3_0000))) };
+        assert_eq!((count(n::OVERLAPS), count(n::BUDGET), standing()), (0, 0, 3));
+        // The head goes back with the size it was handed out with (counted, and taken as the one slot it is now); then the end.
+        unsafe { releasing(chunk.as_ptr()) };
+        unsafe { releasing(end.as_ptr()) };
+        assert_eq!((count(n::RESIZED), count(n::UNKNOWN), count(n::BREACHED), standing()), (1, 0, 0, 1));
+        // The block, round the map's release.
+        inner_release(a + 0x10_0000, 0x2_0000, [1, 2, 3]);
+        assert_eq!((count(n::INNER), count(n::UNKNOWN), count(n::BREACHED), standing()), (1, 0, 0, 0));
+        // All of ours went back with them.
+        let used = SHADOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| unsafe { (s.title.used as *const u64).read() });
+        assert_eq!(used, Some(0));
         reset();
     }
 }

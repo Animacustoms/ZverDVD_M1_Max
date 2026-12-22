@@ -979,6 +979,8 @@ impl Run {
 
     fn spawn_car(&mut self, n: &Natives<'_>) -> Result<(), downtown::RouteError> {
         if let Some((thread, task)) = &mut self.spawn {
+            // mac: what the wait stands on, every 2 s of it (the log alone).
+            task.says_wait(*thread == n.script_thread());
             if *thread == n.script_thread()
                 && let Some(car) = task.poll(n)?
             {
