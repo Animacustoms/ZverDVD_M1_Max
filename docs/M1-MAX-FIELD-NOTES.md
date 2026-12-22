@@ -9,7 +9,7 @@ repeat it.
 
 | Symptom | Cause | Status |
 |---|---|---|
-| 1 to 2 fps, log says `host D3D12 device ready` | Launched through `play-main-mac.sh` without `VICTORY_GPU=metal`, so the slow D3DMetal path ran | measured |
+| 1 to 2 fps, log says `host D3D12 device ready` | Launched without `VICTORY_GPU=metal` (a launch script of that time did not set it; the `zverdvd` profile does), so the slow D3DMetal path ran | measured |
 | Black screen, pipelines refused | The Metal bridge DLL (`target/metal-forja`) or `VICTORY_MSC_LIB` is missing | observed |
 
 Use `tools/macos/forjavi-play.sh <profile> <exe>` and check the log first: the line `host D3D12 device ready` means the
