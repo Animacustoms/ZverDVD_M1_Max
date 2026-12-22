@@ -649,7 +649,7 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
     let _ = std::fs::remove_file(shared);
     let shared = Arc::new(mapped?);
     drop(file);
-    let files: Arc<Mutex<BTreeMap<u32, Arc<File>>>> = Arc::default();
+    let files: Arc<Files> = Arc::default();
     let turn = Arc::new((Mutex::new(0u64), Condvar::new()));
     let replies = Arc::new(Mutex::new(replies));
     // The threads below only unpack. This one alone reads `messages`, and
@@ -733,22 +733,29 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
                 messages.read_exact(&mut len)?;
                 let mut path = vec![0u8; usize::from(u16::from_le_bytes(len))];
                 messages.read_exact(&mut path)?;
-                // For reading, and nothing else of it is asked.
-                if let Ok(file) = File::open(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path)) {
-                    files.lock().unwrap_or_else(|e| e.into_inner()).insert(u32::from_le_bytes(id), Arc::new(file));
-                }
+                // For reading, and nothing else of it is asked. (One that
+                // does not open is written down as such: a job for it
+                // fails at once, without waiting for it.)
+                let file = File::open(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path)).ok().map(Arc::new);
+                files.0.lock().unwrap_or_else(|e| e.into_inner()).insert(u32::from_le_bytes(id), file);
+                files.1.notify_all();
             }
             _ => return Err(std::io::Error::other("a message the helper does not know")),
         }
     }
 }
 
+/// The files the client named, by their numbers (none: it did not open),
+/// and the word that one more is there.
+#[cfg(unix)]
+type Files = (Mutex<BTreeMap<u32, Option<Arc<File>>>>, Condvar);
+
 /// One job, by what its slot says: the bytes written, or none (a number
 /// beyond what is agreed, a file not named, a read that fails, a bad stream).
 #[cfg(unix)]
 fn unpack(
     shared: &Shared,
-    files: &Mutex<BTreeMap<u32, Arc<File>>>,
+    files: &Files,
     s: &Slot,
     source: &mut Vec<u8>,
     tables: &mut Option<Result<victory_formats::bcpack::Tables, &'static str>>,
@@ -762,7 +769,18 @@ fn unpack(
     let room = s.room.load(SeqCst);
     let into = shared.part(s.at.load(SeqCst), room)?;
     let room = usize::try_from(room).ok()?;
-    let file = files.lock().unwrap_or_else(|e| e.into_inner()).get(&s.file.load(SeqCst)).cloned()?;
+    // A file's first job may be here before its name is: the job comes
+    // through the shared memory, the name through the connection, which
+    // another thread reads. Waited for, not failed (in the game's first
+    // run with the helper, 9 reads of 11,138 came back lost this way).
+    let file = {
+        let number = s.file.load(SeqCst);
+        let named = files.0.lock().unwrap_or_else(|e| e.into_inner());
+        // (Shorter than the game's side leaves a read with the helper: a
+        // name that never comes makes the job lost, not late.)
+        let (named, _) = files.1.wait_timeout_while(named, Duration::from_millis(150), |named| !named.contains_key(&number)).unwrap_or_else(|e| e.into_inner());
+        named.get(&number).cloned().flatten()?
+    };
     source.resize(len, 0);
     file.read_exact_at(source, s.offset.load(SeqCst)).ok()?;
     // SAFETY: the job's own part of the area, as `part` checked; the client reads it only once the slot says done.

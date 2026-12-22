@@ -60,7 +60,10 @@ struct Settings {
 }
 
 /// Reads with the helper at most (a worker that finds as many unpacks its read here).
-const MOST: usize = 32;
+// (64: with 32, in the game's first run with the helper, a quarter of the
+// large reads found as many there; that run was `check`, whose collector
+// unpacks every stream again by itself, so `arm` should meet it less.)
+const MOST: usize = 64;
 /// Reads late in a row (none in time between them) at which the helper is killed.
 const LATE_RUN: u32 = 4;
 /// Reads the helper could not unpack in a row (none unpacked between them) at which it is not used again.
