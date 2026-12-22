@@ -3567,9 +3567,8 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 }
 
 /// The enhanced barrier call: one barrier, as the call without groups.
-/// (`VICTORY_METAL_ENHANCED_BARRIERS=1|2`, which read the groups, is gone:
-/// +2.75 ms and a GPU fault, closed by the owner 10 December; back from
-/// fbb7e8c7.)
+/// (A switch that read the groups is gone: +2.75 ms and a GPU fault, closed
+/// by the owner 10 December; back from fbb7e8c7.)
 ///
 /// Log only, with `VICTORY_METAL_BARRIER_RUNS=1` (`crate::barrier_classes`):
 /// the groups are read for what their accesses say, which is counted and

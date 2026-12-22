@@ -39,8 +39,7 @@ Dated status history: [docs/STATUS-HISTORY.md](docs/STATUS-HISTORY.md). Latest c
 
 Memory:
 
-- **16 GB:** `VICTORY_SET=16gb tools/macos/play-main-mac.sh "<executable>"`.
-- **24 GB:** native Metal with `VICTORY_METAL_TEX_MIP_DROP=2` (set automatically by `play-main-mac.sh` when `VICTORY_GPU=metal`); or `tools/macos/play-24gb.sh <game folder>` on the default path.
+- **24 GB:** native Metal with `VICTORY_METAL_TEX_MIP_DROP=2` (set automatically by `play-main-mac.sh` when `VICTORY_GPU=metal`).
 - **48 GB and more:** no size-specific settings.
 
 ## Quick start
@@ -139,8 +138,8 @@ Documents: [docs/macos.md](docs/macos.md) (every Mac problem and fix), [docs/arc
 ## Development
 
 ```bash
-cargo test --workspace
-tools/macos/test-wine.sh --workspace   # GPU tests, under Wine
+cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory   # native tests
+tools/macos/test-wine.sh --workspace   # under Wine: the tests of victory-gpu, victory-hle and the application run only here
 cargo xtask policy                     # must pass
 ```
 

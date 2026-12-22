@@ -62,7 +62,7 @@
 //!   for, the look-ahead, and the two bytes that put it under the slice.
 //!
 //! That step (RVA 0x16cd4d0) was first read as the step of the whole map
-//! and paced by `VICTORY_MAPDATA_STEPS`; it is the state machine of the
+//! and paced by a switch of ours; it is the state machine of the
 //! interiors only (its pools are made under the names "InteriorProxy" and
 //! "InteriorInst"), a run with the pacing stopped at the same place, and the
 //! pacing is gone again.

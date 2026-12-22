@@ -6,8 +6,9 @@
 //! Every 5 s, levels and their bytes: new, seen at another address, seen at
 //! the same one; and textures (a first upload's levels together): new (no
 //! level seen), grown (its largest level new, the others seen), repeated
-//! (all seen), mixed (the rest). Read with care: with `VICTORY_METAL_MIP_DROP`
-//! the largest levels are not uploaded, so fewer grow; levels of one colour
+//! (all seen), mixed (the rest). Read with care: with
+//! `VICTORY_METAL_TEX_MIP_DROP` the largest levels are not uploaded, so fewer
+//! grow; levels of one colour
 //! in different textures are false repeats (hence bytes as well as counts).
 
 use std::collections::HashMap;

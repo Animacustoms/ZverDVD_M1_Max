@@ -13,8 +13,10 @@ D3DMetal and anything else from Apple's Game Porting Toolkit stays out of the re
 Follow the three steps in the [README](README.md) to set up your Mac. Then check that both test runs pass before you change anything.
 
 ```bash
-cargo test --workspace
+cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory
 ```
+
+(`victory-gpu`, and `victory-hle` and the application, which depend on it, build for Windows only: their tests are in the second run.)
 
 ```bash
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast

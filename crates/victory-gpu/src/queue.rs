@@ -1269,8 +1269,8 @@ mod tests {
 
     #[test]
     fn queue_signals_complete_at_once() {
-        // Signals complete at once only without `VICTORY_ASYNC_SUBMIT` and
-        // `VICTORY_FLIGHT1`, which are off unless the environment sets them
+        // Signals complete at once only without `VICTORY_ASYNC_SUBMIT`,
+        // which is off unless the environment sets it
         // (this fork has no mode lock for tests, `ModeGuard`).
         let null = std::ptr::null();
         let desc = QueueDesc {

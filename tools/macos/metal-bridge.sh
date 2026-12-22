@@ -702,7 +702,7 @@ static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // command that is no barrier: the buffer's end, a blit, a render pass (each ends the encoder anyway: where
 // macbox-gdk 34b7ff1's fence runs would end it at the barrier and send no memory barrier), or more compute.
 static _Atomic u64 fr_end, fr_blit, fr_pass, fr_compute;
-// And of the barriers with hints (K_BARRIER_*, VICTORY_METAL_ENHANCED_BARRIERS on the PE side): compute barriers of
+// And of the barriers with hints (K_BARRIER_*, which the PE side sets for the title's barrier groups): compute barriers of
 // one scope, for resources, left out (none in compute, or nothing unsynced in their scope); render barriers left out.
 static _Atomic u64 bar_narrow, bar_res, bar_no_compute, bar_no_render;
 // Indirect dispatches (K_INDIRECT of kind 2), for the VICTORY_METAL_CPU_TIMES line: runs of them clamped by one
@@ -5940,7 +5940,7 @@ enum {
                      // width | height << 32, gain | 0, red | green, blue | 0 (float bits)
 };
 
-// Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
+// Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`; none: the barrier
 // it always was): only textures, or only buffers, were written or are read; no barrier in a compute encoder; none
 // in a render pass; in a render pass, before the fragment stage alone.
 static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34, K_BARRIER_NO_COMPUTE = 1ull << 35,

@@ -214,8 +214,8 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
-    // Hints in a `Kind::Barrier` header's high half (`VICTORY_METAL_ENHANCED_BARRIERS`,
-    // `crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
+    // Hints in a `Kind::Barrier` header's high half
+    // (`crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
     // same). A header without them is the barrier it always was: every
     // earlier write, of buffers and textures, visible to every later command.
     /// Only textures were written or are read: a compute encoder's barrier

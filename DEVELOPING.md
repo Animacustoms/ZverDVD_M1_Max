@@ -18,8 +18,8 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 ```bash
 ./setup.sh                    # first time: Wine, D3DMetal, VIctory
-cargo test --workspace        # native tests
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast   # GPU tests under Wine
+cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory   # native tests (victory-gpu and what depends on it build for Windows only)
+WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast   # under Wine: the tests of victory-gpu, victory-hle and the application run only here
 cargo xtask policy            # asset check
 ```
 
