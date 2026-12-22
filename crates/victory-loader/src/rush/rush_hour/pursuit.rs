@@ -67,13 +67,17 @@ const IN_HAND_FOR: f32 = 0.5;
 // the source's walk to its point is on and the player is not within
 // `PLANT_NEAR` of that point (in a run of 22 December he was 0.95 m short
 // of it when the schedule stopped him, and the charge landed on the car's
-// door). A charge's button also waits, for `LOOK_FOR` at most, until the
-// camera has turned to the source's look of the moment.
+// door).
+// (A charge's button waited for the camera to be on the source's look as
+// well, 1 s at most: taken out again. The source's look changes at the very
+// moment it presses the first charge's button, to a point a quarter turn
+// away, so its camera is never on that look at the press, and the wait only
+// put the first charge off by its whole second in every run. Whether the
+// camera is within `LOOK_WITHIN` of the look stays in the button's line.)
 const PLANT_HOLD: f32 = PLANT - 0.05;
 const PLANT_POINT: [f32; 2] = [-445., -149.6];
 const PLANT_NEAR: f32 = 0.5;
 const LOOK_WITHIN: f32 = 0.12;
-const LOOK_FOR: f32 = 1.;
 const VOLLEY_HOLD: f32 = VOLLEY - 0.05;
 
 /// mac: what the button of a charge does at a tick. `owed`: the charges the
@@ -224,11 +228,10 @@ pub(super) struct Pursuit {
     in_hand: Option<f32>,
     said_waiting: bool,
     // mac (`PLANT_NEAR`, `LOOK_WITHIN`): at the last tick the player was at
-    // the first charge's point, and the camera on the source's look; since
-    // when a charge is asked for and not pressed; the clip's last line.
+    // the first charge's point, and the camera on the source's look (for
+    // the button's line alone); the clip's last line.
     near: bool,
     aligned: bool,
-    asked_since: Option<f32>,
     clip_said: f32,
     last_now: f32,
 }
@@ -275,7 +278,6 @@ impl Pursuit {
             said_waiting: false,
             near: false,
             aligned: false,
-            asked_since: None,
             clip_said: 0.,
             last_now: 0.,
         }
@@ -459,13 +461,10 @@ impl Pursuit {
             // (`IN_HAND_FOR`: no button while the charge is not in the hand.)
             self.in_hand = (current(n, self.ped) == C4).then(|| self.in_hand.unwrap_or(now));
             let in_hand = self.in_hand.is_some_and(|since| now - since >= IN_HAND_FOR);
-            // (`LOOK_FOR`: and the camera on the source's look, for a bounded time.)
-            self.asked_since = (asked > self.used).then(|| self.asked_since.unwrap_or(now));
-            let looked = self.aligned || self.asked_since.is_some_and(|since| now - since >= LOOK_FOR);
-            let ready = in_hand && looked;
+            let ready = in_hand;
             if !ready && asked > self.used && self.press.is_none() && !self.said_waiting {
                 self.said_waiting = true;
-                tracing::info!(t, in_hand, looked, "Rush hour: C4 button waits: the charge is not in the hand yet, or the camera not on the source's look");
+                tracing::info!(t, "Rush hour: C4 button waits: the charge is not in the hand yet");
             }
             let owed = if ready { asked } else { self.used.min(asked) };
             let (down, press) = charge_button(owed, self.used, self.press, self.counted, now);
