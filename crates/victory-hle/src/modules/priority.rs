@@ -259,7 +259,9 @@ pub(crate) fn given(mode: Mode, asked: i32) -> i32 {
 /// halves: `VICTORY_METAL_AB=idle` or `=title`; always without them).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn given_in(mode: Mode, asked: i32, lifted: bool) -> i32 {
-    if mode.title && asked == BELOW_NORMAL && lifted {
+    if let Some(level) = title_idle().filter(|_| asked == IDLE && lifted) {
+        level
+    } else if mode.title && asked == BELOW_NORMAL && lifted {
         ABOVE_NORMAL
     } else if mode.idle && asked == IDLE && lifted {
         LOWEST
@@ -274,6 +276,8 @@ pub(crate) fn given_in(mode: Mode, asked: i32, lifted: bool) -> i32 {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn read_back(now: i32, asked: Option<i32>) -> i32 {
     match asked {
+        // (`VICTORY_TITLE_IDLE`: an idle thread given the level asked for.)
+        Some(IDLE) if title_idle() == Some(now) => IDLE,
         Some(BELOW_NORMAL) if now == ABOVE_NORMAL => BELOW_NORMAL,
         Some(IDLE) if now == LOWEST => IDLE,
         // (`record`: a thread listed with normal is one lifted from it.)
@@ -301,7 +305,47 @@ fn half_words(halves: &Halves) -> String {
 
 /// Whether the title's priorities pass through us.
 pub(crate) fn bound() -> bool {
-    mode().title || mode().log || mode().record
+    mode().title || mode().log || mode().record || title_idle().is_some()
+}
+
+/// mac (`VICTORY_TITLE_IDLE=normal|above`, off by default): every thread the
+/// title sets to idle (-15) runs at this level instead, and so does the
+/// thread that orders its reads where `VICTORY_THREAD_PRIORITY` lifts that
+/// one (`record_feed`, `record_all` and their `_pool`: to normal without
+/// this); the title reads back -15 as ever. On top of whatever
+/// `VICTORY_THREAD_PRIORITY` is; alone, it binds the title's priority calls
+/// by itself.
+///
+/// Why: in the pauses of the world of 22 December the thread that orders
+/// the title's reads ran at 31 as macOS has it, our 21 threads and the 6
+/// recording ones at 36, and the title's other threads, set to idle by it,
+/// at 0: if what the pause waits for is done on one of those, it goes
+/// hungry. `VICTORY_PAUSE_WATCH=1` says what each thread got in a pause; this
+/// is the switch to try against it. Not measured.
+fn title_idle() -> Option<i32> {
+    static LEVEL: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let value = std::env::var("VICTORY_TITLE_IDLE").ok();
+        let level = title_idle_from(value.as_deref());
+        match (level, value.as_deref().map(str::trim)) {
+            (Some(level), _) => tracing::info!(
+                level,
+                "VICTORY_TITLE_IDLE: the threads the title sets to idle (-15) run at this priority, and the thread that orders its reads where it is lifted; the title reads back -15"
+            ),
+            (None, None | Some("" | "0")) => {}
+            (None, Some(other)) => tracing::warn!("VICTORY_TITLE_IDLE={other}: unknown (normal, above): off"),
+        }
+        level
+    })
+}
+
+/// The level a value of `VICTORY_TITLE_IDLE` asks for.
+fn title_idle_from(value: Option<&str>) -> Option<i32> {
+    match value.map(str::trim) {
+        Some("normal") => Some(NORMAL),
+        Some("above") => Some(ABOVE_NORMAL),
+        _ => None,
+    }
 }
 
 /// Under `log`: the calling thread ordered a read, or (`submit`) sent what
@@ -782,7 +826,8 @@ mod host {
         if fresh && n % 64 != 0 {
             return;
         }
-        SEEN.with(|seen| lift_from_ask(Part::Orderer, IDLE, NORMAL, seen));
+        // (`VICTORY_TITLE_IDLE`: to its level, where one is asked for.)
+        SEEN.with(|seen| lift_from_ask(Part::Orderer, IDLE, super::title_idle().unwrap_or(NORMAL), seen));
     }
 
     /// `record_feed_pool`, `record_all_pool`: every thread of rayon's global
@@ -1051,6 +1096,19 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_TITLE_IDLE`): two levels, anything else is off; and
+    /// without the switch (as here) an idle thread is given what it was
+    /// before and reads back as before.
+    #[test]
+    fn the_title_idle_switch_names_a_level() {
+        assert_eq!((title_idle_from(Some("normal")), title_idle_from(Some(" above "))), (Some(NORMAL), Some(ABOVE_NORMAL)));
+        for off in [None, Some(""), Some("0"), Some("1"), Some("highest"), Some("idle")] {
+            assert_eq!(title_idle_from(off), None, "{off:?}");
+        }
+        let record = parse(Some("record_all_pool"));
+        assert_eq!((given_in(record, IDLE, true), read_back(ABOVE_NORMAL, Some(IDLE))), (IDLE, ABOVE_NORMAL));
+    }
 
     #[test]
     fn only_the_three_values_turn_it_on() {

@@ -54,6 +54,27 @@ const TOSS_BY: f32 = TOSS + 0.6;
 // every run. (Whether the charge's model is shown the scenario cannot ask;
 // this is the nearest it can.)
 const IN_HAND_FOR: f32 = 0.5;
+// mac (`VICTORY_RUSH_CLOCK=game` alone): where the schedule waits for the
+// pistol and the explosions (`Pursuit::waits`), each a check of the source's
+// "by this moment". Before the volley while the pistol is not in the hand
+// with its clip read (in a run of 22 December it was not, 1.55 s after it
+// was selected: "pistol loaded clip=None", the clip was not set to 15, the
+// volley did not empty it and "The pistol did not reload before detonation"
+// ended the run); before the detonation while the title has not begun the
+// reload; before the source gives up on the car's fire and on the second
+// explosion.
+// mac: and for the place of the first charge: just before its moment, while
+// the source's walk to its point is on and the player is not within
+// `PLANT_NEAR` of that point (in a run of 22 December he was 0.95 m short
+// of it when the schedule stopped him, and the charge landed on the car's
+// door). A charge's button also waits, for `LOOK_FOR` at most, until the
+// camera has turned to the source's look of the moment.
+const PLANT_HOLD: f32 = PLANT - 0.05;
+const PLANT_POINT: [f32; 2] = [-445., -149.6];
+const PLANT_NEAR: f32 = 0.5;
+const LOOK_WITHIN: f32 = 0.12;
+const LOOK_FOR: f32 = 1.;
+const VOLLEY_HOLD: f32 = VOLLEY - 0.05;
 
 /// mac: what the button of a charge does at a tick. `owed`: the charges the
 /// schedule has asked for by now; `used`: those the title has counted;
@@ -202,18 +223,32 @@ pub(super) struct Pursuit {
     // line about a button that waits for it is said.
     in_hand: Option<f32>,
     said_waiting: bool,
+    // mac (`PLANT_NEAR`, `LOOK_WITHIN`): at the last tick the player was at
+    // the first charge's point, and the camera on the source's look; since
+    // when a charge is asked for and not pressed; the clip's last line.
+    near: bool,
+    aligned: bool,
+    asked_since: Option<f32>,
+    clip_said: f32,
+    last_now: f32,
 }
 
 impl Pursuit {
     /// mac: the moment the schedule is to wait at, at `t`, for the charges
     /// by the car (the game's clock alone; the caller holds it).
-    pub(super) fn waits(&self, t: f32) -> Option<f32> {
+    /// With what it waits for: 1 the C4 charges, 2 the pistol and the
+    /// explosions, 3 the place of the first charge.
+    pub(super) fn waits(&self, t: f32) -> Option<(f32, usize)> {
         // (The first dropped one not counted yet, once its moment is past.)
         let dropped = DROPS.get(self.used as usize).map(|start| start + HOLD_AFTER);
-        if let Some(moment) = dropped.filter(|&moment| (moment..TOSS).contains(&t)) {
-            Some(moment)
+        if (PLANT_HOLD..PLANT).contains(&t) && !self.near {
+            Some((PLANT_HOLD, 3))
+        } else if let Some(moment) = dropped.filter(|&moment| (moment..TOSS).contains(&t)) {
+            Some((moment, 1))
         } else if (TOSS_BY..DRAW).contains(&t) && self.used < CHARGES[0] as u64 {
-            Some(TOSS_BY)
+            Some((TOSS_BY, 1))
+        } else if (VOLLEY_HOLD..VOLLEY).contains(&t) && !self.pistol.in_hand() {
+            Some((VOLLEY_HOLD, 2))
         } else {
             None
         }
@@ -238,6 +273,11 @@ impl Pursuit {
             counted: 0.,
             in_hand: None,
             said_waiting: false,
+            near: false,
+            aligned: false,
+            asked_since: None,
+            clip_said: 0.,
+            last_now: 0.,
         }
     }
 
@@ -312,6 +352,8 @@ impl Pursuit {
             self.charges = self.c4.refill(n, self.ped, needed)?;
             select(n, self.ped, C4);
             self.used = 0;
+            // mac (`charge_button`): a new count, a new hand.
+            (self.press, self.seen, self.in_hand, self.said_waiting) = (None, 0, None, false);
             tracing::info!(t, stock = self.charges, "Rush hour: armed");
         }
         if (51.65..63.).contains(&t) || (FLEE..REDRAW + 0.25).contains(&t) {
@@ -399,24 +441,38 @@ impl Pursuit {
         now: f32,
     ) -> Result<(), String> {
         self.actions(n, car, at, last, t)?;
+        // mac (`PLANT_NEAR`): whether the player is at the first charge's point.
+        self.near = (at[0] - PLANT_POINT[0]).hypot(at[1] - PLANT_POINT[1]) <= PLANT_NEAR;
+        // mac: the clip as the volley goes, once a second.
+        if (VOLLEY..68.8).contains(&t) && t - self.clip_said >= 1. {
+            self.clip_said = t;
+            tracing::info!(t, clip = ?self.pistol.clip_now(n, self.ped), "Rush hour: clip");
+        }
         // mac (`charge_button`): the charges by the car, by the title's count.
         if self.used != self.seen {
             (self.seen, self.counted) = (self.used, now);
         }
-        let dropping = (PLANT..TOSS).contains(&t);
-        let charge = if dropping {
-            let asked = DROPS.iter().filter(|&&start| t >= start).count() as u64;
+        // (The charges at the crossing stay the source's: `crossing_press`.)
+        let moments: Option<&[f32]> = (PLANT..TOSS).contains(&t).then_some(&DROPS[..]);
+        let charge = if let Some(moments) = moments {
+            let asked = moments.iter().filter(|&&start| t >= start).count() as u64;
             // (`IN_HAND_FOR`: no button while the charge is not in the hand.)
             self.in_hand = (current(n, self.ped) == C4).then(|| self.in_hand.unwrap_or(now));
-            let ready = self.in_hand.is_some_and(|since| now - since >= IN_HAND_FOR);
+            let in_hand = self.in_hand.is_some_and(|since| now - since >= IN_HAND_FOR);
+            // (`LOOK_FOR`: and the camera on the source's look, for a bounded time.)
+            self.asked_since = (asked > self.used).then(|| self.asked_since.unwrap_or(now));
+            let looked = self.aligned || self.asked_since.is_some_and(|since| now - since >= LOOK_FOR);
+            let ready = in_hand && looked;
             if !ready && asked > self.used && self.press.is_none() && !self.said_waiting {
                 self.said_waiting = true;
-                tracing::info!(t, in_hand = self.in_hand.is_some(), "Rush hour: C4 button waits: the charge is not in the hand yet");
+                tracing::info!(t, in_hand, looked, "Rush hour: C4 button waits: the charge is not in the hand yet, or the camera not on the source's look");
             }
             let owed = if ready { asked } else { self.used.min(asked) };
             let (down, press) = charge_button(owed, self.used, self.press, self.counted, now);
             if press.is_some_and(|new| self.press != Some(new)) {
-                tracing::info!(t, counted = self.used, owed, "Rush hour: C4 button");
+                let car = flag(n, Native::DoesEntityExist, &car).then(|| n.coords(car));
+                let forward = rendered_camera(n).map(|camera| camera[3]);
+                tracing::info!(t, counted = self.used, owed, ?at, ?car, ?forward, aligned = self.aligned, "Rush hour: C4 button");
             }
             self.press = press;
             down
@@ -535,7 +591,11 @@ impl Pursuit {
                     .copysign(error)
             }
         };
-        let alpha = 1. - (-(t - last) * 16.).exp();
+        // mac (`LOOK_WITHIN`): whether the camera is on the look, for the next tick's button.
+        self.aligned = turn(yaw - (-dx).atan2(dy)).abs() <= LOOK_WITHIN;
+        // mac: in a hold the scenario's seconds stand; the sticks' filter goes by the others.
+        let alpha = 1. - (-(t - last).max(now - self.last_now) * 16.).exp();
+        self.last_now = now;
         let horizontal = axis(turn(yaw - (-dx).atan2(dy)), if aim { 3.2 } else { 1.5 });
         let vertical = axis(dz.atan2(dx.hypot(dy)) - pitch, 2.1);
         self.stick.x += (horizontal - self.stick.x) * alpha;

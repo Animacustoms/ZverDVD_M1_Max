@@ -93,6 +93,18 @@ const CHECK_POINT: usize = 0x0745_5b40;
 const READS: usize = 0x078f_6968;
 const READ_BYTES: usize = 0x078f_6970;
 const OLDEST_QUEUE: usize = 0x09c3_e0be;
+/// The title's lock around its reservation of reads: a qword whose high 32
+/// bits are the owner's number as the title keeps it (all set: free), and
+/// the depth (dword). In the pauses of 22 December the count of reads in
+/// flight stood still from start to end: one thread held this lock
+/// throughout. Who, and where it stood, is what the watch is after.
+const READ_LOCK: usize = 0x078f_6940;
+const READ_LOCK_DEPTH: usize = 0x078f_6950;
+const NO_OWNER: u32 = u32::MAX;
+/// The owner's stack is looked at this many times a pause at most, this far
+/// apart (s), and not before the pause is this old (short ones are let be).
+const SHOTS: usize = 8;
+const SHOTS_APART: f64 = 0.1;
 
 /// The period of the watch's look (ms).
 const PERIOD_MS: u64 = 5;
@@ -134,6 +146,9 @@ struct Sample {
     reads: u32,
     read_bytes: u64,
     oldest_queue: u8,
+    /// The read lock's owner ([`NO_OWNER`]: free) and depth.
+    owner: u32,
+    depth: u32,
     /// The slots the area loader wants, with their flags; read only while a
     /// flag is set or a pause is open.
     slots: Vec<(u32, u16)>,
@@ -183,6 +198,10 @@ struct Pause {
     oldest_queue: u8,
     /// The wanted slots without the flags at the first look that read them.
     lacking: Option<Vec<(u32, u16)>>,
+    /// Who held the title's read lock at the looks with a system pause of
+    /// kind 2 set (the owner, how many looks), and the most depth.
+    owners: Vec<(u32, u32)>,
+    depth_most: u32,
     /// Of those, the ones that got the flags (`true`) or left the list, and when (ms into the pause).
     settled: Vec<(u32, bool, f64)>,
 }
@@ -213,6 +232,49 @@ struct Tracker {
     said: (u32, f64, f64),
     /// Pauses shorter than [`SAID`]: how many, their seconds.
     short: (u32, f64),
+    /// The pause last said: when it began and ended (for the threads' line).
+    ended: Option<(f64, f64)>,
+}
+
+/// How far apart the threads' processor times are read (s), and how many
+/// threads a line names.
+const THREADS_EVERY: f64 = 0.25;
+const THREADS_NAMED: usize = 14;
+/// The title's idle priority (`THREAD_PRIORITY_IDLE`).
+const IDLE: i32 = -15;
+
+/// The line of a pause's threads: `rows` are each thread's number, its
+/// priority and the processor time (100 ns) it got between the two readings
+/// around the pause, `window` s apart; `pause` s of that was the pause.
+///
+/// Is the pause a thread of the title's going hungry? A thread that got
+/// about the whole window was running all the time; threads the title set
+/// to idle (-15) that got next to nothing while others ran are the ones to
+/// look at. What a thread waited for, and how long it stood ready without a
+/// core, the system does not say through this interface.
+fn threads_line(number: u32, pause: f64, window: f64, mut rows: Vec<(u32, i32, u64)>) -> String {
+    let ms = |cpu: u64| cpu as f64 / 1e4;
+    rows.sort_by_key(|&(thread, _, cpu)| (std::cmp::Reverse(cpu), thread));
+    let all: u64 = rows.iter().map(|r| r.2).sum();
+    let idle: Vec<&(u32, i32, u64)> = rows.iter().filter(|r| r.1 == IDLE).collect();
+    let named = |rows: &mut dyn Iterator<Item = &(u32, i32, u64)>| {
+        rows.take(THREADS_NAMED)
+            .map(|&(thread, priority, cpu)| format!("{thread} p{priority} {:.0} ms", ms(cpu)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "pause watch: pause {number} threads: processor time over {:.0} ms around the pause of {:.0} ms ({} threads, {:.0} ms in all, {:.2} cores); the most: {}; at priority {IDLE}: {} threads, {:.0} ms in all: {}",
+        window * 1e3,
+        pause * 1e3,
+        rows.len(),
+        ms(all),
+        ms(all) / (window * 1e3).max(1.),
+        named(&mut rows.iter().filter(|r| r.2 != 0)),
+        idle.len(),
+        ms(idle.iter().map(|r| r.2).sum()),
+        named(&mut idle.iter().copied())
+    )
 }
 
 impl Tracker {
@@ -313,6 +375,8 @@ impl Tracker {
                 read_bytes: (now.read_bytes, now.read_bytes),
                 oldest_queue: now.oldest_queue,
                 lacking: None,
+                owners: Vec::new(),
+                depth_most: 0,
                 settled: Vec::new(),
             });
             pause.began = pause.began.min(began);
@@ -325,6 +389,14 @@ impl Tracker {
             pause.sets += u32::from(flagged && !before.flagged());
             pause.by_timer |= by_timer;
             pause.by_place |= by_place;
+            if now.system & 2 != 0 {
+                match pause.owners.iter().position(|(owner, _)| *owner == now.owner) {
+                    Some(i) => pause.owners[i].1 += 1,
+                    None if pause.owners.len() < 8 => pause.owners.push((now.owner, 1)),
+                    None => {}
+                }
+                pause.depth_most = pause.depth_most.max(now.depth);
+            }
             if flagged {
                 pause.looks = (pause.looks.0 + 1, pause.looks.1 + u32::from(now.area));
                 pause.live_most = [pause.live_most[0].max(now.live[0]), pause.live_most[1].max(now.live[1])];
@@ -356,6 +428,7 @@ impl Tracker {
             return None;
         }
         self.said = (self.said.0 + 1, self.said.1 + length, self.said.2.max(length));
+        self.ended = Some((pause.began, pause.last));
         Some(pause.line(self.said.0))
     }
 
@@ -425,6 +498,19 @@ impl Pause {
             ", radius {:.1}, mask {:#x}; reads in flight {} at the start, {} at most (bytes {} and {}), the oldest queue {}",
             self.radius, self.mask, self.reads.0, self.reads.1, self.read_bytes.0, self.read_bytes.1, self.oldest_queue
         );
+        if !self.owners.is_empty() {
+            let held = self
+                .owners
+                .iter()
+                .map(|&(owner, looks)| if owner == NO_OWNER { format!("nobody at {looks} looks") } else { format!("thread {owner} at {looks} looks") })
+                .collect::<Vec<_>>();
+            let _ = write!(
+                text,
+                "; the title's read lock, at the looks with a pause of kind 2: {} (depth {} at most)",
+                held.join(", "),
+                self.depth_most
+            );
+        }
         match &self.lacking {
             None => text.push_str("; wanted slots: none read"),
             Some(still) => {
@@ -488,6 +574,8 @@ fn sample(reader: &mut crate::pool_watch::Reader, base: usize, wall: f64, slots:
         reads: reader.dword(base + READS)?,
         read_bytes: reader.pointer(base + READ_BYTES)? as u64,
         oldest_queue: byte(reader, OLDEST_QUEUE)?,
+        owner: (reader.pointer(base + READ_LOCK)? as u64 >> 32) as u32,
+        depth: reader.dword(base + READ_LOCK_DEPTH)?,
         slots: Vec::new(),
     };
     if slots || now.flagged() {
@@ -508,6 +596,138 @@ fn sample(reader: &mut crate::pool_watch::Reader, base: usize, wall: f64, slots:
         }
     }
     Some(now)
+}
+
+/// Where a thread of this process stands: it is stopped, its registers are
+/// read and its stack walked into a buffer made before the stop, and it is
+/// let go: at every way out after the stop. Nothing between the stop and
+/// the letting go allocates, logs or takes a lock the thread could hold
+/// (but the unwinder's own). As `stacks::frames_of` (a debugging build's),
+/// which is tested there.
+#[cfg(windows)]
+fn stopped_frames(thread: usize) -> Vec<u64> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    /// `THREAD_BASIC_INFORMATION`.
+    #[repr(C)]
+    struct BasicInfo {
+        exit_status: i32,
+        teb: *const usize,
+        client_id: [usize; 2],
+        affinity: usize,
+        priority: i32,
+        base_priority: i32,
+    }
+    let thread = thread as windows_sys::Win32::Foundation::HANDLE;
+    let mut frames = Vec::with_capacity(crate::crash::MAX_FRAMES);
+    let mut info = BasicInfo { exit_status: 0, teb: std::ptr::null(), client_id: [0; 2], affinity: 0, priority: 0, base_priority: 0 };
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = crate::crash::Aligned16(unsafe { std::mem::zeroed() });
+    context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // SAFETY: a thread of this process that is not this one; stopped first
+    // (a running thread may end and free its TEB between the query and the
+    // read), and let go at every way out below.
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return frames;
+        }
+        let status =
+            NtQueryInformationThread(thread, ThreadBasicInformation, (&raw mut info).cast(), size_of::<BasicInfo>() as u32, std::ptr::null_mut());
+        if status == 0 && !info.teb.is_null() {
+            // (The TEB's NT_TIB holds the stack's base at +8 and its limit at +0x10.)
+            let (high, low) = (info.teb.add(1).read(), info.teb.add(2).read());
+            if GetThreadContext(thread, &mut context.0) != 0 {
+                crate::crash::unwind_into(context.0, low, high, &mut frames);
+            }
+        }
+        ResumeThread(thread);
+    }
+    frames
+}
+
+/// The process's threads, with a handle to each for its times.
+#[cfg(windows)]
+#[derive(Default)]
+struct Threads {
+    handles: std::collections::HashMap<u32, usize>,
+    /// Handles with the right to stop a thread and read its registers.
+    stops: std::collections::HashMap<u32, usize>,
+}
+
+#[cfg(windows)]
+impl Threads {
+    /// A handle to stop the thread numbered `thread` by, if that is a
+    /// thread of this process the list knows, and not the watch's own.
+    fn to_stop(&mut self, thread: u32) -> Option<usize> {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain calls; a thread's number of this process, null if refused.
+        unsafe {
+            if !self.handles.contains_key(&thread) || thread == GetCurrentThreadId() {
+                return None;
+            }
+            let handle = *self.stops.entry(thread).or_insert_with(|| {
+                OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, thread) as usize
+            });
+            (handle != 0).then_some(handle)
+        }
+    }
+
+    /// Looks for threads not known yet.
+    fn list(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        // SAFETY: plain calls; the entry is ours, with its size set; the snapshot is closed.
+        unsafe {
+            let (process, snapshot) = (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+            if snapshot == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == process && !self.handles.contains_key(&entry.th32ThreadID) {
+                    let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID) as usize;
+                    if handle != 0 {
+                        self.handles.insert(entry.th32ThreadID, handle);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+    }
+
+    /// Each thread's priority and processor time so far (100 ns); a thread
+    /// that has ended is forgotten.
+    fn times(&mut self) -> std::collections::HashMap<u32, (i32, u64)> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{GetThreadPriority, GetThreadTimes};
+        let mut times = std::collections::HashMap::new();
+        self.handles.retain(|&thread, &mut handle| {
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+            let whole = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            // SAFETY: a handle of ours to a thread, and four words of ours.
+            let ok = unsafe { GetThreadTimes(handle as _, &mut made, &mut ended, &mut kernel, &mut user) } != 0;
+            if ok && whole(ended) == 0 {
+                // SAFETY: as above.
+                times.insert(thread, (unsafe { GetThreadPriority(handle as _) }, whole(kernel) + whole(user)));
+                true
+            } else {
+                // SAFETY: our handle, closed once.
+                unsafe { CloseHandle(handle as _) };
+                false
+            }
+        });
+        times
+    }
 }
 
 /// The switch at the title's start: the line to print, `None` when the
@@ -531,6 +751,11 @@ pub fn at_start(value: Option<&str>, build: &str, base: usize, size: u32) -> Opt
         let mut tracker = Tracker::default();
         let start = std::time::Instant::now();
         let (mut forgot, mut summed, mut told) = (0u64, 0u64, (0u32, 0u32));
+        let mut threads = Threads::default();
+        let mut readings: std::collections::VecDeque<(f64, std::collections::HashMap<u32, (i32, u64)>)> = Default::default();
+        let (mut pending, mut listed): (Vec<(u32, f64, f64)>, f64) = (Vec::new(), 0.);
+        let mut shots: Vec<(f64, u32, Vec<u64>)> = Vec::with_capacity(SHOTS);
+        let (mut shot_at, mut unknown, mut stood) = (0f64, None::<u32>, std::time::Duration::ZERO);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(PERIOD_MS));
             let wall = start.elapsed();
@@ -539,8 +764,77 @@ pub fn at_start(value: Option<&str>, build: &str, base: usize, size: u32) -> Opt
                 reader.forget();
             }
             let Some(now) = sample(&mut reader, base, wall.as_secs_f64(), tracker.wants_slots()) else { continue };
+            let at = wall.as_secs_f64();
             if let Some(line) = tracker.look(&now) {
                 tracing::info!("{line}");
+                if let Some((began, ended)) = tracker.ended.take() {
+                    pending.push((tracker.said.0, began, ended));
+                }
+                // The looks at the read lock owner's stack, said now (the
+                // thread runs; naming an address may take a lock).
+                let number = tracker.said.0;
+                for (ms, owner, frames) in shots.drain(..) {
+                    let places = frames.iter().map(|&pc| crate::crash::locate(pc as usize)).collect::<Vec<_>>();
+                    tracing::info!("pause watch: pause {number} read lock owner: thread {owner} at +{ms:.0} ms: {}", places.join(" < "));
+                }
+                if let Some(owner) = unknown.take() {
+                    tracing::info!("pause watch: pause {number} read lock owner: {owner} is not the number of a thread of this process as the system has them: its stack was not looked at");
+                }
+                if !stood.is_zero() {
+                    tracing::info!("pause watch: pause {number} read lock owner: the looks at its stack stopped it for {:.2} ms in all", stood.as_secs_f64() * 1e3);
+                    stood = std::time::Duration::ZERO;
+                }
+            } else if tracker.pause.is_none() {
+                // (A pause too short to say: its looks go with it.)
+                shots.clear();
+                (unknown, stood) = (None, std::time::Duration::ZERO);
+            }
+            // Where the owner of the title's read lock stands: in a pause
+            // with a system pause of kind 2, not in its first tenth of a
+            // second, a few looks at that thread's stack. The thread is
+            // stopped only while its registers are read and its stack
+            // walked into a buffer made beforehand (`stacks::frames_of`);
+            // nothing is said or allocated meanwhile.
+            if let Some(began) = tracker.pause.as_ref().map(|pause| pause.began) {
+                let due = shots.len() < SHOTS && at - began >= SHOTS_APART && at - shot_at >= SHOTS_APART;
+                if due && now.system & 2 != 0 && now.owner != NO_OWNER {
+                    shot_at = at;
+                    match threads.to_stop(now.owner) {
+                        Some(handle) => {
+                            let before = std::time::Instant::now();
+                            let frames = stopped_frames(handle);
+                            stood += before.elapsed();
+                            shots.push(((at - began) * 1e3, now.owner, frames));
+                        }
+                        None => unknown = Some(now.owner),
+                    }
+                }
+            }
+            // The threads' processor times, four times a second (the list
+            // of threads looked at again every 5 s); a pause's line once
+            // there is a reading after its end.
+            if readings.back().is_none_or(|(then, _)| at - then >= THREADS_EVERY) {
+                if at - listed >= 5. || readings.is_empty() {
+                    listed = at;
+                    threads.list();
+                }
+                readings.push_back((at, threads.times()));
+                if readings.len() > 64 {
+                    readings.pop_front();
+                }
+                let (_, after) = readings.back().expect("just pushed");
+                pending.retain(|&(number, began, ended)| {
+                    if ended > at {
+                        return true;
+                    }
+                    let (from, before) = readings.iter().rev().find(|(then, _)| *then <= began).unwrap_or(&readings[0]);
+                    let rows = after
+                        .iter()
+                        .map(|(&thread, &(priority, cpu))| (thread, priority, cpu.saturating_sub(before.get(&thread).map_or(0, |b| b.1))))
+                        .collect();
+                    tracing::info!("{}", threads_line(number, ended - began, at - from, rows));
+                    false
+                });
             }
             if wall.as_secs() / 60 != summed {
                 summed = wall.as_secs() / 60;
@@ -680,6 +974,17 @@ mod tests {
             })
             .collect();
         assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// The threads' line: the most processor time first, and those at the
+    /// title's idle priority apart.
+    #[test]
+    fn the_threads_line_names_the_busiest_and_the_idle_ones() {
+        let rows = vec![(556, 0, 9_000_000), (31, IDLE, 20_000), (40, IDLE, 0), (7, 2, 4_000_000), (9, 0, 0)];
+        assert_eq!(
+            threads_line(3, 1.167, 1.5, rows),
+            "pause watch: pause 3 threads: processor time over 1500 ms around the pause of 1167 ms (5 threads, 1302 ms in all, 0.87 cores); the most: 556 p0 900 ms, 7 p2 400 ms, 31 p-15 2 ms; at priority -15: 2 threads, 2 ms in all: 31 p-15 2 ms, 40 p-15 0 ms"
+        );
     }
 
     /// One frame with a flag is counted, not said.
