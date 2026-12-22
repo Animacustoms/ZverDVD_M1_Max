@@ -6,11 +6,15 @@
 //! there `WINMAC_PAGER_ARENA`; sha256 of the source file 508de3cfa014ed1b...).
 //! The file is the source's, taken whole, with these differences, each
 //! marked "ours" where it stands:
-//! - This is step 1 of the port: the allocator stands by itself. Nothing
-//!   in the title calls it yet, and [`commit_step`] and [`decommit_step`],
-//!   which make a step memory and give it back, are not here yet: they
-//!   refuse (the tests count steps instead, as the source's do). They and
-//!   the frame line's use come with step 3.
+//! - Nothing in the title calls the allocator until the port's step 5
+//!   places its replacements; until then only its shadow runs ([`shadow`],
+//!   `=check`).
+//! - A step left empty goes back after [`idle`], 30 s unless asked for
+//!   otherwise, where the source waits 2 s; and a step made memory is said
+//!   ([`step_made`]: how long it took, the thread, the frame).
+//! - The arena is both of the title's windows, as the source's default:
+//!   no second window is ever given to [`open`], and the code for one is
+//!   the source's, kept and not reached.
 //! - The source's budget "adjusted for memory headroom" (its governor's)
 //!   is left out: this runtime has no governor, and the budget stays the
 //!   title's or the one asked for at launch.
@@ -186,6 +190,22 @@ static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
 /// size (the arena is its whole 64 KiB pages).
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+/// ours (a review's condition for the replacement): whether the runtime
+/// must refuse to show pool pages at `at`, because it lies in the arena:
+/// there is no pool, the replaced functions ask for no such mapping, and
+/// one over a step's own memory would leave the step's bytes behind. Said
+/// (`what`: who asked), the first 16 times.
+pub fn refuses_pages_at(at: usize, what: &str) -> bool {
+    if !on() || !in_arena(at, 1) {
+        return false;
+    }
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!("pager arena: {what} asked to show pool pages at {at:#x}, in the arena: refused (the arena's memory is its steps')");
+    }
+    true
+}
 
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
@@ -528,6 +548,31 @@ struct State {
     counted: u64,
 }
 
+/// ours (the port's step 7; a review's condition for the replacement):
+/// `[at, at + len)` of the arena, handed out till now, goes back to the
+/// free ones: every tracker of the write watch that holds a copy of those
+/// pages is marked changed (`watch::notify_written`: no guard opened, no
+/// `BUILDING`).
+///
+/// Why: with the title's own pager a block's address changed with every
+/// hand-out, and the remap told the watch; here a block's address stands
+/// while its step does, and nothing tells of the next resource's bytes at
+/// the same address but the title's own writes through a guard and the
+/// storage reads. This takes the remap's place.
+///
+/// Called with the allocator's lock held, after the range has left what is
+/// handed out and before it can be handed out again: a later hand-out and
+/// a read into it cannot come before the mark. (The watch's lock is taken
+/// under the allocator's; the watch never calls the allocator under its
+/// own.) Only where the allocator stands in the pager's place: the shadow
+/// of `=check` hands out addresses that are no memory.
+fn told_written(at: usize, len: usize) {
+    if on() {
+        crate::watch::notify_written(at, len);
+        add(WRITTEN_TOLD, 1);
+    }
+}
+
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
     resting: &mut Vec<(u32, usize, u32)>,
@@ -620,6 +665,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
+            told_written(self.address(page), committed as usize * PAGE);
             self.decommit(page, committed);
             self.free(page, order);
         }
@@ -638,6 +684,8 @@ impl State {
         });
         self.resting = resting;
         for (page, order, committed) in done {
+            // (ours: told at the block's real release, not when it began to rest.)
+            told_written(self.address(page), committed as usize * PAGE);
             self.decommit(page, committed);
             self.free(page, order);
         }
@@ -906,7 +954,9 @@ impl State {
             return (false, None);
         }
         s.used &= !mask;
-        // (ours: as at a block's end, nothing to tell.)
+        // (ours: the slots given back, the tail of a trim among them, are told to the write watch as a
+        // block is: [`told_written`]. The source's notice to its ray-tracing structures has nothing to tell here.)
+        told_written(address, n as usize * SLOT);
         if s.used != 0 {
             let run = longest_free(s.used).1;
             let gpu = s.gpu;
@@ -1265,6 +1315,39 @@ pub unsafe fn free_map(map: *mut u8) {
     notify_freed(freed_budget, freed_slots);
 }
 
+/// ours (a review of 22 December read it in the image): the title's inner
+/// release of one block, `size` bytes at `at`, which functions of the
+/// title's that are not replaced call round the map's release. Where `at`
+/// lies in the arena the block is the allocator's, and is given back here
+/// as a map of that one chunk (`true`: the title's own function must not
+/// run for it: its tables hold no such block). Else `false`: the title's.
+///
+/// The run w6 saw none in 158 816 hand-outs; each is counted and the first
+/// eight are said.
+pub fn inner_release(at: usize, size: u64) -> bool {
+    if !on() || !in_arena(at, 1) {
+        return false;
+    }
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    add(INNER_RELEASES, 1);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::warn!("pager arena: the title's inner release of a block of {size} bytes at {at:#x}, in the arena: given back to the allocator");
+    }
+    // Which half it is of: a block's kind as it was handed out; a small page's.
+    let gpu = state().as_ref().is_some_and(|st| {
+        st.page_of(at).is_some_and(|page| {
+            st.blocks.get(&page).map(|b| b.kind == Kind::Gpu).or(st.small.get(&page).map(|s| s.gpu)).unwrap_or(false)
+        })
+    });
+    let mut one = [0u8; 16 + 24];
+    one[usize::from(gpu)] = 1;
+    one[24..32].copy_from_slice(&(at as u64).to_le_bytes());
+    one[32..40].copy_from_slice(&size.to_le_bytes());
+    // SAFETY: a map of the title's shape with one chunk, ours for the call.
+    unsafe { free_map(one.as_mut_ptr()) };
+    true
+}
+
 /// [`free_map`] with the title's lock taken.
 unsafe fn free_map_locked(map: *mut u8, t: Locked) -> (bool, FreedSlots) {
     // SAFETY: the map's header, by the contract.
@@ -1402,11 +1485,15 @@ const DECOMMITS: usize = 23;
 const SYSTEM_NS: usize = 24;
 /// Asks whether a storage read writes a block ([`State::written`]).
 const IN_FLIGHT_ASKS: usize = 25;
+/// ours: ranges given back that were told to the write watch ([`told_written`]).
+const WRITTEN_TOLD: usize = 26;
 /// The bytes asked for by the hand-outs refused for the budget and for room
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// ours: the title's inner releases of a block at an arena address ([`inner_release`]).
+const INNER_RELEASES: usize = 29;
+const COUNTS: usize = 30;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1541,7 +1628,8 @@ fn title_use() -> (u64, u64) {
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
-    if ARENA[1].load(Relaxed) == 0 {
+    // (ours: and not for the shadow of `=check`, whose arena is no memory and which has no title's table.)
+    if ARENA[1].load(Relaxed) == 0 || !on() {
         return;
     }
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
@@ -1577,8 +1665,6 @@ pub(crate) fn line(frames: f64) {
                 if step.live == 0 {
                     steps[2 + gpu] += 1;
                 }
-                // (ours, until step 2 of the port: whether a step of the CPU's half is resident is
-                // the Metal side's `step_waits`, which is not here yet; counted as none.)
                 if gpu == 0 && !step_waits(s.step_range(i).0) {
                     steps[4] += 1;
                 }
@@ -1598,6 +1684,7 @@ pub(crate) fn line(frames: f64) {
          committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
          GPU's half ({} empty), {:.0} MB in all; \
          since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
+         ranges given back and told to the write watch {:.1} a frame, the title's inner releases of a block taken {:.2} a frame; \
          broken invariants since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
@@ -1629,6 +1716,8 @@ pub(crate) fn line(frames: f64) {
         n[COMMITS],
         n[DECOMMITS],
         n[SYSTEM_NS] as f64 / 1e6,
+        c[WRITTEN_TOLD],
+        c[INNER_RELEASES],
         BREACHES.load(Relaxed),
     );
 }
@@ -1741,7 +1830,8 @@ fn reaper() {
         if IDLE_STEPS.load(Relaxed) == 0 {
             continue;
         }
-        let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
+        // (ours: the source's `IDLE`, 2 s, is `idle()` here: 30 s unless asked for otherwise.)
+        let Some(before) = std::time::Instant::now().checked_sub(idle()) else { continue };
         let started = std::time::Instant::now();
         let batch = state().as_mut().map(|s| s.collect_reap(before));
         let Some((due, decommitter)) = batch else { continue };
@@ -1769,7 +1859,6 @@ static WINDOW_B: AtomicUsize = AtomicUsize::new(0);
 
 /// mac: where the step at `at` is shown in the GPU window, if that is a
 /// reservation of its own.
-#[cfg(any())] // ours: with step 3 of the port (see the module's notes).
 fn in_window_b(at: usize) -> Option<usize> {
     let b = WINDOW_B.load(Relaxed);
     (b != 0).then(|| b + (at - ARENA[0].load(Relaxed)))
@@ -1777,35 +1866,47 @@ fn in_window_b(at: usize) -> Option<usize> {
 
 /// mac: the Metal buffers whose pages the committed steps of the GPU's half
 /// show, by the step's address.
-#[cfg(any())] // ours: with step 3 of the port.
 static HEAPS: Mutex<BTreeMap<usize, crate::alias::MetalPhysicalHeap>> = Mutex::new(BTreeMap::new());
 
-/// ours, until step 3 of the port: a step cannot be made memory yet, so a
-/// hand-out that needs a new one is refused (said once). The source's
-/// function follows, not compiled.
-fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
-        tracing::error!(
+/// ours: how long a step stands with no page handed out before it goes
+/// back to the system: `VICTORY_PAGER_ARENA_IDLE` seconds (1 to 3600), 30
+/// unset. The source's is 2 s ([`IDLE`]); on the motorway steps emptied and
+/// filled again within seconds would be given back and made anew (a
+/// review's estimate), and making a step of the GPU's half is a Metal
+/// buffer of 32 MiB made, wired and shown.
+fn idle() -> Duration {
+    static IDLE_ASKED: OnceLock<Duration> = OnceLock::new();
+    *IDLE_ASKED.get_or_init(|| {
+        let asked = std::env::var("VICTORY_PAGER_ARENA_IDLE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (1..=3600).contains(s));
+        let seconds = asked.unwrap_or(30);
+        tracing::info!(seconds, "streamed memory: a step of the arena left empty goes back to the system after this long (VICTORY_PAGER_ARENA_IDLE)");
+        Duration::from_secs(seconds)
+    })
+}
+
+/// ours: a step was made memory: said, the first [`STEPS_SAID`] of them in
+/// full (how long it took, on which thread, at which frame), for what a
+/// step costs where it falls.
+fn step_made(at: usize, len: usize, gpu: bool, started: std::time::Instant) {
+    const STEPS_SAID: usize = 64;
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    if SAID.fetch_add(1, Relaxed) < STEPS_SAID {
+        tracing::info!(
             at = format_args!("{at:#x}"),
-            len = format_args!("{len:#x}"),
+            mb = len >> 20,
             gpu,
-            "streamed memory: a step of the arena cannot be made memory in this build (the port's step 3 is not in); the hand-out is refused"
+            ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1e3),
+            thread = shadow::this_thread(),
+            frame = crate::frame::number(),
+            "streamed memory: a step of the arena made memory"
         );
     }
-    false
 }
 
-/// ours, until step 3 of the port: nothing was made memory, so nothing goes back.
-fn decommit_step(_at: usize, _len: usize) -> bool {
-    false
-}
-
-/// ours, until step 2 of the port: whether the wrap of the CPU's step at
-/// `at` still waits to be resident (the Metal side's question; `true`: no
-/// step counts as resident).
-fn step_waits(_at: usize) -> bool {
-    true
+/// Whether the wrap of the CPU's step at `at` still waits to be resident
+/// (the Metal side's question, `metal::memory::step_waits`).
+fn step_waits(at: usize) -> bool {
+    crate::metal::memory::step_waits(at)
 }
 
 /// mac: makes the step `[at, at + len)` of the arena memory the title and
@@ -1823,7 +1924,6 @@ fn step_waits(_at: usize) -> bool {
 /// One of the CPU's half: its pages committed (they are, in a direct
 /// reservation) and wrapped, not resident until something hands it to GPU
 /// work, which most never are.
-#[cfg(any())] // ours: with step 3 of the port.
 fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     let started = std::time::Instant::now();
@@ -1861,11 +1961,15 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
             }
             crate::watch::title_memory_remapped(b, len);
             crate::metal::memory::wrap_slice(b, len, handle, offset, gpu_at);
-            let twice: Vec<(usize, Vec<usize>)> = (0..len / PAGE).map(|i| (b + i * PAGE, vec![at + i * PAGE])).collect();
-            crate::watch::title_memory_aliased_many(&twice);
+            // (ours: the source tells the watch of all the pages at once; here a page at a time. Not
+            // reached while the arena is both windows: `open` is given no second one.)
+            for i in 0..len / PAGE {
+                crate::watch::title_memory_aliased(b + i * PAGE, &[at + i * PAGE]);
+            }
         }
         HEAPS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, heap);
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        step_made(at, len, gpu, started);
         return true;
     }
     if !direct {
@@ -1883,6 +1987,7 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
     }
     crate::metal::memory::wrap_step(at, len, !gpu);
     add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+    step_made(at, len, gpu, started);
     true
 }
 
@@ -1893,7 +1998,6 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
 /// is past it. One of the title's own pages: its wrap goes (after the GPU's
 /// work that names it), then its pages. False if the host refused (said):
 /// it stays as it is.
-#[cfg(any())] // ours: with step 3 of the port.
 fn decommit_step(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
     let heap = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
@@ -1995,7 +2099,9 @@ pub mod shadow {
         pub(super) const PHYSICAL_IN_A: usize = 19;
         /// The title's inner release of a block called from outside the map's allocation and release.
         pub(super) const INNER: usize = 20;
-        pub(super) const COUNT: usize = 21;
+        /// Releases with another size than handed out whose two sizes the allocator would size differently.
+        pub(super) const RESIZED_ACROSS: usize = 21;
+        pub(super) const COUNT: usize = 22;
     }
     /// Since the start (the line gives the totals).
     static N: [AtomicU64; n::COUNT] = [const { AtomicU64::new(0) }; n::COUNT];
@@ -2299,6 +2405,17 @@ pub mod shadow {
             let mine = match shadow.live.get(&at).copied() {
                 Some((mine, had, _)) => {
                     if had != size {
+                        // (The run w6: 3 158 releases 8 bytes smaller than handed out. One that crosses
+                        // a border the allocator sizes by would give back another block than it gave.)
+                        if round64k(size) != round64k(had) || (size >= BIG) != (had >= BIG) {
+                            differs(
+                                n::RESIZED_ACROSS,
+                                format_args!(
+                                    "a release of chunk {i} of {count} at {at:#x} with {size} bytes, handed out with {had}: the two sizes lie on \
+                                     two sides of a 64 KiB border or of 61 442 bytes"
+                                ),
+                            );
+                        }
                         differs(
                             n::RESIZED,
                             format_args!("a release of chunk {i} of {count} at {at:#x} with {size} bytes, which was handed out with {had}"),
@@ -2383,7 +2500,7 @@ pub mod shadow {
             "pager check (since the start): maps asked {}, chunks handed out {}; refused by the title's pager {}, by ours {}, by one and not \
              the other {}; hand-outs of the title's not of our shapes {}, over another standing {}; maps at which the two used counts grew \
              differently {}; releases {} (with a trim {}), of chunks not seen handed out {}, of a part of a chunk that stands {} at its end \
-             and {} not at its end ({} of them of a block's, not given to ours), with another size than handed out {}, that broke an \
+             and {} not at its end ({} of them of a block's, not given to ours), with another size than handed out {} ({} of them across a border of 64 KiB or of 61 442 bytes), that broke an \
              invariant of ours {}; physical chunks named by an address in window A {}; the title's inner releases of a \
              block from outside a map's allocation and release {}; ours now: \
              {:.1} MB in use, {} chunks standing, {} steps of 32 MiB made and {} given back (ours does not see the title's releases of \
@@ -2404,6 +2521,7 @@ pub mod shadow {
             c(n::MIDDLES),
             c(n::BLOCK_PARTS),
             c(n::RESIZED),
+            c(n::RESIZED_ACROSS),
             c(n::BREACHED),
             c(n::PHYSICAL_IN_A),
             c(n::INNER),

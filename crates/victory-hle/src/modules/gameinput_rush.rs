@@ -100,6 +100,8 @@ pub(super) struct Rush {
     wait_line_at: Option<u64>,
     /// The scenario's short presses going on, one a watched control ([`WATCHED`]).
     presses: [Option<Press>; 3],
+    /// `VICTORY_RUSH_PRESS_HOLD=1`: the presses kept down for the title's reading.
+    held: Held,
 }
 
 /// The controls whose presses are short in the scenario: the D-pad's right
@@ -193,6 +195,82 @@ fn said(what: &str, press: Press, now: u64) -> Option<String> {
     })
 }
 
+/// `VICTORY_RUSH_PRESS_HOLD=1` (off unless set): a press of the scenario's
+/// that the scenario lets go before any gamepad reading of the title's
+/// carried it stays down till one does, at most [`Held::LIMIT`] from the
+/// press's begin. One rule for every button and both triggers.
+///
+/// Why (the run w6 of 22 December): the detonation's press was 44 ms long
+/// with frames of 62 ms; the title takes a reading once a frame, read the
+/// press 0 times, and the charges did not go off. The scenario's presses
+/// are as long as its script ticks make them, and the source's title read
+/// them at frames a third as long.
+///
+/// Nothing else of the scenario changes: what is pressed, when and in what
+/// order is its own; a press the title has read is let go when the scenario
+/// lets it go.
+#[derive(Default)]
+struct Held {
+    /// What the last poll gave the title as down: the buttons' bits, and the triggers as bits 30 (left) and 31 (right).
+    out: u32,
+    /// Of those, the ones a reading of the title's has carried since they went down.
+    read: u32,
+    /// When each went down (us).
+    since: [u64; 32],
+    /// Presses kept down past the scenario's letting go, so far.
+    kept: u64,
+    /// The ones kept down at the last poll.
+    keeping: u32,
+}
+
+impl Held {
+    /// The longest a press stays down from its begin when no reading carried it (us).
+    const LIMIT: u64 = 200_000;
+    const LEFT_TRIGGER: u32 = 1 << 30;
+    const RIGHT_TRIGGER: u32 = 1 << 31;
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_RUSH_PRESS_HOLD").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// What is down at this poll: `want` (the scenario's) and what of the
+    /// last poll's is kept: let go by the scenario, not yet carried by a
+    /// reading, and less than the limit from its begin.
+    fn poll(&mut self, now: u64, want: u32) -> u32 {
+        let mut kept = 0;
+        for bit in 0..32 {
+            let mask = 1u32 << bit;
+            if want & mask != 0 {
+                if self.out & mask == 0 {
+                    self.since[bit] = now;
+                    self.read &= !mask;
+                }
+            } else if self.out & mask != 0 && self.read & mask == 0 && now.saturating_sub(self.since[bit]) < Self::LIMIT {
+                kept |= mask;
+            }
+        }
+        let newly = kept & !self.keeping;
+        self.keeping = kept;
+        if newly != 0 {
+            self.kept += u64::from(newly.count_ones());
+            tracing::info!(
+                "rush: input: a press the scenario let go before any reading of the title's carried it stays down till one does, {} ms from its begin at most (VICTORY_RUSH_PRESS_HOLD=1): controls {newly:#x} (bits of the pad's buttons; 30 and 31 the triggers); {} so far",
+                Self::LIMIT / 1000,
+                self.kept
+            );
+        }
+        self.out = want | kept;
+        self.read &= self.out;
+        self.out
+    }
+
+    /// A gamepad reading of the title's: it carries what the last poll gave as down.
+    fn title_read(&mut self) {
+        self.read |= self.out;
+    }
+}
+
 /// Whether `VICTORY_RUSH_EXIT=1` asks for the process to end with the scenario.
 fn exit_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -256,11 +334,28 @@ impl Rush {
                     return None;
                 }
                 self.real += u64::from(real);
-                self.watch(now, [pad.buttons & DPAD_RIGHT != 0, pad.right_trigger > 0.5, pad.buttons & PAD_X != 0]);
+                // mac (`VICTORY_RUSH_PRESS_HOLD=1`; without it the pad is the scenario's as it is):
+                // a press let go before the title read it stays down till it does ([`Held`]).
+                let (mut buttons, mut left_trigger, mut right_trigger) = (pad.buttons, pad.left_trigger, pad.right_trigger);
+                if Held::on() {
+                    let triggers = Held::LEFT_TRIGGER | Held::RIGHT_TRIGGER;
+                    let want = pad.buttons & !triggers
+                        | if pad.left_trigger > 0.5 { Held::LEFT_TRIGGER } else { 0 }
+                        | if pad.right_trigger > 0.5 { Held::RIGHT_TRIGGER } else { 0 };
+                    let kept = self.held.poll(now, want) & !want;
+                    buttons |= kept & !triggers;
+                    if kept & Held::LEFT_TRIGGER != 0 {
+                        left_trigger = 1.;
+                    }
+                    if kept & Held::RIGHT_TRIGGER != 0 {
+                        right_trigger = 1.;
+                    }
+                }
+                self.watch(now, [buttons & DPAD_RIGHT != 0, right_trigger > 0.5, buttons & PAD_X != 0]);
                 Some(PadState {
-                    buttons: pad.buttons,
-                    left_trigger: pad.left_trigger,
-                    right_trigger: pad.right_trigger,
+                    buttons,
+                    left_trigger,
+                    right_trigger,
                     left_x: pad.left_x,
                     left_y: pad.left_y,
                     right_x: pad.right_x,
@@ -335,6 +430,7 @@ impl Rush {
     /// The title takes a gamepad reading (`current_reading`): counted for
     /// the presses that are down in the newest reading of ours.
     pub(super) fn title_read(&mut self, now: u64) {
+        self.held.title_read();
         for press in self.presses.iter_mut().flatten() {
             press.reads += 1;
             press.first_read.get_or_insert(now);
@@ -461,6 +557,45 @@ mod tests {
         rush.title_read(260 * ms);
         assert!(rush.presses.iter().all(Option::is_none));
         assert_eq!(said(WATCHED[0], press, 100 * ms + SHORT + 1), None);
+    }
+
+    /// The run w6 of 22 December: a press 44 ms long between two readings
+    /// of the title's 62 ms apart. It stays down till a reading carries it,
+    /// then goes; one no reading carries goes at the limit; one the title
+    /// read while the scenario held it goes when the scenario lets go.
+    #[test]
+    fn a_press_let_go_unread_stays_down_till_the_title_reads_it() {
+        let ms = 1_000;
+        let (right, trigger) = (DPAD_RIGHT, Held::RIGHT_TRIGGER);
+        let mut held = Held::default();
+        held.title_read();
+        assert_eq!(held.poll(10 * ms, right), right);
+        assert_eq!(held.poll(50 * ms, right), right);
+        // Let go at 54 ms, unread: kept.
+        assert_eq!(held.poll(58 * ms, 0), right);
+        assert_eq!(held.poll(66 * ms, 0), right);
+        held.title_read();
+        // Read: gone at the next poll, and not back.
+        assert_eq!(held.poll(74 * ms, 0), 0);
+        assert_eq!(held.poll(82 * ms, 0), 0);
+        assert_eq!(held.kept, 1);
+        // No reading at all: gone 200 ms from its begin.
+        assert_eq!(held.poll(300 * ms, trigger), trigger);
+        assert_eq!(held.poll(308 * ms, 0), trigger);
+        assert_eq!(held.poll(499 * ms, 0), trigger);
+        assert_eq!(held.poll(500 * ms, 0), 0);
+        // Read while the scenario held it: gone when let go; another control beside it is its own.
+        assert_eq!(held.poll(600 * ms, right | PAD_X), right | PAD_X);
+        held.title_read();
+        assert_eq!(held.poll(608 * ms, PAD_X), PAD_X);
+        assert_eq!(held.poll(616 * ms, 0), 0);
+        // Pressed again after a kept press: a new press, unread.
+        assert_eq!(held.poll(700 * ms, right), right);
+        assert_eq!(held.poll(708 * ms, 0), right);
+        assert_eq!(held.poll(716 * ms, right), right);
+        held.title_read();
+        assert_eq!(held.poll(724 * ms, 0), 0);
+        assert_eq!(held.kept, 3);
     }
 
     /// Without the scenario installed nothing is driven and nothing counted.
