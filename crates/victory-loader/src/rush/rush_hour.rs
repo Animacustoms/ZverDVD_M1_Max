@@ -59,11 +59,11 @@ const HOLD_MOST: f32 = 6.;
 const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
 const HOLD_MOST_OF: [f32; 4] = [HOLD_MOST, 8., 1.5, 1.5];
-const HOLD_FOR: [&str; 4] = ["the boarding", "the C4 charges", "the pistol or an explosion", "the first charge's place"];
+const HOLD_FOR: [&str; 4] = ["the boarding", "the C4 charges", "the pistol", "the first charge's place"];
 const HOLD_WHY: [&str; 4] = [
     "the player is not in the car yet",
     "the title has not counted the C4 charges yet",
-    "the pistol is not in the hand or not reloading yet, or an explosion has not come yet",
+    "the pistol is not in the hand with its clip read yet",
     "the player has not come to the first charge's point yet",
 ];
 
