@@ -323,6 +323,23 @@ fn rain(n: &Natives<'_>, value: f32) {
     call(n, Native::Rain, &[f(value)], 0);
 }
 
+/// mac: the hour, the weather and the rain of the scenario's start, set as
+/// `Run::prepare` sets them (the same three calls), for the arrival at the
+/// place (`super::State`'s wait). Gives the hour and minute set.
+pub(super) fn start_world(n: &Natives<'_>) -> (u32, u32) {
+    n.set_clock(BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1);
+    n.set_weather(downtown::joaat(BENCHMARK_WEATHER.as_bytes()));
+    rain(n, 0.85);
+    BENCHMARK_CLOCK
+}
+
+/// mac: the hour of the scenario's start alone, set again (the title's
+/// clock goes on through the wait, and the scenario has no native that
+/// reads it or stops it).
+pub(super) fn start_clock(n: &Natives<'_>) {
+    n.set_clock(BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1);
+}
+
 // (mac: seen by `super` for `VICTORY_RUSH=scene`, which sets the densities each frame as a run does.)
 pub(super) fn traffic(n: &Natives<'_>) {
     for native in [

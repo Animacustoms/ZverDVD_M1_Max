@@ -315,6 +315,9 @@ struct State {
     settling: bool,
     /// mac: the line of the camera set at the place is said.
     camera_said: bool,
+    /// mac: when the start's hour was last set at the place (`None`: its
+    /// hour, weather and rain are not set there yet).
+    world_set: Option<Instant>,
 }
 
 /// mac (`VICTORY_RUSH_SETTLE=<seconds>`, 0 to 120; unset: 0, as the source):
@@ -852,6 +855,31 @@ impl State {
                 // the one the count begins with. The player is where the
                 // teleport put him, heading as it set him (its line says so).
                 rush_hour::start_camera(n);
+                // mac: and the hour, the weather and the rain of the scenario's
+                // start are set here, once, at the arrival, not only when the
+                // scenario prepares: the title changed the time of day at the
+                // very start of the test and the first scene's frames were
+                // slower for it (the owner, 22 December). The scenario has no
+                // native that reads the title's clock or stops it, so the hour
+                // is set again every second through the wait: it stays at the
+                // start's minute, and the scenario's own setting of it when it
+                // prepares (the same call, left as it was) moves it by less
+                // than a minute. At the count the clock is where it was before
+                // this change: as long after that last setting.
+                if self.world_set.is_none() {
+                    let (hour, minute) = rush_hour::start_world(n);
+                    self.world_set = Some(now);
+                    tracing::info!(
+                        frame,
+                        hour,
+                        minute,
+                        "rush: the hour, the weather and the rain of the scenario's start are set at the arrival (the hour again every second until \
+                         the scenario prepares, which sets all three once more as before; the title's clock cannot be read from here)"
+                    );
+                } else if self.world_set.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+                    rush_hour::start_clock(n);
+                    self.world_set = Some(now);
+                }
                 if !self.camera_said {
                     self.camera_said = true;
                     let heading = n.player_heading();
