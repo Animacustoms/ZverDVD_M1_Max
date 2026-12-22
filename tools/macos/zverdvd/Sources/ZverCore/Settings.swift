@@ -8,8 +8,9 @@ public struct Settings: Codable, Equatable, Sendable {
     public var language: String = "system"
     /// series-s (the scripts' default, not passed) or series-x (VICTORY_CONSOLE=series-x).
     public var console: String = "series-s"
-    /// forjavi-play.sh's profile.
-    public var profile: String = "recomendado"
+    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3.0, 22 December 2026: before it one of four
+    /// could be chosen); the field stays so that older settings still load, and what they chose is not kept.
+    public var profile: String = ScriptProfile.name
     /// VICTORY_OUTPUT; empty: the script's profile's.
     public var output: String = ""
     /// VICTORY_UI_SIZE; empty: the script's profile's.
@@ -53,7 +54,8 @@ public struct Settings: Codable, Equatable, Sendable {
         repoRoot = try c.decodeIfPresent(String.self, forKey: .repoRoot) ?? d.repoRoot
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? d.language
         console = try c.decodeIfPresent(String.self, forKey: .console) ?? d.console
-        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? d.profile
+        // (One profile: whichever of the four an older launcher saved, it is zverdvd now.)
+        profile = d.profile
         output = try c.decodeIfPresent(String.self, forKey: .output) ?? d.output
         uiSize = try c.decodeIfPresent(String.self, forKey: .uiSize) ?? d.uiSize
         renderSize = try c.decodeIfPresent(String.self, forKey: .renderSize) ?? d.renderSize
@@ -151,8 +153,11 @@ public enum EnvBuilder {
         if s.dualSense {
             for (k, v) in dualSense where env[k] == nil { env[k] = v }
         }
-        if !s.output.isEmpty { env["VICTORY_OUTPUT"] = s.output }
-        if !s.uiSize.isEmpty { env["VICTORY_UI_SIZE"] = s.uiSize }
+        // The size of the output and of the interface's layout: both always named, never left to a default
+        // of the scripts (1920x1080 where nothing is chosen, the profile's own; a size set by hand in Advanced
+        // through the flags wins).
+        if env["VICTORY_OUTPUT"] == nil { env["VICTORY_OUTPUT"] = s.output.isEmpty ? defaultSize : s.output }
+        if env["VICTORY_UI_SIZE"] == nil { env["VICTORY_UI_SIZE"] = s.uiSize.isEmpty ? defaultSize : s.uiSize }
         if !s.renderSize.isEmpty, renderSizeOK { env["VICTORY_RENDER_SIZE"] = s.renderSize }
         if !s.mipDrop.isEmpty { env["VICTORY_METAL_TEX_MIP_DROP"] = s.mipDrop }
         if let t = TimeStep.envValue(s.timeStep) { env["VICTORY_TIME_STEP_MAX"] = t }
@@ -166,11 +171,14 @@ public enum EnvBuilder {
         return out
     }
 
-    /// What the DualSense switch sets: the pad itself, its triggers, motors and haptics, the second look for a
-    /// pad, the pad's prompts, and no mouse or automatic driving beside it (the README's line for a DualSense).
+    /// The output and the interface's size where none is chosen: 1080p, as the profile's list has it.
+    public static let defaultSize = "1920x1080"
+
+    /// What the DualSense switch sets: the pad itself, its triggers, motors and haptics. (The second look for a
+    /// pad, the pad's prompts, and no mouse or automatic driving beside it are lines of the profile since
+    /// 0.3.0: the profile is made for a pad.)
     public static let dualSense: [(String, String)] = [
         ("VICTORY_DUALSENSE", "1"), ("VICTORY_DS_TRIGGERS", "1"), ("VICTORY_DS_RUMBLE", "1"), ("VICTORY_DS_HAPTICS", "1"),
-        ("VICTORY_PAD_REARM", "1"), ("VICTORY_PROMPTS", "auto"), ("VICTORY_MOUSE", "0"), ("VICTORY_AUTO_DRIVE", "0"),
     ]
 
     /// The terminal command, in the form the A/B runs are started with (from the repository root).
@@ -182,9 +190,8 @@ public enum EnvBuilder {
         return parts.joined(separator: " ")
     }
 
-    /// What tools/macos/play-main-mac.sh writes into VICTORY_METAL_BUDGET_GB on Macs with 32 GB or less, as it
-    /// would with LC_ALL=C (45% of the memory, one decimal). In a Russian or Portuguese locale the script itself
-    /// writes a comma today (legacy_cleanup.md B1).
+    /// What tools/macos/forjavi-play.sh writes into VICTORY_METAL_BUDGET_GB on Macs with 32 GB or less (45% of
+    /// the memory, one decimal, with a point whatever the locale: the script sets LC_ALL=C for it).
     public static func scriptBudget(memoryBytes: UInt64) -> String? {
         guard memoryBytes > 0, memoryBytes <= 34_359_738_368 else { return nil }
         return String(format: "%.1f", locale: EnvNumber.posix, Double(memoryBytes) / 1_073_741_824 * 0.45)

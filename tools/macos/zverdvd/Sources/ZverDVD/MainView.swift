@@ -65,16 +65,17 @@ struct MainView: View {
                 }
                 Text(t(model.resolution == "720p" ? "main.resolution.note.720" : "main.resolution.note.1080"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(t("main.profile.note", model.settings.profile, model.scriptValues.count))
+                Text(t("main.profile.note", ScriptProfile.name, model.scriptValues.count))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// What the script's profile sets by itself, read from the script: every switch of the set, to be seen.
+    /// What the script sets by itself on this Mac: the profile's list (the file the script reads) and the
+    /// script's rules, every switch with its value, to be seen. A test compares it with a dry run of the script.
     private func profileBox(_ t: Loc) -> some View {
-        GroupBox(t("main.profile.title", model.settings.profile, model.scriptValues.count)) {
+        GroupBox(t("main.profile.title", ScriptProfile.name, model.scriptValues.count)) {
             ScrollView {
                 Text(model.scriptValues.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n"))
                     .font(.system(.caption2, design: .monospaced))
@@ -101,10 +102,6 @@ struct MainView: View {
                 Text(t(model.settings.console == "series-x" ? "console.note.x" : "console.note.s"))
                     .font(.caption).foregroundStyle(model.settings.console == "series-x" ? .orange : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Picker(t("console.profile"), selection: $model.settings.profile) {
-                    ForEach(LauncherModel.profiles, id: \.self) { Text($0).tag($0) }
-                }
-                .help(t("console.profile.help"))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
