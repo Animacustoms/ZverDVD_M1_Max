@@ -4966,26 +4966,40 @@ pub(crate) fn wrap_has_views(wrap_id: u64) -> bool {
 
 /// mac (`VICTORY_UNWRAP_BATCH=1`, its self-check; `BUILDING` held alone): how
 /// many slots of the live heaps still name one of the wraps `ids`, which
-/// [`wrap_gone`] has just been called for (none should).
-pub(crate) fn slots_naming(ids: &[u64]) -> u64 {
+/// [`wrap_gone`] has just been called for (none should). With `empty` each
+/// one found is emptied as [`forget_uses`] empties a slot.
+pub(crate) fn slots_naming(ids: &[u64], empty: bool) -> u64 {
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(_, w)| w.upgrade()).collect()
     };
-    let ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
-    heaps
-        .iter()
-        .map(|h| {
-            h.slot_wraps
-                .iter()
-                .take(h.count as usize)
-                .filter(|w| {
-                    let id = w.load(Ordering::Relaxed);
-                    id != 0 && ids.contains(&id)
-                })
-                .count() as u64
-        })
-        .sum()
+    let ids: std::collections::HashSet<u64, crate::fast_keys::Keys> = ids.iter().copied().collect();
+    let default_stand = stand_in(0).unwrap_or(0);
+    let mut found = 0u64;
+    for h in &heaps {
+        let mut emptied = Vec::new();
+        for slot in 0..h.count as usize {
+            let id = h.slot_wraps[slot].load(Ordering::Relaxed);
+            if id == 0 || !ids.contains(&id) {
+                continue;
+            }
+            found += 1;
+            if empty {
+                h.slot_wraps[slot].store(0, Ordering::Relaxed);
+                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
+                let view = if null_view != 0 { null_view } else { default_stand };
+                // (Under `BUILDING.write()`: no slot's making runs beside it.)
+                h.set(slot as u32, Entry { gpu: pages::null_gpu(false), view, metadata: 0 }, false, None);
+                emptied.push(slot as u32);
+            }
+        }
+        if !emptied.is_empty() {
+            FORGOTTEN.fetch_add(emptied.len() as u64, Ordering::Relaxed);
+            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&emptied);
+        }
+    }
+    found
 }
 
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
@@ -7242,7 +7256,7 @@ mod tests {
         heap.sync_forgotten(records, 16);
         assert_eq!((entry_at(0).gpu, entry_at(0).metadata), (section.gpu + 0x100, 256), "made from the view");
         let wrap_id = translate(view + 0x100, 1).expect("the view is in").wrap_id;
-        assert_eq!(slots_naming(&[wrap_id]), 1);
+        assert_eq!(slots_naming(&[wrap_id], false), 1);
 
         UNWRAP_BATCH_TEST.store(true, Ordering::Relaxed);
         // Step 1 while this thread holds BUILDING shared, as a slot's maker does from its lookup to its note.
@@ -7263,7 +7277,7 @@ mod tests {
                 assert!(translate(view + 0x100, 1).is_none(), "the view is still found after its first step");
                 assert_eq!(heap.keys[0].load(Ordering::Acquire), key, "the slot was emptied before the second step");
                 assert_eq!(entry_at(0).gpu, section.gpu + 0x100);
-                assert_eq!(slots_naming(&[wrap_id]), 1, "the check on itself does not see the slot that still names the view");
+                assert_eq!(slots_naming(&[wrap_id], false), 1, "the check on itself does not see the slot that still names the view");
                 assert!(leaving_now().0 >= 1);
                 drop(held);
             });
@@ -7271,7 +7285,7 @@ mod tests {
         leave_now(leave::SUBMISSION);
         assert_eq!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY, "the second step left the slot naming the view that went");
         assert_eq!(entry_at(0).gpu, pages::null_gpu(false));
-        assert_eq!(slots_naming(&[wrap_id]), 0);
+        assert_eq!(slots_naming(&[wrap_id], false), 0);
 
         // The same addresses mapped anew before the second step: it runs first, and the slot is made from the new view.
         wrap_slice(view as usize, 1 << 16, section.handle, 0, section.gpu);

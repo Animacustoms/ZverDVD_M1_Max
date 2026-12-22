@@ -1426,7 +1426,9 @@ struct KeptWraps {
 /// else the entries of the wraps released since are put out, or all of
 /// them if the ring no longer holds every one. The epoch is not asked: a
 /// release may then step it and write the ring at different times. A new
-/// frame empties the cache as before. `ring_check`: the cache works as
+/// frame empties the cache as before. (Not run yet beside
+/// `VICTORY_MIRROR_VIEW_NOLOCK=1`, where a view enters while a guard of the
+/// cache is live: check that pair apart before using it.) `ring_check`: the cache works as
 /// without the switch, and a second one beside it by the ring; where the
 /// second holds what the first does not, its place is compared with the
 /// lookup's, which is given. A "wrap cache by the ring" line after the
@@ -3036,7 +3038,12 @@ thread_local! {
 ///
 /// Step 1 ([`unwrap_deferred`], under the wraps' lock, no `BUILDING`): the
 /// view leaves the wraps' map, its pages lose their names in the page
-/// tables and the epochs step, as ever; no lookup finds it from then on.
+/// tables and the epochs step, as ever; no lookup of the wraps' map finds
+/// it from then on. (A thread's kept cache of wraps by the ring,
+/// `VICTORY_METAL_WRAP_CACHE=ring`, may still give it until step 2 writes
+/// the ring: a slot made so notes itself at the view and step 2 empties
+/// it, as one made just before step 1. `=ring_check` beside this switch
+/// would call that a wrong place: not to be run together.)
 /// Then the count of submissions under way is read
 /// (`super::queue::submitting`). None: the unpaid writes and the number to
 /// wait for are taken there, under the wraps' lock. One: the lock is let
@@ -3074,6 +3081,12 @@ fn unwrap_batch() -> bool {
                 "VICTORY_UNWRAP_BATCH=1: a mapped view that goes leaves the wraps at once and its slots are emptied later, \
                  BUILDING taken alone once for many (the \"unwrap batch\" line counts them)"
             );
+            if wrap_ring() == WrapRing::Check {
+                tracing::warn!(
+                    "VICTORY_UNWRAP_BATCH=1 with VICTORY_METAL_WRAP_CACHE=ring_check: the check will count as wrong the places of views \
+                     between their two steps, which the ring's cache may still hold; run them apart"
+                );
+            }
         }
         on
     });
@@ -3097,7 +3110,7 @@ static BATCH_BROKEN: AtomicBool = AtomicBool::new(false);
 
 /// Why [`leave_now`] runs, for its line.
 pub(crate) mod leave {
-    /// Before a submission (its heap sync, its look at the epoch).
+    /// Before a submission looks at the epoch (`queue::pump`'s `submit_chunk`, under the queue's lock).
     pub(crate) const SUBMISSION: usize = 0;
     /// A wrap or view enters or goes under `BUILDING` taken alone, or a view enters without it over a leaving one's addresses.
     pub(crate) const ENTERING: usize = 1;
@@ -3105,7 +3118,9 @@ pub(crate) mod leave {
     pub(crate) const FULL: usize = 2;
     /// A frame ends.
     pub(crate) const FRAME: usize = 3;
-    pub(crate) const COUNT: usize = 4;
+    /// Before a submission's heap sync (`queue::execute`, not under the queue's lock).
+    pub(crate) const HEAP_SYNC: usize = 4;
+    pub(crate) const COUNT: usize = 5;
 }
 
 /// A view between its two steps: the numbers of what [`remove_in`] took out for it (its wrap, spans
@@ -3135,6 +3150,9 @@ mod batch_said {
 static BATCH_BAD_SLOTS: AtomicU64 = AtomicU64::new(0);
 /// The waits for `BUILDING` of [`leave_now`], by why ([`leave`]), ns, since the last line.
 static BATCH_WAIT_NS: [AtomicU64; leave::COUNT] = [const { AtomicU64::new(0) }; leave::COUNT];
+/// The waits of step 1 for a submission under way, and the self-checks' time, ns, since the last line.
+static BATCH_SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static BATCH_CHECK_NS: AtomicU64 = AtomicU64::new(0);
 
 /// What step 2 took out of the slots' side, buried when this is dropped: after `BUILDING` is let go
 /// (declare it before the lock's guard).
@@ -3185,11 +3203,14 @@ fn leave_locked(why: usize) -> Left {
     let frame = crate::frame::current();
     if frame % 512 == 0 && CHECKED.swap(frame, Ordering::Relaxed) != frame {
         BATCH_SAID[batch_said::CHECKS].fetch_add(1, Ordering::Relaxed);
-        let bad = crate::descriptor::metal::slots_naming(&ids);
+        let checking = std::time::Instant::now();
+        // (A slot found is emptied here, as its wrap's going should have: it does not stay naming what went.)
+        let bad = crate::descriptor::metal::slots_naming(&ids, true);
+        BATCH_CHECK_NS.fetch_add(checking.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if bad != 0 {
             BATCH_BAD_SLOTS.fetch_add(bad, Ordering::Relaxed);
             BATCH_BROKEN.store(true, Ordering::Relaxed);
-            tracing::warn!(slots = bad, wraps = ids.len(), "VICTORY_UNWRAP_BATCH=1: slots still name a wrap that was let go; the switch is off from here on");
+            tracing::warn!(slots = bad, wraps = ids.len(), "VICTORY_UNWRAP_BATCH=1: slots still named a wrap that was let go (emptied now); the switch is off from here on");
         }
     }
     left
@@ -3255,9 +3276,11 @@ fn unwrap_deferred_in_two(at: usize, len: usize) -> Option<u64> {
             // wraps' lock let go (it may ask for that lock), and is queued by then, its number not above
             // the one taken now.
             BATCH_SAID[batch_said::WAITED].fetch_add(1, Ordering::Relaxed);
+            let waiting = std::time::Instant::now();
             while super::queue::submitting() != 0 {
                 crate::pause::sleep(std::time::Duration::from_micros(50));
             }
+            BATCH_SUBMIT_WAIT_NS.fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
             (super::queue::unpaid_to(range.0, range.1), super::queue::pending_token())
         }
     };
@@ -3300,33 +3323,40 @@ pub(crate) fn unwrap_batch_line(frames: f64) -> Option<String> {
     }
     let c: [u64; 4 + leave::COUNT] = std::array::from_fn(|i| BATCH_SAID[i].swap(0, Ordering::Relaxed));
     let waits: [u64; leave::COUNT] = std::array::from_fn(|i| BATCH_WAIT_NS[i].swap(0, Ordering::Relaxed));
-    Some(unwrap_batch_words(frames.max(1.0), c, waits, BATCH_BAD_SLOTS.load(Ordering::Relaxed), BATCH_BROKEN.load(Ordering::Relaxed)))
+    let other = [BATCH_SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed), BATCH_CHECK_NS.swap(0, Ordering::Relaxed)];
+    Some(unwrap_batch_words(frames.max(1.0), c, waits, other, BATCH_BAD_SLOTS.load(Ordering::Relaxed), BATCH_BROKEN.load(Ordering::Relaxed)))
 }
 
-fn unwrap_batch_words(frames: f64, c: [u64; 4 + leave::COUNT], waits: [u64; leave::COUNT], bad: u64, broken: bool) -> String {
+fn unwrap_batch_words(frames: f64, c: [u64; 4 + leave::COUNT], waits: [u64; leave::COUNT], other: [u64; 2], bad: u64, broken: bool) -> String {
     let a = |n: u64| n as f64 / frames;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let steps: u64 = c[batch_said::STEPS..].iter().sum();
     format!(
-        "unwrap batch (VICTORY_UNWRAP_BATCH=1{}): mapped views gone in two steps {:.1} a frame, of them after a submission under way {:.2}; \
-         BUILDING taken alone for them {:.1} times a frame (before a submission {:.1}, with a wrap entering or going {:.1}, the list full {:.2}, \
-         a frame's end {:.2}), waiting for it {:.3} ms a frame (before a submission {:.3}, with a wrap entering {:.3}, the list full {:.3}, \
-         a frame's end {:.3}), wraps and spans let go {:.1} a frame; self-checks {} in all, slots found still naming a wrap let go {}",
+        "unwrap batch (VICTORY_UNWRAP_BATCH=1{}): mapped views gone in two steps {:.1} a frame, of them after a submission under way {:.2} \
+         (waiting for it {:.3} ms a frame); BUILDING taken alone for them {:.1} times a frame (before a submission's look at the epoch, under \
+         the queue's lock {:.1}, before its heap sync {:.1}, with a wrap entering or going {:.1}, the list full {:.2}, a frame's end {:.2}), \
+         waiting for it {:.3} ms a frame (under the queue's lock {:.3}, before a heap sync {:.3}, with a wrap entering {:.3}, the list full \
+         {:.3}, a frame's end {:.3}), wraps and spans let go {:.1} a frame; self-checks {} in all, {:.3} ms a frame, slots found still naming a \
+         wrap let go {}",
         if broken { ", OFF since its self-check failed" } else { "" },
         a(c[batch_said::VIEWS]),
         a(c[batch_said::WAITED]),
+        ms(other[0]),
         a(steps),
         a(c[batch_said::STEPS + leave::SUBMISSION]),
+        a(c[batch_said::STEPS + leave::HEAP_SYNC]),
         a(c[batch_said::STEPS + leave::ENTERING]),
         a(c[batch_said::STEPS + leave::FULL]),
         a(c[batch_said::STEPS + leave::FRAME]),
         ms(waits.iter().sum()),
         ms(waits[leave::SUBMISSION]),
+        ms(waits[leave::HEAP_SYNC]),
         ms(waits[leave::ENTERING]),
         ms(waits[leave::FULL]),
         ms(waits[leave::FRAME]),
         a(c[batch_said::LET_GO]),
         c[batch_said::CHECKS],
+        ms(other[1]),
         bad,
     )
 }

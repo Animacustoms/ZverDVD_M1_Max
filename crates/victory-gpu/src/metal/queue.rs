@@ -799,7 +799,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     let mut report = super::send_report::begin(gpu_idle);
     // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views that went since are let go whole
     // before the heaps are synced for this submission.
-    super::memory::leave_now(super::memory::leave::SUBMISSION);
+    super::memory::leave_now(super::memory::leave::HEAP_SYNC);
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
