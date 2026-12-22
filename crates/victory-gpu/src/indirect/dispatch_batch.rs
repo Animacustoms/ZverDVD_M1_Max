@@ -13,8 +13,9 @@
 //! cell, in runs of about nine between the title's barriers. Each barrier
 //! waits for the GPU to drain, so the title's dispatches of a run, which
 //! have no barrier between them, run one after the other with our clamp
-//! between. The frame replay measured them at 9.7 to 10.9 ms of 139 ms of
-//! GPU work at the cell (`--skip-clamps`, `notes/gpu-floor-replay.md`).
+//! between. A replay of a recorded frame (a tool since removed) measured them
+//! at 9.7 to 10.9 ms of 139 ms of GPU work at the cell
+//! (`notes/gpu-floor-replay.md`).
 //!
 //! With it, the first indirect dispatch of a run records the batch: its
 //! barrier, one dispatch of the batch program over a table in upload

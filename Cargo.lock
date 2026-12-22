@@ -879,7 +879,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "victory-formats",
- "victory-gpu",
  "victory-metal-proto",
  "victory-pipeline",
  "victory-shader",

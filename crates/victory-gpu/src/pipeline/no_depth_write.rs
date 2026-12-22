@@ -125,33 +125,6 @@ pub(super) fn apply(shaders: &[Arc<Shader>], graphics: &mut GraphicsState) {
     }
 }
 
-/// The replayer's form (`victory replay`, `crate::replay::play`): whether the
-/// switch names the pixel shader of a recorded host pipeline, by its name
-/// (`[vertex <hash>, pixel <hash>]`, as host pipelines are named).
-pub(crate) fn replay_listed(name: &str) -> bool {
-    listed_by_name(name, hashes())
-}
-
-fn listed_by_name(name: &str, hashes: &[String]) -> bool {
-    hashes.iter().any(|h| name.contains(&format!("pixel {h}")))
-}
-
-/// The replayer's edit of a recorded depth-stencil subobject (types 11, 21
-/// and 26; all three start with `DepthEnable`, `DepthWriteMask`): the write
-/// mask zeroed; the old mask if it changed.
-pub(crate) fn zero_write_mask(kind: i32, data: &mut [u8]) -> Option<u32> {
-    if !matches!(kind, 11 | 21 | 26) {
-        return None;
-    }
-    let mask = data.get_mut(4..8)?;
-    let old = u32::from_le_bytes(mask.try_into().ok()?);
-    if old == 0 {
-        return None;
-    }
-    mask.copy_from_slice(&0u32.to_le_bytes());
-    Some(old)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,48 +196,5 @@ mod tests {
         let mut d = bar_fill();
         assert_eq!(transform(&mut d, Some("edc1cad8ffb79bc9"), &[]), None);
         assert_eq!(d, bar_fill());
-    }
-
-    #[test]
-    fn the_replayer_edits_only_listed_pixel_shaders_write_masks() {
-        let list = parse("edc1cad8ffb79bc9");
-        assert!(listed_by_name(
-            "[vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]",
-            &list
-        ));
-        assert!(!listed_by_name(
-            "[vertex edc1cad8ffb79bc9, pixel 58d926085fca4999]",
-            &list
-        ));
-        assert!(!listed_by_name(
-            "[vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]",
-            &[]
-        ));
-        let d = bar_fill();
-        // SAFETY: a plain struct read as its bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::from_ref(&d).cast::<u8>(),
-                size_of::<D3D12_DEPTH_STENCIL_DESC>(),
-            )
-        };
-        let mut data = bytes.to_vec();
-        assert_eq!(
-            zero_write_mask(11, &mut data),
-            Some(D3D12_DEPTH_WRITE_MASK_ALL.0 as u32)
-        );
-        // SAFETY: as many bytes as the struct, read unaligned.
-        let edited = unsafe {
-            data.as_ptr()
-                .cast::<D3D12_DEPTH_STENCIL_DESC>()
-                .read_unaligned()
-        };
-        let mut want = bar_fill();
-        want.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        assert_eq!(edited, want);
-        assert_eq!(zero_write_mask(11, &mut data), None);
-        let mut other = bytes.to_vec();
-        assert_eq!(zero_write_mask(8, &mut other), None);
-        assert_eq!(other, bytes);
     }
 }

@@ -117,11 +117,7 @@ fn describe(p: This) -> Option<(String, bool)> {
     }
     let (dimension, width, height, format, flags) = crate::resource::brief(p);
     let host = crate::resource::made_copy(p).map(|h| h.texture.as_raw() as usize);
-    let id = host.and_then(crate::replay::record::id_of);
     let mut text = String::new();
-    if let Some(id) = id {
-        text.push_str(&format!("#{id} "));
-    }
     text.push_str(&format!(
         "dim {dimension} {width}x{height} f{format} flags {flags:#x} title {:#x}",
         p as usize

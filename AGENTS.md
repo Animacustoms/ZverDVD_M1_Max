@@ -5,7 +5,7 @@
 - **Code map:**
   - `crates/victory-loader`: maps and patches the game image.
   - `crates/victory-hle`: the console runtime.
-  - `crates/victory-gpu`: D3D12.X to D3D12, frame replay in `src/replay/`.
+  - `crates/victory-gpu`: D3D12.X to D3D12, and to Metal through the bridge (`src/metal/`).
   - `crates/victory-shader`: the shader recompiler.
   - `tools/macos/`: the Wine build, the launchers and the test runner.
 - **Commands:**

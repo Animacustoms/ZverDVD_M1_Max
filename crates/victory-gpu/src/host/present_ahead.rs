@@ -12,7 +12,7 @@
 //! The present still settles, as before, where something at it reads what
 //! the flights write on the CPU ([`wait_reason`]): a frame saved or listed
 //! and render targets noted (diagnostics read-backs, also the black-frame
-//! look), the frame recorder, `VICTORY_AB` (its clock), and objects retired
+//! look), `VICTORY_AB` (its clock), and objects retired
 //! with no release for a second (`release_retired` needs a moment with
 //! nothing later in the air, which the present gave each frame). A resize
 //! of the swap chain or a new one waits for the copies in the air. Without
@@ -224,9 +224,7 @@ pub(crate) fn wait_reason(frame: u64) -> Option<usize> {
         return Some(S_CAPTURE);
     }
     let _ = frame;
-    if crate::replay::record::on() {
-        Some(S_RECORD)
-    } else if crate::ab::on() {
+    if crate::ab::on() {
         Some(S_AB)
     } else if retired_due() {
         Some(S_RETIRED)

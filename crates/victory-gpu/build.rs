@@ -7,7 +7,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(victory_dxc_clamp)");
     println!("cargo:rustc-check-cfg=cfg(victory_dxc_metal)");
     println!("cargo:rerun-if-env-changed=VICTORY_HELPER_DXC");
-    println!("cargo:rerun-if-env-changed=DXC_EXE");
     println!("cargo:rerun-if-changed=src/indirect-clamp.hlsl");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -18,9 +17,6 @@ fn main() {
     let compiler = PathBuf::from(compiler);
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
-    }
-    if let Some(exe) = env::var_os("DXC_EXE") {
-        println!("cargo:rerun-if-changed={}", PathBuf::from(exe).display());
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let compile = |profile: &str, entry: &str, src: &std::path::Path, dst: &str| {
