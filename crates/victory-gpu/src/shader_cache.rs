@@ -447,6 +447,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And built-in constants of 16-bit sources read as 16-bit numbers
+    // (`VICTORY_SHADER_F16_CONST=1`); off, nothing.
+    let key = if options.f16_const {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 const");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`VICTORY_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -559,7 +569,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         key
     };
     // And title-memory accesses without miss marks, with shared lookups,
-    // with guarded misses (`VICTORY_MEMORY_FAST`); off, nothing.
+    // with guarded misses; off, nothing.
     let key = if options.memory_quiet || options.memory_reuse || options.memory_guard {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -963,6 +973,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        f16_const: crate::mac_switches::f16_const(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -974,8 +985,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
-        // mac: (`VICTORY_MEMORY_FAST`, which turned these on, is gone: 1376 ms a
-        // frame and GPU errors; back from fbb7e8c7.)
+        // mac: no switch turns these three on (the one that did cost 1376 ms
+        // a frame and GPU errors; back from fbb7e8c7).
         memory_quiet: false,
         memory_reuse: false,
         memory_guard: false,
@@ -1988,8 +1999,8 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { cross_page_reads: false, ..off }));
     }
 
-    /// mac: each part of `VICTORY_MEMORY_FAST` changes the translation, so the
-    /// cache keys on each; off, nothing changes.
+    /// mac: each of the three title-memory parts changes the translation, so
+    /// the cache keys on each; off, nothing changes.
     #[test]
     fn the_cache_keys_on_the_memory_fast_parts() {
         let off = victory_shader::emit::Options::default();
@@ -2039,6 +2050,20 @@ mod tests {
         let wide = victory_shader::emit::Options { wide_loads: true, ..off };
         assert_ne!(translation_build(wide), translation_build(victory_shader::emit::Options { f16_host: true, ..wide }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    /// Built-in constants of 16-bit sources read as 16-bit numbers
+    /// (`Options::f16_const`) change translations, so the cache keys on
+    /// them; off, the key is the one without.
+    #[test]
+    fn the_cache_keys_on_f16_const() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { f16_const: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let host = victory_shader::emit::Options { f16_host: true, ..off };
+        assert_ne!(translation_build(host), translation_build(victory_shader::emit::Options { f16_const: true, ..host }));
+        assert_ne!(translation_build(host), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { f16_const: false, ..off }));
     }
 
     /// Typed accesses adding their view's gap (`Options::typed_gap`) change

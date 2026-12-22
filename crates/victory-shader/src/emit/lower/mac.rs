@@ -201,6 +201,11 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// A built-in fractional constant of a 16-bit source read as the 16-bit
+    /// number (`emit::Options::f16_const`): `v_pack_b32_f16`'s sources and
+    /// the half sources of `v_fma_mix_f32`, `v_fma_mixlo_f16` and
+    /// `v_fma_mixhi_f16`. Without it the 32-bit constant, as before.
+    pub f16_const: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`; from notmytempo). Exact.

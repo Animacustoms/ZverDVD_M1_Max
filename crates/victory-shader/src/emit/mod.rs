@@ -904,6 +904,15 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// A built-in fractional constant (operand codes 240 to 248: 0.5, 1.0,
+    /// 2.0, 4.0, their negatives, 1/2pi) of a 16-bit source is the 16-bit
+    /// number (1.0 is 0x3C00), as the hardware reads it: in `v_pack_b32_f16`
+    /// and in the half sources of `v_fma_mix_f32` and its two 16-bit forms.
+    /// Without it they get the 32-bit constant, whose low half is 0 (a
+    /// defect of the lowering: 45 places in 23 programs of the title, by a
+    /// review's count). Off until a run of the game has shown the picture
+    /// with it. The shader cache keys on it. Mac (`VICTORY_SHADER_F16_CONST=1`).
+    pub f16_const: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -2041,6 +2050,7 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            f16_const: options.f16_const,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,

@@ -7690,6 +7690,9 @@ impl<'a> Lower<'a> {
                     let low = v.opsel_hi >> i & 1 != 0 && v.opsel >> i & 1 == 0;
                     let x = match self.low16_src(inst, i).filter(|_| low) {
                         Some(x) => x,
+                        // Mac (`Mac::f16_const`): a built-in constant of a
+                        // half source is the half's number.
+                        None if self.x.mac.f16_const && v.opsel_hi >> i & 1 != 0 => self.f16_operand(inst, op)?,
                         None => self.operand(inst, op)?,
                     };
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
@@ -7769,7 +7772,9 @@ impl<'a> Lower<'a> {
                 let mut halves = Vec::new();
                 for k in 0..2 {
                     let op = v.src.get(k).ok_or("a missing operand")?;
-                    let mut x = self.operand(inst, op)?;
+                    // Mac (`Mac::f16_const`): a built-in constant is the
+                    // 16-bit number; without it the 32-bit one, as before.
+                    let mut x = if self.x.mac.f16_const { self.f16_operand(inst, op)? } else { self.operand(inst, op)? };
                     if v.opsel >> k & 1 != 0 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);

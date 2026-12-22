@@ -1757,6 +1757,24 @@ pub(crate) fn f16_host() -> bool {
     })
 }
 
+/// mac: whether a built-in fractional constant of a 16-bit source is read as
+/// the 16-bit number (`victory_shader::emit::Options::f16_const`): only with
+/// `VICTORY_SHADER_F16_CONST=1`. A correction of the translation (the
+/// lowering gave such a source the 32-bit constant, whose low half is 0):
+/// 45 places in 23 programs of the title by a review's count, two of them
+/// the largest compute programs of the light. It changes the picture, so it
+/// is off until a pair of runs has shown it; the shader cache keys on it.
+pub(crate) fn f16_const() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_SHADER_F16_CONST").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_SHADER_F16_CONST=1: a built-in fractional constant of a 16-bit source is the 16-bit number (v_pack_b32_f16, the half sources of v_fma_mix)");
+        }
+        on
+    })
+}
+
 /// From notmytempo's `quad_pick` (credit ryriiiigh): whether quad
 /// permutations in pixel and mesh programs that swap lanes across X, Y or
 /// the diagonal, read one lane or none are one quad operation instead of
