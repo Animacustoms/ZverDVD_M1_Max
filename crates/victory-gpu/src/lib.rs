@@ -298,6 +298,42 @@ pub fn metal_physical_reserved(base: usize, len: usize) {
     watch::metal_physical_reserved(base, len);
 }
 
+/// mac (`VICTORY_EXIT_BY_HOST=1`, off by default): ends the process by the
+/// system's own call, in the Metal bridge's library, with `code` as its
+/// exit code. Comes back only where it cannot: the switch is not set, the
+/// backend is not Metal, or its library was never loaded; the caller then
+/// ends the process as before.
+///
+/// Why: a run of 22 December hung at its end. After the Windows side's
+/// `TerminateProcess` a thread of the process waited for Wine's lock of
+/// the address space (the sample: NtTerminateProcess, usr1_handler,
+/// wait_suspend, virtual_locked_server_call), and the process stayed.
+#[cfg(windows)]
+pub fn exit_by_host(code: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_EXIT_BY_HOST").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    if metal::on() {
+        metal::process_exit(code);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod exit_by_host_tests {
+    /// Ends the test process: to be run alone, by hand, with
+    /// `VICTORY_EXIT_BY_HOST=1 VICTORY_GPU=metal` and the bridge's variables,
+    /// as `the_process_ends_with_the_code -- --ignored`. It passes if the
+    /// test program ends with exit code 7 (cargo says so) and the bridge's
+    /// line is in its output; it fails here if the call comes back.
+    #[test]
+    #[ignore = "ends the test process: run alone (see its note)"]
+    fn the_process_ends_with_the_code() {
+        super::exit_by_host(7);
+        panic!("the call came back: the switch is not set, or there is no Metal bridge");
+    }
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {

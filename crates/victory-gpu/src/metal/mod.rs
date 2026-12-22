@@ -91,6 +91,14 @@ pub fn thread_cpu_ns() -> Option<u64> {
     metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
 }
 
+/// mac (`VICTORY_EXIT_BY_HOST=1`, `crate::exit_by_host`): the process ends
+/// in the bridge's library; comes back only without the bridge.
+pub(crate) fn process_exit(code: u32) {
+    if let Some(m) = metal() {
+        m.bridge.process_exit(code);
+    }
+}
+
 /// mac (`VICTORY_METAL_CORE_WAIT=1`): the bridge's `core_wait` with `how`
 /// (`super::frame_thread`); `None` without the bridge.
 pub(crate) fn core_wait(how: u64) -> Option<bridge::CoreWaitArgs> {

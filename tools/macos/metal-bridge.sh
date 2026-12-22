@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 38
+#define ABI 39
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -12618,6 +12618,19 @@ CT(16, make_buffer) CT(17, promote_texture)
 static NTSTATUS make_pipeline_lg(void *p) { return lg_measured(make_pipeline_ct, p); }
 static NTSTATUS make_graphics_lg(void *p) { return lg_measured(make_graphics_ct, p); }
 
+// 35 (VICTORY_EXIT_BY_HOST=1 in the layer; ABI 39): the process ends here and now, with the exit code at `p`
+// (a 32-bit word): the system's own end of a process, not the Windows side's. (A run of 22 December hung in
+// the Windows side's end: after NtTerminateProcess a thread waited for Wine's lock of the address space.)
+static NTSTATUS process_exit(void *p)
+{
+    const int code = p ? (int)*(const uint32_t *)p : 0;
+    fprintf(stderr, "victory_metal: the process ends here (_exit, code %d)\n", code);
+    fflush(stderr);
+    fflush(stdout);
+    _exit(code);
+    return 0;
+}
+
 // An entry whose function is gone: its place in the table stays, so that no entry after it changes its number.
 static NTSTATUS entry_gone(void *p) { (void)p; return 0; }
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
@@ -12656,6 +12669,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     skip_test,
     tls_key,
     present_test,
+    process_exit,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
