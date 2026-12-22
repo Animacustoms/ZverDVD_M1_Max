@@ -1927,6 +1927,413 @@ fn decommit_step(at: usize, len: usize) -> bool {
     done
 }
 
+/// ours (`VICTORY_PAGER_ARENA=check`, step 6 of the port): the title's own
+/// pager runs, and this allocator is asked the same requests beside it, in
+/// an arena that is no memory (its steps are counted, not made), and what
+/// each did is compared. Nothing of the title's is written: the title's
+/// resource maps are read, and the allocator works on copies of them.
+///
+/// What is compared, call by call:
+/// - a map the title's pager handed out and ours refused, or the other way;
+/// - the shapes of what the title handed out, as this allocator would have
+///   them: a chunk of [`BIG`] bytes or more at an address aligned to its
+///   block's size from its window's start, a smaller one on a 4 KiB slot
+///   with all of its slots in one 64 KiB page;
+/// - that no two of the title's hand-outs standing at once overlap;
+/// - what the title's used count grew by against what ours grew by;
+/// - at a release, that every chunk released is one seen handed out, and
+///   that ours gives back exactly what it handed out for it (a broken
+///   invariant of ours, [`breach`], is counted).
+///
+/// What it cannot see: the title's releases of single slots by its own
+/// small-page function (not taken here), so after a trim ours keeps the
+/// kept slots for the run and the counts of small pages drift apart; and
+/// two threads' calls may reach here in another order than they took the
+/// title's lock in. The counts are for reading, not a verdict by
+/// themselves; the first differences of each kind are said in full.
+pub mod shadow {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// The arena the shadow hands out in: no memory, an address nothing reads.
+    const BASE: usize = 0x70_0000_0000;
+
+    fn counted_commit(_: usize, _: usize, _: bool) -> bool {
+        N[n::STEPS].fetch_add(1, Relaxed);
+        true
+    }
+
+    fn counted_decommit(_: usize, _: usize) -> bool {
+        N[n::STEPS_GONE].fetch_add(1, Relaxed);
+        true
+    }
+
+    mod n {
+        pub(super) const MAPS: usize = 0;
+        pub(super) const CHUNKS: usize = 1;
+        pub(super) const TITLE_REFUSED: usize = 2;
+        pub(super) const OURS_REFUSED: usize = 3;
+        pub(super) const DISAGREED: usize = 4;
+        pub(super) const SHAPES: usize = 5;
+        pub(super) const OVERLAPS: usize = 6;
+        pub(super) const BUDGET: usize = 7;
+        pub(super) const RELEASES: usize = 8;
+        pub(super) const UNKNOWN: usize = 9;
+        pub(super) const TRIMS: usize = 10;
+        pub(super) const BREACHED: usize = 11;
+        pub(super) const STEPS: usize = 12;
+        pub(super) const STEPS_GONE: usize = 13;
+        pub(super) const COUNT: usize = 14;
+    }
+    /// Since the start (the line gives the totals).
+    static N: [AtomicU64; n::COUNT] = [const { AtomicU64::new(0) }; n::COUNT];
+    /// Differences said in full so far, by kind: the first [`SAID_EACH`] of each.
+    static SAID: [AtomicU32; n::COUNT] = [const { AtomicU32::new(0) }; n::COUNT];
+    const SAID_EACH: u32 = 8;
+
+    fn differs(kind: usize, what: std::fmt::Arguments) {
+        N[kind].fetch_add(1, Relaxed);
+        if SAID[kind].fetch_add(1, Relaxed) < SAID_EACH {
+            tracing::warn!("pager check: {what}");
+        }
+    }
+
+    struct Shadow {
+        /// The shadow's own counters, in the title's shape (used, budget, peak; the starved byte).
+        title: &'static Title,
+        /// The title's hand-outs standing: by the chunk's address, what ours handed out for it, its size, whether a physical chunk.
+        live: HashMap<u64, (u64, u64, bool)>,
+        /// The same, as ranges by start (to find an overlap).
+        ranges: BTreeMap<u64, u64>,
+        /// The threads that asked for a map, and the frame of each one's first ask.
+        threads: Vec<(u32, u64)>,
+        said: std::time::Instant,
+    }
+
+    static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
+
+    /// The shadow, made at the first call: an arena of `window` bytes.
+    fn with<R>(window: usize, f: impl FnOnce(&mut Shadow) -> R) -> R {
+        let mut shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+        let shadow = shadow.get_or_insert_with(|| {
+            let counters: &'static mut [u64; 3] = Box::leak(Box::new([0, 0, 0]));
+            let starved: &'static mut u8 = Box::leak(Box::new(0));
+            let at = counters.as_mut_ptr() as usize;
+            let title: &'static Title = Box::leak(Box::new(Title {
+                lock: 0,
+                lock_fn: 0,
+                unlock_fn: 0,
+                used: at,
+                budget: at + 8,
+                starved: std::ptr::from_mut(starved) as usize,
+                peak: at + 16,
+                categories: 0,
+            }));
+            let pages = (window.max(STEP) / PAGE) as u32;
+            let mut st = State::new(BASE, pages);
+            (st.committer, st.decommitter) = (counted_commit, counted_decommit);
+            ARENA[0].store(BASE, Relaxed);
+            ARENA[1].store(pages as usize * PAGE, Relaxed);
+            *state() = Some(st);
+            tracing::info!(
+                arena_mb = (pages as usize * PAGE) >> 20,
+                "pager check (VICTORY_PAGER_ARENA=check): the allocator shadows the title's pager from here on, in an arena that is no memory"
+            );
+            Shadow { title, live: HashMap::new(), ranges: BTreeMap::new(), threads: Vec::new(), said: std::time::Instant::now() }
+        });
+        f(shadow)
+    }
+
+    /// A copy of the title's resource map at `map` (its header and chunks).
+    ///
+    /// # Safety
+    /// `map` is the title's resource map, alive for the call.
+    unsafe fn copy_of(map: *const u8) -> Vec<u8> {
+        // SAFETY: by the contract: the header's two counts, then 24 bytes a chunk from +16.
+        unsafe {
+            let count = usize::from(map.read()) + usize::from(map.add(1).read());
+            std::slice::from_raw_parts(map, 16 + 24 * count).to_vec()
+        }
+    }
+
+    fn field(map: &[u8], i: usize, f: usize) -> u64 {
+        let at = 16 + 24 * i + 8 * f;
+        u64::from_le_bytes(map[at..at + 8].try_into().expect("eight bytes"))
+    }
+
+    fn set_destination(map: &mut [u8], i: usize, v: u64) {
+        let at = 16 + 24 * i + 8;
+        map[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// What the title's pager says of its state at a call.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Titles {
+        /// Its used count before the call and after, and its budget.
+        pub used: (u64, u64),
+        pub budget: u64,
+        /// Its two windows' starts and their size.
+        pub windows: (u64, u64),
+        pub window_size: u64,
+        /// The calling thread and the frame.
+        pub thread: u32,
+        pub frame: u64,
+    }
+
+    /// The calling thread's number, for [`Titles::thread`].
+    pub fn this_thread() -> u32 {
+        #[cfg(windows)]
+        // SAFETY: no arguments.
+        return unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        #[cfg(not(windows))]
+        0
+    }
+
+    /// The title's pager was asked for the map at `map` and said `ok`.
+    ///
+    /// # Safety
+    /// `map` is the title's resource map, alive for the call; if `ok`, its
+    /// chunks' destinations are the title's hand-outs.
+    pub unsafe fn allocated(map: *const u8, ok: bool, t: Titles) {
+        // SAFETY: the caller's.
+        let theirs = unsafe { copy_of(map) };
+        with(t.window_size as usize, |shadow| {
+            N[n::MAPS].fetch_add(1, Relaxed);
+            if !shadow.threads.iter().any(|&(thread, _)| thread == t.thread) && shadow.threads.len() < 8 {
+                shadow.threads.push((t.thread, t.frame));
+            }
+            let (virtuals, count) = (usize::from(theirs[0]), usize::from(theirs[0]) + usize::from(theirs[1]));
+            // Ours, on a copy with no destinations, with the title's budget as it stands.
+            let mut ours = theirs.clone();
+            (0..count).for_each(|i| set_destination(&mut ours, i, 0));
+            // SAFETY: the shadow's own counters (leaked for the process).
+            let ours_used = |title: &Title| unsafe { (title.used as *const u64).read() };
+            // SAFETY: as above.
+            unsafe { (shadow.title.budget as *mut u64).write(t.budget) };
+            let before = ours_used(shadow.title);
+            // SAFETY: a map of the title's shape, ours for the call.
+            let ours_ok = unsafe { alloc_map_locked(ours.as_mut_ptr(), Locked::of(shadow.title)) }.is_ok();
+            let grew = ours_used(shadow.title).wrapping_sub(before);
+            if !ok {
+                N[n::TITLE_REFUSED].fetch_add(1, Relaxed);
+            }
+            if !ours_ok {
+                N[n::OURS_REFUSED].fetch_add(1, Relaxed);
+            }
+            if ok != ours_ok {
+                differs(
+                    n::DISAGREED,
+                    format_args!(
+                        "a map of {count} chunks: the title's pager {}, ours {} (the title's used count {:#x} of {:#x}, ours {:#x})",
+                        if ok { "handed it out" } else { "refused it" },
+                        if ours_ok { "handed it out" } else { "refused it" },
+                        t.used.0,
+                        t.budget,
+                        before
+                    ),
+                );
+            }
+            if !ok {
+                if ours_ok {
+                    // SAFETY: the map ours just filled.
+                    let _ = unsafe { free_map_locked(ours.as_mut_ptr(), Locked::of(shadow.title)) };
+                }
+                return;
+            }
+            let theirs_grew = t.used.1.wrapping_sub(t.used.0);
+            if ours_ok && theirs_grew != grew {
+                differs(
+                    n::BUDGET,
+                    format_args!("a map of {count} chunks: the title's used count grew by {theirs_grew:#x}, ours by {grew:#x}"),
+                );
+            }
+            for i in 0..count {
+                N[n::CHUNKS].fetch_add(1, Relaxed);
+                let (at, size, gpu) = (field(&theirs, i, 1), field(&theirs, i, 2), i >= virtuals);
+                let window = if gpu { t.windows.1 } else { t.windows.0 };
+                let from = at.wrapping_sub(window);
+                let shaped = if size >= BIG {
+                    from % ((PAGE as u64) << order_for(round64k(size))) == 0
+                } else {
+                    at % SLOT as u64 == 0 && (at % PAGE as u64) / SLOT as u64 + u64::from(slots_for(size)) <= 16
+                };
+                if !shaped || from >= t.window_size {
+                    differs(
+                        n::SHAPES,
+                        format_args!(
+                            "chunk {i} of {count} ({} bytes, {}): the title handed out {at:#x}, {from:#x} from its window's start: not the shape \
+                             ours gives such a chunk",
+                            size,
+                            if gpu { "physical" } else { "virtual" }
+                        ),
+                    );
+                }
+                let end = at + size.max(1);
+                let over = shadow.ranges.range(..end).next_back().filter(|&(_, &e)| e > at).map(|(&s, &e)| (s, e));
+                if let Some((s, e)) = over {
+                    differs(
+                        n::OVERLAPS,
+                        format_args!("chunk {i} of {count}: the title handed out {at:#x}..{end:#x} over {s:#x}..{e:#x}, which stands"),
+                    );
+                }
+                shadow.ranges.insert(at, end);
+                shadow.live.insert(at, (if ours_ok { field(&ours, i, 1) } else { 0 }, size, gpu));
+            }
+        });
+    }
+
+    /// The title's pager is about to release the map at `map`.
+    ///
+    /// # Safety
+    /// `map` is the title's resource map, alive and as it was handed out.
+    pub unsafe fn releasing(map: *const u8) {
+        // SAFETY: the caller's.
+        let theirs = unsafe { copy_of(map) };
+        let mut shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shadow) = shadow.as_mut() else { return };
+        N[n::RELEASES].fetch_add(1, Relaxed);
+        let count = usize::from(theirs[0]) + usize::from(theirs[1]);
+        let kept = u16::from_le_bytes([theirs[2], theirs[3]]);
+        if kept != 0 {
+            N[n::TRIMS].fetch_add(1, Relaxed);
+        }
+        // The same map with ours in the destinations' places.
+        let mut ours = theirs.clone();
+        let mut known = true;
+        for i in 0..count {
+            let at = field(&theirs, i, 1);
+            match shadow.live.remove(&at) {
+                Some((mine, _, _)) if mine != 0 => set_destination(&mut ours, i, mine),
+                Some(_) => known = false,
+                None => {
+                    known = false;
+                    differs(
+                        n::UNKNOWN,
+                        format_args!(
+                            "a release of chunk {i} of {count} at {at:#x} ({} bytes), which was not seen handed out",
+                            field(&theirs, i, 2)
+                        ),
+                    );
+                }
+            }
+            shadow.ranges.remove(&at);
+        }
+        if !known {
+            return;
+        }
+        let before = BREACHES.load(Relaxed);
+        // SAFETY: a map of the title's shape, ours for the call, with what ours handed out.
+        let _ = unsafe { free_map_locked(ours.as_mut_ptr(), Locked::of(shadow.title)) };
+        let broke = BREACHES.load(Relaxed) - before;
+        if broke != 0 {
+            differs(n::BREACHED, format_args!("a release of a map of {count} chunks broke {broke} of the allocator's own invariants"));
+        }
+    }
+
+    /// The line, every 5 s in which the title's pager was asked anything.
+    pub fn line() -> Option<String> {
+        let mut shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+        let shadow = shadow.as_mut()?;
+        if shadow.said.elapsed() < Duration::from_secs(5) {
+            return None;
+        }
+        shadow.said = std::time::Instant::now();
+        let c = |i: usize| N[i].load(Relaxed);
+        // SAFETY: the shadow's own counter.
+        let used = unsafe { (shadow.title.used as *const u64).read() };
+        let threads: Vec<String> = shadow.threads.iter().map(|(thread, frame)| format!("{thread} (first at frame {frame})")).collect();
+        Some(format!(
+            "pager check (since the start): maps asked {}, chunks handed out {}; refused by the title's pager {}, by ours {}, by one and not \
+             the other {}; hand-outs of the title's not of our shapes {}, over another standing {}; maps at which the two used counts grew \
+             differently {}; releases {} (with a trim {}), of chunks not seen handed out {}, that broke an invariant of ours {}; ours now: \
+             {:.1} MB in use, {} chunks standing, {} steps of 32 MiB made and {} given back; the threads that asked: {}",
+            c(n::MAPS),
+            c(n::CHUNKS),
+            c(n::TITLE_REFUSED),
+            c(n::OURS_REFUSED),
+            c(n::DISAGREED),
+            c(n::SHAPES),
+            c(n::OVERLAPS),
+            c(n::BUDGET),
+            c(n::RELEASES),
+            c(n::TRIMS),
+            c(n::UNKNOWN),
+            c(n::BREACHED),
+            used as f64 / (1 << 20) as f64,
+            shadow.live.len(),
+            c(n::STEPS),
+            c(n::STEPS_GONE),
+            if threads.is_empty() { "none".to_owned() } else { threads.join(", ") }
+        ))
+    }
+
+    /// Tests: the shadow and its counts as at the start.
+    #[cfg(test)]
+    pub(super) fn reset() {
+        *SHADOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        N.iter().for_each(|n| n.store(0, Relaxed));
+        SAID.iter().for_each(|n| n.store(0, Relaxed));
+    }
+
+    #[cfg(test)]
+    pub(super) fn count(i: usize) -> u64 {
+        N[i].load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) const COUNTS: [usize; 6] = [n::DISAGREED, n::SHAPES, n::OVERLAPS, n::BUDGET, n::UNKNOWN, n::BREACHED];
+
+    /// A title's pager that hands out as ours does is found the same; one
+    /// that hands out a chunk off its shape, over another, or releases what
+    /// was never handed out, is counted for it.
+    #[cfg(test)]
+    #[test]
+    fn the_shadow_agrees_with_a_pager_of_its_own_shapes_and_counts_one_that_is_not() {
+        let _turn = super::tests::turn();
+        reset();
+        const WINDOW: u64 = 1 << 30;
+        let (a, b) = (0x10_0000_0000u64, 0x20_0000_0000u64);
+        let titles = |used: (u64, u64)| Titles { used, budget: 1 << 29, windows: (a, b), window_size: WINDOW, thread: 7, frame: 3 };
+        // (A map of the title's shape: the chunks' sizes and where the "title" put them.)
+        let map = |virtuals: &[(u64, u64)], physicals: &[(u64, u64)]| {
+            let mut m = vec![0u8; 16 + 24 * (virtuals.len() + physicals.len())];
+            (m[0], m[1]) = (virtuals.len() as u8, physicals.len() as u8);
+            for (i, &(at, size)) in virtuals.iter().chain(physicals).enumerate() {
+                m[16 + 24 * i + 8..16 + 24 * i + 16].copy_from_slice(&at.to_le_bytes());
+                m[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
+            }
+            m
+        };
+        let differences = || COUNTS.map(count);
+        // A block of 128 KiB for the CPU and one of 64 KiB for the GPU, each on its window's start: ours grows by 192 KiB too.
+        let first = map(&[(a, 0x2_0000)], &[(b, 0x1_0000)]);
+        // SAFETY: maps of ours, of the title's shape.
+        unsafe { allocated(first.as_ptr(), true, titles((0, 0x3_0000))) };
+        assert_eq!(differences(), [0; 6], "a pager of our shapes");
+        // A small chunk on a slot, whose page adds 64 KiB.
+        let small = map(&[(a + 0x4_0000 + 0x3000, 0x1800)], &[]);
+        unsafe { allocated(small.as_ptr(), true, titles((0x3_0000, 0x4_0000))) };
+        assert_eq!(differences(), [0; 6]);
+        // Off its shape (a block not on its size), over another standing, and a used count that grew otherwise.
+        let off = map(&[(a + 0x1_0000, 0x2_0000)], &[]);
+        unsafe { allocated(off.as_ptr(), true, titles((0x4_0000, 0x7_0000))) };
+        assert_eq!(differences(), [0, 1, 1, 1, 0, 0]);
+        // The title refuses what ours hands out: counted, and ours gives it back.
+        let refused = map(&[(0, 0x1_0000)], &[]);
+        unsafe { allocated(refused.as_ptr(), false, titles((0x7_0000, 0x7_0000))) };
+        assert_eq!(differences(), [1, 1, 1, 1, 0, 0]);
+        // Releases: what was handed out goes back with no invariant broken; what was never seen is counted.
+        unsafe { releasing(first.as_ptr()) };
+        unsafe { releasing(small.as_ptr()) };
+        assert_eq!(differences(), [1, 1, 1, 1, 0, 0]);
+        let never = map(&[(a + 0x80_0000, 0x1_0000)], &[]);
+        unsafe { releasing(never.as_ptr()) };
+        assert_eq!(differences(), [1, 1, 1, 1, 1, 0]);
+        assert_eq!((count(n::MAPS), count(n::RELEASES), count(n::TITLE_REFUSED)), (4, 3, 1));
+        reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,6 +2341,10 @@ mod tests {
 
     /// The allocator's state is the process's: the tests that use it take turns.
     static TURN: Mutex<()> = Mutex::new(());
+    /// ours: the turn, for the shadow's test (it uses the same state).
+    pub(super) fn turn() -> std::sync::MutexGuard<'static, ()> {
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
     static STEPS_COMMITTED: AtomicUsize = AtomicUsize::new(0);
     static STEPS_GONE: AtomicUsize = AtomicUsize::new(0);
 

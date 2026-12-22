@@ -97,9 +97,126 @@ pub unsafe fn at_start(base: usize, size: usize, table: &Pager) -> String {
     said(&compared, &globals)
 }
 
+/// Each entry's first 24 bytes in `image` against this build's
+/// (`victory_game::pager::SIGNATURES`): the names of those that differ.
+pub fn signatures_differ(image: &[u8], table: &Pager) -> Vec<&'static str> {
+    entries(table)
+        .into_iter()
+        .zip(victory_game::pager::SIGNATURES)
+        .filter(|(entry, signature)| image.get(entry.rva..entry.rva + signature.len()).is_none_or(|bytes| bytes != signature))
+        .map(|(entry, _)| entry.name)
+        .collect()
+}
+
+/// `VICTORY_PAGER_ARENA=check` (the port's step 6): the title's own pager
+/// runs, and the allocator that is to stand in its place is asked the same
+/// requests beside it and compared (`victory_gpu::pager::shadow`). The
+/// allocation and the release of a resource map are wrapped: each wrap
+/// calls the title's function as it was, with the title's arguments, and
+/// gives its result back; the allocator works on copies of the maps, in an
+/// arena that is no memory. Nothing of the title's is written but the two
+/// entries' jumps.
+#[cfg(windows)]
+pub mod check {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use victory_game::pager::Pager;
+    use victory_gpu::pager::shadow;
+
+    /// Whether the switch asks for the check.
+    pub fn asked() -> bool {
+        std::env::var(super::SWITCH).is_ok_and(|v| v.trim() == "check")
+    }
+
+    /// The image's base and the table, and the title's two functions as they were.
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static TABLE: std::sync::OnceLock<&'static Pager> = std::sync::OnceLock::new();
+    static ALLOC: AtomicUsize = AtomicUsize::new(0);
+    static FREE: AtomicUsize = AtomicUsize::new(0);
+
+    fn global(rva: usize) -> u64 {
+        // SAFETY: a global of the title's pager, eight bytes in its mapped image (the table's offsets, compared with this build).
+        unsafe { ((BASE.load(Relaxed) + rva) as *const u64).read_volatile() }
+    }
+
+    /// In place of the map's allocation: the title's, then the shadow's look.
+    extern "system" fn alloc_map(cmds: usize, map: *mut u8) -> u8 {
+        let table = TABLE.get().expect("set before the wraps are placed");
+        let before = global(table.used);
+        // SAFETY: the title's function as it was (its moved entry), with its own arguments.
+        let original: extern "system" fn(usize, *mut u8) -> u8 = unsafe { std::mem::transmute(ALLOC.load(Relaxed)) };
+        let ok = original(cmds, map);
+        let titles = shadow::Titles {
+            used: (before, global(table.used)),
+            budget: global(table.budget),
+            windows: (global(table.window_a), global(table.window_b)),
+            window_size: global(table.window_size),
+            thread: shadow::this_thread(),
+            frame: victory_gpu::frame::number(),
+        };
+        // SAFETY: the title's map, alive for this call; filled by the title's pager where it said yes.
+        unsafe { shadow::allocated(map, ok != 0, titles) };
+        if let Some(line) = shadow::line() {
+            tracing::info!("{line}");
+        }
+        ok
+    }
+
+    /// In place of the map's release: the shadow's look at the map as it is, then the title's.
+    extern "system" fn free_map(cmds: usize, map: *mut u8) {
+        // SAFETY: the title's map, alive and as it was handed out.
+        unsafe { shadow::releasing(map) };
+        // SAFETY: the title's function as it was, with its own arguments.
+        let original: extern "system" fn(usize, *mut u8) = unsafe { std::mem::transmute(FREE.load(Relaxed)) };
+        original(cmds, map);
+    }
+
+    /// Wraps the two entries in the image at `base`. Both or neither is
+    /// asked for: the release first, and the allocation only if it went in
+    /// (a release wrapped alone only calls the title's function).
+    ///
+    /// # Safety
+    /// `base` is the title's image, mapped, its entries the table's and this
+    /// build's (compared by the caller), and no title code runs yet.
+    pub unsafe fn install(base: usize, table: &'static Pager) -> Result<(), String> {
+        BASE.store(base, Relaxed);
+        let _ = TABLE.set(table);
+        let wraps: [(&victory_game::pager::Entry, usize, &AtomicUsize); 2] =
+            [(&table.free_map, free_map as *const () as usize, &FREE), (&table.alloc_map, alloc_map as *const () as usize, &ALLOC)];
+        for (entry, hook, original) in wraps {
+            // SAFETY: the caller's; the entries are whole instructions (pushes) with no relative operand or branch.
+            unsafe { victory_loader::detour::detour(base + entry.rva, entry.entry, &[], hook, original) }
+                .map_err(|e| format!("{} at title+{:#x} not wrapped: {e}", entry.name, entry.rva))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This build's signatures begin with the table's entries, and an
+    /// image with them is this build's; one byte past an entry's short
+    /// pattern names that entry.
+    #[test]
+    fn the_signatures_run_on_from_the_tables_entries() {
+        let table = victory_game::pager::pager();
+        let all = entries(table);
+        for (entry, signature) in all.iter().zip(victory_game::pager::SIGNATURES) {
+            assert!(signature.starts_with(entry.entry), "{}", entry.name);
+        }
+        let end = all.iter().map(|e| e.rva + 24).max().expect("entries");
+        let mut image = vec![0u8; end];
+        for (entry, signature) in all.iter().zip(victory_game::pager::SIGNATURES) {
+            image[entry.rva..entry.rva + 24].copy_from_slice(&signature);
+        }
+        assert!(signatures_differ(&image, table).is_empty());
+        assert!(compare(&image, table).iter().all(|c| c.same));
+        image[table.alloc_map.rva + 20] ^= 1;
+        assert_eq!(signatures_differ(&image, table), ["xmem_pager_alloc_resource_map"]);
+        assert!(compare(&image, table).iter().all(|c| c.same), "the short patterns alone do not see it");
+    }
 
     /// Every entry is compared by its own bytes at its own offset: an
     /// image with them all is the table's; one byte off in one entry, or an
