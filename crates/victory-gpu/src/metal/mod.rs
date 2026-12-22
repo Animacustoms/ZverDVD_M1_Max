@@ -946,6 +946,10 @@ impl Metal {
             if let Some(line) = crate::sync_split::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.
+            if let Some(line) = crate::sync_caller::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_UNWRAP_BATCH=1`): mapped views gone in two steps, and the exclusive takes for them.
             if let Some(line) = memory::unwrap_batch_line(frames as f64) {
                 tracing::info!("metal: {line}");
