@@ -20,10 +20,6 @@ diagnostics = []
 # Not in any build of the runtime.
 test-programs = []
 
-[[bench]]
-name = "guard_runs"
-harness = false
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
@@ -42,12 +38,6 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
-
-# The emitter's DXIL through Metal Shader Converter (`emit::msc_tests`), where
-# it is installed.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-victory-metal-host = { path = "../victory-metal-host" }
-victory-metal-proto = { path = "../victory-metal-proto" }
 
 [lints]
 workspace = true

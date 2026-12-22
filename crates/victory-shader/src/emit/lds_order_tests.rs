@@ -41,6 +41,7 @@ const ORDER: Mac = Mac {
     across: false,
     wide_loads: false,
     f16_host: false,
+    f16_const: false,
     quad_swap: false,
     bvh_miss: false,
     lds_rounds: false,

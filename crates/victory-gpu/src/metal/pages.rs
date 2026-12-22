@@ -10,8 +10,8 @@
 //! one. The written-pages bitmap shaders mark ([`bitmap`]) is read for one
 //! thing: before each submission [`drain_bitmap`] tells `crate::watch` the
 //! pages written, so tracked textures and view heaps over them refresh; its
-//! bits for missed pages and regions (block 0) are read by nothing, which is
-//! what `VICTORY_MEMORY_FAST=quiet` leaves out. Each wrap has an id; each view heap's twin keeps a pair of
+//! bits for missed pages and regions (block 0) are read by nothing.
+//! Each wrap has an id; each view heap's twin keeps a pair of
 //! entries per id after the title's slots (`first + 2 id`, both the wrap's
 //! GPU address and length) and the null pair after them, and has a table
 //! ([`Table`]) naming them. Which wrap holds each page changes as wraps
@@ -176,7 +176,7 @@ impl Table {
 
     /// The null pair, which every entry no wrap holds names: with
     /// [`null_guard`] raw views of memory of ours (length 0), so that a
-    /// miss the shader takes at byte 0 (`VICTORY_MEMORY_FAST=guard`) reads
+    /// miss the shader takes at byte 0 reads
     /// zeros and loses its writes without bounds checks too. Without it the
     /// pair stays the twin's unwritten slots, as before.
     fn null_pair(&self) {
@@ -705,8 +705,8 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
 
 /// mac: whether entries that name no memory carry the GPU address of memory
 /// of ours instead of 0 (`VICTORY_METAL_NULL_GUARD=1`, off by default; it
-/// was for the converter without bounds checks, `VICTORY_METAL_FAST_IR=1`,
-/// gone from the bridge: back from fbb7e8c7). Their length stays 0, so with
+/// was for a converter without bounds checks, which the bridge no longer
+/// has: back from fbb7e8c7). Their length stays 0, so with
 /// bounds checks they read 0 and drop writes as before.
 pub(crate) fn null_guard() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -39,8 +39,7 @@ Dated status history: [docs/STATUS-HISTORY.md](docs/STATUS-HISTORY.md). Latest c
 
 Memory:
 
-- **16 GB:** `VICTORY_SET=16gb tools/macos/play-main-mac.sh "<executable>"`.
-- **24 GB:** native Metal with `VICTORY_METAL_TEX_MIP_DROP=2` (set automatically by `play-main-mac.sh` when `VICTORY_GPU=metal`); or `tools/macos/play-24gb.sh <game folder>` on the default path.
+- **24 GB:** native Metal with `VICTORY_METAL_TEX_MIP_DROP=2` (set automatically by `play-main-mac.sh` when `VICTORY_GPU=metal`).
 - **48 GB and more:** no size-specific settings.
 
 ## Quick start
@@ -100,7 +99,6 @@ tools/macos/play-main-mac.sh "<executable>" --console series-s
 | `VICTORY_METAL_TEX_MIP_DROP=<0-3>` | Leaves out the finest `n` mip levels of plain sampled 2D textures of 1024 texels or more. Each level saves 3/4 of that level's memory. Default 0; `play-main-mac.sh` sets 2 on Macs with 24 GB or less. |
 | `VICTORY_METAL_TEX_HEAP_MB=<4-64>` | Size of texture heaps (default 16). Smaller heaps empty out more often. |
 | `VICTORY_METAL_BUDGET_GB=<n>` | Above this device size, empty heaps are given back at once. `play-main-mac.sh` sets 45% of RAM on Macs with 32 GB or less. |
-| `VICTORY_METAL_KEEP_HEAPS=<tex>,<rt>,<buf>` | Empty heaps kept per pool below the budget (default 2,1,2). |
 | `VICTORY_METAL_MEMLOG=1` | Every 5 s: memory by kind (wrapped game memory, buffers, textures, heaps with used bytes); every 60 frames: the textures the game has live and unused. |
 
 Switches for the default path and everything else: [docs/macos.md](docs/macos.md).
@@ -139,8 +137,8 @@ Documents: [docs/macos.md](docs/macos.md) (every Mac problem and fix), [docs/arc
 ## Development
 
 ```bash
-cargo test --workspace
-tools/macos/test-wine.sh --workspace   # GPU tests, under Wine
+cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory   # native tests
+tools/macos/test-wine.sh --workspace   # under Wine: the tests of victory-gpu, victory-hle and the application run only here
 cargo xtask policy                     # must pass
 ```
 

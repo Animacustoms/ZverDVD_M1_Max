@@ -4953,6 +4953,55 @@ pub(crate) fn wrap_replaced(wrap_id: u64) {
     made::wrap_gone(wrap_id);
 }
 
+/// mac (`VICTORY_UNWRAP_BATCH=1`, `crate::metal::memory`): whether wrap
+/// `wrap_id` has typed views ([`wrap_gone`] would give some back), asked
+/// when the wrap leaves the wraps' map and its [`wrap_gone`] is put off.
+pub(crate) fn wrap_has_views(wrap_id: u64) -> bool {
+    if typed_shard(wrap_id).read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&wrap_id)) {
+        return true;
+    }
+    SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
+        && SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&wrap_id))
+}
+
+/// mac (`VICTORY_UNWRAP_BATCH=1`, its self-check; `BUILDING` held alone): how
+/// many slots of the live heaps still name one of the wraps `ids`, which
+/// [`wrap_gone`] has just been called for (none should). With `empty` each
+/// one found is emptied as [`forget_uses`] empties a slot.
+pub(crate) fn slots_naming(ids: &[u64], empty: bool) -> u64 {
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(_, w)| w.upgrade()).collect()
+    };
+    let ids: std::collections::HashSet<u64, crate::fast_keys::Keys> = ids.iter().copied().collect();
+    let default_stand = stand_in(0).unwrap_or(0);
+    let mut found = 0u64;
+    for h in &heaps {
+        let mut emptied = Vec::new();
+        for slot in 0..h.count as usize {
+            let id = h.slot_wraps[slot].load(Ordering::Relaxed);
+            if id == 0 || !ids.contains(&id) {
+                continue;
+            }
+            found += 1;
+            if empty {
+                h.slot_wraps[slot].store(0, Ordering::Relaxed);
+                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
+                let view = if null_view != 0 { null_view } else { default_stand };
+                // (Under `BUILDING.write()`: no slot's making runs beside it.)
+                h.set(slot as u32, Entry { gpu: pages::null_gpu(false), view, metadata: 0 }, false, None);
+                emptied.push(slot as u32);
+            }
+        }
+        if !emptied.is_empty() {
+            FORGOTTEN.fetch_add(emptied.len() as u64, Ordering::Relaxed);
+            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&emptied);
+        }
+    }
+    found
+}
+
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
     // longer good (remembered whether or not a slot still names the wrap).
@@ -7174,6 +7223,129 @@ mod tests {
         }
     }
 
+    /// mac (`VICTORY_UNWRAP_BATCH=1`): a mapped view goes in two steps. The first does not wait for a
+    /// shared holder of `BUILDING` (a heap sync making slots): the view is out of the wraps at once, and a
+    /// slot made from it keeps naming it. The second waits for the holder and empties the slot; the check
+    /// on itself finds the slot before it and none after. A view that enters over the same addresses
+    /// before the second step has it run first, so the slot is made again from the new view. And when
+    /// 256 views are leaving, the second step runs by itself.
+    #[test]
+    fn a_mapped_view_goes_in_two_steps_and_its_slots_are_emptied_in_the_second() {
+        use crate::metal::memory::{BUILDING, UNWRAP_BATCH_TEST, leave, leave_now, leaving_now, translate, unwrap_deferred, wrap_slice};
+        use std::sync::atomic::AtomicBool;
+        let name = "a_mapped_view_goes_in_two_steps_and_its_slots_are_emptied_in_the_second";
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: fresh allocations of ours; the views' addresses are reserved only (nothing reads them here).
+        let alloc = |kind, len: usize| unsafe { VirtualAlloc(std::ptr::null(), len, kind, PAGE_READWRITE) } as u64;
+        let (backing, records, view) = (alloc(MEM_RESERVE | MEM_COMMIT, 1 << 16), alloc(MEM_RESERVE | MEM_COMMIT, 1 << 16), alloc(MEM_RESERVE, 1 << 16));
+        let many = alloc(MEM_RESERVE, 256 << 16);
+        assert!(backing != 0 && records != 0 && view != 0 && many != 0);
+        let section = m.wrap(backing as *const u8, 1 << 16).expect("a buffer over the pages");
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        let [i, generation] = super::super::inline::words(&View::Constant(view + 0x100, 256), false).expect("named whole");
+        let key = u64::from(generation) << 32 | u64::from(i);
+        // SAFETY: inside `records` and the heap's entries.
+        unsafe { (records as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        let entry_at = |slot: usize| unsafe { heap.entries.add(slot).read() };
+        wrap_slice(view as usize, 1 << 16, section.handle, 0, section.gpu);
+        heap.sync_ranges(&[(0, 8)], records, 16);
+        heap.sync_forgotten(records, 16);
+        assert_eq!((entry_at(0).gpu, entry_at(0).metadata), (section.gpu + 0x100, 256), "made from the view");
+        let wrap_id = translate(view + 0x100, 1).expect("the view is in").wrap_id;
+        assert_eq!(slots_naming(&[wrap_id], false), 1);
+
+        UNWRAP_BATCH_TEST.store(true, Ordering::Relaxed);
+        // Step 1 while this thread holds BUILDING shared, as a slot's maker does from its lookup to its note.
+        {
+            let gone = AtomicBool::new(false);
+            let held = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _ = unwrap_deferred(view as usize, 1 << 16);
+                    gone.store(true, Ordering::Release);
+                });
+                let began = std::time::Instant::now();
+                while !gone.load(Ordering::Acquire) && began.elapsed() < std::time::Duration::from_secs(5) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(gone.load(Ordering::Acquire), "the view's first step waited for the shared holder");
+                // (Nothing can run the second step while BUILDING is held shared here.)
+                assert!(translate(view + 0x100, 1).is_none(), "the view is still found after its first step");
+                assert_eq!(heap.keys[0].load(Ordering::Acquire), key, "the slot was emptied before the second step");
+                assert_eq!(entry_at(0).gpu, section.gpu + 0x100);
+                assert_eq!(slots_naming(&[wrap_id], false), 1, "the check on itself does not see the slot that still names the view");
+                assert!(leaving_now().0 >= 1);
+                drop(held);
+            });
+        }
+        leave_now(leave::SUBMISSION);
+        assert_eq!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY, "the second step left the slot naming the view that went");
+        assert_eq!(entry_at(0).gpu, pages::null_gpu(false));
+        assert_eq!(slots_naming(&[wrap_id], false), 0);
+
+        // The same addresses mapped anew before the second step: it runs first, and the slot is made from the new view.
+        wrap_slice(view as usize, 1 << 16, section.handle, 0, section.gpu);
+        heap.sync_forgotten(records, 16);
+        assert_eq!(entry_at(0).gpu, section.gpu + 0x100, "made again from the view that came back");
+        {
+            let held = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            std::thread::scope(|s| {
+                let going = s.spawn(|| {
+                    let _ = unwrap_deferred(view as usize, 1 << 16);
+                    wrap_slice(view as usize, 0x8000, section.handle, 0x1000, section.gpu + 0x1000);
+                });
+                // (The new view's entering needs the second step, which waits for this holder.)
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                assert!(!going.is_finished(), "a view entered over one still leaving, before its second step");
+                assert_eq!(heap.keys[0].load(Ordering::Acquire), key);
+                drop(held);
+            });
+        }
+        assert_eq!(translate(view + 0x100, 1).expect("the new view is in").gpu, section.gpu + 0x1100);
+        heap.sync_forgotten(records, 16);
+        assert_eq!(entry_at(0).gpu, section.gpu + 0x1100, "the slot of the view that went is made from the new one");
+        let _ = unwrap_deferred(view as usize, 0x8000);
+        leave_now(leave::SUBMISSION);
+
+        // 256 views leaving: the second step runs by itself (it waits for the shared holder here, so the list is seen full).
+        for k in 0..256usize {
+            wrap_slice(many as usize + (k << 16), 1 << 16, section.handle, 0, section.gpu);
+        }
+        let full_before = leaving_now().1;
+        {
+            let held = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            std::thread::scope(|s| {
+                let going = s.spawn(|| {
+                    for k in 0..256usize {
+                        let _ = unwrap_deferred(many as usize + (k << 16), 1 << 16);
+                    }
+                });
+                let began = std::time::Instant::now();
+                while leaving_now().0 < 256 && began.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(leaving_now().0 >= 256, "the views did not leave while BUILDING was held shared: {}", leaving_now().0);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!going.is_finished(), "the full list's second step did not wait for the shared holder");
+                drop(held);
+            });
+        }
+        assert!(leaving_now().1 > full_before, "the second step did not run for the full list");
+        leave_now(leave::SUBMISSION);
+        UNWRAP_BATCH_TEST.store(false, Ordering::Relaxed);
+
+        drop(heap);
+        m.release(section.handle);
+        for at in [backing, records, view, many] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     /// mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`): a view may enter at any step of
     /// a slot that found no wrap for its memory, since nothing keeps the
     /// two apart any more; whichever step it is, the slot is made from the
@@ -7225,6 +7397,9 @@ mod tests {
             }
             drop(heap);
             let _ = unwrap_deferred(view as usize, 1 << 16);
+            // (With `VICTORY_UNWRAP_BATCH=1` set for the run: the view goes whole before the next step, whose
+            // slot must miss it; a kept record of a view still leaving would be found.)
+            crate::metal::memory::leave_now(crate::metal::memory::leave::SUBMISSION);
         }
         VIEW_NOLOCK_TEST.store(false, Ordering::Relaxed);
         m.release(handle);

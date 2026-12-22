@@ -55,7 +55,7 @@ pub(crate) const PROGRAM: &[u8] = b"CS_SpatialFilterAlpha";
 
 /// Where that program writes the volume (32x16x64 R11G11B10_FLOAT, #3082
 /// in capture-8): root parameter and place in its table, in dwords, as
-/// its used-resource list names it (`shader-info`, capture-8's program
+/// its used-resource list names it (a listing of capture-8's program
 /// `CS_SpatialFilterAlpha_08e7839f`, hash 0b922bb75dab88ed). Its other
 /// output, (1, 16), is an R8G8B8A8_UNORM volume of the same size, left
 /// alone.

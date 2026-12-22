@@ -70,6 +70,7 @@ cat <<'OBJC'
 extern char **environ;
 static struct { char name[56]; char value[40]; int set; long reads; } env_names[512];
 static int env_count, env_summed;
+static long env_not_noted; // reads of names the list had no room for (512 names, 55 characters)
 static os_unfair_lock env_lock = OS_UNFAIR_LOCK_INIT;
 static void *env_summary(void *unused)
 {
@@ -77,7 +78,7 @@ static void *env_summary(void *unused)
     sleep(240);
     os_unfair_lock_lock(&env_lock);
     env_summed = 1;
-    fprintf(stderr, "victory_metal: env reads (VICTORY_ENV_READS): bridge read %d names\n", env_count);
+    fprintf(stderr, "victory_metal: env reads (VICTORY_ENV_READS): bridge read %d names; reads not noted (no room, or a name over 55 characters) %ld\n", env_count, env_not_noted);
     for (int i = 0; i < env_count; i++) {
         if (env_names[i].set) fprintf(stderr, "victory_metal: env read: %s set=\"%s\" reads=%ld by=bridge\n", env_names[i].name, env_names[i].value, env_names[i].reads);
         else fprintf(stderr, "victory_metal: env read: %s unset reads=%ld by=bridge\n", env_names[i].name, env_names[i].reads);
@@ -121,6 +122,8 @@ static char *env_read(const char *name)
         env_names[i].reads = 1;
         env_count++;
         if (env_summed) fprintf(stderr, "victory_metal: env read after the summary: %s %s by=bridge\n", name, value ? "set" : "unset");
+    } else {
+        env_not_noted++;
     }
     os_unfair_lock_unlock(&env_lock);
     return value;
@@ -147,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 37
+#define ABI 38
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -255,15 +258,6 @@ static u64 res_last_flush;
 static _Atomic u64 res_commits, res_commit_ns;
 // Views and textures over a buffer let go, which were never in the set: not asked to leave it (the periodic line).
 static _Atomic u64 res_views_out;
-// VICTORY_METAL_RESIDENCY_REMOVE_MAX=<n> (with VICTORY_METAL_RESIDENCY_BATCH=1): a batch takes at most n allocations
-// out of the set and lets them go, under the residency lock inside a submission, and the rest wait for the next
-// submission (WinMac's #414, item 5, takes 256). Unset or 0: the whole batch at once, as before.
-static NSUInteger res_remove_max(void)
-{
-    static long n = -1;
-    if (n < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_REMOVE_MAX"); n = v ? atol(v) : 0; if (n < 0) n = 0; }
-    return (NSUInteger)n;
-}
 static int res_batch(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_RESIDENCY_BATCH"); on = v && strcmp(v, "1") == 0; } return on; }
 static int detach_on(void);
 static void keep_resident(void);
@@ -699,7 +693,7 @@ static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // command that is no barrier: the buffer's end, a blit, a render pass (each ends the encoder anyway: where
 // macbox-gdk 34b7ff1's fence runs would end it at the barrier and send no memory barrier), or more compute.
 static _Atomic u64 fr_end, fr_blit, fr_pass, fr_compute;
-// And of the barriers with hints (K_BARRIER_*, VICTORY_METAL_ENHANCED_BARRIERS on the PE side): compute barriers of
+// And of the barriers with hints (K_BARRIER_*, which the PE side sets for the title's barrier groups): compute barriers of
 // one scope, for resources, left out (none in compute, or nothing unsynced in their scope); render barriers left out.
 static _Atomic u64 bar_narrow, bar_res, bar_no_compute, bar_no_render;
 // Indirect dispatches (K_INDIRECT of kind 2), for the VICTORY_METAL_CPU_TIMES line: runs of them clamped by one
@@ -809,9 +803,7 @@ static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
-static void pad_present(void);
 static void present_half(void);
-static void pad_present_apart(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
@@ -1345,6 +1337,7 @@ static void say_memory(const char *when)
 
 // VICTORY_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
+static void keep_resident(void);
 static int rs_on(void)
 {
     static int on = -1;
@@ -1373,7 +1366,7 @@ static void *res_worker(void *arg)
                 residency_dirty = 0;
                 // As submit's own commit does: asked for at once, not left to the GPU's first use.
                 if (detach_on()) { keep_resident(); residency_unrequested = 0; }
-                else if (res_batch() && residency_unrequested) { [residency requestResidency]; residency_unrequested = 0; }
+                else if (res_batch() && residency_unrequested) { keep_resident(); residency_unrequested = 0; }
                 if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
             }
             os_unfair_lock_unlock(&residency_lock);
@@ -1425,7 +1418,7 @@ static void make_resident_now(id<MTLAllocation> allocation)
     u64 rc0 = now_ns();
     [residency addAllocation:allocation];
     [residency commit];
-    [residency requestResidency];
+    keep_resident();
     residency_dirty = 0;
     residency_unrequested = 0;
     atomic_fetch_add(&res_commits, 1);
@@ -1464,9 +1457,12 @@ static int keep_ms(void)
 // Whether a commit of the set asks for its residency at once.
 static int ask_after_commit(void) { return res_batch() || detach_on(); }
 static _Atomic u64 keep_ns, keep_n, keep_worst;
-// Asks for the set's residency, timed for the keeping thread's line. Called with residency_lock held.
+// Asks for the set's residency, timed for the "residency requests" line: every request after the first (a new
+// heap's, a commit's, the keeping thread's). Timed only where the line is said: with the keeping thread, or with
+// VICTORY_METAL_CPU_TIMES=1 (no instrument is on without its switch). Called with residency_lock held.
 static void keep_resident(void)
 {
+    if (!rs_on() && keep_ms() == 0) { [residency requestResidency]; return; }
     u64 t = now_ns();
     [residency requestResidency];
     u64 d = now_ns() - t;
@@ -1474,6 +1470,19 @@ static void keep_resident(void)
     atomic_fetch_add(&keep_n, 1);
     u64 w = atomic_load(&keep_worst);
     while (d > w && !atomic_compare_exchange_weak(&keep_worst, &w, d)) {}
+}
+// The requests' line, every 5 s (log only): how many, their time in all and the longest. Said by the keeping
+// thread where there is one (VICTORY_METAL_RESIDENCY_DETACH, _KEEP); without it at a submission, with
+// VICTORY_METAL_CPU_TIMES=1 only: whether any request is long without DETACH too.
+static void residency_say(u64 now)
+{
+    static _Atomic u64 said;
+    u64 last = atomic_load(&said);
+    if (!last) { atomic_compare_exchange_strong(&said, &last, now); return; }
+    if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&said, &last, now)) return;
+    u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
+    fprintf(stderr, "victory_metal: residency requests (5 s, detached %d, keep %d ms): %llu, %.1f ms in all, longest %.1f ms\n",
+            detach_on(), keep_ms(), n, ns / 1e6, w / 1e6);
 }
 // VICTORY_METAL_WIRED_WATCH=1 (log only; on with the keeping thread too): the host's wired memory read every 250 ms
 // (host_statistics64), and a line whenever it has fallen more than 0.5 GiB below its high since the line before:
@@ -1499,7 +1508,7 @@ static void *keep_worker(void *arg)
     pthread_setname_np("victory-keep");
     const int ms = keep_ms();
     const u64 step_us = ms > 0 ? (u64)ms * 1000 : 250000, watch_ns = 250000000ull;
-    u64 said = now_ns(), watched = 0, high = 0, high_at = 0, falls = 0;
+    u64 watched = 0, high = 0, high_at = 0, falls = 0;
     for (;;) {
         usleep((useconds_t)(step_us < 250000 ? step_us : 250000));
         u64 now = now_ns();
@@ -1523,12 +1532,7 @@ static void *keep_worker(void *arg)
                 high = w; high_at = now;
             }
         }
-        if (ms > 0 && now - said >= 5000000000ull) {
-            said = now;
-            u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
-            fprintf(stderr, "victory_metal: residency requests (5 s, detached %d, keep %d ms): %llu, %.1f ms in all, longest %.1f ms\n",
-                    detach_on(), ms, n, ns / 1e6, w / 1e6);
-        }
+        if (ms > 0) residency_say(now);
     }
     return NULL;
 }
@@ -3376,7 +3380,6 @@ static NTSTATUS present(void *p)
             // both kinds.)
             atomic_fetch_add(&pull_presents, 1);
             pthread_mutex_lock(&submit_lock);
-            pad_present();
             present_half();
             pthread_mutex_unlock(&submit_lock);
             return 0;
@@ -3384,7 +3387,6 @@ static NTSTATUS present(void *p)
         u64 start = now_ns();
         if (a->refit) fit_layer();
         if (fg_on() && a->texture && make_present_pipeline() && blend_pipeline) {
-            pad_present_apart();
             fg_submit(a);
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
@@ -3421,7 +3423,6 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&pull_presents, 1);
         lg_present_ring();
         atomic_fetch_add(&pa_presents, 1);
-        pad_present();
         present_half();
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
@@ -3483,7 +3484,7 @@ static NTSTATUS present(void *p)
             // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
+            if (rs_on()) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 note_revoked(done);
@@ -5262,24 +5263,28 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels() || barrier_runs()) {
+        // (VICTORY_METAL_GPU_TIMES is read once a run: `mesh_count_on`.)
+        const int gpu_times = mesh_count_on();
+        if (conc_list || gpu_times || error_detail() || metal_labels() || barrier_runs()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             // VICTORY_METAL_BARRIER_RUNS=1: the hash by handle for the line of runs of one dispatch.
             if (barrier_runs()) pf_note(a->handle, h);
             // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
-            if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
+            if (metal_labels() && !gpu_times && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
-            if (getenv("VICTORY_METAL_GPU_TIMES"))
+            if (gpu_times)
                 fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu width %lu group memory %lu\n",
                         a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
                         (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
-            const char *split_list = getenv("VICTORY_METAL_SPLIT_FNV");
+            static const char *split_list;
+            static dispatch_once_t split_list_once;
+            dispatch_once(&split_list_once, ^{ split_list = getenv("VICTORY_METAL_SPLIT_FNV"); });
             // VICTORY_METAL_ERROR_DETAIL=1: the hash by handle for an encoder's signposts.
-            if (error_detail() && !getenv("VICTORY_METAL_GPU_TIMES")) pf_note(a->handle, h);
-            if (getenv("VICTORY_METAL_GPU_TIMES")) {
+            if (error_detail() && !gpu_times) pf_note(a->handle, h);
+            if (gpu_times) {
                 pf_note(a->handle, h);
                 if (split_list && strcasestr(split_list, hex) && split_n < 64) {
                     os_unfair_lock_lock(&conc_lock);
@@ -5396,9 +5401,209 @@ static void rb_say(void)
             "(made since the last line %llu), set in place of the first %llu times\n",
             atomic_load(&rb_n), atomic_exchange(&rb_made, 0), atomic_exchange(&rb_sets, 0));
 }
+// VICTORY_WIRE_OVERLAY (victory-gpu `metal/wire_overlay.rs`; from WinMac 0e60f97, GPL-3.0, which names earlier
+// GPL-3.0-or-later projects as its source): overhead wires drawn again at the output's size after the temporal upscale.
+//
+// make_graphics with kind flag WIRE_OVERLAY_KIND builds the title's vertex or mesh program with the coverage fragment
+// program below in place of the title's: it tests the scene depth (the nearest of the 4 texels around the pixel, at
+// `(position - offset) * scale`; reversed when flags bit 0, else forward with k an absolute bias) and writes a
+// coverage weight, faded with view distance near / z when fade > 0. Its arguments are the fragment root arguments
+// (buffer 2). K_WIRE_RESOLVE then darkens the upscaled output by the coverage. (Bit 34 is K_BARRIER_BUFFERS in a
+// barrier's header: another command's flags, no meeting.)
+#define WIRE_OVERLAY_KIND (1ull << 34)
+
+static const char *WIRE_OVERLAY_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct WireIn { float4 pos [[position]]; };\n"
+    "struct WireArgs { depth2d<float, access::read> depth; float2 scale; float2 offset;\n"
+    "    float k; float near_z; float fade; float weight; uint flags; uint pad; };\n"
+    "fragment half4 victory_wire_overlay(WireIn in [[stage_in]], constant WireArgs &a [[buffer(2)]]) {\n"
+    "    bool rev = (a.flags & 1u) != 0u;\n"
+    "    float2 ip = (in.pos.xy - a.offset) * a.scale - 0.5f;\n"
+    "    int2 base = int2(floor(ip));\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    float nearest = rev ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 t = uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi));\n"
+    "        float d = a.depth.read(t);\n"
+    "        nearest = rev ? max(nearest, d) : min(nearest, d);\n"
+    "    }\n"
+    "    float z = in.pos.z;\n"
+    "    if (rev ? (z * a.k < nearest) : (z > nearest + a.k)) discard_fragment();\n"
+    "    float w = a.weight;\n"
+    "    if (a.fade > 0.0f && z > 0.0f) w *= saturate((a.fade - a.near_z / z) / (0.5f * a.fade));\n"
+    "    return half4(half(w), 0.0h, 0.0h, 0.0h);\n"
+    "}\n";
+
+static id<MTLFunction> wire_overlay_fragment(char *err, size_t errlen)
+{
+    static id<MTLFunction> fn;
+    static dispatch_once_t once;
+    static char why[200];
+    dispatch_once(&once, ^{
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion3_1;
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_OVERLAY_SOURCE) options:o error:&e];
+        fn = lib ? [lib newFunctionWithName:@"victory_wire_overlay"] : nil;
+        if (!fn) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+    });
+    if (!fn) snprintf(err, errlen, "%s", why);
+    return fn;
+}
+
+// The overlay's render pipeline: `first` (a vertex program, or a mesh program when `mesh`) with the coverage fragment
+// program, one R16Float target with additive blending (the caller's colors[0] and blend[0]), no depth. Built directly,
+// never through the pipeline archive.
+static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, int mesh, u64 topology, const u64 threads[3],
+                                                        u64 color, u64 blend, char *err, size_t errlen)
+{
+    id<MTLFunction> fragment = wire_overlay_fragment(err, errlen);
+    if (!fragment) return nil;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+    void (^target)(MTLRenderPipelineColorAttachmentDescriptor *) = ^(MTLRenderPipelineColorAttachmentDescriptor *c) {
+        c.pixelFormat = (MTLPixelFormat)color;
+        c.blendingEnabled = blend & 1;
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(blend >> 1 & 31);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(blend >> 6 & 31);
+        c.rgbBlendOperation = (MTLBlendOperation)(blend >> 11 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(blend >> 14 & 31);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(blend >> 19 & 31);
+        c.alphaBlendOperation = (MTLBlendOperation)(blend >> 24 & 7);
+        c.writeMask = (MTLColorWriteMask)(blend >> 27 & 15);
+    };
+    if (!mesh) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = first;
+        d.fragmentFunction = fragment;
+        target(d.colorAttachments[0]);
+        d.rasterSampleCount = 1;
+        d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)topology;
+        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    } else {
+        MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+        d.meshFunction = first;
+        d.fragmentFunction = fragment;
+        target(d.colorAttachments[0]);
+        d.rasterSampleCount = 1;
+        u64 n = threads[0] * (threads[1] ? threads[1] : 1) * (threads[2] ? threads[2] : 1);
+        if (n) d.maxTotalThreadsPerMeshThreadgroup = n;
+        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
+    }
+    if (!pipeline) snprintf(err, errlen, "wire overlay pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+    return pipeline;
+}
+
+// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage, blending in tone-mapped (Reinhard,
+// v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the title's tone mapping. The
+// output is a float format (ours after the sharpening: RGBA16Float), or RGB9E5 packed in R32Uint.
+static const char *WIRE_RESOLVE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct P { uint2 size; float gain; float pad; float4 color; };\n"
+    "static inline float3 blend_wire(float3 v, float3 target, float c) {\n"
+    "    float3 d = min(v, target);\n"
+    "    float3 vt = max(v, float3(0.0f));\n"
+    "    float3 tv = vt / (1.0f + vt);\n"
+    "    float3 td = max(d, float3(0.0f)) / (1.0f + max(d, float3(0.0f)));\n"
+    "    float3 tm = mix(tv, min(tv, td), c);\n"
+    "    return min(v, tm / max(1.0f - tm, 1e-4f));\n"
+    "}\n"
+    "static inline float3 unpack_rgb9e5(uint v) {\n"
+    "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
+    "    return float3(float(v & 511u), float((v >> 9u) & 511u), float((v >> 18u) & 511u)) * s;\n"
+    "}\n"
+    "static inline uint pack_rgb9e5(float3 v) {\n"
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
+    "    float max_c = max(c.r, max(c.g, c.b));\n"
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
+    "    float denom = exp2(float(exp_shared - 24));\n"
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n"
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
+    "}\n"
+    "kernel void wire_resolve(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = saturate(float(cov.read(p).r) * a.gain);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float4 v = dst.read(p);\n"
+    "    v.rgb = blend_wire(v.rgb, a.color.rgb, c);\n"
+    "    dst.write(v, p);\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = saturate(float(cov.read(p).r) * a.gain);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "    v = blend_wire(v, a.color.rgb, c);\n"
+    "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n";
+
+static float wire_f32(u64 bits) { uint32_t b = (uint32_t)bits; float f; memcpy(&f, &b, 4); return f; }
+
+struct wire_resolve_params { uint32_t size[2]; float gain, pad; float color[4]; };
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    static id<MTLComputePipelineState> pipelines[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
+        NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [lib newFunctionWithName:names[i]];
+            if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!pipelines[i]) fprintf(stderr, "victory_metal: wire overlay resolve (%s): %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return pipelines[packed ? 1 : 0];
+}
+
+// K_WIRE_RESOLVE's operands `o`: coverage texture, output texture, width | height << 32, gain | 0, red | green,
+// blue | 0 (float bits). Encoded on `compute`; 1 when dispatched.
+static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> dst, const u64 *o)
+{
+    if (!cov || !dst) return 0;
+    // The outputs it knows: RGB9E5 packed in R32Uint (the upscaler's with VICTORY_METAL_UPSCALER_PACK=bits), or a float format.
+    const MTLPixelFormat f = dst.pixelFormat;
+    // (Not RG11B10Float: the kernel opens the output read_write, which that format has no tier of.)
+    if (f != MTLPixelFormatR32Uint && f != MTLPixelFormatRGBA16Float && f != MTLPixelFormatRGBA32Float) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) fprintf(stderr, "victory_metal: wire overlay resolve: an output of format %lu is left as it is\n", (unsigned long)f);
+        return 0;
+    }
+    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(f == MTLPixelFormatR32Uint);
+    if (!pipeline) return 0;
+    struct wire_resolve_params wp = {
+        { (uint32_t)(o[2] & 0xffffffffull), (uint32_t)(o[2] >> 32) },
+        wire_f32(o[3] & 0xffffffffull), 0.0f,
+        { wire_f32(o[4] & 0xffffffffull), wire_f32(o[4] >> 32), wire_f32(o[5] & 0xffffffffull), 0.0f },
+    };
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:cov atIndex:0];
+    [compute setTexture:dst atIndex:1];
+    [compute setBytes:&wp length:sizeof(wp) atIndex:0];
+    [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    return 1;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // VICTORY_WIRE_OVERLAY: the title's first program with the coverage fragment program (kind bit 34).
+    const int wire = (a->kind & WIRE_OVERLAY_KIND) != 0;
+    a->kind &= ~WIRE_OVERLAY_KIND;
     // VICTORY_METAL_NOBOUNDS_PS: a second without the pixel program's bounds checks (kind bit 0x10).
     const int rb_second = (a->kind & 0x10) != 0;
     const u64 rb_of = rb_second ? a->handle : 0, rb_program = rb_second ? a->threads[0] : 0;
@@ -5414,6 +5619,20 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, 0, a->err, sizeof(a->err), &json);
+        // VICTORY_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
+        if (wire) {
+            if (!first || (a->kind != 1 && a->kind != 2)) {
+                if (first) SAY(a->err, "wire overlay: graphics kind %llu", a->kind);
+                return 0;
+            }
+            if (a->kind == 2) three(json, "num_threads", a->threads);
+            id<MTLRenderPipelineState> wire_pipeline = wire_overlay_pipeline(first, a->kind == 2, a->topology, a->threads, a->colors[0], a->blend[0], a->err, sizeof(a->err));
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!wire_pipeline) return 0;
+            a->handle = hand_out(wire_pipeline);
+            a->ok = 1;
+            return 0;
+        }
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -5707,9 +5926,11 @@ enum {
                      // context's number, largest render w h, largest output w h; then, for what follows the
                      // upscaler, the camera's near and far planes, vertical field of view and the frame's time
                      // in ms as float bits: 20 dwords, of which the upscaling reads the first 16)
+    K_WIRE_RESOLVE = 30, // VICTORY_WIRE_OVERLAY (`wire_resolve` below): coverage texture, output texture,
+                     // width | height << 32, gain | 0, red | green, blue | 0 (float bits)
 };
 
-// Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
+// Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`; none: the barrier
 // it always was): only textures, or only buffers, were written or are read; no barrier in a compute encoder; none
 // in a render pass; in a render pass, before the fragment stage alone.
 static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34, K_BARRIER_NO_COMPUTE = 1ull << 35,
@@ -7213,7 +7434,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist", "cull"};
+        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -7366,109 +7587,6 @@ static u64 copy_run(const u64 *w, u64 words, u64 at, u64 *end, int *dispatch)
     return plain ? n : 0;
 }
 static _Atomic u64 copies_made, copy_runs; // copies a kernel made, and their runs, since the mesh pull line before
-// VICTORY_METAL_EXTRA_BARRIERS=<N> (a measure, off by default; P1 of the 17 December gap review): in the title's compute,
-// every N-th dispatch that follows another with no barrier between gets a memory barrier before it. What a frame's
-// compute grows by, over their number ("extra barriers" of the mesh pull line), is what a barrier costs there, with the
-// dispatches it keeps from running beside each other. With VICTORY_METAL_AB=barriers, in every other AB_FRAMES presents.
-// The picture does not change.
-static u64 extra_barriers(void)
-{
-    static long long n = -1;
-    if (n < 0) {
-        const char *v = getenv("VICTORY_METAL_EXTRA_BARRIERS");
-        n = v ? atoll(v) : 0;
-        if (n < 0) n = 0;
-        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_EXTRA_BARRIERS=%lld: a memory barrier before every so many dispatches of the title's that have none (a measure)\n", n);
-    }
-    return (u64)n;
-}
-static _Atomic u64 extra_sent; // since the mesh pull line before
-// VICTORY_METAL_PAD=<N> (a measure, off by default: 0; PAD of the 16 December GPU plan): about N empty mesh pull
-// kernels a present more, each the one just encoded again with zero groups (an indirect dispatch from a buffer of
-// zeros: the pipeline and buffers are set, no thread runs). Spread over the kernels by the last window's kernels a
-// present (16.16 rate, `pad_rate`). With VICTORY_METAL_AB=pad only every other mesh pull window has them. The
-// picture does not change.
-//
-// Never more than 2 N a present (`pad_left`), and the rate is taken only from a window of the world, one with
-// PAD_WORLD kernels a present or more (`pad_rate_of`). On 17 December the first window was the menu's, 3 kernels
-// in 1156 presents: the rate came to 385333 empty kernels a kernel, the first frame of the world encoded them
-// until the driver had no room for the command buffer, and the process ended without a word (354 bytes and
-// 0.3 us an empty dispatch out of the game, miron_tools/bench/pad.m). The mesh pull line counts the empty
-// kernels the ceiling left out.
-static u64 pad_n(void)
-{
-    static long long n = -1;
-    if (n < 0) {
-        const char *v = getenv("VICTORY_METAL_PAD");
-        n = v ? atoll(v) : 0;
-        if (n < 0) n = 0;
-        if (n > 1000000) n = 1000000;
-        if (n) fprintf(stderr, "victory_metal: VICTORY_METAL_PAD=%lld: empty mesh pull kernels a present, 2 x that at most "
-                       "(the mesh pull line counts them)\n", n);
-    }
-    return (u64)n;
-}
-enum { PAD_WORLD = 100 }; // kernels a present: the world's windows have 1700 and more (series 2 of 17 December)
-static _Atomic u64 pad_rate;             // empty kernels a kernel, 16.16 (0: none yet)
-static _Atomic u64 pad_kernels, pad_done, pad_cut; // in the window: pull kernels encoded, empty ones added, left out
-static _Atomic u64 pad_all[3];           // since the start: kernels, empty ones added, left out (`pad_count`)
-static u64 pad_acc;                      // under the submit lock, as the encoding
-static u64 pad_left;                     // under the submit lock: empty kernels this present may still have
-static int pad_left_set;
-static id<MTLBuffer> pad_zero;           // 16 zero bytes: the indirect groups of an empty kernel
-// The rate for the next window from this one's: `n` a present over its kernels a present, or `old` where the
-// window is not the world's (few kernels a present, or none).
-static u64 pad_rate_of(u64 n, u64 presents, u64 kernels, u64 old)
-{
-    if (!presents || kernels / presents < PAD_WORLD) return old;
-    return (n * presents << 16) / kernels; // at most n / PAD_WORLD a kernel
-}
-// A present (under the submit lock): the ceiling starts again.
-static void pad_present(void)
-{
-    if (!pad_n()) return;
-    pad_left = 2 * pad_n();
-    pad_left_set = 1;
-}
-// The same from a present that does not take the submit lock itself (one with no window, one of frame
-// generation's).
-static void pad_present_apart(void)
-{
-    if (!pad_n()) return;
-    pthread_mutex_lock(&submit_lock);
-    pad_present();
-    pthread_mutex_unlock(&submit_lock);
-}
-// Whether the kernel just encoded gets empty ones after it, and how many.
-static u64 pad_after(void)
-{
-    const u64 n = pad_n();
-    if (!n || !ab_for("pad")) return 0;
-    if (!pad_left_set) { pad_left = 2 * n; pad_left_set = 1; }
-    u64 rate = atomic_load(&pad_rate);
-    if (!rate) rate = (n << 16) / 3000; // before the first window of the world: about 3000 kernels a present
-    pad_acc += rate;
-    u64 k = pad_acc >> 16;
-    pad_acc &= 0xffff;
-    if (k > pad_left) {
-        atomic_fetch_add(&pad_cut, k - pad_left);
-        atomic_fetch_add(&pad_all[2], k - pad_left);
-        k = pad_left;
-    }
-    pad_left -= k;
-    return k;
-}
-// For the tests: the counts since the start.
-struct pad_count_args { u64 kernels, added, cut, rate; };
-static NTSTATUS pad_count(void *p)
-{
-    struct pad_count_args *a = p;
-    a->kernels = atomic_load(&pad_all[0]);
-    a->added = atomic_load(&pad_all[1]);
-    a->cut = atomic_load(&pad_all[2]);
-    a->rate = atomic_load(&pad_rate);
-    return 0;
-}
 static u64 pull_ring_bytes(void) { return pull_ahead() ? 1024ull << 20 : 512ull << 20; }
 #define PULL_RING_BYTES pull_ring_bytes()
 enum { PH_CURSOR, PH_UNITS, PH_WRAPS, PH_OVERFLOWS, PH_DRAWS, PH_GROUPS, PH_EMPTY, PH_PASS_MOST, PH_PREV_START, PH_PREV_END, PH_N00, PH_N00_X,
@@ -8936,22 +9054,6 @@ static void pull_say(void)
                           atomic_exchange(&bf_checked, 0), atomic_exchange(&bf_changed, 0));
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
-    if (pad_n()) {
-        // VICTORY_METAL_PAD: the next window's rate from this one's kernels a present; with VICTORY_METAL_AB=pad
-        // this window's half, then the other.
-        const u64 kernels = atomic_exchange(&pad_kernels, 0), pads = atomic_exchange(&pad_done, 0);
-        const u64 cut = atomic_exchange(&pad_cut, 0), was = atomic_load(&pad_rate);
-        const u64 rate = pad_rate_of(pad_n(), presents, kernels, was);
-        atomic_store(&pad_rate, rate);
-        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_PAD %llu: empty kernels added %llu (%.0f a present) to %llu "
-                      "(%.0f a present), left out by the ceiling of %llu a present %llu; the next window's rate %.3f a kernel%s",
-                      pad_n(), pads, presents ? (double)pads / (double)presents : 0.0, kernels,
-                      presents ? (double)kernels / (double)presents : 0.0, 2 * pad_n(), cut,
-                      (double)(rate ? rate : (pad_n() << 16) / 3000) / 65536.0,
-                      !presents || kernels / presents >= PAD_WORLD ? "" : rate ? " (kept: this window is not the world's)"
-                                                                               : " (the first: this window is not the world's)");
-    }
-    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
                                       atomic_exchange(&pull_one, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
@@ -8965,9 +9067,6 @@ static void pull_say(void)
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (copy_pipeline()) n += snprintf(line + n, sizeof line - n, "; copies in compute encoders (VICTORY_METAL_COPIES_IN_COMPUTE=1) %llu in %llu runs",
                                        atomic_exchange(&copies_made, 0), atomic_exchange(&copy_runs, 0));
-    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
-    if (extra_barriers()) n += snprintf(line + n, sizeof line - n, "; extra barriers (VICTORY_METAL_EXTRA_BARRIERS=%llu) %llu",
-                                        extra_barriers(), atomic_exchange(&extra_sent, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (tile16_max()) {
         const u64 t16 = atomic_exchange(&tile16_passes, 0);
@@ -9416,6 +9515,7 @@ static NTSTATUS submit(void *p)
             if (!bpx_open && kind != K_PASS && kind != K_END_PASS)
                 bpx_between |= kind == K_BARRIER ? 1u
                              : kind == K_DISPATCH || kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_CLEAR_UAV || kind == K_UPSCALE
+                               || kind == K_WIRE_RESOLVE
                                || (kind == K_INDIRECT && len == 17 && o[0] == 2) ? 2u
                              : kind == K_COPY || kind == K_FILL || kind == K_UPLOAD || kind == K_DOWNLOAD || kind == K_COPY_TEXTURE ? 4u : 8u;
             if (gt_cur && gt_cur->kind == 1 && render
@@ -9824,14 +9924,6 @@ static NTSTATUS submit(void *p)
                     } else sw_chain = 1;
                 }
                 want_conc = 0;
-                // VICTORY_METAL_EXTRA_BARRIERS: one of ours where the title has none.
-                if (extra_barriers() && compute_dirty && AB_ON("barriers")) {
-                    static u64 seen;
-                    if (++seen % extra_barriers() == 0) {
-                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
-                        atomic_fetch_add(&extra_sent, 1);
-                    }
-                }
                 if (gt_cur && gt_cur->kind == 0 && compute) gt_cur->groups += o[5] * o[6] * o[7];
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
@@ -10622,11 +10714,8 @@ static NTSTATUS submit(void *p)
                     // One signpost an encoder (VICTORY_METAL_ERROR_DETAIL), not one a pipeline set.
                     if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull kernels of ours, %llu draws", (unsigned long long)(pull_n - pull_first)]];
                     ED_POST(compute, "mesh pull kernel (the first)", pull_draws[pull_first].run ? pull_draws[pull_first].pa[11] : pull_draws[pull_first].pa[6]);
-                    u64 psets = 0, pads = 0, kernels = 0;
+                    u64 psets = 0, kernels = 0;
                     #define PULL_PIPE(pd_) ((pd_)->run ? (pd_)->pa[11] : (pd_)->pa[6])
-                    // VICTORY_METAL_PAD: the buffer of zeros, once.
-                    const int pad_on = pad_n() != 0;
-                    if (pad_on && !pad_zero) pad_zero = lg_buffer(LG_HELPERS, 16, MTLResourceStorageModeShared);
                     // (A draw's heap of 0, `pa[2]` or `pa[3]`: the list had none set, so its program reads none, and
                     // the buffer the kernel before left there stays: whichever kernel that is, in either order.)
                     #define PULL_KERNEL(q_) do { \
@@ -10642,11 +10731,6 @@ static NTSTATUS submit(void *p)
                         else [compute setBufferOffset:pd->toff atIndex:2]; \
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:(pd->run ? pd->run_off : pd->out_off + 16) \
                                                  threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
-                        if (pad_on) { \
-                            for (u64 e = pad_after(); e && pad_zero; e--, pads++) \
-                                [compute dispatchThreadgroupsWithIndirectBuffer:pad_zero indirectBufferOffset:0 \
-                                                         threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])]; \
-                        } \
                     } while (0)
                     // VICTORY_METAL_MESH_PULL_SORT: the draws by compute pipeline, the pipelines in the order they
                     // first come and a pipeline's draws in theirs (`pull_next` chains them). A dispatch's record,
@@ -10687,12 +10771,6 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(&pull_psets, psets);
                     atomic_fetch_add(&pull_psets_ab[ab_now], psets);
                     atomic_fetch_add(&pull_merge_n[PM_KERNELS], kernels);
-                    if (pad_on) {
-                        atomic_fetch_add(&pad_kernels, kernels);
-                        atomic_fetch_add(&pad_done, pads);
-                        atomic_fetch_add(&pad_all[0], kernels);
-                        atomic_fetch_add(&pad_all[1], pads);
-                    }
                     if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
                         gt_cur->pull = (uint32_t)(pull_n - pull_first);
@@ -11076,6 +11154,17 @@ static NTSTATUS submit(void *p)
                 if (mq_on) mq_note(MQ_DIRECT, o[0] * o[1] * o[2], o[3] * o[4] * o[5]);
                 break;
             }
+            case K_WIRE_RESOLVE: {
+                // VICTORY_WIRE_OVERLAY: the upscaled output darkened by the wires' coverage.
+                if (len != 7) { ok = 0; break; }
+                if (!o[0] || !o[1]) break;
+                compute_cause = ENC_CLEAR_UAV;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (wire_resolve(compute, TOBJ(o[0]), TOBJ(o[1]), o)) compute_dirty = 0;
+                break;
+            }
             case K_SYNC_DEPTH: {
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
@@ -11447,32 +11536,30 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_lock(&residency_lock);
         if (res_batch() && res_pending_remove.count && now_ns() - res_last_flush > 500000000ull) {
-            // (VICTORY_METAL_RESIDENCY_REMOVE_MAX: the oldest n; with more left the time of the flush stays, so the next
-            // submission goes on with them.)
-            const NSUInteger all = res_pending_remove.count, most = res_remove_max();
-            const NSUInteger take = most && most < all ? most : all;
-            for (NSUInteger i = 0; i < take; i++) [residency removeAllocation:res_pending_remove[i]];
+            const NSUInteger all = res_pending_remove.count;
+            for (NSUInteger i = 0; i < all; i++) [residency removeAllocation:res_pending_remove[i]];
             lg_mark();
-            [res_pending_remove removeObjectsInRange:NSMakeRange(0, take)];
+            [res_pending_remove removeObjectsInRange:NSMakeRange(0, all)];
             lg_mark();
-            if (take == all) res_last_flush = now_ns();
+            res_last_flush = now_ns();
             residency_dirty = 1;
         }
         if (residency_dirty) {
             u64 rc0 = now_ns();
             [residency commit];
             if (detach_on()) { keep_resident(); residency_unrequested = 0; }
-            else if (res_batch()) { [residency requestResidency]; residency_unrequested = 0; }
+            else if (res_batch()) { keep_resident(); residency_unrequested = 0; }
             residency_dirty = 0;
             atomic_fetch_add(&res_commits, 1);
             atomic_fetch_add(&res_commit_ns, now_ns() - rc0);
             if (rs_on()) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
         } else if (ask_after_commit() && residency_unrequested) {
             // Committed by the background thread since: still to be asked for before this buffer goes.
-            if (detach_on()) keep_resident(); else [residency requestResidency];
+            keep_resident();
             residency_unrequested = 0;
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (rs_on() && keep_ms() == 0) residency_say(now_ns());
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
@@ -11580,7 +11667,7 @@ static NTSTATUS submit(void *p)
                 else if (!tl_slow_only && hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
+            if (rs_on()) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -11658,8 +11745,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 
 // Memory policy (24 GB Macs): VICTORY_METAL_BUDGET_GB caps the device's
 // allocated size. Above it, empty heaps are given back at once (keep 0) instead
-// of staying resident. VICTORY_METAL_KEEP_HEAPS=<tex>,<rt>,<buf> sets how many
-// empty heaps each pool keeps below the budget (default 2,1,2).
+// of staying resident; below it the pools keep 2 (textures), 1 (render targets) and 2 (buffers) empty heaps.
 static double budget_gb(void)
 {
     static double v = -1;
@@ -11673,13 +11759,7 @@ static int over_budget(void)
 }
 static void keep_heaps(NSUInteger out[3])
 {
-    static NSUInteger k[3] = {2, 1, 2};
-    static int init;
-    if (!init) {
-        init = 1;
-        const char *e = getenv("VICTORY_METAL_KEEP_HEAPS");
-        if (e) sscanf(e, "%lu,%lu,%lu", (unsigned long *)&k[0], (unsigned long *)&k[1], (unsigned long *)&k[2]);
-    }
+    static const NSUInteger k[3] = {2, 1, 2};
     int over = over_budget();
     for (int i = 0; i < 3; i++) out[i] = over ? 0 : k[i];
 }
@@ -12341,6 +12421,8 @@ CT(16, make_buffer) CT(17, promote_texture)
 static NTSTATUS make_pipeline_lg(void *p) { return lg_measured(make_pipeline_ct, p); }
 static NTSTATUS make_graphics_lg(void *p) { return lg_measured(make_graphics_ct, p); }
 
+// An entry whose function is gone: its place in the table stays, so that no entry after it changes its number.
+static NTSTATUS entry_gone(void *p) { (void)p; return 0; }
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -12365,7 +12447,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mach_name,
     mach_poll,
     thread_cpu,
-    pad_count,
+    entry_gone, // 23: was the tests' count of a measure since removed; the place stays, the numbers after it too
     bf_count,
     ph_test,
     ledger,

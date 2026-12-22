@@ -6,7 +6,7 @@
 # WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds:
 # this checkout's own (target/wine-cx), else the one behind the space-free
 # link in ~/Library/Caches/victory-macos. Every checkout's setup points that
-# link at its own target/ (a fleet task's too), so it names whichever ran
+# link at its own target/, so it names whichever ran
 # setup last; only the build needs it.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
@@ -64,32 +64,6 @@ fi
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
-# VICTORY_SET=<name> reads the switches in tools/macos/sets/<name>.txt (one
-# NAME=value a line, # comments), as a named set testers can compare runs by
-# (#555). A variable already set in the environment wins over the set.
-if [ -n "${VICTORY_SET:-}" ]; then
-    case "$VICTORY_SET" in
-        *[!A-Za-z0-9_-]*) echo "VICTORY_SET names a file in tools/macos/sets: $VICTORY_SET" >&2; exit 1 ;;
-    esac
-    applied=
-    set_file="$ROOT/tools/macos/sets/$VICTORY_SET.txt"
-    [ -f "$set_file" ] || { echo "no switch set $VICTORY_SET: the sets are $(ls "$ROOT/tools/macos/sets" | sed 's/\.txt$//' | tr '\n' ' ')" >&2; exit 1; }
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            ''|'#'*) continue ;;
-        esac
-        name=${line%%=*}
-        case "$name" in
-            VICTORY_*|WINE*) ;;
-            *) echo "$set_file: not a VICTORY_ or WINE variable: $line" >&2; exit 1 ;;
-        esac
-        if ! printenv "$name" > /dev/null; then
-            export "$name=${line#*=}"
-        fi
-        applied="${applied:+$applied }$name=$(printenv "$name")"
-    done < "$set_file"
-    echo "switch set $VICTORY_SET: $applied" >&2
-fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
@@ -98,7 +72,28 @@ export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; victory.exe connects to it through
 # the file VICTORY_METAL_BOX names.
-set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+# mac: VICTORY_APP=1 (off by default; from WinMac 781ee83 and its #508): Wine's loader runs from an application bundle of
+# its own, target/<name>.app (tools/macos/game-app.sh makes it from a copy of Wine, target/wine-app-<n>, of APFS
+# clones: the Wine installed is not changed, and its loader is not the one that runs (VICTORY_MSC_LIB and DXC_LIB
+# still name libraries in it); the loader's own bundle identifier, so macOS's Metal cache stays; an Info.plist that says a
+# game that supports Game Mode), so that macOS may turn Game Mode on while the game's window is full screen: a bare wine
+# binary never gets it. VICTORY_APP_NAME names the bundle ("ZverDVD Game"). If the bundle cannot be made, the script
+# says why and the game starts from Wine as ever. A dry run makes nothing and says what it would run.
+loader=$WINE
+case "${VICTORY_APP:-0}" in
+    1)
+        if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+            echo "# VICTORY_APP=1: the loader would be target/${VICTORY_APP_NAME:-ZverDVD Game}.app/Contents/MacOS/wine (tools/macos/game-app.sh)"
+        elif in_app=$(sh "$ROOT/tools/macos/game-app.sh" "$WINE" "${VICTORY_APP_NAME:-ZverDVD Game}") && [ -x "$in_app" ]; then
+            loader=$in_app
+            echo "VICTORY_APP=1: Wine's loader runs from $in_app" >&2
+        else
+            echo "VICTORY_APP=1: no application bundle (see above); the game starts from $WINE" >&2
+        fi ;;
+    0) ;;
+    *) echo "VICTORY_APP=$VICTORY_APP: unknown (1), off" >&2 ;;
+esac
+set --  "$loader" "$target_dir/$TARGET/release/victory.exe" "$@"
 if [ "${VICTORY_METAL:-0}" = 1 ]; then
     [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ] ||
         cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin

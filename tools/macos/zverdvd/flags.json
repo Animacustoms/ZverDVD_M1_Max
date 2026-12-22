@@ -1715,7 +1715,7 @@
    "group": "heap_sync",
    "ru": {
     "title": "Быстрая синхронизация кучи",
-    "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. Ставит play-main-mac.sh. Не путать с удалённым VICTORY_METAL_HEAP_SYNC_FAST.",
+    "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. Ставит play-main-mac.sh.",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Средний.",
@@ -1723,7 +1723,7 @@
    },
    "pt-BR": {
     "title": "Sincronização rápida do heap",
-    "what": "Heap sync em lotes de páginas sujas, CopyDescriptorsSimple por um buffer, slots atualizados no lugar. Definido pelo play-main-mac.sh. Não confundir com o removido VICTORY_METAL_HEAP_SYNC_FAST.",
+    "what": "Heap sync em lotes de páginas sujas, CopyDescriptorsSimple por um buffer, slots atualizados no lugar. Definido pelo play-main-mac.sh.",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Médio.",
@@ -1731,7 +1731,7 @@
    },
    "en-GB": {
     "title": "Fast heap sync",
-    "what": "Heap sync in batches of dirty pages, CopyDescriptorsSimple through a buffer, slots updated in place. Set by play-main-mac.sh. Not to be confused with the removed VICTORY_METAL_HEAP_SYNC_FAST.",
+    "what": "Heap sync in batches of dirty pages, CopyDescriptorsSimple through a buffer, slots updated in place. Set by play-main-mac.sh.",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "Medium.",

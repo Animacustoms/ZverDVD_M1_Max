@@ -2400,9 +2400,6 @@ thread_local! {
     /// A test's choice, whatever the environment says.
     static SPLIT_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static MARKED_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// Per-thread `(blocks_changed, blocks_compared)` tally from the last
-    /// `copy_back_marked` call, isolated from concurrent tests.
-    static LAST_MARKED_BLOCKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// mac: of [`copy_back_marks`] since the last frame line: marked pages of
@@ -2417,16 +2414,6 @@ static MARKED_BACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(super) fn record_marked_blocks(blocks_changed: u64, blocks_compared: u64) {
     MARKED_BACK[4].fetch_add(blocks_changed, Ordering::Relaxed);
     MARKED_BACK[5].fetch_add(blocks_compared, Ordering::Relaxed);
-    #[cfg(test)]
-    LAST_MARKED_BLOCKS.with(|c| {
-        let (prev_c, prev_n) = c.get();
-        c.set((prev_c + blocks_changed, prev_n + blocks_compared));
-    });
-}
-
-#[cfg(test)]
-pub(super) fn take_last_marked_blocks() -> (u64, u64) {
-    LAST_MARKED_BLOCKS.with(|c| c.replace((0, 0)))
 }
 
 /// Adds the time it lived to [`MARKED_BACK`]'s microseconds.
@@ -3960,13 +3947,7 @@ pub(crate) fn near(va: u64) -> String {
 mod copy_back_fast;
 
 #[cfg(test)]
-mod copy_back_bench;
-#[cfg(test)]
 mod parallel_copy_tests;
-#[cfg(test)]
-mod snapshot_bench;
-#[cfg(test)]
-mod widened_bench;
 
 #[cfg(test)]
 pub(crate) mod tests {

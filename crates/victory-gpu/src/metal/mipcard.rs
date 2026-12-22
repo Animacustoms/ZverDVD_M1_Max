@@ -21,8 +21,8 @@
 //! written by the GPU after those copies. Work the GPU already has reads
 //! the old entry and the old texture, which each slot held until now and
 //! the late entry holds until the GPU has run it; lists submitted after
-//! read the new one, filled ahead of them. This is what the earlier own
-//! attempt (`VICTORY_METAL_TEX_VIEW_LEVELS`) lacked.
+//! read the new one, filled ahead of them. This is what an earlier attempt
+//! of our own lacked.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

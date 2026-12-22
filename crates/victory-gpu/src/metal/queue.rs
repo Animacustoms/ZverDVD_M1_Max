@@ -365,6 +365,8 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): none is left over a frame's end.
+    super::memory::leave_now(super::memory::leave::FRAME);
     super::memory::reap(frame, last);
 }
 
@@ -380,6 +382,14 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac (`VICTORY_WIRE_OVERLAY`): wires no upscale drew this frame go, unless work held behind a wait may
+    // still bring its upscale.
+    if super::wire_overlay::on()
+        && let Ok(s) = STATE.try_lock()
+        && s.held.is_empty()
+    {
+        super::wire_overlay::presented();
+    }
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
     // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
@@ -522,6 +532,35 @@ fn pay(owed: &mut Owed) {
     finish_pending(&owed.pending_ids);
 }
 
+/// mac (`VICTORY_UNWRAP_BATCH=1`, `super::memory`): submissions between their
+/// look at the places' epoch and their queueing (0 or 1: `pump` runs under
+/// the queue's lock). A mapped view that goes without `BUILDING` taken alone
+/// steps the epoch and then reads this: a submission counted before that
+/// step may have looked at the epoch as it was, and the view's number to
+/// wait for and its unpaid writes are taken once it is queued; one counted
+/// after sees the epoch stepped and resolves its addresses anew, without
+/// the view. Both sides in one order of all (`SeqCst`).
+static SUBMITTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn submitting() -> u32 {
+    SUBMITTING.load(Ordering::SeqCst)
+}
+
+struct Submitting;
+
+impl Submitting {
+    fn begin() -> Self {
+        SUBMITTING.fetch_add(1, Ordering::SeqCst);
+        Submitting
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Runs what may run, queueing ready batches to the async Metal submit worker.
 fn pump(s: &mut State) {
     if super::metal().is_none() {
@@ -539,11 +578,20 @@ fn pump(s: &mut State) {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
+        // mac (`VICTORY_UNWRAP_BATCH=1`): counted from before the look at the epoch until after the
+        // queueing (declared first: let go last).
+        let _submitting = Submitting::begin();
+        // And the views that went before the count are let go whole (their slots emptied) now: one that
+        // goes from here on sees this submission counted and takes its number after it (a review's finding:
+        // done before the count, a view could go between the two and its slots go with this submission).
+        super::memory::leave_now(super::memory::leave::SUBMISSION);
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         // mac: how long it is held shared here (`crate::mirror_cover`, log only).
         let _held = crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::Submission);
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
+            // mac (`VICTORY_WIRE_OVERLAY`): its wire draws, kept in submission order.
+            super::wire_overlay::submitted(&segment.wire_captures);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(super::Stream::BARRIER_WORD);
@@ -591,6 +639,47 @@ fn pump(s: &mut State) {
                     batch_words.extend_from_slice(segment.stream.words());
                 }
                 any_commands = true;
+            }
+            // mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): the wires kept so far, drawn over the output
+            // of the upscale this segment ends with. Their title addresses are resolved now and pinned with
+            // the submission's own; a draw whose memory the title has unmapped since is left out (counted).
+            // The addresses are found twice, by that check and by the replay's own resolving, and between the
+            // two a view may still go (`VICTORY_UNWRAP_BATCH=1`: its first step takes no `BUILDING`): if the
+            // second finds nothing where the first found memory, the whole replay is left out of this frame
+            // and its draws counted with the others whose memory had gone.
+            if let Some(target) = segment.wire_replay {
+                let _from = super::memory::ReadsFrom::submission();
+                let (replay, pins) = super::memory::collecting(|| {
+                    let there = super::wire_overlay::still_there(super::wire_overlay::take());
+                    super::wire_overlay::replay(&there, &target).map(|overlay| {
+                        let stand_in = super::pages::scratch().map_or(0, |(handle, _)| handle);
+                        let gone = std::cell::Cell::new(false);
+                        let resolved = overlay.resolved(|va, len, root_view| {
+                            let place = if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) };
+                            if place.0 == 0 || place.0 == stand_in {
+                                gone.set(true);
+                            }
+                            place
+                        });
+                        (overlay, resolved, gone.get().then_some(there.len()))
+                    })
+                });
+                o.pins.extend_from(pins);
+                if let Some((_, _, Some(draws))) = replay {
+                    super::wire_overlay::went_before_the_replay(draws);
+                } else if let Some((mut overlay, resolved, None)) = replay {
+                    if any_commands {
+                        batch_words.push(super::Stream::BARRIER_WORD);
+                    }
+                    if let Some((w, b)) = resolved {
+                        batch_words.extend_from_slice(&w);
+                        keep_bytes.push(b);
+                    } else {
+                        batch_words.extend_from_slice(overlay.sealed());
+                        keep_bytes.push(overlay.into_bytes());
+                    }
+                    any_commands = true;
+                }
             }
             o.segments.push(segment);
         }
@@ -726,6 +815,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // nothing of ours to run while this submission is prepared.
     let gpu_idle = || token_finished(pending_token());
     let mut report = super::send_report::begin(gpu_idle);
+    // mac (`VICTORY_UNWRAP_BATCH=1`, one load without it): the views that went since are let go whole
+    // before the heaps are synced for this submission.
+    super::memory::leave_now(super::memory::leave::HEAP_SYNC);
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();

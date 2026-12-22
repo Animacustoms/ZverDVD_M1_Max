@@ -16,8 +16,8 @@ type Entry = (usize, usize, usize);
 /// levels: a large one and a small one that the newest chunks are merged
 /// into, and that goes into the large one only once it has grown to a
 /// share of it. A lookup walks both. Sorting everything again after each
-/// chunk cost a full sort per title copy (5 ms a world submission in
-/// `benches/title_copies.rs`), more than walking every copy did.
+/// chunk cost a full sort per title copy (5 ms a world submission, by a
+/// bench of title copies), more than walking every copy did.
 #[derive(Default)]
 pub struct Extents {
     /// Most entries, in start order with their `ends`.

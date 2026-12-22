@@ -96,6 +96,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::dump_stacks_on_schedule;
 #[cfg(windows)]
 pub use tls::title_tls_index;
+#[cfg(windows)]
 pub use tls::{
     direct_asked as tls_direct_asked, direct_selftest as tls_direct_selftest, fill_other_threads as tls_direct_fill_other_threads,
     set_direct_key as set_tls_direct_key,

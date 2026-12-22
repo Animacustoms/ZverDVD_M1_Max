@@ -102,8 +102,6 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod list;
-#[cfg(all(windows, test))]
-mod list_bench;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -169,8 +167,6 @@ mod recent;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod release_copies;
-// The capture format is plain std: read, and tested, everywhere.
-pub mod replay;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -264,13 +260,6 @@ mod watch;
 pub mod streamed;
 #[cfg(windows)]
 mod widened;
-// Whether the host opens heaps over process memory (ignored by default).
-#[cfg(all(windows, test))]
-mod inplace_probe;
-// mac: whether a reserved buffer tiled from CPU-visible memory is that
-// memory, and the nearest alternatives (ignored by default).
-#[cfg(all(windows, test))]
-mod tile_probe;
 
 /// mac: the title's descriptor stores report the slots they write
 /// (`VICTORY_HEAP_REPORTS`, `descriptor::reports`): what the launcher and
@@ -311,12 +300,7 @@ pub use physical_runs::{
 };
 
 /// Wraps committed title memory `[at, at + len)` for Metal (`VICTORY_GPU=metal`).
-#[cfg(windows)]
-pub fn title_memory_committed(at: usize, len: usize) {
-    title_memory_committed_with(at, len, false);
-}
-
-/// mac: [`title_memory_committed`] for a commit of the title's; `cpu_only`:
+/// mac: for a commit of the title's; `cpu_only`:
 /// it asked for memory the GPU does not use (XMem flags & 3 = 1, or the
 /// protection's 0x800). With `VICTORY_METAL_LAZY_WRAPS` such a commit, or
 /// a large one, is wrapped without residency until the GPU can reach it

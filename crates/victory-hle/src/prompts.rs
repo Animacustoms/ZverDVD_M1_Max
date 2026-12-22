@@ -252,7 +252,7 @@ pub(crate) struct Glyph {
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
 /// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
+/// for the mouse and keyboard bindings (`BOUND_KEYS`); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -302,7 +302,7 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
+            // As the player's keyboard prints it (`PRINTED`).
             let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
             let at = usize::from(letter.wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
@@ -313,27 +313,15 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
 /// the letters read by their place: on AZERTY the prompt for forward shows Z, the key
-/// pressed, not W. Unset: the US letters.
+/// pressed, not W. Unset: the US letters. (Nothing sets it now.)
 static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
 
-/// Has the prompts name letters as `printed` gives them. Called before the
-/// hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
-}
-
-/// The keys a mouse and keyboard mode binds to each control, when it is on:
-/// the prompts show those in place of the stand-in pad's.
+/// The keys a mouse and keyboard mode binds to each control, when it is on
+/// (each control's keys, first choice first): the prompts show those in place
+/// of the stand-in pad's. A control that none of its keys can name (bound to
+/// the mouse wheel, or not at all: the right stick is the mouse) keeps its
+/// gamepad picture. (Nothing sets it now.)
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
-
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
-}
 
 // Keep controller pictures and menu bindings independent of gameplay. The
 // title caches icons, so swap the *keyboard child* of a live icon, never the
@@ -358,10 +346,6 @@ const FOOT_LOOK: usize = 3;
 const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
 const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
 const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
-
-pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
-    let _ = DRIVING_KEYS.set(keys);
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyCapLayout(u64);

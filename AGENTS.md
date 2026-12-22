@@ -5,12 +5,12 @@
 - **Code map:**
   - `crates/victory-loader`: maps and patches the game image.
   - `crates/victory-hle`: the console runtime.
-  - `crates/victory-gpu`: D3D12.X to D3D12, frame replay in `src/replay/`.
+  - `crates/victory-gpu`: D3D12.X to D3D12, and to Metal through the bridge (`src/metal/`).
   - `crates/victory-shader`: the shader recompiler.
   - `tools/macos/`: the Wine build, the launchers and the test runner.
 - **Commands:**
-  - `cargo test --workspace`
-  - `tools/macos/test-wine.sh --workspace` (GPU tests)
+  - `cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory` (native tests; `victory-gpu` has no build for the Mac's own target, nor have `victory-hle` and the application, which depend on it)
+  - `tools/macos/test-wine.sh --workspace` (under Wine: the tests of `victory-gpu`, `victory-hle` and the application run only here)
   - `cargo xtask policy` (must pass)
   - `tools/macos/play-main-mac.sh <exe>` (run with the measured settings)
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.

@@ -19,8 +19,6 @@
 // `crate::alias_verify` uses it on Windows; the tests everywhere.
 #![allow(dead_code)]
 
-use std::ops::Range;
-
 use crate::tile_plan::{HeapTile, PAGE, Plan};
 
 /// What a view of title memory reaches its bytes through.
@@ -251,11 +249,6 @@ pub(crate) fn words(bytes: &[u8]) -> [u32; 4] {
 /// heap piece's, `j * per`.
 pub(crate) fn section_tile0(first: u32, per: u32) -> u32 {
     first.checked_div(per).map_or(0, |j| j * per)
-}
-
-/// Pages `[from, to)` reaches, for counting ranges over one page.
-pub(crate) fn pages_of(range: &Range<usize>) -> Range<usize> {
-    range.start / PAGE..range.end.div_ceil(PAGE)
 }
 
 #[cfg(test)]

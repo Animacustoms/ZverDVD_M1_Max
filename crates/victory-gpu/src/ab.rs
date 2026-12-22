@@ -9,7 +9,7 @@
 //! flips at the present (`crate::queue`), after the submission left to the
 //! host GPU is finished, every `<seconds>` of wall time, from the first
 //! frame that ran `VICTORY_AB_AFTER` draws on the host (default 500, the
-//! world's first frame as the frame recorder and the captures count it).
+//! world's first frame as the captures count it).
 //! A frame's lines (`ab=` on "held work this frame" and "title memory this
 //! frame", and the frame line) name the side its work ran on.
 //!
@@ -92,7 +92,7 @@ const REFUSED: [(&str, &str); 7] = [
 
 /// The draws a frame runs on the host from which flipping starts when
 /// `VICTORY_AB_AFTER` does not say: the world's first frame
-/// (`crate::capture`, `replay::plain::WORLD_DRAWS`).
+/// (`crate::capture`).
 const WORLD_DRAWS: u64 = 500;
 
 /// What `VICTORY_AB` asks for.

@@ -19,22 +19,6 @@ profile=${1:-recomendado}; exe=$2
 case "$profile" in recomendado|balanceado|baja|ultra-calidad) ;; *) echo "unknown profile: $profile"; exit 2 ;; esac
 console=${3:-${VICTORY_CONSOLE:-series-s}}
 case "$console" in series-s|series-x) ;; *) echo "unknown console: $console (series-s or series-x)"; exit 2 ;; esac
-# VICTORY_SET=<name>: the switches of tools/macos/sets/<name>.txt, read here before the profile's defaults (which
-# would win over them in victory.sh, where the set is read after: it reads it again and finds every one set). A
-# variable set from outside wins over its line, as there. They are in the log as given from outside: a run with the
-# set and a run with the same switches typed say the same.
-if [ -n "${VICTORY_SET:-}" ]; then
-    case "$VICTORY_SET" in *[!A-Za-z0-9_-]*) echo "VICTORY_SET names a file in tools/macos/sets: $VICTORY_SET" >&2; exit 2 ;; esac
-    set_file="$R/tools/macos/sets/$VICTORY_SET.txt"
-    [ -f "$set_file" ] || { echo "no switch set $VICTORY_SET: the sets are $(ls "$R/tools/macos/sets" | sed 's/\.txt$//' | tr '\n' ' ')" >&2; exit 2; }
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in ''|'#'*) continue ;; esac
-        name=${line%%=*}
-        case "$name" in VICTORY_*|WINE*) ;; *) echo "$set_file: not a VICTORY_ or WINE variable: $line" >&2; exit 2 ;; esac
-        printenv "$name" > /dev/null || export "$name=${line#*=}"
-    done < "$set_file"
-    echo "forjavi-play: VICTORY_SET=$VICTORY_SET: the switches of tools/macos/sets/$VICTORY_SET.txt win over the profile's" >&2
-fi
 # The switches given from outside, for the log, before any default below is added.
 given=$(env | grep '^VICTORY_' | sort | tr '\n' ' ')
 # Sets a variable unless it is set already (as play-main-mac.sh does).
@@ -289,7 +273,11 @@ fi
 # tools/macos/victory.sh will use (WINEPREFIX, WINE; a relative WINE is from the repository root, as there).
 wine=${WINE:-$R/target/wine-cx/bin/wine}
 WINEPREFIX="${WINEPREFIX:-$R/target/wineprefix-play}" "$(dirname "$wine")/wineserver" -k 2>/dev/null || true
-alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
+# (With VICTORY_APP=1 the server is the one of the bundle's copy of Wine, by the bundle's own path as it was seen with
+# the real Wine on 21 December: target/<name>.app/Contents/MacOS/../../bin/wineserver; or target/wine-app-<n>/bin/wineserver.
+# Only a bundle in a target folder: the server of another application made of Wine, CrossOver's own among them, is not
+# waited for, as it never was.)
+alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|/target/[^/]*\.app/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
 waited=0
 while old=$(alive); [ -n "$old" ]; do
     [ "$waited" -lt 180 ] || { echo "forjavi-play: an earlier victory.exe or wineserver is still there after ${waited} s (pid $old): not starting beside it. End it (kill $old), or wait, and run this again." >&2; exit 1; }

@@ -72,6 +72,9 @@ pub(crate) enum Kind {
     /// One upscaling by the library's own upscaler
     /// (`VICTORY_METAL_UPSCALER=metalfx`, [`Stream::upscale`]).
     Upscale = 29,
+    /// mac (`VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): darkens an upscaled output by a wire coverage
+    /// target ([`Stream::wire_resolve`]).
+    WireResolve = 30,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -211,8 +214,8 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
-    // Hints in a `Kind::Barrier` header's high half (`VICTORY_METAL_ENHANCED_BARRIERS`,
-    // `crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
+    // Hints in a `Kind::Barrier` header's high half
+    // (`crate::list::metal::barrier_groups`; tools/macos/metal-bridge.sh has the
     // same). A header without them is the barrier it always was: every
     // earlier write, of buffers and textures, visible to every later command.
     /// Only textures were written or are read: a compute encoder's barrier
@@ -622,6 +625,50 @@ impl Stream {
         );
     }
 
+    /// mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97, GPL-3.0): darkens `dst` (an upscaler's output, a
+    /// float format) toward `color` (linear) by the `R16Float` coverage in `coverage` times `gain`, over
+    /// `size`. Outside a render pass.
+    pub(crate) fn wire_resolve(&mut self, coverage: Handle, dst: Handle, size: [u32; 2], gain: f32, color: [f32; 3]) {
+        self.push(
+            Kind::WireResolve,
+            &[coverage, dst, u64::from(size[0]) | u64::from(size[1]) << 32, pair(gain, 0.0), pair(color[0], color[1]), pair(color[2], 0.0)],
+        );
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): `other`'s commands after this stream's, with its
+    /// argument bytes and the title addresses to resolve.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            va: f.va,
+            len: f.len,
+        }));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+        (self.dry_prev, self.dry_barriers) = (false, 0);
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`): the argument bytes, to keep while the sealed words that point into
+    /// them are in use.
+    pub(crate) fn into_bytes(self) -> Vec<u128> {
+        self.bytes
+    }
+
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
     pub(crate) fn args(&mut self, stage: RenderStage, heaps: (Handle, Handle), arguments: &[u8]) {
         let at = self.keep(arguments);
@@ -994,6 +1041,13 @@ impl Stream {
         &self.words
     }
 
+    /// mac (`VICTORY_WIRE_OVERLAY`): the title addresses this stream names,
+    /// each with its length and whether it is a root view's, as
+    /// [`resolved`](Self::resolved) resolves them.
+    pub(crate) fn title_addresses(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+        self.fixups.iter().map(|f| (f.va, f.len, matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. })))
+    }
+
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
     pub(crate) fn sealed(&mut self) -> &[u64] {
@@ -1008,6 +1062,46 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_WIRE_OVERLAY`): a stream appended to another keeps its commands, its argument bytes
+    /// and the places of the title addresses to resolve, each moved on by what stood before it.
+    #[test]
+    fn an_appended_stream_keeps_its_arguments_and_its_addresses() {
+        let mut first = Stream::default();
+        first.args(RenderStage::Vertex, (1, 2), &[7u8; 20]);
+        first.draw(3, 0, 3, 1, 0);
+        let mut other = Stream::default();
+        other.args(RenderStage::Mesh, (3, 4), &[9u8; 40]);
+        other.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000, len: 16 }]);
+        other.draw_indexed(3, 6, false, (5, 64), 1, 0, 0);
+        other.fix_place(3, 4, 0x2000, 12);
+        let (words, units, commands) = (first.words.len(), first.bytes.len(), first.commands);
+        let (other_fixups, other_patches) = (other.fixups.len(), other.patches.clone());
+        assert!(other_fixups >= 2);
+        first.append(&other);
+        assert_eq!(first.words[words..], other.words[..]);
+        assert_eq!(first.bytes[units..], other.bytes[..]);
+        assert_eq!(first.commands, commands + other.commands);
+        assert_eq!(first.patches[first.patches.len() - other_patches.len()..], other_patches.iter().map(|&(w, u)| (w + words, u + units)).collect::<Vec<_>>()[..]);
+        assert_eq!(first.fixups.len(), other_fixups);
+        for (moved, was) in first.fixups.iter().zip(&other.fixups) {
+            assert_eq!((moved.va, moved.len), (was.va, was.len));
+            match (moved.fix, was.fix) {
+                (Fix::Place { handle, offset }, Fix::Place { handle: h, offset: o }) => assert_eq!((handle, offset), (h + words, o + words)),
+                (Fix::Bytes { unit, byte }, Fix::Bytes { unit: u, byte: b }) => assert_eq!((unit, byte), (u + units, b)),
+                (a, b) => panic!("a fix of another kind: {a:?} from {b:?}"),
+            }
+        }
+        // The sealed words point into the stream's own bytes.
+        let base = first.bytes.as_ptr() as u64;
+        let sealed = first.sealed().to_vec();
+        for &(word, unit) in &first.patches {
+            assert_eq!(sealed[word], base + unit as u64 * 16);
+        }
+        let empty = Stream::default();
+        first.append(&empty);
+        assert_eq!(first.commands, commands + other.commands);
+    }
 
     /// `Stream::barrier_class` (log only): the class goes in bits of the
     /// barrier's word that are apart from its hints; without it the word is

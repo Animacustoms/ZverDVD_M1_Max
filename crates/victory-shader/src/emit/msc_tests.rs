@@ -1,5 +1,5 @@
 //! macOS port: the emitter's own DXIL through Apple's Metal Shader Converter
-//! (`victory_metal_host::msc`, the code the native path converts with), where
+//! (`super::msc`), where
 //! the converter is installed (`/usr/local/lib/libmetalirconverter.dylib`, or
 //! the copy D3DMetal ships on the library path); each test passes with a note
 //! where it is not (`VICTORY_REQUIRE_MSC=1` makes that a failure, so a run
@@ -12,8 +12,7 @@
 //! The emitter writes that number into its own hand-made DXIL metadata, so
 //! the check is that the converter reads back what the emitter wrote.
 
-use victory_metal_host::msc::{self, Converted};
-use victory_metal_proto::{RootParam, STAGE_COMPUTE, STAGE_MESH};
+use super::msc::{self, Converted, RootParam, STAGE_COMPUTE, STAGE_MESH};
 
 /// The flags the game converts its graphics stages with
 /// (`native_metal::send_stage`).
@@ -141,7 +140,7 @@ fn the_converter_takes_the_typed_gap_programs() {
 #[test]
 fn the_converter_takes_a_pulled_mesh_program_and_its_vertex_program() {
     use super::tests::{TRIANGLE, half_output_mesh_with, triangle_mesh_with};
-    use victory_metal_proto::STAGE_VERTEX;
+    use super::msc::STAGE_VERTEX;
     let options = super::Options { mesh_pull: true, ..Default::default() };
     let param = |kind, slot: u8| RootParam {
         kind,
@@ -187,7 +186,7 @@ fn the_converter_takes_a_pulled_mesh_program_and_its_vertex_program() {
 #[test]
 fn the_converter_takes_a_pulled_vertex_program_with_clip_distances() {
     use super::container::SigElement;
-    use victory_metal_proto::STAGE_VERTEX;
+    use super::msc::STAGE_VERTEX;
     let el = |name: &str, kind: u8, row: u32, cols: u8| SigElement {
         name: name.into(),
         index: 0,

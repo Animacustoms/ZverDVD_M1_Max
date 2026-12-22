@@ -861,6 +861,129 @@ const DRAW_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ps.d
 #[cfg(victory_dxc_metal)]
 const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.dxil"));
 
+/// mac (`VICTORY_WIRE_OVERLAY`, `wire_overlay`): draw-test.hlsl's triangle, kept as a wire's draw is, is
+/// drawn again after an "upscale" from 32x32 to 64x64 with the library's coverage fragment program in
+/// place of a pixel program (the overlay pipeline is made, the coverage pass and the resolve run with no
+/// error), and the white output is darkened toward the wire colour where the triangle is not behind the
+/// scene depth (cleared to the far plane of a reversed depth). Then with the depth cleared to the near
+/// plane: the triangle is behind the scene everywhere and the output stays white, which a depth texture
+/// that read as zeros would not give (a wire seen through a wall). Both once more over an output of RGB9E5
+/// packed in R32Uint, as the title's output is in the game: the resolve's other kernel unpacks, darkens and
+/// packs it, to the same value within the format's step, and leaves the word as it was where no wire is.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let overlay = match m.wire_overlay_pipeline(&first, false, 3) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
+    let output = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::RGBA16_FLOAT, width: 64, height: 64, usage: 1 | 2 | 4, storage: 0, ..Default::default() })
+        .expect("output");
+    let depth = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: 32, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    // The title's output as the upscaler's packing leaves it: RGB9E5 in R32Uint, read and written by a kernel.
+    let packed_output = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::R32_UINT, width: 64, height: 64, usage: 1 | 2, storage: 0, ..Default::default() })
+        .expect("packed output");
+    // White as RGB9E5: three mantissas of 256 under the exponent 16 (256 * 2^(16 - 24) = 1).
+    const WHITE_RGB9E5: u32 = 256 | 256 << 9 | 256 << 18 | 16 << 27;
+    let unpacked = |v: u32| {
+        let scale = 2f32.powi((v >> 27) as i32 - 24);
+        [(v & 511) as f32 * scale, (v >> 9 & 511) as f32 * scale, (v >> 18 & 511) as f32 * scale]
+    };
+    assert_eq!(unpacked(WHITE_RGB9E5), [1.0; 3]);
+    let mut float_middle = 0.0;
+    for (packed, scene_depth, darkened) in [(false, 0.0, true), (false, 1.0, false), (true, 0.0, true), (true, 1.0, false)] {
+        let out = if packed { packed_output.handle } else { output.handle };
+        let mut s = Stream::default();
+        // The output white; the depth at the far plane (reversed: 0), then at the near one.
+        if packed {
+            let mut white = vec![WHITE_RGB9E5; 64 * 64];
+            m.texture_region(out, true, (64, 64), white.as_mut_ptr().cast(), 256);
+        } else {
+            s.pass(&[(stream::Attachment { texture: out, load: 1, ..Default::default() }, [1.0; 4])], None, None, (64, 64), 1, 1);
+            s.end_pass();
+        }
+        s.pass(&[], Some((stream::Attachment { texture: depth.handle, load: 1, ..Default::default() }, scene_depth)), None, (32, 32), 1, 1);
+        s.end_pass();
+        s.barrier();
+        let mut draw = Stream::default();
+        draw.draw(3, 0, 3, 1, 0);
+        let target = wire_overlay::Target {
+            dst: out,
+            depth_resource_id: depth.resource_id,
+            input: [32, 32],
+            output: [64, 64],
+            jitter: [0.0; 2],
+            reversed: true,
+            near: 0.1,
+        };
+        let viewports = [[0.0, 0.0, 32.0, 32.0, 0.0, 1.0]];
+        let items = [wire_overlay::Item { pipeline: overlay, raster: Default::default(), viewports: &viewports, draw: &draw }];
+        let draws = wire_overlay::record(&mut s, m, &target, &items).expect("something to draw");
+        assert!(matches!(draws, 1 | 4 | 9), "{draws} draws for one wire");
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let middle = if packed {
+            let mut words = vec![0u32; 64 * 64];
+            m.texture_region(out, false, (64, 64), words.as_mut_ptr().cast(), 256);
+            let word = words[32 * 64 + 32];
+            let [red, green, blue] = unpacked(word);
+            if darkened {
+                // The float output's value within RGB9E5's step there (2^-11), the three channels alike.
+                assert!((red - float_middle).abs() < 0.002, "packed: red {red}, the float output's {float_middle}");
+                assert!(green == red && blue == red, "packed: {red} {green} {blue} from a white output and a grey wire");
+            } else {
+                assert_eq!(word, WHITE_RGB9E5, "packed: a word no wire covers was written anew");
+            }
+            red
+        } else {
+            let mut pixels = vec![0u8; 64 * 64 * 8];
+            m.texture_region(out, false, (64, 64), pixels.as_mut_ptr(), 512);
+            // A half float's value (normal numbers and zero are enough here).
+            let half = |b: &[u8]| {
+                let h = u16::from_le_bytes([b[0], b[1]]);
+                let (e, f) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+                if e == 0 { f / 1024.0 * 2f32.powi(-14) } else { (1.0 + f / 1024.0) * 2f32.powi(e - 15) }
+            };
+            let red = half(&pixels[(32 * 64 + 32) * 8..]);
+            if darkened {
+                float_middle = red;
+            }
+            red
+        };
+        // (With the defaults: coverage 1 times 0.85 toward 0.05 in v / (1 + v) space gives about 0.13.)
+        if darkened {
+            assert!(middle > 0.0 && middle < 0.6, "the output's middle was not darkened by the wire: red {middle}");
+        } else {
+            assert!(middle > 0.95, "a wire behind the scene's depth darkened the output: red {middle}");
+        }
+        println!(
+            "{name}: {} output, scene depth {scene_depth}: the output's middle red {middle:.3} after {draws} draws",
+            if packed { "RGB9E5 in R32Uint" } else { "RGBA16Float" }
+        );
+    }
+    for h in [output.handle, packed_output.handle, depth.handle, overlay] {
+        m.release(h);
+    }
+}
+
 /// Draws draw-test.hlsl's triangle over a 64x64 RGBA8 target, from its
 /// vertex program or (with `mesh`) its mesh program, with each stage given
 /// its root signature as the backend gives it, and checks every pixel took

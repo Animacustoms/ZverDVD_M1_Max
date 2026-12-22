@@ -4,14 +4,12 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
-mod inspect;
 #[cfg(windows)]
 mod mips;
 #[cfg(windows)]
 mod prebuild;
 #[cfg(windows)]
 mod record_threads;
-mod replay;
 mod run;
 mod shader;
 #[cfg(windows)]
@@ -36,16 +34,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
-    Inspect {
-        file: PathBuf,
-        /// List every imported function.
-        #[arg(long)]
-        imports: bool,
-        /// List every exported function.
-        #[arg(long)]
-        exports: bool,
-    },
     /// Aggregate the imports of every PE image under the given paths and
     /// show which ones our runtime covers. Defaults to the configured
     /// game and test-title directories.
@@ -57,30 +45,6 @@ enum Command {
         /// List every missing `dll!function`, most used first.
         #[arg(long)]
         missing: bool,
-    },
-    /// List the `dll!export` pairs an import library describes.
-    LibExports {
-        lib: PathBuf,
-        /// List every export, not just per-DLL counts.
-        #[arg(long)]
-        list: bool,
-    },
-    /// Find shader containers in files or directories (also inside engine
-    /// archives, if uncompressed) and report their layout. Shader packs
-    /// among the paths are listed last, their stages named from the
-    /// containers found.
-    ShaderInfo {
-        paths: Vec<PathBuf>,
-        /// Print one line per container found (and per pack pipeline).
-        #[arg(long)]
-        verbose: bool,
-        /// Also list the decoded native instructions (implies --verbose).
-        #[arg(long)]
-        disasm: bool,
-        /// Instead list the effects of shader databases: technique, pass,
-        /// shaders (name, container hash, engine hash) and pass state.
-        #[arg(long)]
-        effects: bool,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -133,13 +97,8 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again without the title, with what
-    /// it costs and experiments on it (docs/replay.md).
-    Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
-    /// Check the host D3D12 device for mesh shaders and shader model 6.6.
-    GpuCheck,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -176,23 +135,11 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
-        Command::Inspect {
-            file,
-            imports,
-            exports,
-        } => inspect::run(&file, imports, exports),
         Command::Census {
             paths,
             strict,
             missing,
         } => census::run(paths, strict, missing),
-        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
-        Command::ShaderInfo {
-            paths,
-            verbose,
-            disasm,
-            effects,
-        } => shader::run(paths, verbose || disasm, disasm, effects),
         Command::Translate {
             paths,
             jobs,
@@ -255,35 +202,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
-        Command::GpuCheck => gpu_check(),
     }
-}
-
-#[cfg(windows)]
-fn gpu_check() -> Result<()> {
-    let support = victory_gpu::host_mesh_support()
-        .ok_or_else(|| anyhow::anyhow!("could not initialise VIctory's D3D12 host"))?;
-    let status = |feature| match feature {
-        Some(true) => "supported",
-        Some(false) => "unsupported",
-        None => "query failed",
-    };
-    println!("Mesh shaders: {}", status(support.mesh_shaders));
-    println!("Shader model 6.6: {}", status(support.shader_model_6_6));
-    anyhow::ensure!(
-        support.supported(),
-        "could not confirm both mesh pipeline requirements"
-    );
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn gpu_check() -> Result<()> {
-    anyhow::bail!(
-        "gpu-check requires the Windows build of VIctory. On macOS run tools/macos/victory.sh gpu-check"
-    )
 }
 
 fn show_config() -> Result<()> {
