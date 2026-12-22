@@ -133,6 +133,49 @@ pub mod check {
     static TABLE: std::sync::OnceLock<&'static Pager> = std::sync::OnceLock::new();
     static ALLOC: AtomicUsize = AtomicUsize::new(0);
     static FREE: AtomicUsize = AtomicUsize::new(0);
+    static INNER: AtomicUsize = AtomicUsize::new(0);
+    /// The inner release's calls from outside the two wrapped entries, so far (the first few are said with their callers).
+    static OUTSIDE: AtomicUsize = AtomicUsize::new(0);
+
+    /// The title's inner release of one block, `xmem_pager_free_block(address
+    /// in window A, bytes)` (the name is ours; a review of 22 December read it
+    /// in the image): the map's allocation and release call it, and so do
+    /// other functions of the title's, round the two wrapped entries (through
+    /// +0x41dbe0, which turns a window B address into window A's and jumps
+    /// here, and +0x41db90). Its entry: push rsi, push rdi, push rbx,
+    /// sub rsp, 0x20.
+    const INNER_RELEASE: (usize, [u8; 7]) = (0x4F8_F330, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
+
+    thread_local! {
+        /// How deep this thread is in the wrapped allocation or release of a map.
+        static IN_MAP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// This thread is in a map's allocation or release till the answer is dropped.
+    fn in_map() -> impl Drop {
+        struct In;
+        impl Drop for In {
+            fn drop(&mut self) {
+                IN_MAP.with(|n| n.set(n.get() - 1));
+            }
+        }
+        IN_MAP.with(|n| n.set(n.get() + 1));
+        In
+    }
+
+    /// In place of the inner release: called from outside a map's allocation
+    /// or release, the shadow is told (and the first few are said with who
+    /// called); then the title's.
+    extern "system" fn inner_release(at: u64, bytes: u64) {
+        if IN_MAP.with(std::cell::Cell::get) == 0 {
+            let base = BASE.load(Relaxed);
+            let back = if OUTSIDE.fetch_add(1, Relaxed) < 8 { shadow::callers() } else { [0; 3] };
+            shadow::inner_release(at, bytes, back.map(|at| at.saturating_sub(base)));
+        }
+        // SAFETY: the title's function as it was, with its own arguments.
+        let original: extern "system" fn(u64, u64) = unsafe { std::mem::transmute(INNER.load(Relaxed)) };
+        original(at, bytes);
+    }
 
     fn global(rva: usize) -> u64 {
         // SAFETY: a global of the title's pager, eight bytes in its mapped image (the table's offsets, compared with this build).
@@ -145,7 +188,10 @@ pub mod check {
         let before = global(table.used);
         // SAFETY: the title's function as it was (its moved entry), with its own arguments.
         let original: extern "system" fn(usize, *mut u8) -> u8 = unsafe { std::mem::transmute(ALLOC.load(Relaxed)) };
-        let ok = original(cmds, map);
+        let ok = {
+            let _in = in_map();
+            original(cmds, map)
+        };
         let titles = shadow::Titles {
             used: (before, global(table.used)),
             budget: global(table.budget),
@@ -168,6 +214,7 @@ pub mod check {
         unsafe { shadow::releasing(map) };
         // SAFETY: the title's function as it was, with its own arguments.
         let original: extern "system" fn(usize, *mut u8) = unsafe { std::mem::transmute(FREE.load(Relaxed)) };
+        let _in = in_map();
         original(cmds, map);
     }
 
@@ -187,6 +234,12 @@ pub mod check {
             // SAFETY: the caller's; the entries are whole instructions (pushes) with no relative operand or branch.
             unsafe { victory_loader::detour::detour(base + entry.rva, entry.entry, &[], hook, original) }
                 .map_err(|e| format!("{} at title+{:#x} not wrapped: {e}", entry.name, entry.rva))?;
+        }
+        // The inner release, last: without it the check is as it was (the detour compares the entry's bytes itself).
+        let (rva, entry) = INNER_RELEASE;
+        // SAFETY: the caller's; whole instructions (three pushes and a subtraction from rsp), no relative operand or branch.
+        if let Err(e) = unsafe { victory_loader::detour::detour(base + rva, &entry, &[], inner_release as *const () as usize, &INNER) } {
+            println!("pager check    the title's inner release of a block at title+{rva:#x} is not wrapped ({e}): releases round the map's are not seen");
         }
         Ok(())
     }

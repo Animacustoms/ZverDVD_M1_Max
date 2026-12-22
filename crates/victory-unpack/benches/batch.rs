@@ -22,6 +22,8 @@
 //! `VICTORY_UNPACK_KILL=<n>`: the helper is killed once n jobs are posted
 //! (its death in the middle of a batch): the callers then unpack what is
 //! left by themselves, and the bytes must still be right.
+//! `VICTORY_UNPACK_FRESH=<n>` (150 at most): the first n jobs each name the
+//! file to the helper anew just before they are posted; none may be lost.
 //! `VICTORY_UNPACK_LEAVE=1`: this process exits without ending the helper,
 //! which must end by itself.
 
@@ -56,6 +58,9 @@ fn main() {
     let largest = all.iter().map(|s| s.unpacked).max().unwrap_or(0);
     let options = Options { inflater: Inflater::Libdeflate, check_adler: true };
     let (stop, posted, by_ourselves, wrong) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    // `VICTORY_UNPACK_FRESH=<n>` (a test of a file's first job): the first n
+    // jobs of the run each name the file to the helper anew.
+    let fresh = AtomicUsize::new(count("VICTORY_UNPACK_FRESH", 0).min(150));
     // What the spinning threads got done (turns of their loop, all of them together).
     let spun = AtomicUsize::new(0);
 
@@ -82,6 +87,9 @@ fn main() {
                 let stream = chosen[next];
                 let came = Instant::now();
                 let ours = stream.unpacked >= from;
+                // `VICTORY_UNPACK_FRESH`: the file named anew just before the
+                // job, as a file's first read in the game is.
+                let file = if ours && fresh.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() { client.file(&streams::file_of(&spec)).unwrap_or(file) } else { file };
                 let job = if ours { client.post(caller, KIND_ZLIB, 0, file, stream.offset, stream.source.len(), stream.unpacked) } else { None };
                 match job {
                     Some(job) => {
@@ -98,6 +106,10 @@ fn main() {
                     }
                     None => {
                         if ours {
+                            // (Not posted: no slot or no room with nothing of this caller's out, or the helper gone.)
+                            if !client.gone() {
+                                eprintln!("not posted, {} bytes: no slot or no room", stream.unpacked);
+                            }
                             by_ourselves.fetch_add(1, Ordering::Relaxed);
                         }
                         let got = zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok();
@@ -122,6 +134,9 @@ fn main() {
                         Some(bytes.len())
                     }
                     Taken::Lost => {
+                        if !client.gone() {
+                            eprintln!("lost by the helper, {} bytes", stream.unpacked);
+                        }
                         by_ourselves.fetch_add(1, Ordering::Relaxed);
                         zlib::inflate(&stream.source, &mut out[..stream.unpacked], options).ok()
                     }
