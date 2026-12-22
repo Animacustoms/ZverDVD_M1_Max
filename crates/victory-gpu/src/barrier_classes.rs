@@ -145,6 +145,31 @@ pub(crate) struct Call {
     pub(crate) render_sync: bool,
     /// The resources its records name.
     pub(crate) named: Vec<This>,
+    /// mac (`VICTORY_METAL_FENCE_DEPS`, `crate::metal::fence_deps`; the
+    /// classes above and their counts do not use these): its records that
+    /// name no resource (a global group's, a record with a null resource, a
+    /// group of a kind not known, each as one); of those, the global ones
+    /// whose sync before has no part of a pass's work; and whether a record
+    /// that names a resource goes into an access that may write (common,
+    /// render target, unordered, depth write, stream output, copy or
+    /// resolve destination).
+    pub(crate) unnamed: u32,
+    pub(crate) global_not_render: u32,
+    pub(crate) into_write: bool,
+}
+
+/// `D3D12_BARRIER_ACCESS` after a barrier that may write: common (0) or
+/// any of render target, unordered access, depth stencil write, stream
+/// output, copy destination, resolve destination.
+fn may_write(access_after: u32) -> bool {
+    access_after == 0 || access_after & (0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000) != 0
+}
+
+/// `D3D12_BARRIER_SYNC`: whether it has any part of a pass's work in it
+/// (all, draw, index input, vertex shading, pixel shading, depth stencil,
+/// render target, all shading, resolve); none (0) and no-sync have not.
+fn has_render(sync: u32) -> bool {
+    sync & (0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400) != 0
 }
 
 /// Reads `count` groups at `groups`. `depth_twin`: whether the resource is a
@@ -168,7 +193,14 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
         };
         match g.kind {
             // (Whatever its accesses: it names no resource.)
-            0 => call.class = GENERAL,
+            0 => {
+                call.class = GENERAL;
+                // SAFETY: `n` global barriers.
+                for b in unsafe { std::slice::from_raw_parts(g.barriers.cast::<GlobalBarrier>(), n) } {
+                    call.unnamed += 1;
+                    call.global_not_render += u32::from(!has_render(b.sync_before));
+                }
+            }
             1 => {
                 call.textures = true;
                 // SAFETY: `n` texture barriers.
@@ -176,8 +208,10 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
                     let mut class = class_of(b.access_before, b.access_after);
                     if b.resource.is_null() {
                         class = GENERAL;
+                        call.unnamed += 1;
                     } else {
                         call.named.push(b.resource);
+                        call.into_write |= may_write(b.access_after);
                         let (before, after) = (b.access_before & UNORDERED != 0, b.access_after & UNORDERED != 0);
                         if before != after && depth_twin(b.resource) {
                             class = GENERAL;
@@ -193,11 +227,17 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
                     let class = if b.resource.is_null() { GENERAL } else { class_of(b.access_before, b.access_after) };
                     if !b.resource.is_null() {
                         call.named.push(b.resource);
+                        call.into_write |= may_write(b.access_after);
+                    } else {
+                        call.unnamed += 1;
                     }
                     record(&mut call, class, (b.sync_before, b.sync_after));
                 }
             }
-            _ => call.class = GENERAL,
+            _ => {
+                call.class = GENERAL;
+                call.unnamed += 1;
+            }
         }
     }
     call
