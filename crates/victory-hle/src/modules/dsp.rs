@@ -236,6 +236,8 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    // mac (`VICTORY_SLEEP_DIRECT`; one load without it): an audio thread of the title's.
+    super::sleep_direct::mark_audio_thread();
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;

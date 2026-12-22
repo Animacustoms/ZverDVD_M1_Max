@@ -344,6 +344,8 @@ impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
         unsafe { self.host.Reset() }
     }
     fn BeginUpdatingAudioObjects(&self, available: *mut u32, frames: *mut u32) -> Result<()> {
+        // mac (`VICTORY_SLEEP_DIRECT`; one load without it): the thread that writes the stream's periods.
+        super::super::sleep_direct::mark_audio_thread();
         maybe_report();
         let result = retry_full(mode() == Mode::Retry, RETRY_FOR, || {
             // SAFETY: the title's output pointers stay live for the synchronous call.
