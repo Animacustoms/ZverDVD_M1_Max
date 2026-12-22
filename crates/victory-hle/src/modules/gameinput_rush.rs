@@ -41,6 +41,16 @@
 //! The title's layout is not read: on its other layout the scenario would
 //! stop at the gate.
 //!
+//! The wait before the scenario begins (ours; the source waits in silence):
+//! every 5 s the line "rush: waiting: …" says what the scenario waits for,
+//! as its side left it (`victory_loader::rush::wait`: what the last
+//! readiness check lacked, or that the title's scripts do not run, with
+//! where the interpreter's entries ended), and 90 s after the interpreter's
+//! first pass the scenario is given up ("rush: failed did not arm in 90 s
+//! …: <what it waited for>"), which ends like any failed scenario (below).
+//! It is said from here because the input is polled whether the title's
+//! scripts run or not.
+//!
 //! The time limit, as theirs: 330 s from the scenario's first pad (660 s
 //! with `VICTORY_RUSH_CLOCK=game`, where the scenario's seconds are the
 //! game's and take longer by the wall clock); past it
@@ -86,6 +96,19 @@ pub(super) struct Rush {
     real: u64,
     /// When the process is to end (`VICTORY_RUSH_EXIT=1`).
     exit_at: Option<u64>,
+    /// While the scenario waits to begin: when its next line is due (us).
+    wait_line_at: Option<u64>,
+}
+
+/// What a poll does while the scenario waits to begin.
+#[derive(Debug, PartialEq)]
+enum Wait {
+    /// Nothing: no line is due.
+    Quiet,
+    /// The line "rush: waiting: …".
+    Say(String),
+    /// The limit on the wait is past: the scenario is given up, for this.
+    GiveUp(String),
 }
 
 /// Whether `VICTORY_RUSH_EXIT=1` asks for the process to end with the scenario.
@@ -121,7 +144,20 @@ impl Rush {
             return None;
         }
         match victory_loader::rush::phase()? {
-            Phase::Waiting => None,
+            Phase::Waiting => {
+                match self.waiting(now, victory_loader::rush::waiting) {
+                    Wait::Quiet => {}
+                    Wait::Say(what) => tracing::info!("rush: waiting: {what}"),
+                    // (`false`: it began at this very moment, and goes on.)
+                    Wait::GiveUp(why) => {
+                        if victory_loader::rush::give_up(&why) {
+                            tracing::error!("rush: failed {why}");
+                            self.end(now);
+                        }
+                    }
+                }
+                None
+            }
             Phase::Running(pad, _) => {
                 let began = *self.began.get_or_insert(now);
                 // (Longer by the extra wait at the start, VICTORY_RUSH_SETTLE, which is inside it.
@@ -152,6 +188,46 @@ impl Rush {
                 self.end(now);
                 None
             }
+        }
+    }
+
+    /// While the scenario waits to begin (the source waits in silence): every
+    /// 5 s a line with what it waits for, as the scenario's side left it
+    /// (`victory_loader::rush::wait`; `seen` is asked only when a line is
+    /// due: other polls cost one comparison), and at the limit on the wait,
+    /// 90 s from the interpreter's first pass, the scenario is given up. The
+    /// first line comes 5 s after the first poll; the last check falls on
+    /// the limit itself. Before the interpreter's first pass there is no
+    /// limit here (the launch script's own watch is for that).
+    fn waiting(&mut self, now: u64, seen: impl FnOnce() -> Option<victory_loader::rush::wait::Waiting>) -> Wait {
+        use victory_loader::rush::wait::{EVERY, LIMIT};
+        let every = EVERY.as_micros() as u64;
+        let Some(due) = self.wait_line_at else {
+            self.wait_line_at = Some(now + every);
+            return Wait::Quiet;
+        };
+        if now < due {
+            return Wait::Quiet;
+        }
+        self.wait_line_at = Some(now + every);
+        let Some(seen) = seen() else { return Wait::Quiet };
+        match seen.waited {
+            Some(waited) if waited >= LIMIT => Wait::GiveUp(format!(
+                "did not arm in {} s from the interpreter's first pass: {}",
+                LIMIT.as_secs(),
+                seen.what
+            )),
+            Some(waited) => {
+                let left = (LIMIT - waited).as_micros() as u64;
+                self.wait_line_at = Some(now + left.clamp(1, every));
+                Wait::Say(format!(
+                    "{} ({:.0} s of the {} s it may wait from the interpreter's first pass)",
+                    seen.what,
+                    waited.as_secs_f32(),
+                    LIMIT.as_secs()
+                ))
+            }
+            None => Wait::Say(seen.what),
         }
     }
 
@@ -204,6 +280,41 @@ mod tests {
         assert!(touched(&PadState { buttons: super::super::A, ..rest }));
         assert!(touched(&PadState { right_trigger: 0.5, ..rest }));
         assert!(touched(&PadState { left_y: -0.3, ..PadState::default() }));
+    }
+
+    /// While the scenario waits: no line for the first 5 s, then one every
+    /// 5 s with the time waited; the last check falls on the limit, and there
+    /// the scenario is given up with what it still waited for. What it waits
+    /// for is asked only when a line is due.
+    #[test]
+    fn a_waiting_scenario_says_for_what_and_is_given_up_at_the_limit() {
+        use std::time::Duration;
+        use victory_loader::rush::wait::Waiting;
+        let seen = |what: &str, waited: Option<f32>| {
+            let (what, waited) = (what.to_owned(), waited.map(Duration::from_secs_f32));
+            move || Some(Waiting { what, waited })
+        };
+        let never = || -> Option<Waiting> { panic!("asked when no line was due") };
+        let s = 1_000_000;
+        let mut rush = Rush::default();
+        assert_eq!(rush.waiting(10 * s, never), Wait::Quiet);
+        assert_eq!(rush.waiting(14 * s, never), Wait::Quiet);
+        // (Before the interpreter's first pass: the line alone, no limit.)
+        assert_eq!(rush.waiting(15 * s, seen("for the interpreter", None)), Wait::Say("for the interpreter".into()));
+        assert_eq!(rush.waiting(19 * s, never), Wait::Quiet);
+        assert_eq!(
+            rush.waiting(20 * s, seen("for the world to load", Some(3.0))),
+            Wait::Say("for the world to load (3 s of the 90 s it may wait from the interpreter's first pass)".into())
+        );
+        // (88 s waited: the next check is 2 s on, at the limit, not 5 s on.)
+        assert!(matches!(rush.waiting(105 * s, seen("for the gameplay camera", Some(88.0))), Wait::Say(_)));
+        assert_eq!(rush.waiting(106 * s, never), Wait::Quiet);
+        assert_eq!(
+            rush.waiting(107 * s, seen("for the gameplay camera", Some(90.0))),
+            Wait::GiveUp("did not arm in 90 s from the interpreter's first pass: for the gameplay camera".into())
+        );
+        // (Not installed, or begun meanwhile: nothing.)
+        assert_eq!(rush.waiting(200 * s, || None), Wait::Quiet);
     }
 
     /// Without the scenario installed nothing is driven and nothing counted.
