@@ -3926,6 +3926,11 @@ impl Recording {
         let bound = self.bind_mesh(kind == 3 && count.is_null() && max == 1);
         let rects = std::mem::take(&mut self.rect_draw);
         let Some((p, pulled)) = bound else { return true };
+        // mac (`VICTORY_WIRE_OVERLAY=1`; no pipeline has an overlay variant without it): an indirect draw
+        // of a wire pipeline is not kept, only counted for the line.
+        if p.wire.is_some() {
+            crate::metal::wire_overlay::indirect(kind == 3 && p.mesh);
+        }
         if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && crate::pipeline::merge_draws() {
             self.merge_args();
         }

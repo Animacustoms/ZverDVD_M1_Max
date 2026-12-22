@@ -148,9 +148,22 @@ static GONE: AtomicU64 = AtomicU64::new(0);
 /// reflection, a probe): since the last line.
 static OTHER_VIEW: AtomicU64 = AtomicU64::new(0);
 
+/// Indirect draws (calls of `ExecuteIndirect`) of wire pipelines, none of which is kept, and of them the
+/// mesh ones: since the last line.
+static INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// A wire pipeline's mesh draw was pulled: it is not kept (its arguments are its pull variant's).
 pub(crate) fn pulled() {
     PULLED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A wire pipeline's indirect draw (`mesh`: a mesh one): it is not kept, so the line can say whether
+/// every wire was.
+pub(crate) fn indirect(mesh: bool) {
+    INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+    if mesh {
+        INDIRECT[1].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn pending() -> std::sync::MutexGuard<'static, Vec<Arc<Capture>>> {
@@ -378,12 +391,25 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
 pub(crate) fn line(frames: f64) -> Option<String> {
     on().then(|| {
         let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-        let counts = [take(&KEPT), take(&REPLAYS), take(&REPLAYED), take(&DRAWS), take(&DROPPED), take(&DISCARDED), take(&PULLED), take(&REPLAY_NS), take(&GONE), take(&OTHER_VIEW)];
+        let counts = [
+            take(&KEPT),
+            take(&REPLAYS),
+            take(&REPLAYED),
+            take(&DRAWS),
+            take(&DROPPED),
+            take(&DISCARDED),
+            take(&PULLED),
+            take(&REPLAY_NS),
+            take(&GONE),
+            take(&OTHER_VIEW),
+            take(&INDIRECT[0]),
+            take(&INDIRECT[1]),
+        ];
         words(frames.max(1.0), counts, crate::pipeline::metal::wire_pipelines())
     })
 }
 
-fn words(frames: f64, c: [u64; 10], pipelines: [u64; 2]) -> String {
+fn words(frames: f64, c: [u64; 12], pipelines: [u64; 2]) -> String {
     let a = |n: u64| n as f64 / frames;
     format!(
         "wire overlay (VICTORY_WIRE_OVERLAY=1): pipelines of conservative rasterization over the scene's targets {} so far, of them left out {}; \
@@ -391,7 +417,8 @@ fn words(frames: f64, c: [u64; 10], pipelines: [u64; 2]) -> String {
          dropped (too many, or nothing to draw them over) {:.1} a frame, not drawn because their memory had gone by then {:.2} a frame \
          or their viewport was not the upscaler's input {:.1} a frame, \
          discarded at a present with no upscale {:.1} a frame; \
-         pulled mesh draws of wire pipelines, not kept {:.1} a frame; the replays' recording took {:.3} ms a frame of the submitting thread",
+         pulled mesh draws of wire pipelines, not kept {:.1} a frame; the replays' recording took {:.3} ms a frame of the submitting thread; \
+         indirect draws of wire pipelines, not kept {:.1} a frame, of them mesh draws {:.1}",
         pipelines[0],
         pipelines[1],
         a(c[0]),
@@ -404,6 +431,8 @@ fn words(frames: f64, c: [u64; 10], pipelines: [u64; 2]) -> String {
         a(c[5]),
         a(c[6]),
         c[7] as f64 / 1e6 / frames,
+        a(c[10]),
+        a(c[11]),
     )
 }
 
@@ -453,7 +482,7 @@ mod tests {
         assert_eq!([f(8), f(12), f(16), f(20)], [1.0 / 1.5, 1.0 / 1.5, -0.375, 0.75]);
         assert_eq!([f(24), f(28), f(32), f(36)], [1.0 + 0.01f32, 0.1, 140.0, 1.0 / 9.0]);
         assert_eq!(u32::from_le_bytes(a[40..44].try_into().unwrap()), 1);
-        let line = words(10.0, [500, 10, 480, 4320, 20, 0, 30, 2_500_000, 5, 4000], [3, 1]);
+        let line = words(10.0, [500, 10, 480, 4320, 20, 0, 30, 2_500_000, 5, 4000, 70, 60], [3, 1]);
         assert!(
             line.contains(
                 "dropped (too many, or nothing to draw them over) 2.0 a frame, not drawn because their memory had gone by then 0.50 a frame or their viewport was not the upscaler's input 400.0 a frame, discarded"
@@ -465,7 +494,12 @@ mod tests {
         assert!(of_the_main_view(&[[0.0, 0.0, 1280.0, 720.0, 0.0, 1.0]], [1280, 720]));
         assert!(!of_the_main_view(&[[0.0, 0.0, 256.0, 256.0, 0.0, 1.0]], [1280, 720]));
         assert!(!of_the_main_view(&[[0.0, 0.0, 1280.0, 360.0, 0.0, 1.0]], [1280, 720]));
-        assert!(line.ends_with("not kept 3.0 a frame; the replays' recording took 0.250 ms a frame of the submitting thread"), "{line}");
+        assert!(
+            line.ends_with(
+                "not kept 3.0 a frame; the replays' recording took 0.250 ms a frame of the submitting thread; indirect draws of wire pipelines, not kept 7.0 a frame, of them mesh draws 6.0"
+            ),
+            "{line}"
+        );
         assert!(line.contains("so far, of them left out 1; wire draws kept 50.0 a frame, upscales that drew them again 1.00 a frame, wires drawn again 48.0 a frame in 432.0 draws"), "{line}");
     }
 }
