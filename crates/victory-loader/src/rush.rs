@@ -132,9 +132,27 @@ pub fn phase() -> Option<Phase> {
 
 /// mac: asks a running scenario to stop (the input side's time limit): the
 /// next tick on the title's script thread lets go of what the run holds
-/// (as an error of the run does) and the scenario is failed.
-pub fn stop() {
+/// (as an error of the run does) and the scenario is failed, for `why`.
+pub fn stop(why: &str) {
+    failed(why);
     STOP.store(true, Ordering::Release);
+}
+
+/// mac: why the scenario failed (the first reason said), kept for the last
+/// line before the process ends: a failed scenario is not a crash, and must
+/// not look like one.
+static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn failed(why: &str) {
+    let mut first = FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() {
+        *first = Some(why.to_owned());
+    }
+}
+
+/// mac: why the scenario failed; `None` while it has not.
+pub fn failure() -> Option<String> {
+    FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// mac: the mode the switch's value asks for: `None` when it asks for
@@ -243,6 +261,29 @@ struct State {
     scene_set: bool,
     /// mac: the counted part's lines said (1: its begin, 2: its end too).
     marks: u8,
+    /// mac (`VICTORY_RUSH_SETTLE`): the extra wait's line is said.
+    settling: bool,
+}
+
+/// mac (`VICTORY_RUSH_SETTLE=<seconds>`, 0 to 120; unset: 0, as the source):
+/// how much longer the scenario stays at the start, after the title's own
+/// signs of a loaded place have held for the source's 3 s, before it
+/// prepares anything (the clock, the car). The source waits for the
+/// collision around the player and for the screen, not for the models and
+/// textures of the place; here the world after a teleport loads slowly, and
+/// a run of 22 December began among buildings without their textures. It
+/// comes before the warm-up, so the counted part's schedule does not move;
+/// the limit on the whole wait (120 s) is longer by as much.
+fn settle() -> Duration {
+    static SECONDS: OnceLock<u64> = OnceLock::new();
+    Duration::from_secs(*SECONDS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_RUSH_SETTLE").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let seconds = asked.map_or(0, |s| s.min(120));
+        if seconds != 0 {
+            tracing::info!(seconds, "VICTORY_RUSH_SETTLE: the scenario waits this much longer at the start before it prepares");
+        }
+        seconds
+    }))
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -489,10 +530,12 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
             Ok(Ok(false)) => {}
             Ok(Err(reason)) => {
                 tracing::error!("rush: failed {reason}");
+                failed(&reason);
                 STATUS.store(FAILED, Ordering::Release);
             }
             Err(_) => {
                 tracing::error!("rush: failed: our code panicked before the scenario began");
+                failed("our code panicked before the scenario began");
                 STATUS.store(FAILED, Ordering::Release);
             }
         }
@@ -508,6 +551,7 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
             }
         }));
         tracing::error!(let_go = let_go.is_ok(), "rush: failed: stopped from the input side");
+        failed("stopped from the input side");
         STATUS.store(FAILED, Ordering::Release);
         return;
     }
@@ -524,10 +568,12 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
         Ok(Err(reason)) => {
             tracing::error!("Rush Hour interrupted: {reason}");
             tracing::error!(frame, "rush: failed {reason}");
+            failed(&reason);
         }
         Err(_) => {
             tracing::error!("Rush Hour controller panicked");
             tracing::error!(frame, "rush: failed our code panicked");
+            failed("our code panicked");
         }
     }
     STATUS.store(FAILED, Ordering::Release);
@@ -659,7 +705,7 @@ impl State {
         if self.started.is_none() {
             tracing::info!(frame,player=?n.player(),"Rush Hour player ready");
         }
-        if self.started.get_or_insert(now).elapsed() > Duration::from_secs(120) {
+        if self.started.get_or_insert(now).elapsed() > Duration::from_secs(120) + settle() {
             if n.teleport_active() {
                 n.stop_teleport();
             }
@@ -690,9 +736,16 @@ impl State {
                     || n.call(Native::IsLoadSceneActive, &mut cells(&[]), 0, 1).0[0] & 255 != 0
                 {
                     self.stable = None;
-                } else if self.stable.get_or_insert(now).elapsed() >= Duration::from_secs(3) {
+                } else if self.stable.get_or_insert(now).elapsed() >= Duration::from_secs(3) + settle() {
                     self.run = Some(Box::new(rush_hour::Run::prepare(n)));
                     self.seeking_script = true;
+                } else if !self.settling && !settle().is_zero() && self.stable.is_some_and(|s| s.elapsed() >= Duration::from_secs(3)) {
+                    self.settling = true;
+                    tracing::info!(
+                        frame,
+                        "rush: arrived and shown; {} s more for the place to load before anything is prepared (VICTORY_RUSH_SETTLE)",
+                        settle().as_secs()
+                    );
                 }
                 return Ok(());
             }

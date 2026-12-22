@@ -22,10 +22,11 @@
 //! What is not here, of the source's input side (its `benchmark.rs`): the
 //! arming (the scenario arms itself on the script thread, by the title's own
 //! functions), the press that leaves a vehicle (a save in a vehicle is an
-//! error the scenario says), the buttons' remapping by the title's layout
-//! (nothing changes that layout here: the scenario's buttons go as they
-//! are; its `Pad` and our `PadState` are the same seven fields and the same
-//! bits), the render-size and aim requirements.
+//! error the scenario says), the reading of the title's pad layout (nothing
+//! changes that layout here: the scenario's two rerouted buttons are put as
+//! the title's default layout has them, [`foot_buttons`]; its `Pad` and our
+//! `PadState` are the same seven fields and the same bits), the render-size
+//! and aim requirements.
 //!
 //! The time limit, as theirs: 330 s from the scenario's first pad; past it
 //! the scenario is asked to stop (it lets go of what it holds on the script
@@ -34,6 +35,10 @@
 //! suspended title is ended (the compiled pipelines are kept first): the
 //! scenario itself ends 2 s after its counted part, so the frame summaries,
 //! one every 5 s, have 7 s to put the count's last window into the log.
+//! A scenario that failed is not a crash, and the end must not look like
+//! one: its reason is said once more, loud, in the log and on the console,
+//! right before the process ends, and the process's exit code is 3 then
+//! (0 after a scenario that ran to its end).
 
 use super::PadState;
 use victory_loader::rush::Phase;
@@ -42,6 +47,22 @@ use victory_loader::rush::Phase;
 const LIMIT: u64 = 330_000_000;
 /// From the scenario's end to the process's, with `VICTORY_RUSH_EXIT=1` (us).
 const EXIT_AFTER: u64 = 5_000_000;
+/// The process's exit code after a scenario that failed (`VICTORY_RUSH_EXIT=1`).
+const FAILED_EXIT: u32 = 3;
+
+/// The scenario's buttons as the title's own on-foot layout has them: what the source's input side does
+/// (`rush_buttons` in its `benchmark.rs`) where the title's layout is the default one, as it is here. The
+/// scenario writes `A` for the button that jumps and vaults and `X` for the one beside it, as the source's own
+/// rerouted layout has them; on the title's default layout those are `X` and `B`. Only a state that is that one
+/// button alone is changed, as there; `Y` (into and out of a vehicle) and everything else go as they are.
+/// (Until 22 December 2026 the buttons went as they were: the scenario's vault at the gate was pressed as `A`.)
+fn foot_buttons(buttons: u32) -> u32 {
+    match buttons {
+        super::A => super::X,
+        super::X => super::B,
+        other => other,
+    }
+}
 
 /// Whether a host pad shows a touch of the player's: a button, a trigger
 /// past a tenth, or a stick past a quarter of its way (a stick at rest may
@@ -81,8 +102,20 @@ impl Rush {
         if self.over {
             if self.exit_at.is_some_and(|at| now >= at) {
                 self.exit_at = None;
-                tracing::info!("rush: the process ends (VICTORY_RUSH_EXIT=1)");
-                super::super::lifecycle::end();
+                match victory_loader::rush::failure() {
+                    Some(why) => {
+                        let line = format!(
+                            "rush: ==== THE SCENARIO FAILED (this is not a crash of the game): {why}. The process ends now because VICTORY_RUSH_EXIT=1 says so; exit code {FAILED_EXIT} ===="
+                        );
+                        tracing::error!("{line}");
+                        eprintln!("{line}");
+                        super::super::lifecycle::end_with(FAILED_EXIT);
+                    }
+                    None => {
+                        tracing::info!("rush: the scenario ran to its end; the process ends (VICTORY_RUSH_EXIT=1)");
+                        super::super::lifecycle::end_with(0);
+                    }
+                }
             }
             return None;
         }
@@ -91,14 +124,15 @@ impl Rush {
             Phase::Running(pad, _) => {
                 let began = *self.began.get_or_insert(now);
                 if now.saturating_sub(began) > LIMIT {
-                    tracing::error!("rush: failed timed out ({} s from its first pad)", LIMIT / 1_000_000);
-                    victory_loader::rush::stop();
+                    let why = format!("timed out ({} s from its first pad)", LIMIT / 1_000_000);
+                    tracing::error!("rush: failed {why}");
+                    victory_loader::rush::stop(&why);
                     self.end(now);
                     return None;
                 }
                 self.real += u64::from(real);
                 Some(PadState {
-                    buttons: pad.buttons,
+                    buttons: foot_buttons(pad.buttons),
                     left_trigger: pad.left_trigger,
                     right_trigger: pad.right_trigger,
                     left_x: pad.left_x,
@@ -152,6 +186,19 @@ mod tests {
         assert_eq!((ours.buttons, ours.left_trigger, ours.right_y), (0x24, 0.25, -0.5));
         // GameInput's gamepad buttons: A 0x4, X 0x10, Y 0x20, D-pad right 0x200, left shoulder 0x400.
         assert_eq!(super::super::A, 1 << 2);
+    }
+
+    /// The scenario's two rerouted buttons on the title's default on-foot layout, as the source's test of its
+    /// `rush_buttons` has them for that layout; Y and any other state are unchanged.
+    #[test]
+    fn the_scenarios_buttons_follow_the_titles_foot_layout() {
+        use super::super::{A, B, X, Y};
+        assert_eq!(foot_buttons(A), X);
+        assert_eq!(foot_buttons(X), B);
+        assert_eq!(foot_buttons(Y), Y);
+        assert_eq!(foot_buttons(0), 0);
+        assert_eq!(foot_buttons(A | Y), A | Y);
+        assert_eq!(foot_buttons(1 << 9), 1 << 9);
     }
 
     /// A stick that drifts at rest is no touch; a button, a pulled trigger or
