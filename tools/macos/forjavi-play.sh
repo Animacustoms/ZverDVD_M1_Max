@@ -289,7 +289,9 @@ fi
 # tools/macos/victory.sh will use (WINEPREFIX, WINE; a relative WINE is from the repository root, as there).
 wine=${WINE:-$R/target/wine-cx/bin/wine}
 WINEPREFIX="${WINEPREFIX:-$R/target/wineprefix-play}" "$(dirname "$wine")/wineserver" -k 2>/dev/null || true
-alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
+# (With VICTORY_APP=1 the server is the one of the bundle's copy of Wine: target/wine-app-<n>/bin/wineserver, or by
+# the bundle's own path, target/<name>.app/.../bin/wineserver.)
+alive() { pgrep -f 'victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|\.app/.*bin/wineserver' 2>/dev/null | tr '\n' ' '; }
 waited=0
 while old=$(alive); [ -n "$old" ]; do
     [ "$waited" -lt 180 ] || { echo "forjavi-play: an earlier victory.exe or wineserver is still there after ${waited} s (pid $old): not starting beside it. End it (kill $old), or wait, and run this again." >&2; exit 1; }

@@ -98,7 +98,27 @@ export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; victory.exe connects to it through
 # the file VICTORY_METAL_BOX names.
-set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+# mac: VICTORY_APP=1 (off by default; from WinMac 781ee83 and its #508): Wine's loader runs from an application bundle of
+# its own, target/<name>.app (tools/macos/game-app.sh makes it from a copy of Wine, target/wine-app-<n>, of APFS
+# clones: the Wine installed is not changed, and the game does not read it; an Info.plist that says a
+# game that supports Game Mode), so that macOS may turn Game Mode on while the game's window is full screen: a bare wine
+# binary never gets it. VICTORY_APP_NAME names the bundle ("ZverDVD Game"). If the bundle cannot be made, the script
+# says why and the game starts from Wine as ever. A dry run makes nothing and says what it would run.
+loader=$WINE
+case "${VICTORY_APP:-0}" in
+    1)
+        if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+            echo "# VICTORY_APP=1: the loader would be target/${VICTORY_APP_NAME:-ZverDVD Game}.app/Contents/MacOS/wine (tools/macos/game-app.sh)"
+        elif in_app=$(sh "$ROOT/tools/macos/game-app.sh" "$WINE" "${VICTORY_APP_NAME:-ZverDVD Game}") && [ -x "$in_app" ]; then
+            loader=$in_app
+            echo "VICTORY_APP=1: Wine's loader runs from $in_app" >&2
+        else
+            echo "VICTORY_APP=1: no application bundle (see above); the game starts from $WINE" >&2
+        fi ;;
+    0) ;;
+    *) echo "VICTORY_APP=$VICTORY_APP: unknown (1), off" >&2 ;;
+esac
+set --  "$loader" "$target_dir/$TARGET/release/victory.exe" "$@"
 if [ "${VICTORY_METAL:-0}" = 1 ]; then
     [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ] ||
         cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
