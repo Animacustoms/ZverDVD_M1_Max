@@ -1714,18 +1714,358 @@ fn scatter_by_runs(entries: &[(usize, usize)], check: bool) -> BOOL {
     1
 }
 
+/// mac (`VICTORY_XMEM_BATCH=1|check`, step B): a call's pages by portions:
+/// in each portion every address that is to change is unmapped first, and
+/// then every one is mapped.
+///
+/// Why: with one page at a time each page is a view taken out and a view put
+/// in at the same address, and each of the two takes the slots' lock alone.
+/// Two switches that exist already take that lock out of both, but only
+/// where the views of many pages go before any comes:
+/// `VICTORY_UNWRAP_BATCH=1` (a view that goes leaves the map of wraps at
+/// once and is let go whole later, the slots' lock taken once for many) and
+/// `VICTORY_MIRROR_VIEW_NOLOCK=1` (a view that takes no wrap's place enters
+/// without that lock). With a portion unmapped first, the first view that
+/// comes lets every view that went go whole under one take, and the rest
+/// enter without it. Without those two switches this changes only the order
+/// inside a portion, and the takes stay as they were.
+///
+/// What is not changed: `unmap_as` and `map`, which do for every view what
+/// they did (the graphics side's wraps and its wait number, the system's
+/// remap in place, the memory watch after it, the lists of addresses); the
+/// page table's lock is held across both halves of a portion, so the title
+/// cannot touch those addresses between them.
+///
+/// A call goes this way only where every address lies in a direct
+/// reservation and every page is of a section with a Metal buffer, the
+/// stage counts of `VICTORY_ALIAS_PHYSICAL` are off, and (a copy of
+/// mappings) no source address is a destination of the same call, since one
+/// range at a time such a source shows what the range before it put there;
+/// otherwise the usual way, counted by why. Addresses that show their page
+/// already are left as they are and counted (the usual way's quick way out).
+/// The page numbers of the whole call are known before the first unmap.
+/// The portion is `VICTORY_XMEM_BATCH_PAGES` pages (64 unset; 1 to 1024).
+mod portions {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Why a call went the usual way.
+    pub(super) const NOT_DIRECT: usize = 0;
+    pub(super) const COUNTS_ON: usize = 1;
+    pub(super) const SOURCE_IS_DESTINATION: usize = 2;
+    pub(super) const UNKNOWN_PAGE: usize = 3;
+    /// (Pages, not calls: the rest of a call from the portion where a source had changed.)
+    pub(super) const SOURCE_CHANGED: usize = 4;
+    const WHY: [&str; 5] = [
+        "an address outside a direct reservation or a page without a Metal buffer",
+        "the stage counts are on",
+        "a source address is a destination of the same call",
+        "a page number or source address the table does not know",
+        "(the rest of a call) a source named another page, or none, when its portion came",
+    ];
+
+    /// Calls and pages by portions; portions; pages left as they showed
+    /// already; calls and pages the usual way by why.
+    static BY_PORTIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static USUAL: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
+
+    pub(super) fn pages() -> usize {
+        static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGES.get_or_init(|| {
+            let asked = std::env::var("VICTORY_XMEM_BATCH_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok());
+            let pages = asked.filter(|n| (1..=1024).contains(n)).unwrap_or(64);
+            if asked.is_some() {
+                tracing::info!(pages, "VICTORY_XMEM_BATCH_PAGES: the pages of a portion (1 to 1024; 64 otherwise)");
+            }
+            pages
+        })
+    }
+
+    pub(super) fn usual(why: usize, pages: usize) {
+        USUAL[why][0].fetch_add(1, Ordering::Relaxed);
+        USUAL[why][1].fetch_add(pages as u64, Ordering::Relaxed);
+    }
+
+    /// A call went by portions; the line at 1, 2, 4, … such calls.
+    pub(super) fn went(pages: usize, portions: usize, shown: usize) {
+        let calls = BY_PORTIONS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        BY_PORTIONS[1].fetch_add(pages as u64, Ordering::Relaxed);
+        BY_PORTIONS[2].fetch_add(portions as u64, Ordering::Relaxed);
+        BY_PORTIONS[3].fetch_add(shown as u64, Ordering::Relaxed);
+        if calls.is_power_of_two() {
+            let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+            let usual: Vec<String> = (0..5)
+                .filter(|&why| n(&USUAL[why][0]) != 0)
+                .map(|why| format!("{} calls, {} pages: {}", n(&USUAL[why][0]), n(&USUAL[why][1]), WHY[why]))
+                .collect();
+            tracing::info!(
+                "xmem portions: {calls} calls by portions, {} pages in {} portions, {} pages left as they showed already; the usual way: {}",
+                n(&BY_PORTIONS[1]),
+                n(&BY_PORTIONS[2]),
+                n(&BY_PORTIONS[3]),
+                if usual.is_empty() { "none".to_owned() } else { usual.join("; ") }
+            );
+        }
+    }
+}
+
+/// mac ([`portions`]): what is to be at each address after the call
+/// (`None`: nothing), in the call's order; `Err` with why where the call is
+/// not one for portions.
+fn portionable(entries: &[Entry]) -> Result<(), usize> {
+    if victory_gpu::physical_counts() {
+        return Err(portions::COUNTS_ON);
+    }
+    let fits = entries
+        .iter()
+        .all(|(at, slice, _)| in_direct_reservation(*at, PAGE) && slice.as_ref().is_none_or(|s| s.section.metal.is_some()));
+    if fits { Ok(()) } else { Err(portions::NOT_DIRECT) }
+}
+
+/// mac ([`portions`]): an address, the page that is to show there (`None`:
+/// nothing), and where that page was read from when the call began: a page
+/// number (a scatter call) or the address it is copied from (a copy of
+/// mappings); 0 where nothing is to show.
+type Entry = (usize, Option<Slice>, usize);
+
+/// A scatter call's source: the page number still names that page.
+fn page_still(physical: &Physical, page: usize, slice: &Slice) -> bool {
+    physical.pages.get(&page).is_some_and(|now| now.key(0) == slice.key(0))
+}
+
+/// A copy's source: the address still shows that page.
+fn address_still(physical: &Physical, address: usize, slice: &Slice) -> bool {
+    slice_at(physical, address).is_some_and(|now| now.key(0) == slice.key(0))
+}
+
+/// mac ([`portions`]): applies them; `check`: and looks at every address
+/// after. False where a map failed (the addresses of that portion not yet
+/// mapped are detached, as the usual way detaches the rest of its range).
+///
+/// The pages were read when the call began, and the page table's lock is
+/// taken anew for every portion: another thread may free or remap a source
+/// between two portions. So under each portion's lock every source of the
+/// portion is asked again (`still`); where one names another page now, or
+/// none, nothing of that portion is touched, and that portion and all after
+/// it are given back (address, source) for the usual way, which reads its
+/// sources as it goes.
+fn by_portions(entries: Vec<Entry>, still: fn(&Physical, usize, &Slice) -> bool, check: bool) -> (bool, Vec<(usize, usize)>) {
+    // The last entry of an address wins, as one at a time has it; by address.
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| (entries[i].0, i));
+    let mut last: Vec<&Entry> = Vec::with_capacity(entries.len());
+    for i in order {
+        match last.last_mut() {
+            Some(before) if before.0 == entries[i].0 => *before = &entries[i],
+            _ => last.push(&entries[i]),
+        }
+    }
+    let (mut count, mut shown, mut applied) = (0, 0, last.len());
+    for (nth, portion) in last.chunks(portions::pages()).enumerate() {
+        let mut physical = physical();
+        if portion.iter().any(|(_, want, source)| want.as_ref().is_some_and(|slice| !still(&physical, *source, slice))) {
+            applied = nth * portions::pages();
+            portions::usual(portions::SOURCE_CHANGED, last.len() - applied);
+            break;
+        }
+        count += 1;
+        // What shows its page already (or nothing, where nothing is to be) is left.
+        let todo: Vec<&Entry> = portion
+            .iter()
+            .copied()
+            .filter(|(at, want, _)| match want {
+                Some(slice) => !shows(&physical, *at, slice),
+                None => slice_at(&physical, *at).is_some(),
+            })
+            .collect();
+        shown += portion.len() - todo.len();
+        // The first half: every address of the portion that changes is
+        // unmapped, addresses in a row of one kind at once (a page that
+        // comes is mapped over in place, without a detach; one that only
+        // goes is detached: as the usual way has both).
+        let mut i = 0;
+        while i < todo.len() {
+            let (at, goes) = (todo[i].0, todo[i].1.is_none());
+            let mut n = 1;
+            while i + n < todo.len() && todo[i + n].0 == at + n * PAGE && todo[i + n].1.is_none() == goes {
+                n += 1;
+            }
+            unmap_as(&mut physical, at, n * PAGE, goes, true);
+            i += n;
+        }
+        // The second half: every page that comes, pages in a row of one
+        // section at addresses in a row as one view.
+        let mut i = 0;
+        while i < todo.len() {
+            let (at, Some(first)) = (todo[i].0, todo[i].1.as_ref()) else {
+                i += 1;
+                continue;
+            };
+            let mut n = 1;
+            while i + n < todo.len()
+                && todo[i + n].0 == at + n * PAGE
+                && todo[i + n].1.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + n)
+            {
+                n += 1;
+            }
+            if !map(&mut physical, at, n * PAGE, first.clone()) {
+                // (What of the portion was to come and has not: detached, not left showing its old page.)
+                for (at, _, _) in todo[i..].iter().filter(|(_, want, _)| want.is_some()) {
+                    // SAFETY: an address inside a direct reservation owned by the title.
+                    unsafe { victory_gpu::metal_detach_view(*at, PAGE) };
+                }
+                return (false, Vec::new());
+            }
+            i += n;
+        }
+    }
+    // (What was not applied goes back to the caller; the check is of what was.)
+    let rest: Vec<(usize, usize)> = last[applied..].iter().map(|(at, _, source)| (*at, *source)).collect();
+    let last = &last[..applied];
+    portions::went(last.len(), count, shown);
+    if check {
+        let began = std::time::Instant::now();
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Check);
+        let wrong = {
+            let physical = physical();
+            last.iter()
+                .filter(|(at, want, _)| match want {
+                    Some(slice) => !shows(&physical, *at, slice) || !physical.shown.get(&slice.key(0)).is_some_and(|list| list.contains(at)),
+                    None => slice_at(&physical, *at).is_some(),
+                })
+                .count()
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        scatter_batch::CHECKED[0].fetch_add(1, Relaxed);
+        scatter_batch::CHECKED[1].fetch_add(last.len() as u64, Relaxed);
+        scatter_batch::CHECKED[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        if wrong != 0 {
+            scatter_batch::FAILED.store(true, Relaxed);
+            tracing::error!(
+                wrong,
+                of = last.len(),
+                "VICTORY_XMEM_BATCH=check: ==== after a call by portions, addresses do not show their pages; THE SWITCH IS OFF from here on: read the rest of this run as without it ===="
+            );
+        }
+    }
+    (true, rest)
+}
+
+/// mac (`VICTORY_XMEM_BATCH`): whether the switch asks for anything (read
+/// once; a check that turned it off later is not looked at here).
+pub fn batch_asked() -> bool {
+    scatter_batch::mode() != scatter_batch::Mode::Off
+}
+
+/// mac ([`portions`]): whether any page a range of the call copies from lies
+/// at an address the call maps to (`(to, from, len)` each; `from` 0 unmaps).
+fn source_is_destination(ranges: &[(u64, u64, u64)]) -> bool {
+    let pages = |r: &(u64, u64, u64)| (0..r.2).step_by(PAGE).map(move |k| k);
+    let mut destinations: Vec<u64> = ranges.iter().flat_map(|r| pages(r).map(move |k| r.0 + k)).collect();
+    destinations.sort_unstable();
+    ranges.iter().filter(|r| r.1 != 0).any(|r| pages(r).any(|k| destinations.binary_search(&(r.1 + k)).is_ok()))
+}
+
+/// mac ([`portions`]): the page mapper for every range of one copy of page
+/// mappings (`victory_gpu` `copy_page_mappings`), `(to, from, len)` each;
+/// `None`: not by portions (the ranges then go one by one, [`map_alias`]).
+pub fn map_alias_many(ranges: &[(u64, u64, u64)]) -> Option<bool> {
+    let batch = scatter_batch::mode();
+    if batch == scatter_batch::Mode::Off || ranges.is_empty() {
+        return None;
+    }
+    let pages: usize = ranges.iter().map(|r| r.2 as usize / PAGE).sum();
+    // (Each page of a range: its destination, the range's source, and the page's offset in the range.)
+    fn addresses(r: &(u64, u64, u64)) -> impl Iterator<Item = (usize, usize, usize)> {
+        let (to, from, len) = (r.0 as usize, r.1 as usize, r.2 as usize);
+        (0..len).step_by(PAGE).map(move |k| (to + k, from, k))
+    }
+    // A source that is a destination of the same call: one range at a time
+    // it would show what the range before put there.
+    if source_is_destination(ranges) {
+        portions::usual(portions::SOURCE_IS_DESTINATION, pages);
+        return None;
+    }
+    // (`VICTORY_METAL_PHYS_LAZY`: the sources' sections resident before the page table's lock, as `map_alias`.)
+    if victory_gpu::phys_lazy_on() {
+        let waiting = {
+            let physical = physical();
+            let slices: Vec<Slice> =
+                ranges.iter().flat_map(addresses).filter(|(_, from, _)| *from != 0).filter_map(|(_, from, k)| slice_at(&physical, from + k)).collect();
+            waiting_sections(slices.iter())
+        };
+        resident_now(waiting);
+    }
+    // Every source page known before anything is unmapped.
+    let entries: Option<Vec<Entry>> = {
+        let physical = physical();
+        ranges
+            .iter()
+            .flat_map(addresses)
+            .map(|(to, from, k)| {
+                if from == 0 { Some((to, None, 0)) } else { slice_at(&physical, from + k).map(|slice| (to, Some(slice), from + k)) }
+            })
+            .collect()
+    };
+    let Some(entries) = entries else {
+        portions::usual(portions::UNKNOWN_PAGE, pages);
+        return None;
+    };
+    if let Err(why) = portionable(&entries) {
+        portions::usual(why, pages);
+        return None;
+    }
+    let timed = victory_gpu::map_time::call(victory_gpu::map_time::COPY_PORTIONS);
+    let (mut done, rest) = by_portions(entries, address_still, batch == scatter_batch::Mode::Check);
+    // (What a changed source sent back: a page at a time, the usual way.)
+    for (to, from) in rest {
+        done &= map_alias(to as u64, from as u64, PAGE as u64);
+    }
+    if let Some(timed) = timed {
+        timed.end(pages, pages.div_ceil(portions::pages()), true);
+    }
+    Some(done)
+}
+
 /// [`XMemMapPhysicalPagesScatter`]'s work.
 fn scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if addresses.is_null() {
         return 0;
     }
-    // mac (`VICTORY_XMEM_BATCH=1|check`; one load without it): by runs.
+    // mac (`VICTORY_XMEM_BATCH=1|check`; one load without it): by portions
+    // where the call is one for them ([`portions`]), else by runs.
     let batch = scatter_batch::mode();
     if batch != scatter_batch::Mode::Off && n > 1 {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let entries: Vec<(usize, usize)> =
             (0..n).map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
-        return scatter_by_runs(&entries, batch == scatter_batch::Mode::Check);
+        let check = batch == scatter_batch::Mode::Check;
+        // (`VICTORY_METAL_PHYS_LAZY`: the pages' sections resident before the page table's lock, as `XMemMapPhysicalPages`.)
+        if victory_gpu::phys_lazy_on() {
+            let waiting = {
+                let physical = physical();
+                waiting_sections(entries.iter().filter_map(|(_, page)| physical.pages.get(page)))
+            };
+            resident_now(waiting);
+        }
+        // Every page number known before anything is unmapped.
+        let wanted: Option<Vec<Entry>> = {
+            let physical = physical();
+            entries
+                .iter()
+                .map(|&(at, page)| {
+                    if page == 0 { Some((at, None, 0)) } else { physical.pages.get(&page).cloned().map(|slice| (at, Some(slice), page)) }
+                })
+                .collect()
+        };
+        match wanted.ok_or(portions::UNKNOWN_PAGE).and_then(|wanted| portionable(&wanted).map(|()| wanted)) {
+            Ok(wanted) => {
+                let (done, rest) = by_portions(wanted, page_still, check);
+                // (What a changed page number sent back: by runs, the usual way.)
+                return BOOL::from(done && (rest.is_empty() || scatter_by_runs(&rest, check) != 0));
+            }
+            Err(why) => portions::usual(why, n),
+        }
+        return scatter_by_runs(&entries, check);
     }
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1981,6 +2321,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         // SAFETY: splits the placeholder around the range (failing harmlessly
         // when the range is the whole placeholder), then maps the section
         // there; both act only on placeholders.
+        // mac (`VICTORY_XMEM_STATS=1`): timed for the mappings' line.
+        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Address);
         let view = unsafe {
             VirtualFree(
                 base as *mut c_void,
@@ -2041,6 +2383,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         // Pages shown elsewhere already: guarded here too if they are there.
+        // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): the list's length, for the mappings' line.
+        victory_gpu::map_time::shown(shown.len(), false);
         victory_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
         if counting {
@@ -2269,6 +2613,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 }
                 if let Some(addresses) = physical.shown.get_mut(&key) {
                     let before = addresses.len();
+                    victory_gpu::map_time::shown(before, true);
                     addresses.retain(|&a| a != page);
                     if counting {
                         let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
@@ -2289,6 +2634,12 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { victory_gpu::metal_detach_view(lo, hi - lo) };
                 victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::System);
+            }
+            // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): a
+            // view longer than what goes is taken out whole and what is left
+            // of it put back: counted for the mappings' line.
+            if at < lo || hi < at + size {
+                victory_gpu::map_time::cut_view();
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
@@ -2359,6 +2710,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             }
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 let before = addresses.len();
+                victory_gpu::map_time::shown(before, true);
                 addresses.retain(|&a| a != page);
                 if counting {
                     let [d, e] = victory_gpu::physical_shown_delta(before, addresses.len());
@@ -2373,6 +2725,9 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
             victory_gpu::physical_shown_changed(twice);
         }
         victory_gpu::title_memory_remapped(at, size);
+        // mac (`VICTORY_XMEM_STATS=1`): the system's unmap of the view, timed for the mappings' line.
+        // (The call alone: the views put back below are not in it.)
+        let span = victory_gpu::map_time::start();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
@@ -2383,6 +2738,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 MEM_PRESERVE_PLACEHOLDER,
             )
         };
+        victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::Address);
         if at < base {
             map(physical, at, base - at, slice.clone());
         }
@@ -3335,6 +3691,77 @@ mod tests {
         assert_eq!([shown(0), shown(1), shown(2), shown(3)], [None; 4]);
         assert!(!scatter_batch::FAILED.load(Ordering::Relaxed), "the check found a difference");
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_XMEM_BATCH`, by portions): every address of a portion
+    /// that changes is unmapped, then every one mapped, and the call leaves
+    /// what one page at a time leaves (its check finds nothing): a first
+    /// mapping, pages swapped among mapped addresses, one page at several
+    /// addresses, an unmap, an address twice (the last wins); what shows
+    /// already is left alone (no map is made for it).
+    #[test]
+    fn a_call_by_portions_leaves_what_one_page_at_a_time_leaves() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let at = |k: usize| base as usize + k * PAGE;
+        let slice = |i: usize| physical().pages[&pages[i]].clone();
+        let shown = |k: usize| slice_at(&physical(), at(k)).map(|s| s.key(0));
+        let key = |i: usize| slice(i).key(0);
+        let maps = || MAPS.with(std::cell::Cell::get);
+        // A first mapping, out of order.
+        // (An address and the index of the page that is to show there, as a scatter call's entries; applied whole.)
+        let go = |wanted: Vec<(usize, Option<usize>)>| {
+            let entries = wanted.into_iter().map(|(k, page)| (at(k), page.map(&slice), page.map_or(0, |i| pages[i]))).collect();
+            by_portions(entries, page_still, true) == (true, Vec::new())
+        };
+        assert!(go(vec![(2, Some(2)), (0, Some(0)), (1, Some(1)), (3, Some(3))]));
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [Some(key(0)), Some(key(1)), Some(key(2)), Some(key(3))]);
+        // Pages swapped among mapped addresses, one left as it shows, one unmapped, an address twice.
+        let before = maps();
+        assert!(go(vec![(0, Some(1)), (1, Some(0)), (2, Some(2)), (3, Some(0)), (3, None)]));
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [Some(key(1)), Some(key(0)), Some(key(2)), None]);
+        // (Address 2 showed its page: nothing was mapped for it. The two swapped pages are not in a row of their section: a map each.)
+        assert_eq!(maps(), before + 2);
+        // One page at several addresses (a copy's "one page at many"), and it shows at all of them.
+        assert!(go(vec![(3, Some(2)), (4, Some(2)), (5, Some(2))]));
+        assert_eq!([shown(2), shown(3), shown(4), shown(5)], [Some(key(2)); 4]);
+        // (The key first: the page table's lock is not taken twice in one statement.)
+        let page = key(2);
+        let list = physical().shown[&page].clone();
+        assert!([at(2), at(3), at(4), at(5)].iter().all(|a| list.contains(a)), "{list:x?}");
+        // All unmapped.
+        // A source that names another page when its portion comes (a copy
+        // from address 0, which showed page 1 when the call began and shows
+        // page 3 now): nothing of the portion is touched, and all of it comes
+        // back for the usual way.
+        let was = slice(1);
+        assert!(go(vec![(0, Some(3))]));
+        let (done, rest) = by_portions(vec![(at(4), Some(was.clone()), at(0)), (at(5), None, 0)], address_still, true);
+        assert_eq!((done, rest), (true, vec![(at(4), at(0)), (at(5), 0)]));
+        assert_eq!([shown(4), shown(5)], [Some(key(2)); 2], "untouched");
+        // (A source that still shows its page: applied.)
+        assert_eq!(by_portions(vec![(at(4), Some(slice(3)), at(0))], address_still, true), (true, Vec::new()));
+        assert_eq!(shown(4), Some(key(3)));
+        assert!(go((0..6).map(|k| (k, None)).collect()));
+        assert_eq!((0..6).filter_map(shown).count(), 0);
+        assert!(!physical().shown.contains_key(&page));
+        assert!(!scatter_batch::FAILED.load(Ordering::Relaxed), "the check found a difference");
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// mac (`VICTORY_XMEM_BATCH`): a copy whose source is a destination of
+    /// the same call is not one for portions.
+    #[test]
+    fn a_copy_from_an_address_it_also_maps_is_not_for_portions() {
+        let p = PAGE as u64;
+        // Two ranges beside each other, sources elsewhere.
+        assert!(!source_is_destination(&[(0x1000 * p, 0x9000 * p, 4 * p), (0x1004 * p, 0x9010 * p, 2 * p)]));
+        // The second copies from what the first maps to (its third page).
+        assert!(source_is_destination(&[(0x1000 * p, 0x9000 * p, 4 * p), (0x2000 * p, 0x1002 * p, p)]));
+        // An unmap has no source.
+        assert!(!source_is_destination(&[(0x1000 * p, 0, 4 * p), (0x2000 * p, 0x9000 * p, p)]));
+        assert!(!source_is_destination(&[]));
     }
 
     #[test]

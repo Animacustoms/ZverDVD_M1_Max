@@ -21,6 +21,12 @@ extern "system" fn create_device(
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     #[cfg(windows)]
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+    // mac (`VICTORY_XMEM_BATCH`): every range of a copy at once. Given to
+    // the GPU side only with the switch, so that without it a copy of page
+    // mappings does not even gather its ranges (a review's note).
+    if super::xmem::batch_asked() {
+        victory_gpu::resource::use_page_mapper_many(super::xmem::map_alias_many);
+    }
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)

@@ -2189,7 +2189,10 @@ fn insert_slice(map: &mut WrapsTable, at: usize, len: usize, handle: Handle, bas
     // targets' pool that still waits for the GPU carries it, as a lazy wrap
     // does its buffer (one load while there are none).
     let lazy = lazy_sections::waiting_pool(handle);
+    // mac (`VICTORY_XMEM_STATS=1`; a thread-local load without it): its time, for a page mapping's line.
+    let span = crate::map_time::start();
     let id = super::pages::added(at as u64, len as u64, gpu, lazy.clone());
+    crate::map_time::stop(span, crate::map_time::Part::Pages);
     map.insert(
         at,
         Wrap {
@@ -3039,10 +3042,53 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     wait_token
 }
 
+/// mac (`VICTORY_XMEM_LEAN=1`, off by default): work a page mapping does
+/// for every view that it need not, taken out piece by piece, each piece
+/// independent of `VICTORY_XMEM_BATCH` (a review's list of 22 December).
+///
+/// Here: [`remove_in`] took the spans' lock for writing at every removal,
+/// whether a span lay there or not: every view that goes, and every view
+/// that comes over a mapped address. With the switch it looks under the
+/// lock for reading first.
+///
+/// Looked at and left: the lazy sections' lookups at a view that comes
+/// (`lazy_sections::resident_by_handle`, `waiting_pool`) end at one load
+/// while no section waits, and the tree in `pages::Owners::expose` is
+/// touched only while pool sections wait; whether that is worth a change
+/// the mappings' line says ("graphics page tables"). The clock read at
+/// every take of the slots' lock (`mirror_cover::write`) feeds the line
+/// "building holds", which every run is read by: left.
+///
+/// Put off, with its reason: a view taken out and put in under one hold of
+/// the slots' lock with its page number kept. It needs that lock held
+/// across the system's remap, and a page number reused while GPU work may
+/// still use the old wrap: the main risk of a stale page for little more
+/// than the portions of `VICTORY_XMEM_BATCH` give.
+pub(crate) fn xmem_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_XMEM_LEAN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_XMEM_LEAN=1: a view's removal takes the spans' lock for writing only where a span lies over it");
+        }
+        on
+    })
+}
+
 fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
     let mut removed = Removed::default();
+    // mac (`VICTORY_XMEM_LEAN=1`, [`xmem_lean`]; one load without it): the
+    // spans are looked at for reading first, and their lock is taken for
+    // writing only where one lies over the range. A span is made under the
+    // wraps' lock held for reading, and `map` here is that lock held for
+    // writing: none can come between the look and the skip.
+    let none = xmem_lean() && {
+        let end = at.saturating_add(len.max(1));
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        !spans.range(..(end, 0)).any(|(&(s, l), _)| s + l > at)
+    };
     // Spans over any of it go first (with their typed views).
-    {
+    if !none {
         let end = at.saturating_add(len.max(1));
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         let gone: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
