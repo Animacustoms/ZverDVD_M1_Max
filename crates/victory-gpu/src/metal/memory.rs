@@ -1158,6 +1158,11 @@ fn root_view_place(va: u64) -> Option<(Place, Option<(u64, u64, Option<(u64, u64
         }
     };
     let va_u = va as usize;
+    // mac (`VICTORY_PAGER_ARENA`; from WinMac ab1d7f8, its `translate_root_view`): in the pager's arena the
+    // window ends with the step `va` lies in, where no hand-out runs from one step into the next: each step
+    // is a buffer of its own, and a window over two is a third buffer of 64 MiB over both. (Two loads and
+    // the window as it came where there is no arena.)
+    let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
     let map = wraps_read_counted(true);
     let Some(Held { start: first, len: first_len, .. }) = map.holding(va_u, false) else {
         MISSES.fetch_add(1, Ordering::Relaxed);
@@ -1316,6 +1321,9 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         )
     } else {
         let m = super::metal()?;
+        // mac (`VICTORY_PAGER_ARENA`; from WinMac ab1d7f8): a buffer over steps of the pager's arena, said (the
+        // first of them; two loads where there is no arena).
+        crate::pager::span_made(va, cur - va, run_start, run_len);
         let made = wrap_writable(m, run_start, run_len)?;
         (
             Wrap {
@@ -2049,6 +2057,8 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         )
     } else {
         let m = super::metal()?;
+        // mac (`VICTORY_PAGER_ARENA`; from WinMac ab1d7f8): as above.
+        crate::pager::span_made(va, len, first, run_len);
         let made = wrap_writable(m, first, run_len)?;
         (
             Wrap {
@@ -2370,6 +2380,24 @@ pub(crate) fn wrap_committed_as(at: usize, len: usize, cpu_only: bool, (cpu, lar
     // was not released, is no longer what `unwrap` with no length lets go of.)
     split_gone(at, len);
     wrap_range(m, at, len, cpu.then_some(Kind::CpuWrap));
+}
+
+/// mac (`VICTORY_PAGER_ARENA`, `crate::pager`; from WinMac ab1d7f8, its
+/// `wrap_step`): a step of the pager's arena, made memory just now,
+/// wrapped. `lazy` (a step of the CPU's half): as a commit the title asks
+/// for as memory the GPU does not use, left out of the residency set until
+/// the GPU can reach it, where `VICTORY_METAL_LAZY_WRAPS` has `cpu`
+/// (the source's `WINMAC_METAL_LAZY_RESIDENCY`); else resident as any wrap.
+pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
+    let Some(m) = super::metal() else { return };
+    wrap_range(m, at, len, (lazy && lazy_sections::wraps().0).then_some(lazy_sections::Kind::CpuWrap));
+}
+
+/// mac (`crate::pager`; from WinMac ab1d7f8, its `step_waits`): whether the
+/// wrap that starts at `at` is one whose buffer still waits to be resident
+/// (nothing has handed it to GPU work).
+pub(crate) fn step_waits(at: usize) -> bool {
+    WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.as_ref().is_some_and(|lazy| !lazy.resident()))
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is left out of the residency
