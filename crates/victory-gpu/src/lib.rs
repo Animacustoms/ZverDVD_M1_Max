@@ -140,6 +140,10 @@ mod thread_counts;
 mod put_off;
 // mac: how many of rayon's workers a heap sync shares its slots among.
 mod sync_workers;
+// mac (`VICTORY_PAGER_ARENA`, off by default; from WinMac ab1d7f8): the
+// allocator of streamed memory that is to stand in the title's pager's
+// place. Step 1 of the port: by itself, nothing calls it yet.
+pub mod pager;
 // mac: what the sharing out of a heap sync gives (`VICTORY_HEAP_SYNC_STATS=1`, log only).
 mod sync_split;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
