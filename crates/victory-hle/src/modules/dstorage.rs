@@ -463,6 +463,40 @@ fn batch_on() -> bool {
 /// and a status entry behind it, are numbered only at the title's Submit:
 /// after plain reads queued later, so held reads start after those, and a
 /// status entry waits for later reads and can report their failure.
+/// mac (`VICTORY_DSTORAGE_WORKERS=<primary>[+<burst>]`, e.g. `2+2`; unset:
+/// one worker a core and no burst workers, as ever): how many threads run
+/// the reads. From vodka-macos ee7f16f (`larp-hle` `dstorage.rs`) and WinMac
+/// ab1d7f8 (`winmac-hle` `dstorage.rs`, `dstorage_worker_split`), both
+/// GPL-3.0-or-later, which run 2 workers at normal priority and 2 below it
+/// that take work only when reads have piled up, so that a burst of reads
+/// does not take the cores from the title's own threads. Theirs: the split
+/// in two kinds, the burst workers' priority, and the pile at which they
+/// work (twice the primaries, 4 at least). Ours: the numbers come from the
+/// switch alone, and the burst workers wait on the same signal as the
+/// others (every wake here wakes all workers) and look at the pile then.
+/// `None`: not asked for, or not such a value (said).
+fn workers_asked() -> Option<(usize, usize)> {
+    let value = std::env::var("VICTORY_DSTORAGE_WORKERS").ok()?;
+    let asked = workers_from(&value);
+    if asked.is_none() && !matches!(value.trim(), "" | "0") {
+        tracing::warn!("VICTORY_DSTORAGE_WORKERS={value}: not <primary>[+<burst>] (1 to 64, 0 to 16): one worker a core, as without it");
+    }
+    asked
+}
+
+/// The workers a value of the switch asks for: primaries (1 to 64) and
+/// burst workers (0 to 16).
+fn workers_from(value: &str) -> Option<(usize, usize)> {
+    let (primary, burst) = value.trim().split_once('+').unwrap_or((value.trim(), "0"));
+    let (primary, burst) = (primary.trim().parse::<usize>().ok()?, burst.trim().parse::<usize>().ok()?);
+    ((1..=64).contains(&primary) && burst <= 16).then_some((primary, burst))
+}
+
+/// The reads waiting at which the burst workers work, for `primary` primaries.
+fn burst_pile(primary: usize) -> usize {
+    (primary * 2).max(4)
+}
+
 fn order_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -574,19 +608,40 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         // One worker per core.
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let started = (0..workers)
-            .filter(|i| {
+        // mac (`VICTORY_DSTORAGE_WORKERS`): or as many as asked for, with
+        // burst workers after them (`workers_asked`); primaries first, so a
+        // spawn that fails leaves no burst worker without a primary.
+        let asked = workers_asked();
+        let (workers, burst) = asked.unwrap_or((std::thread::available_parallelism().map_or(4, |n| n.get()), 0));
+        let pile = burst_pile(workers);
+        let started = (0..workers + burst)
+            .filter(|&i| {
+                let helper = i >= workers;
                 std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| {
-                        super::priority::dstorage_worker();
-                        work(scheduler)
+                    .name(if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") })
+                    .spawn(move || {
+                        if helper {
+                            // (Below the others; the raise of
+                            // `VICTORY_THREAD_PRIORITY` is not for them.)
+                            below_normal();
+                            work(scheduler, Some(pile))
+                        } else {
+                            super::priority::dstorage_worker();
+                            work(scheduler, None)
+                        }
                     })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        match asked {
+            None => tracing::info!(workers = started, "dstorage: workers"),
+            Some((primary, burst)) => tracing::info!(
+                workers = started,
+                primary,
+                burst,
+                "dstorage: workers (VICTORY_DSTORAGE_WORKERS: the burst workers, below normal priority, work while {pile} reads or more wait)"
+            ),
+        }
     });
     Some(scheduler)
 }
@@ -597,12 +652,25 @@ impl Scheduler {
     }
 }
 
+/// mac (`VICTORY_DSTORAGE_WORKERS`): the calling burst worker goes below
+/// normal priority.
+fn below_normal() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: the calling thread's own pseudo-handle.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+        tracing::warn!("dstorage: a burst worker's priority was not set");
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// mac (`VICTORY_DSTORAGE_WORKERS`): `pile` for a burst worker: it takes a
+/// read only while that many or more wait; `None` for the others.
+fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
     let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let idle = pile.is_some_and(|pile| lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>() < pile);
+        let Some(job) = (if idle { None } else { lanes.start() }) else {
             lanes = scheduler
                 .work
                 .wait(lanes)
@@ -1901,6 +1969,19 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// mac (`VICTORY_DSTORAGE_WORKERS`): primaries, and burst workers after a plus.
+    #[test]
+    fn the_workers_switch_names_primaries_and_burst_workers() {
+        assert_eq!(workers_from("2+2"), Some((2, 2)));
+        assert_eq!(workers_from(" 4 "), Some((4, 0)));
+        assert_eq!(workers_from("3 + 1"), Some((3, 1)));
+        for not_one in ["", "0", "0+2", "2+", "+2", "two", "65", "2+17", "2+2+2", "-1"] {
+            assert_eq!(workers_from(not_one), None, "{not_one:?}");
+        }
+        // The pile at which burst workers work: twice the primaries, 4 at least.
+        assert_eq!((burst_pile(1), burst_pile(2), burst_pile(4)), (4, 4, 8));
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
