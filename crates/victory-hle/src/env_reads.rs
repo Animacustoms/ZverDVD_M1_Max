@@ -32,6 +32,9 @@ struct Read {
 /// after it is said at once).
 static READS: Mutex<(Vec<Read>, bool)> = Mutex::new((Vec::new(), false));
 
+/// Reads of names not noted: the list was full (1024 names).
+static NOT_NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether a name is one of ours.
 fn ours(name: &str) -> bool {
     name.starts_with("VICTORY_") || name.starts_with("WINE")
@@ -45,6 +48,7 @@ fn note(reads: &mut (Vec<Read>, bool), name: &str, value: Option<&str>) -> Optio
         return None;
     }
     if reads.0.len() >= 1024 {
+        NOT_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     reads.0.push(Read { name: name.to_owned(), set: value.is_some(), value: value.unwrap_or("").chars().take(64).collect(), reads: 1 });
@@ -88,6 +92,10 @@ pub fn summary() {
         .collect();
     for line in lines(&reads, &set) {
         tracing::info!("{line}");
+    }
+    let not_noted = NOT_NOTED.load(std::sync::atomic::Ordering::Relaxed);
+    if not_noted != 0 {
+        tracing::warn!("env reads: {not_noted} reads of names beyond the 1024 noted were not noted by rust");
     }
 }
 

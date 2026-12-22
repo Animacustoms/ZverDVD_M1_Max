@@ -70,6 +70,7 @@ cat <<'OBJC'
 extern char **environ;
 static struct { char name[56]; char value[40]; int set; long reads; } env_names[512];
 static int env_count, env_summed;
+static long env_not_noted; // reads of names the list had no room for (512 names, 55 characters)
 static os_unfair_lock env_lock = OS_UNFAIR_LOCK_INIT;
 static void *env_summary(void *unused)
 {
@@ -77,7 +78,7 @@ static void *env_summary(void *unused)
     sleep(240);
     os_unfair_lock_lock(&env_lock);
     env_summed = 1;
-    fprintf(stderr, "victory_metal: env reads (VICTORY_ENV_READS): bridge read %d names\n", env_count);
+    fprintf(stderr, "victory_metal: env reads (VICTORY_ENV_READS): bridge read %d names; reads not noted (no room, or a name over 55 characters) %ld\n", env_count, env_not_noted);
     for (int i = 0; i < env_count; i++) {
         if (env_names[i].set) fprintf(stderr, "victory_metal: env read: %s set=\"%s\" reads=%ld by=bridge\n", env_names[i].name, env_names[i].value, env_names[i].reads);
         else fprintf(stderr, "victory_metal: env read: %s unset reads=%ld by=bridge\n", env_names[i].name, env_names[i].reads);
@@ -121,6 +122,8 @@ static char *env_read(const char *name)
         env_names[i].reads = 1;
         env_count++;
         if (env_summed) fprintf(stderr, "victory_metal: env read after the summary: %s %s by=bridge\n", name, value ? "set" : "unset");
+    } else {
+        env_not_noted++;
     }
     os_unfair_lock_unlock(&env_lock);
     return value;
