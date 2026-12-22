@@ -24,7 +24,6 @@ const FLEE: f32 = ESCAPE as f32;
 // Leave recovery time between presses and retry a missed edge only when the
 // game's inventory still shows an unused charge. Keep both detonations fixed.
 const CROSSING: [f32; 3] = [78.08, 80.0, 81.92];
-#[cfg(test)]
 const RETRY: f32 = 83.84;
 const REDRAW: f32 = 85.6;
 const SECOND: f32 = 87.9;
@@ -76,9 +75,6 @@ const PLANT_NEAR: f32 = 0.5;
 const LOOK_WITHIN: f32 = 0.12;
 const LOOK_FOR: f32 = 1.;
 const VOLLEY_HOLD: f32 = VOLLEY - 0.05;
-const RELOAD_HOLD: f32 = DETONATE - 0.1;
-const FIRE_HOLD: f32 = 72.6;
-const CROSSING_FIRE_HOLD: f32 = SECOND + 1.9;
 
 /// mac: what the button of a charge does at a tick. `owed`: the charges the
 /// schedule has asked for by now; `used`: those the title has counted;
@@ -243,26 +239,16 @@ impl Pursuit {
     /// With what it waits for: 1 the C4 charges, 2 the pistol and the
     /// explosions, 3 the place of the first charge.
     pub(super) fn waits(&self, t: f32) -> Option<(f32, usize)> {
-        // (The first dropped one not counted yet, once its moment is past;
-        // the same at the crossing.)
+        // (The first dropped one not counted yet, once its moment is past.)
         let dropped = DROPS.get(self.used as usize).map(|start| start + HOLD_AFTER);
-        let crossing = CROSSING.get(self.used as usize).map(|start| start + HOLD_AFTER);
         if (PLANT_HOLD..PLANT).contains(&t) && !self.near {
             Some((PLANT_HOLD, 3))
         } else if let Some(moment) = dropped.filter(|&moment| (moment..TOSS).contains(&t)) {
             Some((moment, 1))
         } else if (TOSS_BY..DRAW).contains(&t) && self.used < CHARGES[0] as u64 {
             Some((TOSS_BY, 1))
-        } else if let Some(moment) = crossing.filter(|&moment| (moment..REDRAW).contains(&t)) {
-            Some((moment, 1))
         } else if (VOLLEY_HOLD..VOLLEY).contains(&t) && !self.pistol.in_hand() {
             Some((VOLLEY_HOLD, 2))
-        } else if (RELOAD_HOLD..DETONATE).contains(&t) && !self.reloaded && self.pistol.in_hand() {
-            Some((RELOAD_HOLD, 2))
-        } else if (FIRE_HOLD..73.7).contains(&t) && !self.exploded {
-            Some((FIRE_HOLD, 2))
-        } else if (CROSSING_FIRE_HOLD..SECOND + 2.).contains(&t) && !self.crossing_fire {
-            Some((CROSSING_FIRE_HOLD, 2))
         } else {
             None
         }
@@ -466,15 +452,8 @@ impl Pursuit {
         if self.used != self.seen {
             (self.seen, self.counted) = (self.used, now);
         }
-        // (The charges at the crossing the same way: the source's three
-        // moments; its one retry by the count is `GIVE_UP` here.)
-        let moments: Option<&[f32]> = if (PLANT..TOSS).contains(&t) {
-            Some(&DROPS)
-        } else if (CROSSING[0]..REDRAW).contains(&t) {
-            Some(&CROSSING)
-        } else {
-            None
-        };
+        // (The charges at the crossing stay the source's: `crossing_press`.)
+        let moments: Option<&[f32]> = (PLANT..TOSS).contains(&t).then_some(&DROPS[..]);
         let charge = if let Some(moments) = moments {
             let asked = moments.iter().filter(|&&start| t >= start).count() as u64;
             // (`IN_HAND_FOR`: no button while the charge is not in the hand.)
@@ -538,7 +517,7 @@ impl Pursuit {
             pad.left_trigger = 0.5;
         } else if t < 49.61 {
             pad.buttons = PAD_Y;
-        } else if charge {
+        } else if charge || crossing_press(t, self.used) {
             pad.buttons = PAD_X;
         } else if DETONATIONS
             .into_iter()
@@ -628,9 +607,21 @@ impl Pursuit {
     }
 }
 
-// mac: the source's `crossing_press` (a button at each of the three moments
-// and once more at `RETRY` while the count was short) and its test are
-// replaced by `charge_button`, which presses by the count at every charge.
+fn crossing_press(t: f32, used: u64) -> bool {
+    used < CROSSING.len() as u64
+        && CROSSING
+            .into_iter()
+            .chain([RETRY])
+            .any(|start| (start..start + 0.56).contains(&t))
+}
+
+#[test]
+fn rush_hour_retries_only_missing_input() {
+    assert!(!crossing_press(RETRY - 0.1, 2));
+    assert!(crossing_press(RETRY + 0.1, 2));
+    assert!(!crossing_press(RETRY + 0.1, 3));
+    assert!(!crossing_press(REDRAW, 2));
+}
 
 // mac: a charge's button waits for the title's count of the one before. The
 // times are the run's of 22 December (u1): counted 1.8 s after the first

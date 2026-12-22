@@ -58,7 +58,7 @@ const HOLD_MOST: f32 = 6.;
 // is held: for the boarding (both cars), and for the C4 charges.
 const LAUNCH_HOLD: f32 = LAUNCH - 0.1;
 // (And for the pistol and the explosions: `pursuit`.)
-const HOLD_MOST_OF: [f32; 4] = [HOLD_MOST, 8., 6., 2.];
+const HOLD_MOST_OF: [f32; 4] = [HOLD_MOST, 8., 1.5, 1.5];
 const HOLD_FOR: [&str; 4] = ["the boarding", "the C4 charges", "the pistol or an explosion", "the first charge's place"];
 const HOLD_WHY: [&str; 4] = [
     "the player is not in the car yet",
