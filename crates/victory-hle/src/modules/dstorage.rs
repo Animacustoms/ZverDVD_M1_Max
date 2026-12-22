@@ -36,6 +36,8 @@ use crate::{HleModule, hle_export};
 mod enqueue;
 mod inflate_cache;
 mod stats;
+// mac: what the reads did inside a pause of the title's world (`VICTORY_DSTORAGE_STATS=1` with `VICTORY_PAUSE_WATCH=1`).
+mod pause_reads;
 mod store;
 mod unpack;
 
@@ -346,6 +348,9 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         && let Some(entry) = unsafe { &*this }.state.entries.get(index as usize)
     {
         stats::entry_seen(std::ptr::from_ref(entry) as usize);
+        stats::status_seen(std::ptr::from_ref(entry) as usize);
+        // mac (with `VICTORY_PAUSE_WATCH=1`, [`pause_reads`]): the first look, for a pause's lines.
+        pause_reads::seen(std::ptr::from_ref(entry) as usize);
     }
     done
 }
@@ -918,6 +923,8 @@ impl Lanes {
             }
         }
         self.now = self.clock[class];
+            // mac ([`pause_reads`]): the read in its parts, for a pause's lines.
+            pause_reads::done(job.seq, started, done);
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
@@ -1134,9 +1141,16 @@ impl Lane {
                 return;
             };
             let later = self.failures.split_off(&seq);
+                        pause_reads::ours(seq, id, class);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+                    // mac ([`pause_reads`]; one load without its switches): the batch is sent.
+                    pause_reads::sent(seq, id, std::ptr::from_ref(status.entry()) as usize);
+                    // mac (for the "dstorage order" line; with `VICTORY_DSTORAGE_STATS=1` alone).
+                    if status.queued.is_some() {
+                        stats::status_sent(seq);
+                    }
             if status.queued.is_some() {
                 stats::entry_written(std::ptr::from_ref(status.entry()) as usize, status.batch);
             }
@@ -1244,6 +1258,8 @@ const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // Grand Theft Auto VI's packages need neither, so requests with them fail.
+                pause_reads::written(seq);
+                stats::status_written(seq, std::ptr::from_ref(status.entry()) as usize);
 
 const PAGE: usize = 64 * 1024;
 
@@ -2108,6 +2124,8 @@ fn write_scattered(
             }
             return Ok(());
         }
+    // mac ([`pause_reads`]; one load without its switches): the file's part of this worker's read.
+    pause_reads::disk(started.elapsed());
     }
     // `still_empty`: the list still named page 0 after the last read;
     // else the pages it names could not be written.

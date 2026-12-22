@@ -86,6 +86,67 @@ pub(super) fn entry_seen(entry: usize) {
     }
 }
 
+/// mac (for the "dstorage order" line, `VICTORY_DSTORAGE_BATCH`): the status
+/// entries with the workers and not written, by number; the entries written
+/// while an older one was not (by address: when); and since the last line
+/// how many of those the title has looked at, and the microseconds they
+/// waited for the look. The title takes its entries oldest first: such an
+/// entry was done before it could be taken.
+#[derive(Default)]
+struct Ahead {
+    pending: std::collections::BTreeSet<u64>,
+    early: HashMap<usize, Instant>,
+    looked: u64,
+    waited: u64,
+}
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+fn ahead<R>(f: impl FnOnce(&mut Ahead) -> R) -> R {
+    f(AHEAD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+/// The status entry `seq` went to the workers.
+pub(super) fn status_sent(seq: u64) {
+    ahead(|a| a.pending.insert(seq));
+}
+
+/// The status entry `seq` (at `entry`) is written.
+pub(super) fn status_written(seq: u64, entry: usize) {
+    ahead(|a| {
+        a.pending.remove(&seq);
+        if a.pending.first().is_some_and(|&older| older < seq) {
+            a.early.insert(entry, Instant::now());
+        } else {
+            a.early.remove(&entry);
+        }
+    });
+}
+
+/// The status entries `seqs` were dropped with their queue.
+pub(super) fn statuses_dropped(seqs: impl Iterator<Item = u64>) {
+    ahead(|a| {
+        for seq in seqs {
+            a.pending.remove(&seq);
+        }
+    });
+}
+
+/// The title found the entry at `entry` written.
+pub(super) fn status_seen(entry: usize) {
+    ahead(|a| {
+        if let Some(at) = a.early.remove(&entry) {
+            a.looked += 1;
+            a.waited += u64::from(micros(at.elapsed()));
+        }
+    });
+}
+
+/// Since the last line: the entries written ahead of an older one that the
+/// title has looked at, and the milliseconds they waited for that in all.
+pub(super) fn ahead_taken() -> (u64, f64) {
+    ahead(|a| (std::mem::take(&mut a.looked), std::mem::take(&mut a.waited) as f64 / 1e3))
+}
+
 /// A read that is done.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Done {
