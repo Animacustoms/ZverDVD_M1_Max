@@ -191,8 +191,7 @@ struct MainView: View {
                         placeholder: t("paths.metal_cache.placeholder")) {
                     model.choose(file: false, start: model.settings.metalCacheDir)
                 }
-                Text(t(model.settings.metalCacheDir.isEmpty && model.settings.cacheDir.isEmpty ? "paths.metal_cache.none" : "paths.metal_cache.note"))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(metalCacheNote(t)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 // The Wine prefix: the one a run uses is named, and whether it is there yet.
                 PathRow(t: t, title: t("paths.prefix"), path: $model.settings.winePrefix, wine: "",
                         placeholder: t("paths.prefix.placeholder")) {
@@ -203,6 +202,13 @@ struct MainView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    /// Where the bridge's Metal cache is: the folder chosen, the launcher's own, or the cache folder above.
+    private func metalCacheNote(_ t: Loc) -> String {
+        if !model.settings.metalCacheDir.isEmpty { return t("paths.metal_cache.note") }
+        return EnvBuilder.bridgeUsesCaches(of: model.settings, prefix: model.prefix)
+            ? t("paths.metal_cache.in_caches") : t("paths.metal_cache.default", EnvBuilder.metalCacheDefault)
     }
 
     // MARK: Preset

@@ -32,8 +32,10 @@ public struct Settings: Codable, Equatable, Sendable {
     /// WINEPREFIX, as a macOS path; empty: <repo>/target/wineprefix-play (the scripts' own). The prefix holds the
     /// game's data and caches where the fields above are empty, so a run in another prefix starts cold.
     public var winePrefix: String = ""
-    /// VICTORY_METAL_CACHE, as a macOS path (the bridge is a Mac library: it takes the path as it is); empty: not
-    /// passed, and the bridge then keeps its Metal cache only where a cache folder is chosen above.
+    /// VICTORY_METAL_CACHE, as a macOS path (the bridge is a Mac library: it takes the path as it is); empty: the
+    /// launcher's own folder (`EnvBuilder.metalCacheDefault`), or, where a cache folder outside the prefix is
+    /// chosen above, not passed (the bridge then keeps its Metal cache in that folder, as it did before the
+    /// field existed).
     public var metalCacheDir: String = ""
     /// FORJA_LOG_DIR; empty: <repo>/runs.
     public var logDir: String = ""
@@ -170,6 +172,28 @@ public enum EnvBuilder {
 
     /// - numeric: the switches whose values are numbers (written with a point whatever was typed).
     /// - renderSizeOK: whether `renderSize` fits the output (else it is not passed).
+    /// Where the bridge's Metal cache is kept when no folder is chosen: without any folder the bridge keeps
+    /// nothing between runs, and every run compiles its Metal shaders and pipelines again (since 0.3.3; the
+    /// bridge makes the folder at the first run).
+    public static var metalCacheDefault: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/ZverDVD/metal")
+    }
+
+    /// Whether the bridge keeps its Metal cache in the cache folder chosen (VICTORY_CACHE_DIR) when it is given
+    /// no folder of its own: only a folder outside the prefix. The bridge is a Mac library and takes a Mac path
+    /// or a `Z:\…` one; a folder inside the prefix goes to the game as `C:\…`, which the bridge drops without
+    /// a word, keeping nothing.
+    public static func bridgeUsesCaches(of s: Settings, prefix: String) -> Bool {
+        !s.cacheDir.isEmpty && Wine.path(s.cacheDir, prefix: prefix).hasPrefix("Z:")
+    }
+
+    /// The folder passed as VICTORY_METAL_CACHE: the one chosen, else the launcher's own; nil where a cache
+    /// folder the bridge can use is chosen (it keeps its Metal cache there then, and passing ours would move it).
+    public static func metalCache(of s: Settings, prefix: String) -> String? {
+        if !s.metalCacheDir.isEmpty { return (s.metalCacheDir as NSString).standardizingPath }
+        return bridgeUsesCaches(of: s, prefix: prefix) ? nil : metalCacheDefault
+    }
+
     /// - prefix: the Wine prefix the run uses (`prefix(of:repo:)`), to name paths inside it by drive C.
     public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool) -> [(String, String)] {
         var env: [String: String] = [:]
@@ -193,9 +217,7 @@ public enum EnvBuilder {
         if !s.dataDir.isEmpty { env["VICTORY_DATA_DIR"] = Wine.path(s.dataDir, prefix: prefix) }
         if !s.cacheDir.isEmpty { env["VICTORY_CACHE_DIR"] = Wine.path(s.cacheDir, prefix: prefix) }
         // (A Metal cache set by hand among the flags wins over the field.)
-        if !s.metalCacheDir.isEmpty, env["VICTORY_METAL_CACHE"] == nil {
-            env["VICTORY_METAL_CACHE"] = (s.metalCacheDir as NSString).standardizingPath
-        }
+        if env["VICTORY_METAL_CACHE"] == nil, let folder = metalCache(of: s, prefix: prefix) { env["VICTORY_METAL_CACHE"] = folder }
         var out = env.sorted { $0.key < $1.key }
         // The prefix chosen: the scripts take WINEPREFIX from outside (theirs is target/wineprefix-play).
         if !s.winePrefix.isEmpty { out.insert(("WINEPREFIX", (s.winePrefix as NSString).standardizingPath), at: 0) }

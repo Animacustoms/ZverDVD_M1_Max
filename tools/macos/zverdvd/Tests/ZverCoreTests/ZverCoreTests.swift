@@ -383,7 +383,8 @@ final class ScriptProfileTests: XCTestCase {
     func testTheLauncherAddsOnlyWhatIsChosen() {
         var s = Settings()
         let build = { (s: Settings) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true) }
-        let sizes = ["VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080"]
+        // (And the launcher's own Metal cache folder, where none is chosen: without one the bridge keeps nothing.)
+        let sizes = ["VICTORY_OUTPUT": "1920x1080", "VICTORY_UI_SIZE": "1920x1080", "VICTORY_METAL_CACHE": EnvBuilder.metalCacheDefault]
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes)
         s.dualSense = true
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s)), sizes.merging(Dictionary(uniqueKeysWithValues: EnvBuilder.dualSense)) { a, _ in a })
@@ -392,7 +393,8 @@ final class ScriptProfileTests: XCTestCase {
         s = Settings()
         s.output = "1280x720"
         s.uiSize = "1280x720"
-        XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" }, ["VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
+        XCTAssertEqual(build(s).map { "\($0.0)=\($0.1)" },
+                       ["VICTORY_METAL_CACHE=\(EnvBuilder.metalCacheDefault)", "VICTORY_OUTPUT=1280x720", "VICTORY_UI_SIZE=1280x720"])
         // (A size set by hand among the flags wins.)
         s.flags["VICTORY_OUTPUT"] = "2560x1440"
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: build(s))["VICTORY_OUTPUT"], "2560x1440")
@@ -462,7 +464,19 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertEqual(EnvBuilder.prefix(of: s, repo: "/r"), "/r/target/wineprefix-play")
         let none = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: EnvBuilder.prefix(of: s, repo: "/r"), numeric: [], renderSizeOK: true))
         XCTAssertNil(none["WINEPREFIX"])
-        XCTAssertNil(none["VICTORY_METAL_CACHE"])
+        // No Metal cache folder chosen: the launcher's own, so that Metal shaders are not compiled at every run.
+        XCTAssertTrue(EnvBuilder.metalCacheDefault.hasSuffix("/Library/Caches/ZverDVD/metal"))
+        XCTAssertEqual(none["VICTORY_METAL_CACHE"], EnvBuilder.metalCacheDefault)
+        guard let byDefault = dryRun(none) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        XCTAssertEqual(byDefault["VICTORY_METAL_CACHE"], EnvBuilder.metalCacheDefault)
+        // A cache folder outside the prefix: the bridge keeps its Metal cache there, nothing is passed. One
+        // inside the prefix goes as C:\…, which the bridge cannot use: the launcher's own folder again.
+        var caches = s
+        caches.cacheDir = "/Users/someone/caches"
+        XCTAssertNil(Dictionary(uniqueKeysWithValues: EnvBuilder.build(caches, prefix: "/r/p", numeric: [], renderSizeOK: true))["VICTORY_METAL_CACHE"])
+        caches.cacheDir = "/r/p/drive_c/caches"
+        let inside = Dictionary(uniqueKeysWithValues: EnvBuilder.build(caches, prefix: "/r/p", numeric: [], renderSizeOK: true))
+        XCTAssertEqual([inside["VICTORY_CACHE_DIR"], inside["VICTORY_METAL_CACHE"]], ["C:\\caches", EnvBuilder.metalCacheDefault])
         s.winePrefix = "/Users/someone/my prefix/"
         s.metalCacheDir = "/Users/someone/metal cache"
         s.dataDir = "/Users/someone/my prefix/drive_c/data"
@@ -487,6 +501,21 @@ final class ScriptProfileTests: XCTestCase {
         // Settings saved before the fields existed load with both empty.
         let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"repoRoot":"/r","settingsVersion":4}"#.utf8))
         XCTAssertEqual([old.winePrefix, old.metalCacheDir], ["", ""])
+    }
+
+    /// A rule of the catalogue is shown only where it is about a switch the user set by hand: one that holds by
+    /// the profile's own switches is the profile's property (the window nobody touched showed one in red).
+    func testARuleOfTheProfileAloneIsNoWarning() throws {
+        let c = try Catalog.load(from: launcher.appendingPathComponent("flags.json"))
+        let serial = try XCTUnwrap(c.rules.first { $0.names.contains("VICTORY_METAL_CONCURRENT_PIPES") })
+        XCTAssertEqual(serial.names, ["VICTORY_METAL_SERIAL_COMPUTE", "VICTORY_METAL_CONCURRENT_PIPES", "VICTORY_METAL_CONCURRENT_RUN", "VICTORY_METAL_SERIAL_NO_BARRIER"])
+        XCTAssertFalse(serial.concerns(setByHand: []))
+        XCTAssertFalse(serial.concerns(setByHand: ["VICTORY_MOUSE"]))
+        XCTAssertTrue(serial.concerns(setByHand: ["VICTORY_METAL_CONCURRENT_RUN"]))
+        for r in c.rules { XCTAssertFalse(r.names.isEmpty) }
+        // The preset's caption carries no date.
+        let text = try XCTUnwrap(c.preset("recommended")).description
+        for lang in Lang.allCases { XCTAssertNil(text(lang).range(of: "2026"), text(lang)) }
     }
 
     /// Save files are counted, not folders: a data folder the game has only just made (saves/<user id>/, empty)

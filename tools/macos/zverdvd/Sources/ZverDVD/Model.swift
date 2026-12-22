@@ -394,7 +394,8 @@ final class LauncherModel {
     var warnings: [Warning] {
         guard let catalog else { return [] }
         var out: [Warning] = []
-        for rule in catalog.rules where rule.when.allSatisfy(holds) {
+        let byHand = Set(settings.flags.filter { !$0.value.isEmpty }.keys)
+        for rule in catalog.rules where rule.concerns(setByHand: byHand) && rule.when.allSatisfy(holds) {
             out.append(Warning(message: rule.message(lang), info: rule.level == "info"))
         }
         for f in catalog.flags where isActive(f.name) && !["dead", "empty"].contains(f.status) {
@@ -434,6 +435,9 @@ final class LauncherModel {
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         for (k, v) in environment { env[k] = v }
+        // Always the prefix the window shows: a WINEPREFIX of the launcher's own environment (the app started
+        // from a terminal) would else reach the scripts while the window showed another prefix's saves.
+        env["WINEPREFIX"] = prefix
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe

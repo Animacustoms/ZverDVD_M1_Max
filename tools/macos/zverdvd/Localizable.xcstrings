@@ -1998,24 +1998,46 @@
         }
       }
     },
-    "paths.metal_cache.none": {
+    "paths.metal_cache.default": {
       "localizations": {
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_METAL_CACHE: no folder is chosen, so the bridge keeps nothing between runs: every run compiles its Metal shaders and pipelines again (stutter in the first minutes). Choose a folder and keep it."
+            "value": "VICTORY_METAL_CACHE: %@ — ZverDVD's own folder for the bridge's shader cache and pipeline archive, made at the first run and kept between runs. Choose another folder to keep the cache elsewhere (a new folder — the first run compiles for several minutes)."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_METAL_CACHE: nenhuma pasta escolhida, então a ponte não guarda nada entre execuções: cada execução compila de novo os shaders e pipelines Metal (travadas nos primeiros minutos). Escolha uma pasta e mantenha-a."
+            "value": "VICTORY_METAL_CACHE: %@ — pasta do próprio ZverDVD para o cache de shaders e o arquivo de pipelines da ponte, criada na primeira execução e mantida entre execuções. Escolha outra pasta para guardar o cache em outro lugar (pasta nova — a primeira execução compila por vários minutos)."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "VICTORY_METAL_CACHE: папка не выбрана, и мост ничего не хранит между запусками: каждый запуск заново компилирует шейдеры и пайплайны Metal (рывки в первые минуты). Выберите папку и не удаляйте её."
+            "value": "VICTORY_METAL_CACHE: %@ — своя папка ZverDVD для кэша шейдеров и архива пайплайнов моста; создаётся при первом запуске и хранится между запусками. Выберите другую папку, чтобы держать кэш в другом месте (новая папка — первый запуск компилирует несколько минут)."
+          }
+        }
+      }
+    },
+    "paths.metal_cache.in_caches": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE is not passed: the bridge keeps its shader cache and pipeline archive in the Caches folder chosen above (a folder outside the prefix). Choose a folder here to keep them apart."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE não é passado: a ponte guarda o cache de shaders e o arquivo de pipelines na pasta Caches escolhida acima (uma pasta fora do prefixo). Escolha uma pasta aqui para mantê-los separados."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE не передаётся: мост хранит кэш шейдеров и архив пайплайнов в папке «Кэши», выбранной выше (она вне префикса). Выберите папку здесь, чтобы держать их отдельно."
           }
         }
       }
@@ -2047,19 +2069,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "none: a folder kept between runs"
+            "value": "default: ~/Library/Caches/ZverDVD/metal"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "nenhuma: uma pasta mantida entre execuções"
+            "value": "padrão: ~/Library/Caches/ZverDVD/metal"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "нет: папка, которая хранится между запусками"
+            "value": "по умолчанию: ~/Library/Caches/ZverDVD/metal"
           }
         }
       }
@@ -2113,19 +2135,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "WINEPREFIX: %@. The game's data and caches are in it where the fields above are empty. Stop ends everything that runs in this prefix."
+            "value": "WINEPREFIX: %@. The game's data and caches are in it where the fields above are empty. Play and Stop end everything that runs in this prefix: choose only a prefix made by these scripts, never another program's (a CrossOver bottle)."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "WINEPREFIX: %@. Os dados e caches do jogo ficam nele quando os campos acima estão vazios. Parar encerra tudo o que roda neste prefixo."
+            "value": "WINEPREFIX: %@. Os dados e caches do jogo ficam nele quando os campos acima estão vazios. Jogar e Parar encerram tudo o que roda neste prefixo: escolha só um prefixo criado por estes scripts, nunca o de outro programa (uma garrafa do CrossOver)."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "WINEPREFIX: %@. Данные и кэши игры лежат в нём, когда поля выше пусты. «Стоп» завершает всё, что работает в этом префиксе."
+            "value": "WINEPREFIX: %@. Данные и кэши игры лежат в нём, когда поля выше пусты. «Играть» и «Стоп» завершают всё, что работает в этом префиксе: выбирайте только префикс, созданный этими скриптами, а не чужой (бутылку CrossOver)."
           }
         }
       }

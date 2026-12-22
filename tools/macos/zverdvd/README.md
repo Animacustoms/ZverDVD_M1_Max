@@ -90,7 +90,7 @@ Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
 
-Version 0.3.2 (22 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
+Version 0.3.3 (22 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
 
 **What you start from.** The interface is in English unless you choose another language in the app's settings (⌘,: Russian, Portuguese, or "as the system"); the menu bar and the file dialog follow the same choice (a language changed in the settings reaches those two at the next start). The console is Xbox Series S, the one the profile is measured on. Settings saved by an older version are brought to the same start when 0.3.1 or later first loads them: a saved Series X goes back to Series S, a language that followed the system becomes English (one chosen by name stays), and a saved repository folder that has no `tools/macos/profile-zverdvd.txt` (an older checkout, or a place that is gone) is dropped and asked for again. Paths to the game and what you set by hand stay.
 
@@ -159,14 +159,14 @@ Settings saved by an older ZverDVD with 0.25 (then the default) load as "as on t
 | **Game executable** (required) | the script's second argument | — |
 | **Data folder** (saves; on the main screen) | `VICTORY_DATA_DIR` | `%LOCALAPPDATA%\victory\data` in the Wine prefix `target/wineprefix-play` |
 | **Caches** (shaders, pipelines) | `VICTORY_CACHE_DIR` | `%LOCALAPPDATA%\victory\cache` in the same prefix |
-| **Metal cache** | `VICTORY_METAL_CACHE` (a Mac path, passed as it is) | not passed: the bridge then keeps its Metal shader cache and pipeline archive only where a **Caches** folder is chosen, and with neither it keeps nothing between runs |
+| **Metal cache** | `VICTORY_METAL_CACHE` (a Mac path, passed as it is) | ZverDVD's own folder, `~/Library/Caches/ZverDVD/metal` (made at the first run); where a **Caches** folder outside the prefix is chosen, nothing is passed and the bridge keeps its Metal cache in that folder (a folder inside the prefix reaches the game as `C:\…`, which the bridge cannot use: ZverDVD's own folder is passed then) |
 | **Wine prefix** | `WINEPREFIX` | `target/wineprefix-play` of the repository |
 
 - **Path conversion.** You pick Mac paths. ZverDVD turns them into the paths Wine sees: `C:\…` inside the prefix's `drive_c`, `Z:\…` for anything else.
 - **Saves.** The data folder keeps one `<title id>/{saves, storage, temp}` folder per title. ZverDVD counts the save files there (files, at any depth: the game makes `saves/<user id>/` at its first start, before anything is saved) and shows the number under the field on the main screen.
 - **Caches.** A new cache folder means the first run is cold: shaders are translated again.
-- **Metal cache.** Choose a folder and keep it between runs: without one every run compiles its Metal shaders and pipelines again, which is stutter in the first minutes. It is the folder the repository's README passes as `VICTORY_METAL_CACHE` on the command line. A Metal cache set by hand among the switches wins over the field.
-- **Wine prefix.** The prefix holds the game's data and caches wherever the fields above are empty, so a run in another prefix has neither your saves nor the translated shaders. If you have run the game from a terminal in a prefix of your own, choose that prefix here (and your data folder on the main screen) to get the same run. Under the field ZverDVD names the prefix a run would use and says, in orange, when it is not there yet (Wine then makes a new, empty one). **Stop** ends everything that runs in the chosen prefix, and the launch script does the same before a run.
+- **Metal cache.** The bridge's shader cache and pipeline archive, kept between runs: without a folder every run would compile its Metal shaders and pipelines again, which is stutter in the first minutes, so ZverDVD passes a folder of its own when you choose none (it is what the repository's README passes as `VICTORY_METAL_CACHE` on the command line). Choose another to keep the cache elsewhere; a Metal cache set by hand among the switches wins over the field.
+- **Wine prefix.** The prefix holds the game's data and caches wherever the fields above are empty, so a run in another prefix has neither your saves nor the translated shaders. If you have run the game from a terminal in a prefix of your own, choose that prefix here (and your data folder on the main screen) to get the same run. Under the field ZverDVD names the prefix a run would use and says, in orange, when it is not there yet (Wine then makes a new, empty one). **Stop** ends everything that runs in the chosen prefix, and the launch script does the same before a run: choose only a prefix made by these scripts, never another program's (a CrossOver bottle), which this Wine would also rebuild for itself. Play always runs in the prefix the window names, whatever `WINEPREFIX` the app itself was started with.
 
 ### Flag preset and Extra flags
 
