@@ -927,6 +927,14 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    // macOS port (`VICTORY_RUSH_INPUT=read`, off by default; one load
+    // without it): while the scenario drives, its pad is taken at the
+    // title's own gamepad reading, not at our poll's next turn
+    // (gameinput_rush.rs, `at_the_read`).
+    #[cfg(windows)]
+    if kind & GAMEPAD_KIND != 0 && rush::at_the_read() {
+        hub.poll();
+    }
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]

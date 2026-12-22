@@ -142,6 +142,35 @@ enum Wait {
     GiveUp(String),
 }
 
+/// `VICTORY_RUSH_INPUT=read` (off by default): whether the title's gamepad
+/// reading is to take the scenario's pad itself, now (the scenario drives).
+///
+/// The source hands the scenario's pad to the title's read. Here the pad
+/// goes cell, our poll every 8 ms, reading, the title's read once a frame,
+/// and a press one script tick long can fall between (see [`Press`]). With
+/// the switch a gamepad reading of the title's, while the scenario drives,
+/// polls first: the newest reading is then made of the cell as it is at
+/// that moment, as the source's. The press is as long as the scenario made
+/// it: nothing is held longer. Unset: as before.
+///
+/// Not taken: the other way, the player's latch (`VICTORY_INPUT_LATCH`)
+/// over the scenario's pad, which shows a press in the reading after it
+/// ended: it changes when the title sees the press and for how long.
+pub(super) fn at_the_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let value = std::env::var("VICTORY_RUSH_INPUT").ok();
+        let on = value.as_deref().map(str::trim) == Some("read");
+        match (on, value.as_deref().map(str::trim)) {
+            (true, _) => tracing::info!("VICTORY_RUSH_INPUT=read: while the scenario drives, the title's gamepad reading takes the scenario's pad at that moment (a poll at the read)"),
+            (false, None | Some("" | "0")) => {}
+            (false, Some(other)) => tracing::warn!("VICTORY_RUSH_INPUT={other}: unknown (read): off"),
+        }
+        on
+    });
+    on && matches!(victory_loader::rush::phase(), Some(Phase::Running(..)))
+}
+
 /// The line of a press that ended at `now`; `None` for a long one.
 fn said(what: &str, press: Press, now: u64) -> Option<String> {
     let held = now.saturating_sub(press.began);
