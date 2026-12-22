@@ -123,11 +123,6 @@ pub mod check {
     use victory_game::pager::Pager;
     use victory_gpu::pager::shadow;
 
-    /// Whether the switch asks for the check.
-    pub fn asked() -> bool {
-        std::env::var(super::SWITCH).is_ok_and(|v| v.trim() == "check")
-    }
-
     /// The image's base and the table, and the title's two functions as they were.
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static TABLE: std::sync::OnceLock<&'static Pager> = std::sync::OnceLock::new();
@@ -144,7 +139,7 @@ pub mod check {
     /// +0x41dbe0, which turns a window B address into window A's and jumps
     /// here, and +0x41db90). Its entry: push rsi, push rdi, push rbx,
     /// sub rsp, 0x20.
-    const INNER_RELEASE: (usize, [u8; 7]) = (0x4F8_F330, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
+    use super::INNER_RELEASE;
 
     thread_local! {
         /// How deep this thread is in the wrapped allocation or release of a map.
@@ -245,9 +240,261 @@ pub mod check {
     }
 }
 
+/// The title's inner release of one block and its entry's bytes (the
+/// note is in `check`, which wraps it to count; the replacement wraps it
+/// to take the arena's blocks).
+#[cfg(windows)]
+const INNER_RELEASE: (usize, [u8; 7]) = (0x4F8_F330, [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
+
+/// What `VICTORY_PAGER_ARENA` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// Unset, empty or 0: nothing.
+    Nothing,
+    /// `1`: the replacement.
+    Replace,
+    /// `check`: the title's own pager with the allocator's shadow beside it.
+    Check,
+    /// Anything else: the comparison of the entries alone (the port's step 0), and a word that the value is not known.
+    Other,
+}
+
+/// The switch's value read: one reading decides, so the replacement and
+/// the check are never both placed.
+pub fn asked_for(value: Option<&str>) -> Asked {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Asked::Nothing,
+        Some("1") => Asked::Replace,
+        Some("check") => Asked::Check,
+        Some(_) => Asked::Other,
+    }
+}
+
+/// `VICTORY_PAGER_ARENA=1` (the port's step 5; from WinMac ab1d7f8,
+/// `apps/winmac/src/pager.rs`, GPL-3.0-or-later): the title's streaming
+/// pager's entry points replaced whole by the layer's allocator
+/// (`victory_gpu::pager`). Each entry is the function's first whole
+/// instructions, compared before the replacement's jump is written over
+/// them; all are placed or none.
+///
+/// As the source's, with these differences (ours):
+/// - Before anything is written the five entries are compared by this
+///   build's first 24 bytes (`victory_game::pager::SIGNATURES`), not by the
+///   table's 5 to 8 alone.
+/// - It refuses to be placed unless `VICTORY_METAL_RESIDENCY_KEEP` is set
+///   above 0 (the bridge's thread that keeps the residency set; the
+///   source's runs lost 3 GiB of the set and went black without it, and in
+///   our profile it is not in effect by itself).
+/// - The arena is always both of the title's windows: the source's second
+///   window (`WINMAC_PAGER_ARENA_WINDOWS=2`, black for most of a scene in
+///   its one run) is not offered.
+/// - The readback's destination is not replaced here: the source replaces
+///   it only when asked (`WINMAC_PAGER_ARENA_READBACK=copy`), and ours is
+///   left for a step of its own.
+/// - No budget is asked for at launch: the title's own stands.
+///
+/// Notes (the source's):
+/// - It needs the mip streaming's replacement placed first (`crate::mips`):
+///   the title's own mip functions ask the pager's allocator for ranges and
+///   map pool pages, and with this there is no pool.
+/// - No second range is reserved.
+#[cfg(windows)]
+pub mod arena {
+    use std::sync::OnceLock;
+
+    use victory_game::pager::{Entry, Pager};
+
+    /// The image's base and the pager's table ([`install`]).
+    static BASE: OnceLock<usize> = OnceLock::new();
+    static TABLE: OnceLock<&'static Pager> = OnceLock::new();
+
+    fn t() -> &'static Pager {
+        TABLE.get().expect("set before the replacements are placed")
+    }
+
+    fn base() -> usize {
+        *BASE.get().expect("set before the replacements are placed")
+    }
+
+    /// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
+    /// layer's allocator, of the window's size (the prereserved window's, which
+    /// overrides the argument as in the title's code), in the title's window's
+    /// address range (XMem flags 0x21: from 4 GiB to 2^40), published as both
+    /// windows; no pool, no pool view, no queue. 0 if the windows are set
+    /// already, or the arena cannot be reserved (said).
+    extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
+        let at = |rva: usize| base() + rva;
+        // SAFETY: the title's globals, eight bytes each, in its mapped image.
+        let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
+        if read(at(t().window_a)) != 0 {
+            return 0;
+        }
+        let (pre, pre_size) = (read(at(t().prereserved)), read(at(t().prereserved_size)));
+        let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
+        const MEM_RESERVE: u32 = 0x2000;
+        const PAGE_READWRITE: u32 = 4;
+        // mac: reserved as the title reserves its own windows, a reservation of
+        // 64 KiB pages with no commit (XMem's 0x2040_0000), which the runtime
+        // makes one it can show Metal buffers' pages in where the Metal
+        // backend keeps physical pages so; else plain memory.
+        const PAGES_64K: u32 = 0x2040_0000;
+        let kind = if victory_gpu::metal_physical_heaps() { MEM_RESERVE | PAGES_64K } else { MEM_RESERVE };
+        let arena = victory_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, kind, 0x21, PAGE_READWRITE);
+        if arena.is_null() {
+            victory_gpu::pager::not_reserved(size);
+            return 0;
+        }
+        let direct = victory_hle::modules::xmem::is_direct_reservation(arena as usize);
+        victory_gpu::pager::open(arena as usize, size, direct, 0);
+        // SAFETY: the title's globals, as above; no title thread reads them
+        // before the init returns.
+        unsafe {
+            (at(t().window_size) as *mut u64).write_volatile(size as u64);
+            (at(t().window_b) as *mut u64).write_volatile(arena as u64);
+            (at(t().window_a) as *mut u64).write_volatile(arena as u64);
+        }
+        1
+    }
+
+    /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
+    extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+        // SAFETY: the title's resource map, alive for the call.
+        u64::from(unsafe { victory_gpu::pager::alloc_map(map) })
+    }
+
+    /// In place of `xmem_pager_free_resource_map(cmds, map)`.
+    extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
+        // SAFETY: as above.
+        unsafe { victory_gpu::pager::free_map(map) }
+    }
+
+    /// The title's inner release of a block as it was (ours; see `check`).
+    static INNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Round the title's inner release of one block (ours: the source does
+    /// not know this way; functions of the title's that are not replaced
+    /// call it past the map's release): a block of the arena goes back to
+    /// the layer's allocator, not into the title's tables; any other is the
+    /// title's own.
+    extern "system" fn inner_release(at: u64, bytes: u64) {
+        if victory_gpu::pager::inner_release(at as usize, bytes) {
+            return;
+        }
+        // SAFETY: the title's function as it was, with its own arguments.
+        let original: extern "system" fn(u64, u64) = unsafe { std::mem::transmute(INNER.load(std::sync::atomic::Ordering::Relaxed)) };
+        original(at, bytes);
+    }
+
+    /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
+    /// pages, so every read names its destination by address.
+    extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+        0
+    }
+
+    /// Why the replacement cannot be placed, before the image is looked at:
+    /// what it stands on in the runtime. `keep`: `VICTORY_METAL_RESIDENCY_KEEP`.
+    pub fn refused(mips_on: bool, keep: Option<&str>) -> Option<String> {
+        if !mips_on {
+            return Some(
+                "it needs the mip streaming replaced (VICTORY_MIPS_ON_CARD=1 with VICTORY_GPU=metal): the title's own asks the pager for \
+                 ranges of a pool this does not make"
+                    .into(),
+            );
+        }
+        if keep.and_then(|v| v.trim().parse::<u32>().ok()).is_none_or(|ms| ms == 0) {
+            return Some(
+                "it needs VICTORY_METAL_RESIDENCY_KEEP above 0 (250 is the bridge's own figure): without the thread that keeps the \
+                 residency set the system takes gigabytes of the arena's steps out of memory and the picture goes black"
+                    .into(),
+            );
+        }
+        None
+    }
+
+    /// Replaces the streaming pager's entry points in the image at `base` with
+    /// the layer's allocator. All or none: every entry is compared before the
+    /// first is written (by the caller too, by this build's 24 bytes).
+    /// Call before the title runs, after the mip streaming's replacement.
+    ///
+    /// # Safety
+    /// `base` is the title's image, mapped, its entries the table's and this
+    /// build's, and no title code runs yet.
+    pub unsafe fn install(base: usize, table: &'static Pager) -> Result<(), String> {
+        let replacements: [(&Entry, usize); 4] = [
+            (&table.init, pager_init as *const () as usize),
+            (&table.alloc_map, pager_alloc_map as *const () as usize),
+            (&table.free_map, pager_free_map as *const () as usize),
+            (&table.span_encode, pager_span_encode as *const () as usize),
+        ];
+        // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+        let differs = replacements
+            .iter()
+            .find(|(f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        if let Some((f, _)) = differs {
+            return Err(format!("{} at title+{:#x} is not the code expected", f.name, f.rva));
+        }
+        // The inner release first (ours): it compares its entry itself and writes nothing if it differs;
+        // without it nothing is replaced (all or none).
+        let (rva, entry) = super::INNER_RELEASE;
+        // SAFETY: the caller's; whole instructions (three pushes and a subtraction from rsp), no relative operand or branch.
+        unsafe { victory_loader::detour::detour(base + rva, &entry, &[], inner_release as *const () as usize, &INNER) }
+            .map_err(|e| format!("the title's inner release of a block at title+{rva:#x} not wrapped: {e}"))?;
+        let _ = BASE.set(base);
+        let _ = TABLE.set(table);
+        victory_gpu::pager::install(
+            victory_gpu::pager::Title {
+                lock: base + table.lock,
+                lock_fn: base + table.lock_fn,
+                unlock_fn: base + table.unlock_fn,
+                used: base + table.used,
+                budget: base + table.budget,
+                starved: base + table.starved,
+                peak: base + table.peak,
+                categories: base + table.categories,
+            },
+            None,
+        );
+        for (f, hook) in replacements {
+            // SAFETY: the image's entries match the table (compared above), mapped at
+            // `base`, and no title code runs yet.
+            if let Err(e) = unsafe { victory_loader::replace(base + f.rva, f.entry, hook) } {
+                // With some replaced and not all, hand-outs and releases would
+                // go to two allocators.
+                panic!("{} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be half replaced", f.name, f.rva);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One reading of the switch: the replacement and the check are never
+    /// both asked for; a value that is neither is said, not taken for one.
+    #[test]
+    fn the_switch_is_one_of_four() {
+        assert_eq!(asked_for(None), Asked::Nothing);
+        assert_eq!(asked_for(Some("")), Asked::Nothing);
+        assert_eq!(asked_for(Some(" 0 ")), Asked::Nothing);
+        assert_eq!(asked_for(Some("1")), Asked::Replace);
+        assert_eq!(asked_for(Some("check")), Asked::Check);
+        assert_eq!(asked_for(Some("yes")), Asked::Other);
+    }
+
+    /// The replacement is refused without the mip streaming's replacement,
+    /// and without the residency's keeping thread (unset, 0, or no number).
+    #[cfg(windows)]
+    #[test]
+    fn the_replacement_needs_what_it_stands_on() {
+        assert!(arena::refused(false, Some("250")).unwrap().contains("VICTORY_MIPS_ON_CARD"));
+        for keep in [None, Some("0"), Some(""), Some("on")] {
+            assert!(arena::refused(true, keep).unwrap().contains("VICTORY_METAL_RESIDENCY_KEEP"), "{keep:?}");
+        }
+        assert_eq!(arena::refused(true, Some("250")), None);
+        assert_eq!(arena::refused(true, Some(" 1 ")), None);
+    }
 
     /// This build's signatures begin with the table's entries, and an
     /// image with them is this build's; one byte past an entry's short

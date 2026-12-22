@@ -779,6 +779,16 @@ pub(crate) fn end_with(code: u32) {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // mac (the run w6 of 22 December: the process hung at its end after the pipelines' line, and
+    // nothing said whether the end was asked of the system): one line right before, pushed out to
+    // the log's file at once. Nothing else of the end changes.
+    {
+        use std::io::Write;
+        eprintln!("lifecycle: the process is ended now (TerminateProcess, exit code {code})");
+        println!("lifecycle: the process is ended now (TerminateProcess, exit code {code})");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }

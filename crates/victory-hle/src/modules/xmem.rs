@@ -60,6 +60,15 @@ fn in_direct_reservation(base: usize, len: usize) -> bool {
     map.range(..=base).next_back().is_some_and(|(_, &r_end)| end <= r_end)
 }
 
+/// mac (`VICTORY_PAGER_ARENA`; from WinMac ab1d7f8, its
+/// `is_direct_reservation`): whether `at` lies in a reservation made whole
+/// for Metal buffers' pages to be shown in (as the title's own pager's
+/// windows are): what the pager's arena must be for a step of its GPU half
+/// to show a buffer of its own.
+pub fn is_direct_reservation(at: usize) -> bool {
+    in_direct_reservation(at, 1)
+}
+
 fn take_direct_reservation(base: usize) -> Option<usize> {
     DIRECT_RESERVATIONS
         .write()
@@ -1378,6 +1387,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // mac (`VICTORY_PAGER_ARENA=1`; one load without it): no pool pages over the arena's own memory.
+    if victory_gpu::pager::refuses_pages_at(base, "XMemMapPhysicalPages") {
+        return std::ptr::null_mut();
+    }
     // mac: stage 2's counts (`VICTORY_ALIAS_PHYSICAL` set), else nothing.
     let counting = victory_gpu::physical_counts();
     if victory_gpu::phys_lazy_on() && !pages.is_null() {
@@ -1472,6 +1485,15 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    // mac (`VICTORY_PAGER_ARENA=1`; one load without it): no pool pages over the arena's own
+    // memory: a call with any address in the arena is refused whole.
+    if victory_gpu::pager::on() && !addresses.is_null() {
+        // SAFETY: the title passes `n` addresses.
+        let at = unsafe { std::slice::from_raw_parts(addresses, n) };
+        if at.iter().any(|&a| victory_gpu::pager::refuses_pages_at(a as usize, "XMemMapPhysicalPagesScatter")) {
+            return 0;
+        }
+    }
     // mac (`VICTORY_XMEM_STATS=1`, log only; one load without it): what the
     // call takes (`scatter_stats`).
     let began = scatter_stats::on().then(std::time::Instant::now);
@@ -2239,6 +2261,10 @@ fn scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    // mac (`VICTORY_PAGER_ARENA=1`; one load without it): no pool pages over the arena's own memory.
+    if victory_gpu::pager::refuses_pages_at(to, "a copy of page mappings") {
+        return false;
+    }
     // mac: stage 2's counts (`VICTORY_ALIAS_PHYSICAL` set), else nothing.
     let counting = victory_gpu::physical_counts();
     if victory_gpu::phys_lazy_on() && from != 0 {

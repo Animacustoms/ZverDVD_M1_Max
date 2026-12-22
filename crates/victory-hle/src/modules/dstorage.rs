@@ -914,6 +914,8 @@ fn complete(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT
     if let Some(into) = take_hold(&job.request) {
         victory_gpu::mips::landed(into, result.is_ok());
     }
+    // mac (`VICTORY_PAGER_ARENA=1`; one load without it): the read no longer writes its block of the arena.
+    pager_read(&job.request, false);
     arm::tick();
     let mut lanes = scheduler.lock();
     lanes.finish(job, result);
@@ -1324,10 +1326,13 @@ fn staging_bytes(request: &Request) -> u64 {
 /// was dropped unrun, as failed: its change does not wait for it any more
 /// ([`take_hold`]). Not under the scheduler's lock: it may complete a buffer.
 fn drop_unrun(command: &Command) {
-    if let Command::Read(request) = command
-        && let Some(into) = take_hold(request)
-    {
-        victory_gpu::mips::landed(into, false);
+    if let Command::Read(request) = command {
+        // mac (`VICTORY_PAGER_ARENA=1`; one load without it): a read that will never run writes no
+        // block of the arena (the source left it resting for the run).
+        pager_read(request, false);
+        if let Some(into) = take_hold(request) {
+            victory_gpu::mips::landed(into, false);
+        }
     }
 }
 
@@ -1439,7 +1444,33 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     hold(&request);
+    // mac (`VICTORY_PAGER_ARENA=1`; one load without it): the allocator in the pager's place is told
+    // of a read into its arena, from here to its end.
+    pager_read(&request, true);
     queue(this, Command::Read(request));
+}
+
+/// mac (`VICTORY_PAGER_ARENA=1`; from WinMac ab1d7f8, its two calls in
+/// `dstorage.rs`): the allocator that stands in the title's pager's place
+/// is told of a read with an address destination, when the queue takes it
+/// (`enqueued`) and when it is over. A block of the arena given back
+/// meanwhile rests until the read no longer writes it
+/// (`victory_gpu::pager`, "Reads in flight").
+///
+/// Ours: "over" is told from the one place every read that was run ends
+/// at ([`complete`]: a worker's, and one the unpacking helper's collector
+/// ends, late ones too), and for a read dropped unrun ([`drop_unrun`]: its
+/// queue closed). The source tells it from its worker's loop alone, and a
+/// read dropped unrun kept its block resting for the run.
+fn pager_read(request: &Request, enqueued: bool) {
+    if victory_gpu::pager::on() && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null() {
+        let (at, len) = (request.destination as usize, request.destination_size as usize);
+        if enqueued {
+            victory_gpu::pager::read_enqueued(at, len);
+        } else {
+            victory_gpu::pager::read_finished(at, len);
+        }
+    }
 }
 
 /// `VICTORY_MIPS_ON_CARD` (a table beside the queue, so that a request stays

@@ -939,6 +939,9 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_PAGER_ARENA=1`; from WinMac ab1d7f8): the allocator of streamed memory's line (nothing
+            // where it does not stand in the title's pager's place).
+            crate::pager::line(frames as f64);
             // mac (`VICTORY_HEAP_SYNC_STATS=1`): the heap syncs shared out among the pool's threads.
             if let Some(line) = crate::sync_split::line(frames as f64) {
                 tracing::info!("metal: {line}");
