@@ -45,7 +45,10 @@ pub(super) fn wanted() -> bool {
 /// `VICTORY_DS_RUMBLE=1`: the title's rumble goes to a pad read over HID,
 /// split as the PS5 build splits it, with the PS5's R2 notch in vehicles.
 pub(super) fn rumble_wanted() -> bool {
-    std::env::var("VICTORY_DS_RUMBLE").is_ok_and(|v| v.trim() == "1")
+    // Read once a run: it is asked at every report of the pad (57,092 reads
+    // of the environment in a run of 240 s).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DS_RUMBLE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The PS5 hooks follow whether a PlayStation pad is open.

@@ -23,7 +23,10 @@ use super::Sony;
 
 /// `VICTORY_DS_TRIGGERS=1`.
 pub(in super::super) fn wanted() -> bool {
-    std::env::var("VICTORY_DS_TRIGGERS").is_ok_and(|v| v.trim() == "1")
+    // Read once a run: it is asked at every report of the pad (54,631 reads
+    // of the environment in a run of 240 s).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DS_TRIGGERS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// One adaptive-trigger effect: the eleven bytes the output report carries

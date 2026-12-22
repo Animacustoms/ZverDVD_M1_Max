@@ -3484,7 +3484,7 @@ static NTSTATUS present(void *p)
             // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
+            if (rs_on()) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 note_revoked(done);
@@ -5263,24 +5263,28 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels() || barrier_runs()) {
+        // (VICTORY_METAL_GPU_TIMES is read once a run: `mesh_count_on`.)
+        const int gpu_times = mesh_count_on();
+        if (conc_list || gpu_times || error_detail() || metal_labels() || barrier_runs()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             // VICTORY_METAL_BARRIER_RUNS=1: the hash by handle for the line of runs of one dispatch.
             if (barrier_runs()) pf_note(a->handle, h);
             // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
-            if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
+            if (metal_labels() && !gpu_times && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
-            if (getenv("VICTORY_METAL_GPU_TIMES"))
+            if (gpu_times)
                 fprintf(stderr, "victory_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu width %lu group memory %lu\n",
                         a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
                         (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
-            const char *split_list = getenv("VICTORY_METAL_SPLIT_FNV");
+            static const char *split_list;
+            static dispatch_once_t split_list_once;
+            dispatch_once(&split_list_once, ^{ split_list = getenv("VICTORY_METAL_SPLIT_FNV"); });
             // VICTORY_METAL_ERROR_DETAIL=1: the hash by handle for an encoder's signposts.
-            if (error_detail() && !getenv("VICTORY_METAL_GPU_TIMES")) pf_note(a->handle, h);
-            if (getenv("VICTORY_METAL_GPU_TIMES")) {
+            if (error_detail() && !gpu_times) pf_note(a->handle, h);
+            if (gpu_times) {
                 pf_note(a->handle, h);
                 if (split_list && strcasestr(split_list, hex) && split_n < 64) {
                     os_unfair_lock_lock(&conc_lock);
@@ -11663,7 +11667,7 @@ static NTSTATUS submit(void *p)
                 else if (!tl_slow_only && hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
+            if (rs_on()) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
