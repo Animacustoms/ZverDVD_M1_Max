@@ -39,9 +39,9 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// mac: tests: held by [`tests`]' tick-timing test and by every D3D12 host
-/// test in `shadow::copy_back_bench` (two keep a title thread writing flat
-/// out), so none of them makes a wait miss its tick.
+/// mac: tests: held by [`tests`]' tick-timing test, so that a test which
+/// keeps a thread busy flat out can take it too and not make a wait miss its
+/// tick (none does now).
 #[cfg(test)]
 pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());

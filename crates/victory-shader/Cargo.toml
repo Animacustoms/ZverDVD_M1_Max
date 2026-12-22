@@ -20,10 +20,6 @@ diagnostics = []
 # Not in any build of the runtime.
 test-programs = []
 
-[[bench]]
-name = "guard_runs"
-harness = false
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [

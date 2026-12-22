@@ -49,8 +49,6 @@ libdeflate-sys = "1.27.1"
 # BCPack unpacking with AVX2 (MIT OR Apache-2.0), as in WinMac #263
 # (5f2e861): `VICTORY_BCPACK_FAST=1`.
 fast-bcpack = "=0.2.0"
-# Only for the inflate microtest (victory-formats' `zlib-rs` feature).
-zlib-rs = "0.6.9"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"

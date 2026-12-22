@@ -2752,12 +2752,6 @@ impl Tracked {
     pub(crate) fn saved_now(&self, page: usize) -> Option<Box<[u8]>> {
         self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.get(&page).cloned()
     }
-
-    /// Whether page `page` (a page number) is armed (tests).
-    #[cfg(test)]
-    pub(crate) fn armed_now(&self, page: usize) -> bool {
-        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).armed(page)
-    }
 }
 
 /// Batched [`Writing`] guard over sorted page-number intervals `[first, last)`.

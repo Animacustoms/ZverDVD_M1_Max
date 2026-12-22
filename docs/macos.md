@@ -247,7 +247,7 @@ With every masked store patched and fault tracking on, #144 then stopped on a pl
 
 On an M1 Max with CrossOver Wine 11.17 and D3DMetal 4.0 beta 3, a reserved buffer stayed at one GPU address as its four 64 KiB tiles were mapped and remapped. The probe reads all four CPU-written tiles on the GPU, checks that a GPU write reaches the remapped tile's CPU memory, and verifies that a tile mapped to NULL reads as zeros. The host reported tiled resources tier 2. Its file-mapping heap API returned `E_NOTIMPL` at 64 KiB, 4 MiB and 256 MiB. [Direct3D 12 tile mapping](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings)
 
-Run the probe under the D3DMetal Wine runner with `tools/macos/test-wine.sh -p victory-gpu --lib inplace_probe_6_remap_cpu_visible_tiles -- --ignored --test-threads=1`.
+The probe was a test of `victory-gpu` (`inplace_probe_6_remap_cpu_visible_tiles`); it was removed with the other probes and benches in December 2026 and is in the history.
 
 ## Plain 256-bit stores into protected pages stop Rosetta too
 
