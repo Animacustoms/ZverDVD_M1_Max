@@ -92,6 +92,28 @@ fn direct_key() -> Option<u32> {
     DIRECT_KEY.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
 }
 
+/// mac (`VICTORY_RUSH=check`, [`crate::rush`]): the calling thread's title
+/// TLS block as the title reads it through the key of `VICTORY_TLS_DIRECT`
+/// (`mov rax, gs:[8 * key]`, then the word there): to compare with the one
+/// the thread's TLS array gives. `None` without a key, or where the
+/// thread's word of it is empty.
+pub(crate) fn direct_block_now() -> Option<usize> {
+    let offset = 8 * u64::from(direct_key()?);
+    let word: usize;
+    // SAFETY: a read of the calling thread's own block of slots, as the
+    // title's rewritten loads do.
+    unsafe {
+        std::arch::asm!("mov {word}, gs:[{offset}]", word = out(reg) word, offset = in(reg) offset, options(nostack, readonly, preserves_flags));
+    }
+    if word == 0 {
+        return None;
+    }
+    // SAFETY: the key's value is the address of a word of ours that holds
+    // the block ([`direct_selftest`] writes it the same way).
+    let block = unsafe { (word as *const usize).read_volatile() };
+    (block != 0).then_some(block)
+}
+
 /// The calling thread's block.
 fn teb() -> usize {
     let teb: usize;
@@ -708,7 +730,7 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
 /// title code calls into it for the life of the process.
-fn near(base: usize, size: usize) -> Result<*mut u8> {
+pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
     near_image(base, size, 4096)
 }
 

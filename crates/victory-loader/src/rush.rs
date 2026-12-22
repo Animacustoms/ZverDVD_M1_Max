@@ -3,6 +3,25 @@
 //! Benchmark-only. The launcher supplies a disposable save and the input hub
 //! arms the script after native-resolution gameplay has settled. The script
 //! runs only on the title's outer interpreter call, never on the input thread.
+//!
+//! mac: here from vodka-macos ee7f16f (`crates/larp-loader/src/rush.rs` and
+//! `rush/`, GPL-3.0-or-later like this crate), behind `VICTORY_RUSH`, off by
+//! default ([`at_start`]):
+//!
+//! - `check`: every check of the installation and the hook at the
+//!   interpreter's entry; the tick says "rush: ready" once, on the title's
+//!   script thread, and calls nothing of the title's.
+//! - `scene`, `1`: the scene alone, or the whole scenario. They change the
+//!   world (the clock, the weather, the player's place, vehicles, weapons, the
+//!   wanted level), and the title's autosave would write that into the save:
+//!   so only where the data folder holds the file [`COPY_MARK`], which the
+//!   launch script puts into the copy of the data folder it makes for the
+//!   run. Without the mark: a line, and the game runs as without the switch.
+//!
+//! A check that fails writes nothing into the image: a line with the reason,
+//! and the game runs as without the switch. The bytes at the interpreter's
+//! entry are compared after every other patch of the image (the app calls
+//! [`at_start`] last).
 mod downtown;
 mod native;
 mod rush_hour;
@@ -50,8 +69,135 @@ const ACTIVE: u8 = 1;
 const MEASURING: u8 = 2;
 const COMPLETE: u8 = 3;
 const FAILED: u8 = 4;
+/// mac: asked to stop from outside ([`stop`]); the tick lets go of what the run holds, then FAILED.
+const STOPPING: u8 = 5;
 static STATUS: AtomicU8 = AtomicU8::new(WAITING);
 static HOOK: OnceLock<Hook> = OnceLock::new();
+
+/// mac: the switch.
+pub const SWITCH: &str = "VICTORY_RUSH";
+/// mac: the file in the data folder's root that says the folder is a copy
+/// made for a scenario run (the launch script puts it there).
+pub const COPY_MARK: &str = ".victory-rush-copy";
+/// mac: the build the addresses here are of (BLAKE3 of the image's file).
+const KNOWN: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// mac: what the switch asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The installation's checks and the hook; nothing of the title's is called.
+    Check,
+    /// The clock, the weather and the traffic alone.
+    Scene,
+    /// The whole scenario.
+    Full,
+}
+
+const MODE_CHECK: u8 = 1;
+const MODE_SCENE: u8 = 2;
+const MODE_FULL: u8 = 3;
+/// mac: the mode installed (0: none).
+static MODE: AtomicU8 = AtomicU8::new(0);
+/// mac (`check`): the tick has said its line.
+static CHECK_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac (`VICTORY_RUSH=1`): the scenario as the input side sees it.
+pub enum Phase {
+    /// Installed, not begun: the world is not shown yet. The input is the player's.
+    Waiting,
+    /// It drives: its pad, and whether the counted part runs.
+    Running(Pad, bool),
+    /// Over, as it should be.
+    Complete,
+    /// Over, with an error (a line says which).
+    Failed,
+}
+
+/// mac: [`Phase`], `None` unless the whole scenario is installed (`VICTORY_RUSH=1`).
+pub fn phase() -> Option<Phase> {
+    if MODE.load(Ordering::Acquire) != MODE_FULL {
+        return None;
+    }
+    Some(match STATUS.load(Ordering::Acquire) {
+        WAITING => Phase::Waiting,
+        s @ (ACTIVE | MEASURING) => Phase::Running(rush_hour::driver_pad().unwrap_or_default(), s == MEASURING),
+        COMPLETE => Phase::Complete,
+        _ => Phase::Failed,
+    })
+}
+
+/// mac: asks a running scenario to stop (the input side's time limit): the
+/// next tick on the title's script thread lets go of what the run holds
+/// (as an error of the run does) and the scenario is failed.
+pub fn stop() {
+    let _ = STATUS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| matches!(s, ACTIVE | MEASURING).then_some(STOPPING));
+}
+
+/// mac: the mode the switch's value asks for: `None` when it asks for
+/// nothing (unset, empty, `0`), `Err` with the value when it is not a mode.
+pub fn wanted(value: Option<&str>) -> Option<Result<Mode, String>> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => None,
+        Some("check") => Some(Ok(Mode::Check)),
+        Some("scene") => Some(Ok(Mode::Scene)),
+        Some("1") => Some(Ok(Mode::Full)),
+        Some(other) => Some(Err(other.to_owned())),
+    }
+}
+
+/// mac: the switch at the title's start, after every other patch of the
+/// image: the line to print, `None` when the switch asks for nothing.
+/// `build`: the BLAKE3 of the image's file; `data_dir`: the data folder
+/// (`VICTORY_DATA_DIR`).
+///
+/// # Safety
+/// The image is mapped at `base` with the layout `info` gives, and no title
+/// thread has run.
+pub unsafe fn at_start(
+    value: Option<&str>,
+    build: &str,
+    base: usize,
+    info: &victory_pe::ImageInfo,
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    let mode = match wanted(value)? {
+        Ok(mode) => mode,
+        Err(other) => return Some(format!("{SWITCH}={other}: unknown (check, scene, 1): off")),
+    };
+    if build != KNOWN {
+        return Some(format!("{SWITCH}: not applied: its addresses are of another build of the title"));
+    }
+    if mode != Mode::Check && !data_dir.join(COPY_MARK).is_file() {
+        return Some(format!(
+            "{SWITCH}: off: the data folder {} has no {COPY_MARK}: a scenario run changes the world the save keeps, and runs only on a copy of the data folder made for it; the game runs as without the switch",
+            data_dir.display()
+        ));
+    }
+    // SAFETY: the caller's promise.
+    Some(match unsafe { install(base, info) } {
+        Ok(handlers) => {
+            MODE.store(
+                match mode {
+                    Mode::Check => MODE_CHECK,
+                    Mode::Scene => MODE_SCENE,
+                    Mode::Full => MODE_FULL,
+                },
+                Ordering::Release,
+            );
+            match mode {
+                Mode::Check => format!(
+                    "{SWITCH}=check: {handlers} script handlers verified, the interpreter's entry hooked; the tick says \"rush: ready\" once and calls nothing of the title's"
+                ),
+                Mode::Scene => format!(
+                    "{SWITCH}=scene: {handlers} script handlers verified, the interpreter's entry hooked; the clock ({:02}:{:02}), the weather ({BENCHMARK_WEATHER}) and the traffic's density are set once the world is shown; nothing else is touched",
+                    BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1
+                ),
+                Mode::Full => format!("{SWITCH}=1: {handlers} script handlers verified, the interpreter's entry hooked; the scenario begins once the world has been shown for 3 s"),
+            }
+        }
+        Err(why) => format!("{SWITCH}: not applied: {why:#}"),
+    })
+}
 
 pub fn arm() -> bool {
     HOOK.get().is_some()
@@ -89,6 +235,10 @@ struct State {
     arrived: bool,
     stable: Option<Instant>,
     run: Option<Box<rush_hour::Run>>,
+    /// mac (`scene`): the clock and the weather have been set.
+    scene_set: bool,
+    /// mac: the counted part's lines said (1: its begin, 2: its end too).
+    marks: u8,
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -167,9 +317,11 @@ const PLAYER_PED: usize = 0xab5_6e38;
 const FOCUS_STATE: usize = 0xab5_6f20;
 const TLS_SCRIPT_THREAD: usize = 0x1478;
 
+/// mac: gives the number of script handlers verified ([`at_start`] is the way in).
+///
 /// # Safety
 /// The image is mapped with the supplied layout and no title thread has run.
-pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo) -> Result<()> {
+unsafe fn install(base: usize, info: &victory_pe::ImageInfo) -> Result<usize> {
     let size = info.size_of_image as usize;
     ensure!(
         info.timestamp == 1_794_606_036 && size >= FOCUS_STATE + 4 && info.tls.is_some(),
@@ -244,11 +396,22 @@ pub(crate) unsafe fn install(base: usize, info: &larp_pe::ImageInfo) -> Result<(
     // SAFETY: verified a position-independent prologue of whole instructions.
     unsafe { crate::callhook::hook_entry(base + SCRIPT_INTERPRET, &SCRIPT_INTERPRET_HEAD, tick) }?;
     tracing::info!("Rush Hour verified {} script handlers", native::TABLE.len());
-    Ok(())
+    Ok(native::TABLE.len())
 }
 
 unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
-    if !matches!(STATUS.load(Ordering::Acquire), ACTIVE | MEASURING) {
+    // mac (`check`): the same way in, up to the outer entry on the script
+    // thread; there one line, once, and nothing of the title's is called.
+    let mode = MODE.load(Ordering::Acquire);
+    let (checking, scene) = (mode == MODE_CHECK, mode == MODE_SCENE);
+    // mac (`1`): while it waits the tick looks whether the scenario may begin
+    // (the source's input side armed it), and a stop asked for is done here.
+    let status = STATUS.load(Ordering::Acquire);
+    if checking {
+        if CHECK_SAID.load(Ordering::Acquire) {
+            return;
+        }
+    } else if !scene && !(mode == MODE_FULL && matches!(status, WAITING | ACTIVE | MEASURING | STOPPING)) {
         return;
     }
     let Some(hook) = HOOK.get() else { return };
@@ -284,7 +447,65 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
             ((hook.base + PLAYER_PED) as *const usize).read_volatile() != 0,
         )
     };
+    if checking {
+        if !CHECK_SAID.swap(true, Ordering::AcqRel) {
+            // (With `VICTORY_TLS_DIRECT` the title reads its block through a
+            // key: the block the array gives must be that one.)
+            let direct = crate::tls::direct_block_now();
+            tracing::info!(
+                frame,
+                playing,
+                tls_block = format_args!("{tls:#x}"),
+                by_the_key = ?direct.map(|b| format!("{b:#x}")),
+                same_block = direct.is_none_or(|b| b == tls),
+                "rush: ready (VICTORY_RUSH=check: the outer entry of the interpreter on the title's script thread; nothing is called)"
+            );
+        }
+        return;
+    }
     let n = Natives(hook, thread);
+    if scene {
+        // mac (`scene`): the clock, the weather and the traffic alone; our
+        // code's panic ends it (the hook stays, an empty pass).
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.scene(&n, frame, playing)));
+        if done.is_err() {
+            tracing::error!("rush: scene: our code panicked; nothing more is set");
+            MODE.store(0, Ordering::Release);
+        }
+        hook.completed_frame.store(frame, Ordering::Relaxed);
+        return;
+    }
+    if status == WAITING {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.may_begin(&n, frame, playing))) {
+            Ok(Ok(true)) => {
+                if arm() {
+                    tracing::info!(frame, "rush: armed (the world has been shown for 3 s, the gameplay camera drawing, the player on foot)");
+                }
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(reason)) => {
+                tracing::error!("rush: failed {reason}");
+                STATUS.store(FAILED, Ordering::Release);
+            }
+            Err(_) => {
+                tracing::error!("rush: failed: our code panicked before the scenario began");
+                STATUS.store(FAILED, Ordering::Release);
+            }
+        }
+        hook.completed_frame.store(frame, Ordering::Relaxed);
+        return;
+    }
+    if status == STOPPING {
+        // (What an error of the run does: the run lets go, on this thread.)
+        let let_go = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if playing && let Some(run) = &mut state.run {
+                run.release(&n);
+            }
+        }));
+        tracing::error!(let_go = let_go.is_ok(), "rush: failed: stopped from the input side");
+        STATUS.store(FAILED, Ordering::Release);
+        return;
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         state.update(&n, frame, playing)
     }));
@@ -295,26 +516,113 @@ unsafe extern "C" fn tick(regs: *mut crate::callhook::Regs) {
             }
             return;
         }
-        Ok(Err(reason)) => tracing::error!("Rush Hour interrupted: {reason}"),
-        Err(_) => tracing::error!("Rush Hour controller panicked"),
+        Ok(Err(reason)) => {
+            tracing::error!("Rush Hour interrupted: {reason}");
+            tracing::error!(frame, "rush: failed {reason}");
+        }
+        Err(_) => {
+            tracing::error!("Rush Hour controller panicked");
+            tracing::error!(frame, "rush: failed our code panicked");
+        }
     }
     STATUS.store(FAILED, Ordering::Release);
 }
 
 impl State {
+    /// mac (`VICTORY_RUSH=scene`): once the player is there and the world
+    /// has been shown for 3 s (as a run waits before it prepares), the clock
+    /// and the weather of a run, once; from then on the densities of a run,
+    /// every frame (the title takes them for one frame). No teleport, no
+    /// vehicle, no weapon, no wanted level, no pad: the player drives.
+    fn scene(&mut self, n: &Natives<'_>, frame: u32, playing: bool) {
+        if self.frame.replace(frame) == Some(frame) || !playing {
+            return;
+        }
+        if !self.scene_set {
+            if !n.collision_loaded() || !downtown::visible(n, false) {
+                self.stable = None;
+                return;
+            }
+            if self.stable.get_or_insert(Instant::now()).elapsed() < Duration::from_secs(3) {
+                return;
+            }
+            n.set_clock(BENCHMARK_CLOCK.0, BENCHMARK_CLOCK.1);
+            n.set_weather(downtown::joaat(BENCHMARK_WEATHER.as_bytes()));
+            self.scene_set = true;
+            tracing::info!(
+                frame,
+                "rush: scene set: clock {:02}:{:02}, weather {BENCHMARK_WEATHER}; from here on every frame the densities of a run (vehicles 0.38, the others 1); the rain is not touched (a run wets the streets, the scene alone leaves them dry: not to compare the two)",
+                BENCHMARK_CLOCK.0,
+                BENCHMARK_CLOCK.1
+            );
+        }
+        rush_hour::traffic(n);
+    }
+
+    /// mac (`VICTORY_RUSH=1`): whether the scenario may begin (what the
+    /// source's input side asked before it armed the script, by the title's
+    /// own functions here): the player is there, the collision around is
+    /// loaded and the world has been on the screen with the gameplay camera
+    /// drawing (no loading screen, cutscene, character switch or fade) for
+    /// 3 s in a row. Once a frame.
+    ///
+    /// The scenario starts on foot. The source's input side pressed the
+    /// button that leaves a vehicle where the save began in one, knowing it
+    /// from hooks of its own in the vehicles' code, which are not here: a
+    /// save in a vehicle is an error, said at once (the teleport is not asked
+    /// for in a state the scenario does not expect). The same call, with the
+    /// same arguments, as the run itself makes (`rush_hour`).
+    fn may_begin(&mut self, n: &Natives<'_>, frame: u32, playing: bool) -> Result<bool, String> {
+        if self.frame.replace(frame) == Some(frame) {
+            return Ok(false);
+        }
+        if !playing || !n.collision_loaded() || !downtown::visible(n, true) {
+            self.stable = None;
+            return Ok(false);
+        }
+        if self.stable.get_or_insert(Instant::now()).elapsed() < Duration::from_secs(3) {
+            return Ok(false);
+        }
+        let [a, b] = n.player();
+        let vehicle = n.call(Native::GetVehiclePedIsUsing, &mut cells(&[a, b, 0]), 3, 2);
+        if [vehicle.0[0], vehicle.0[1]] != [0, 0] {
+            return Err("the seed save is in a vehicle (the scenario starts on foot)".into());
+        }
+        self.stable = None;
+        self.frame = None;
+        Ok(true)
+    }
+
     fn update(&mut self, n: &Natives<'_>, frame: u32, playing: bool) -> Result<(), String> {
         let first = self.frame.replace(frame) != Some(frame);
         if let Some(run) = &mut self.run {
             if first {
                 match run.tick(n, playing) {
-                    Ok(rush_hour::Step::Started) => tracing::info!("Rush Hour warmup started"),
+                    Ok(rush_hour::Step::Started) => {
+                        tracing::info!("Rush Hour warmup started");
+                        // mac: the lines a reader cuts the run's windows by.
+                        tracing::info!(frame, "rush: warmup started");
+                    }
                     Ok(rush_hour::Step::Playing(t)) if t >= WARMUP + DURATION + COOLDOWN => {
                         run.release(n);
                         STATUS.store(COMPLETE, Ordering::Release);
+                        if self.marks < 2 {
+                            self.marks = 2;
+                            tracing::info!("rush: measuring end frame={frame}");
+                        }
+                        tracing::info!(frame, "rush: complete");
                         return Ok(());
                     }
                     Ok(rush_hour::Step::Playing(t)) if t >= WARMUP => {
-                        STATUS.store(MEASURING, Ordering::Release)
+                        STATUS.store(MEASURING, Ordering::Release);
+                        if self.marks == 0 {
+                            self.marks = 1;
+                            tracing::info!("rush: measuring begin frame={frame}");
+                        }
+                        if self.marks == 1 && t >= WARMUP + DURATION {
+                            self.marks = 2;
+                            tracing::info!("rush: measuring end frame={frame}");
+                        }
                     }
                     Err(e) => {
                         if playing {

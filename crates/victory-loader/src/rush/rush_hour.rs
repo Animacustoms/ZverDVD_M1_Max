@@ -177,7 +177,8 @@ fn rain(n: &Natives<'_>, value: f32) {
     call(n, Native::Rain, &[f(value)], 0);
 }
 
-fn traffic(n: &Natives<'_>) {
+// (mac: seen by `super` for `VICTORY_RUSH=scene`, which sets the densities each frame as a run does.)
+pub(super) fn traffic(n: &Natives<'_>) {
     for native in [
         Native::SetPedDensityThisFrame,
         Native::SetScenarioPedDensityThisFrame,
