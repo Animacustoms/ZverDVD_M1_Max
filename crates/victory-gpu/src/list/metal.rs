@@ -396,6 +396,9 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only): the compute waves a planner
     /// would form ([`Recording::wave_dry_dispatch`]).
     wave_dry: crate::metal::barrier_stats::DryRun,
+    /// `VICTORY_METAL_FENCE_DEPS=check` (log only): the list's runs of
+    /// compute dispatches between passes (`crate::metal::fence_deps`).
+    fence_runs: crate::metal::fence_deps::Runs,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
     /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
@@ -1113,9 +1116,13 @@ impl Recording {
         use crate::descriptor::metal::SlotResource;
         use crate::metal::barrier_stats::{BUF_R, BUF_W, TEX_R, TEX_W, cause};
         use victory_shader::ResourceType;
-        if !crate::metal::barrier_stats::wave_dry() {
+        // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the same accesses, for the count by runs.
+        let by_runs = crate::metal::fence_deps::check();
+        let dry = crate::metal::barrier_stats::wave_dry();
+        if !dry && !by_runs {
             return;
         }
+        let collecting = by_runs.then(std::time::Instant::now);
         let gap = self.current.stream.dry_gap();
         let mut acc = std::mem::take(&mut self.wave_dry.scratch);
         acc.clear();
@@ -1269,7 +1276,14 @@ impl Recording {
                 }
             }
         }
-        self.wave_dry.dispatch(gap, &acc);
+        if dry {
+            self.wave_dry.dispatch(gap, &acc);
+        }
+        if let Some(began) = collecting {
+            // (A texture it names placed in the render targets' pool: its memory may be another target's.)
+            let pooled = acc.tex_reads.iter().chain(&acc.tex_writes).any(|&res| crate::metal::texture::texture(res as This).is_some_and(|t| t.in_pool()));
+            self.fence_runs.dispatch(&acc, began.elapsed().as_nanos() as u64, !self.pending_clears.is_empty(), p.handle, pooled);
+        }
         self.wave_dry.scratch = acc;
     }
 
@@ -2317,6 +2331,14 @@ impl Recording {
             size = no_target_size;
             colors.clear();
             layers = 1;
+        }
+        // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only; one load without it): a pass ends the run
+        // of dispatches before it, and its targets are the series' (`crate::metal::fence_deps`).
+        if crate::metal::fence_deps::check() {
+            let targets = || self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
+            let pooled = targets().any(|res| crate::metal::texture::texture(res).is_some_and(|t| t.in_pool()));
+            let targets: Vec<(usize, u64)> = targets().map(|res| (res as usize, fence_texture(res as usize))).collect();
+            self.fence_runs.pass(targets.into_iter(), pooled);
         }
         self.current.stream.pass(
             &colors,
@@ -3581,6 +3603,12 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
         // (Log only: a call without groups has no class of them.)
         if !groups {
             r.current.stream.no_barrier_class();
+            // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title's barrier, for the count by
+            // runs (a call with groups was told from `barrier_groups`, with what its groups name).
+            if crate::metal::fence_deps::check() {
+                let named: Vec<usize> = touched.iter().map(|&res| res as usize).collect();
+                r.fence_runs.barrier(global_barrier, &named, fence_texture);
+            }
         }
         r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
     });
@@ -3596,13 +3624,33 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 /// goes with the barrier as its class. What is recorded is the same one
 /// barrier.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    if crate::barrier_classes::on() && count != 0 && !groups.is_null() {
+    // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the groups are read for it too.
+    let by_runs = crate::metal::fence_deps::check();
+    if (crate::barrier_classes::on() || by_runs) && count != 0 && !groups.is_null() {
         let twin = |res: This| crate::metal::texture::texture(res).is_some_and(|t| format::has_depth(t.format) && t.depth_twin().is_some());
         // SAFETY: the title passes `count` groups.
         let call = unsafe { crate::barrier_classes::read(count, groups, twin) };
-        with_state(this, |r| r.barrier_groups_seen(&call));
+        with_state(this, |r| {
+            if crate::barrier_classes::on() {
+                r.barrier_groups_seen(&call);
+            }
+            if by_runs {
+                let named: Vec<usize> = call.named.iter().map(|&res| res as usize).collect();
+                r.fence_runs.barrier(call.class >= crate::barrier_classes::GENERAL, &named, fence_texture);
+            }
+        });
+    } else if by_runs {
+        // (No groups: it names nothing.)
+        with_state(this, |r| r.fence_runs.barrier(true, &[], fence_texture));
     }
     barrier_for(this, 0, std::ptr::null(), true);
+}
+
+/// `VICTORY_METAL_FENCE_DEPS=check` (log only): the Metal texture of the
+/// title's resource at `res`, 0 if it is none known (a buffer, a resource
+/// with no texture yet): two resources of one texture are one target.
+fn fence_texture(res: usize) -> u64 {
+    crate::metal::texture::texture(res as This).map_or(0, |t| t.handle)
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {

@@ -8270,7 +8270,7 @@ static int gt_enabled(void)
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES and VICTORY_METAL_GPU_BY_PASS unset, or not supported)");
         // (VICTORY_METAL_FENCE_DEPS=count takes none itself: without them it has nothing to count from.)
         const char *fd_v = getenv("VICTORY_METAL_FENCE_DEPS");
-        if (!on && fd_v && strcmp(fd_v, "count") == 0)
+        if (!on && fd_v && (strcmp(fd_v, "count") == 0 || strcmp(fd_v, "check") == 0))
             fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: no GPU timestamps per encoder (VICTORY_METAL_GPU_TIMES=1 or VICTORY_METAL_GPU_BY_PASS=1 takes them): nothing is counted\n");
     }
     return on;
@@ -8524,8 +8524,9 @@ static int fd_on(void)
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("VICTORY_METAL_FENCE_DEPS");
-        on = v && strcmp(v, "count") == 0;
-        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count), off\n", v);
+        // (=check: the layer's count by runs of dispatches, `metal/fence_deps.rs`; this count goes with it.)
+        on = v && (strcmp(v, "count") == 0 || strcmp(v, "check") == 0);
+        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count, check), off\n", v);
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: the schedule without the waits of title compute for shading, "
                                 "from the encoders' measured times (the \"fence deps\" line, every 5 s; log only)\n");
     }
