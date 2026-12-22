@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 38;
+pub(crate) const ABI: u64 = 39;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -73,6 +73,8 @@ pub(crate) enum Call {
     TlsKey = 33,
     #[cfg(test)]
     PresentTest = 34,
+    /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 39): the process ends in the library, by the system's own call.
+    ProcessExit = 35,
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
@@ -906,6 +908,14 @@ impl Bridge {
         // SAFETY: the entry's struct, which it writes.
         unsafe { self.call(Call::BarrierFreeCount, &mut count) };
         count
+    }
+
+    /// mac (`VICTORY_EXIT_BY_HOST=1`): ends the process in the library with
+    /// `code` as its exit code ([`Call::ProcessExit`]). Does not come back.
+    pub(crate) fn process_exit(&self, code: u32) {
+        let mut code = code;
+        // SAFETY: the entry reads one 32-bit word.
+        unsafe { (self.unix_call)(self.handle, Call::ProcessExit as u32, (&raw mut code).cast()) };
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.

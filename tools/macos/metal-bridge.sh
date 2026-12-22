@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 38
+#define ABI 39
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -8270,7 +8270,7 @@ static int gt_enabled(void)
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES and VICTORY_METAL_GPU_BY_PASS unset, or not supported)");
         // (VICTORY_METAL_FENCE_DEPS=count takes none itself: without them it has nothing to count from.)
         const char *fd_v = getenv("VICTORY_METAL_FENCE_DEPS");
-        if (!on && fd_v && strcmp(fd_v, "count") == 0)
+        if (!on && fd_v && (strcmp(fd_v, "count") == 0 || strcmp(fd_v, "check") == 0))
             fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: no GPU timestamps per encoder (VICTORY_METAL_GPU_TIMES=1 or VICTORY_METAL_GPU_BY_PASS=1 takes them): nothing is counted\n");
     }
     return on;
@@ -8524,8 +8524,9 @@ static int fd_on(void)
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("VICTORY_METAL_FENCE_DEPS");
-        on = v && strcmp(v, "count") == 0;
-        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count), off\n", v);
+        // (=check: the layer's count by runs of dispatches, `metal/fence_deps.rs`; this count goes with it.)
+        on = v && (strcmp(v, "count") == 0 || strcmp(v, "check") == 0);
+        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count, check), off\n", v);
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: the schedule without the waits of title compute for shading, "
                                 "from the encoders' measured times (the \"fence deps\" line, every 5 s; log only)\n");
     }
@@ -12617,6 +12618,19 @@ CT(16, make_buffer) CT(17, promote_texture)
 static NTSTATUS make_pipeline_lg(void *p) { return lg_measured(make_pipeline_ct, p); }
 static NTSTATUS make_graphics_lg(void *p) { return lg_measured(make_graphics_ct, p); }
 
+// 35 (VICTORY_EXIT_BY_HOST=1 in the layer; ABI 39): the process ends here and now, with the exit code at `p`
+// (a 32-bit word): the system's own end of a process, not the Windows side's. (A run of 22 December hung in
+// the Windows side's end: after NtTerminateProcess a thread waited for Wine's lock of the address space.)
+static NTSTATUS process_exit(void *p)
+{
+    const int code = p ? (int)*(const uint32_t *)p : 0;
+    fprintf(stderr, "victory_metal: the process ends here (_exit, code %d)\n", code);
+    fflush(stderr);
+    fflush(stdout);
+    _exit(code);
+    return 0;
+}
+
 // An entry whose function is gone: its place in the table stays, so that no entry after it changes its number.
 static NTSTATUS entry_gone(void *p) { (void)p; return 0; }
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
@@ -12655,6 +12669,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     skip_test,
     tls_key,
     present_test,
+    process_exit,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

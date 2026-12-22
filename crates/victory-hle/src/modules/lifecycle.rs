@@ -789,6 +789,12 @@ pub(crate) fn end_with(code: u32) {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
     }
+    // mac (`VICTORY_EXIT_BY_HOST=1`, off by default; one load without it): the process is ended by the
+    // system's own call in the Metal bridge's library, with the same exit code; it comes back only
+    // where it cannot do that, and the end below is then the one. (A run of 22 December hung in
+    // the end below: a thread waited for Wine's lock of the address space after it was asked.)
+    #[cfg(windows)]
+    victory_gpu::exit_by_host(code);
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
