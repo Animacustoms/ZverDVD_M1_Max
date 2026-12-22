@@ -313,6 +313,8 @@ struct State {
     counted_from: Option<clock::Reading>,
     /// mac (`VICTORY_RUSH_SETTLE`): the extra wait's line is said.
     settling: bool,
+    /// mac: the line of the camera set at the place is said.
+    camera_said: bool,
 }
 
 /// mac (`VICTORY_RUSH_SETTLE=<seconds>`, 0 to 120; unset: 0, as the source):
@@ -837,6 +839,31 @@ impl State {
                     n.request_collision(target);
                     tracing::info!(?p, "Rush Hour arrived");
                     self.arrived = true;
+                }
+                // mac: the camera is the scenario's own at its start (behind
+                // the player: `rush_hour::start_camera`) from the arrival on,
+                // every frame, not only once the scenario prepares. While the
+                // place loaded and through the wait of `VICTORY_RUSH_SETTLE`
+                // it looked where the save or the teleport had left it, and
+                // turned behind the player only some 10 s before the counted
+                // part: the frame got slower at that turn (runs of 22
+                // December: 22.2 fps and 44.5 ms of GPU before it, 17.5 and
+                // 50.2 after), so the place was loaded for another view than
+                // the one the count begins with. The player is where the
+                // teleport put him, heading as it set him (its line says so).
+                rush_hour::start_camera(n);
+                if !self.camera_said {
+                    self.camera_said = true;
+                    let heading = n.player_heading();
+                    let from_start = (p[0] - target[0]).hypot(p[1] - target[1]);
+                    tracing::info!(
+                        frame,
+                        player = ?p,
+                        from_start,
+                        heading,
+                        camera = ?rendered_camera(n).map(|camera| camera[3]),
+                        "rush: the camera is set to the scenario's start (behind the player) from here on, every frame until the scenario prepares"
+                    );
                 }
                 // SAFETY: checked 1.0.2.1 streaming focus word. Wait for
                 // the save's scripted transition to release streaming.

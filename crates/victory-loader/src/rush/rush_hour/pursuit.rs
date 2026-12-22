@@ -98,7 +98,37 @@ pub(super) fn hold_moments() -> impl Iterator<Item = f32> {
         .into_iter()
         .chain(DROPS.into_iter().map(|start| start + HOLD_AFTER))
         .chain(BURST_HOLDS)
+        .chain(CROSSING.into_iter().map(|start| start + HOLD_AFTER))
 }
+
+/// mac (`VICTORY_RUSH_CLOCK=game` alone): the moment the schedule waits at
+/// for the charges at the crossing, at `t`, with `used` of them counted by
+/// the title: `HOLD_AFTER` after the moment of the first one not counted
+/// yet, from then until the source's check at `REDRAW` (the caller gives
+/// the wait 3 s in all), as for the charges by the car.
+///
+/// Why (a run of 22 December): the first button at 78.10 s reached the
+/// title and no charge was counted; its repeat was counted at 81.62 s, the
+/// second charge at 83.91 s, and the third, pressed at 84.87 s, was not
+/// counted by the check at 85.6 s: "Placed 2 of 3 C4 charges". The
+/// schedule had gone on while the title was a charge behind. Held after
+/// each charge's moment, the player stands where the source drops that
+/// charge until the title has counted it (he moves by the schedule: its
+/// seconds stand, so does his target), and the check comes when the three
+/// are counted or the wait's limit is out. The buttons are `charge_button`'s
+/// as before: never more than the schedule has asked for by then.
+fn crossing_hold(t: f32, used: u64) -> Option<f32> {
+    CROSSING.get(used as usize).map(|start| start + HOLD_AFTER).filter(|&moment| (moment..REDRAW).contains(&t))
+}
+
+/// Tests of the caller: [`crossing_hold`] as a wait (its moment and kind),
+/// and the first charge's moment.
+#[cfg(test)]
+pub(super) fn crossing_wait(t: f32, used: u64) -> Option<(f32, usize)> {
+    crossing_hold(t, used).map(|moment| (moment, 6))
+}
+#[cfg(test)]
+pub(super) const CROSSING_FIRST_HOLD: f32 = CROSSING[0] + HOLD_AFTER;
 
 /// mac: whether the player is on his feet, by his height alone (the
 /// scenario has no native of the title's that says he lies or falls).
@@ -322,7 +352,8 @@ impl Pursuit {
     /// by the car (the game's clock alone; the caller holds it).
     /// With what it waits for: 1 the C4 charges, 2 the pistol and the
     /// explosions, 3 the place of the first charge, 4 and 5 the player on
-    /// his feet before the first burst and the second.
+    /// his feet before the first burst and the second, 6 the C4 charges at
+    /// the crossing.
     pub(super) fn waits(&self, t: f32) -> Option<(f32, usize)> {
         for (i, hold) in BURST_HOLDS.into_iter().enumerate() {
             if (hold..BURSTS[i].0).contains(&t) && self.stance.down {
@@ -340,7 +371,8 @@ impl Pursuit {
         } else if (VOLLEY_HOLD..VOLLEY).contains(&t) && !self.pistol.in_hand() {
             Some((VOLLEY_HOLD, 2))
         } else {
-            None
+            // (6: the charges at the crossing; `used` counts them from the moment they are taken, `FLEE`.)
+            crossing_hold(t, self.used).map(|moment| (moment, 6))
         }
     }
 
@@ -561,8 +593,9 @@ impl Pursuit {
         // mac: and the charges at the crossing, the same way (`CROSSING`): the
         // source's three buttons 1.92 s apart and its one more at `RETRY`
         // left one of three or two of three unplaced in runs of 22 December.
-        // The schedule is not held there: the source's check at `REDRAW`
-        // stands as it is.
+        // (The schedule waits for the title's count there too, since a later
+        // run of that day: `crossing_hold`. The source's check at `REDRAW`
+        // stands as it is.)
         let crossing = (CROSSING[0]..REDRAW).contains(&t);
         let moments: Option<&[f32]> =
             if crossing { Some(&CROSSING[..]) } else { (PLANT..TOSS).contains(&t).then_some(&DROPS[..]) };
@@ -673,6 +706,14 @@ impl Pursuit {
             controls(Some(pad));
             return Ok(());
         };
+        // mac (`crossing_hold`): while the schedule stands at the crossing the
+        // player stands too. There he runs to a point, not by the clock: left
+        // to run through a wait he would be further down the road than the
+        // schedule has him, and the next charge would be dropped past its
+        // place. (By the car his targets are the moments' own: he stands by
+        // himself.)
+        // (The schedule stands: its seconds went on by less than any tick's length.)
+        let movement = if crossing && t - last < 0.005 { Movement::Stop } else { movement };
         if toss {
             pad.right_trigger = 1.;
         }
@@ -797,6 +838,29 @@ fn rush_hour_crossing_charges_fit_before_the_check() {
     assert!(third(1.8, true) > REDRAW);
     // (The source's one more button stood before the check, as ours do.)
     assert!(RETRY < REDRAW);
+}
+
+// mac (`crossing_hold`): the schedule waits after each charge of the
+// crossing while the title has not counted it, up to the source's check;
+// what is counted is not waited for; and before the charges are taken
+// (the count is the car's then) and from the check on there is no wait.
+#[test]
+fn rush_hour_crossing_waits_for_the_titles_count() {
+    let after = |i: usize| CROSSING[i] + HOLD_AFTER;
+    assert_eq!(crossing_hold(after(0) - 0.01, 0), None);
+    assert_eq!(crossing_hold(after(0), 0), Some(after(0)));
+    assert_eq!(crossing_hold(REDRAW - 0.01, 0), Some(after(0)), "until the check");
+    assert_eq!(crossing_hold(REDRAW, 0), None, "the check is the source's");
+    // The first counted: nothing until the second's moment; all three counted: nothing.
+    assert_eq!(crossing_hold(after(0) + 0.2, 1), None);
+    assert_eq!(crossing_hold(after(1), 1), Some(after(1)));
+    assert_eq!(crossing_hold(after(2) + 1., 2), Some(after(2)));
+    assert_eq!(crossing_hold(after(2) + 1., 3), None);
+    // By the car (before `FLEE`) the count is the car's five: no moment of the crossing is in reach.
+    assert!((0..=5).all(|used| crossing_hold(TOSS, used).is_none()));
+    // Every moment is one the caller asks at when a tick steps over it, and the button is held less long than the wait begins after.
+    assert!((0..3).all(|i| hold_moments().any(|moment| moment == after(i))));
+    assert!(HOLD_AFTER > PRESS && after(2) < REDRAW);
 }
 
 // mac (`Stance`): the fall of 22 December (2.44 to 1.64 m in a third of a
