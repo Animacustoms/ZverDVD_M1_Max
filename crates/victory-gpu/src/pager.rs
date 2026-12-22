@@ -1983,7 +1983,9 @@ pub mod shadow {
         pub(super) const BREACHED: usize = 11;
         pub(super) const STEPS: usize = 12;
         pub(super) const STEPS_GONE: usize = 13;
-        pub(super) const COUNT: usize = 14;
+        /// Maps asked for before the title's windows had a size: not shadowed.
+        pub(super) const EARLY: usize = 14;
+        pub(super) const COUNT: usize = 15;
     }
     /// Since the start (the line gives the totals).
     static N: [AtomicU64; n::COUNT] = [const { AtomicU64::new(0) }; n::COUNT];
@@ -2095,6 +2097,12 @@ pub mod shadow {
     /// `map` is the title's resource map, alive for the call; if `ok`, its
     /// chunks' destinations are the title's hand-outs.
     pub unsafe fn allocated(map: *const u8, ok: bool, t: Titles) {
+        // (A review's finding: a call before the title has written its windows' size would make the
+        // shadow's arena of one step for the whole run, and everything after "refused by ours".)
+        if t.window_size == 0 {
+            N[n::EARLY].fetch_add(1, Relaxed);
+            return;
+        }
         // SAFETY: the caller's.
         let theirs = unsafe { copy_of(map) };
         with(t.window_size as usize, |shadow| {
@@ -2246,7 +2254,9 @@ pub mod shadow {
             "pager check (since the start): maps asked {}, chunks handed out {}; refused by the title's pager {}, by ours {}, by one and not \
              the other {}; hand-outs of the title's not of our shapes {}, over another standing {}; maps at which the two used counts grew \
              differently {}; releases {} (with a trim {}), of chunks not seen handed out {}, that broke an invariant of ours {}; ours now: \
-             {:.1} MB in use, {} chunks standing, {} steps of 32 MiB made and {} given back; the threads that asked: {}",
+             {:.1} MB in use, {} chunks standing, {} steps of 32 MiB made and {} given back (ours does not see the title's releases of \
+             single slots: after trims its small pages stay and its count runs above the title's; not an error); maps asked for before \
+             the title's windows had a size, not shadowed: {}; the threads that asked: {}",
             c(n::MAPS),
             c(n::CHUNKS),
             c(n::TITLE_REFUSED),
@@ -2263,6 +2273,7 @@ pub mod shadow {
             shadow.live.len(),
             c(n::STEPS),
             c(n::STEPS_GONE),
+            c(n::EARLY),
             if threads.is_empty() { "none".to_owned() } else { threads.join(", ") }
         ))
     }
@@ -2330,6 +2341,12 @@ pub mod shadow {
         unsafe { releasing(never.as_ptr()) };
         assert_eq!(differences(), [1, 1, 1, 1, 1, 0]);
         assert_eq!((count(n::MAPS), count(n::RELEASES), count(n::TITLE_REFUSED)), (4, 3, 1));
+        // A map asked for before the title's windows have a size is not shadowed (and makes no arena).
+        reset();
+        let early = Titles { used: (0, 0), budget: 1 << 29, windows: (0, 0), window_size: 0, thread: 7, frame: 1 };
+        unsafe { allocated(first.as_ptr(), true, early) };
+        assert_eq!((count(n::EARLY), count(n::MAPS)), (1, 0));
+        assert!(SHADOW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         reset();
     }
 }
