@@ -117,6 +117,17 @@ impl Weapon {
         flag(n, Native::ClipAmmo, &[a, b, (&raw mut clip) as u64, ptr]).then_some(clip)
     }
 
+    // mac: the title has had this weapon in the player's hand and its clip
+    // was read (`remember`): what `load` needs.
+    pub(super) fn in_hand(&self) -> bool {
+        self.id.is_some() && self.clip.is_some()
+    }
+
+    // mac: the rounds in the clip now, for a log line.
+    pub(super) fn clip_now(&mut self, n: &Natives<'_>, ped: Ped) -> Option<u32> {
+        self.clip_ammo(n, ped)
+    }
+
     pub(super) fn load(&mut self, n: &Natives<'_>, ped: Ped, rounds: u32) -> Option<u32> {
         self.remember(n, ped);
         self.clip?;
