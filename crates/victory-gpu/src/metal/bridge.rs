@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 39;
+pub(crate) const ABI: u64 = 42;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -75,6 +75,19 @@ pub(crate) enum Call {
     PresentTest = 34,
     /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 39): the process ends in the library, by the system's own call.
     ProcessExit = 35,
+    /// mac (`VICTORY_HDR=1`; ABI 42): what the display can show above SDR white.
+    HdrDisplay = 36,
+}
+
+/// `hdr_display` (`VICTORY_HDR=1`; from Florida Driving Sim ab50149,
+/// GPL-3.0-or-later): whether a screen has room above SDR white, the most
+/// it can show in nits, and the nits SDR white is to be shown at.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdrDisplay {
+    pub(crate) on: u32,
+    pub(crate) max_nits: f32,
+    pub(crate) paper_white: f32,
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
@@ -899,6 +912,16 @@ impl Bridge {
         // SAFETY: the entry's struct, which it writes; no stream is read.
         unsafe { self.call(Call::PhTest, &mut a) };
         a.end
+    }
+
+    /// mac (`VICTORY_HDR=1`): what the display can show above SDR white
+    /// (asked of the screens once, on the main thread; nothing asked and
+    /// `on` 0 without the switch).
+    pub(crate) fn hdr_display(&self) -> HdrDisplay {
+        let mut display = HdrDisplay::default();
+        // SAFETY: the entry's struct, which it writes.
+        unsafe { self.call(Call::HdrDisplay, &mut display) };
+        display
     }
 
     /// [`BarrierFreeCount`] as it stands.

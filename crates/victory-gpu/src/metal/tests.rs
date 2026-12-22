@@ -72,6 +72,19 @@ impl Drop for Memory {
     }
 }
 
+/// mac (`VICTORY_HDR`): without the switch the bridge asks nothing of the
+/// screens and says the display has no room (`on` 0); the nits SDR white is
+/// shown at are the reference's 203 unless asked for otherwise.
+#[test]
+fn the_display_has_no_hdr_room_without_the_switch() {
+    let Some(m) = bridge("the_display_has_no_hdr_room_without_the_switch") else { return };
+    if std::env::var_os("VICTORY_HDR").is_some() || std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_some() {
+        return;
+    }
+    let display = m.bridge.hdr_display();
+    assert_eq!((display.on, display.max_nits, display.paper_white), (0, 0.0, 203.0));
+}
+
 #[test]
 fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     let Some(m) = bridge("wrapped_memory_is_filled_then_copied_by_the_gpu_in_order") else { return };

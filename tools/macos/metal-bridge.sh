@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 39
+#define ABI 42
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -12640,6 +12640,66 @@ static NTSTATUS process_exit(void *p)
     fflush(stderr);
     fflush(stdout);
     _exit(code);
+}
+
+// VICTORY_HDR=1 (off by default): what the display can show above SDR white, for the title's question about HDR mode
+// (`victory_gpu::hdr`). From Florida Driving Sim ab50149 (scripts/build/metal-bridge-hdr.sh, `hdr_paper_white`,
+// `hdr_headroom`, `hdr_display`; GPL-3.0-or-later; there FDS_HDR): the best screen's room is asked of NSScreen, on the
+// main thread, once; "now" is 1.0 until a layer with extended range is on the screen, so before that the possible room
+// is taken, held to 1,000 nits (the system counts it over the dimmest SDR white, 16x on an XDR panel, not over PQ's
+// 203 nits), and the room in effect is held to 1,600. Ours: NSScreen is reached by its name and by key (this library
+// does not link AppKit; the process does, through Wine's driver), and the lines' prefix.
+// Without the switch nothing is asked and `on` is 0.
+#define HDR_REFERENCE_WHITE 203.0
+static float hdr_paper_white(void)
+{
+    const char *e = getenv("VICTORY_HDR_PAPER_WHITE");
+    float nits = e ? strtof(e, NULL) : 0.0f;
+    return nits > 0.0f ? fminf(fmaxf(nits, 80.0f), 500.0f) : (float)HDR_REFERENCE_WHITE;
+}
+static double hdr_headroom(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static double found = -1.0;
+    pthread_mutex_lock(&lock);
+    if (found < 0.0) {
+        __block double most = 0.0, now = 0.0;
+        const char *e = getenv("VICTORY_HDR");
+        if (e && !strcmp(e, "1")) {
+            dispatch_block_t look = ^{
+                Class screen = NSClassFromString(@"NSScreen");
+                NSArray *screens = screen ? [screen valueForKey:@"screens"] : nil;
+                for (id s in screens) {
+                    double h = [[s valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"] doubleValue];
+                    double n = [[s valueForKey:@"maximumExtendedDynamicRangeColorComponentValue"] doubleValue];
+                    fprintf(stderr, "victory_metal: HDR: a screen's room above SDR white: %.2fx now, %.2fx at most\n", n, h);
+                    if (h > most) most = h;
+                    if (n > now) now = n;
+                }
+            };
+            if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
+            if (macdrv) macdrv->on_main_thread(look);
+            else look();
+        }
+        if (most <= 1.0) found = 0.0;
+        else if (now > 1.0) found = fmin(now, 1600.0 / HDR_REFERENCE_WHITE);
+        else found = fmin(most, 1000.0 / HDR_REFERENCE_WHITE);
+        if (found > 0.0)
+            fprintf(stderr, "victory_metal: HDR: %.0f nits said to the title (room in effect %.2fx)\n", found * HDR_REFERENCE_WHITE, found);
+    }
+    double h = found;
+    pthread_mutex_unlock(&lock);
+    return h;
+}
+// 36: on (0 or 1), the most in nits, the nits SDR white is shown at.
+struct hdr_display_args { uint32_t on; float max_nits; float paper_white; };
+static NTSTATUS hdr_display(void *p)
+{
+    struct hdr_display_args *a = p;
+    const double room = hdr_headroom();
+    a->on = room > 0.0;
+    a->max_nits = (float)(room * HDR_REFERENCE_WHITE);
+    a->paper_white = hdr_paper_white();
     return 0;
 }
 
@@ -12682,6 +12742,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     tls_key,
     present_test,
     process_exit,
+    hdr_display,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

@@ -250,6 +250,12 @@ pub(crate) struct Object {
 }
 
 impl Metal {
+    /// mac (`VICTORY_HDR=1`): what the display can show above SDR white, as
+    /// the bridge found it (`crate::hdr`).
+    pub(crate) fn hdr_display(&self) -> bridge::HdrDisplay {
+        self.bridge.hdr_display()
+    }
+
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {

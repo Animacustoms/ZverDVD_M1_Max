@@ -16,9 +16,10 @@
 //!
 //! Ours: HDR is not turned on while frame generation is (`VICTORY_FRAMEGEN`):
 //! that mixes finished frames and has no PQ way yet; a line says so, and the
-//! title is told "off". And until the bridge's part is there (the display's
-//! room, the layer, the PQ pipelines) no display is known, so the answer is
-//! "off" with the switch too.
+//! title is told "off". And until the present can show HDR (the layer in PQ
+//! and the PQ ways of its pipelines: `PRESENT_READY`) the answer is "off"
+//! with the switch too; the line then gives what the display has, which the
+//! bridge is asked for already.
 
 /// The switch.
 pub const SWITCH: &str = "VICTORY_HDR";
@@ -34,18 +35,30 @@ pub struct Display {
     pub paper_white: f32,
 }
 
-/// The display, if it has room above SDR white. (The bridge's part is not
-/// there yet: none.)
+/// The display, if it has room above SDR white: asked of the bridge
+/// (`hdr_display`: the screens' room, once, on the main thread).
 fn display() -> Option<Display> {
+    #[cfg(windows)]
+    {
+        let asked = crate::metal::metal()?.hdr_display();
+        (asked.on != 0).then_some(Display { max_nits: asked.max_nits, paper_white: asked.paper_white })
+    }
+    #[cfg(not(windows))]
     None
 }
 
+/// Whether the present can show HDR: the layer in PQ and the PQ ways of its
+/// pipelines. Not yet: until it can, HDR is refused whatever the display.
+const PRESENT_READY: bool = false;
+
 /// Why HDR is not turned on though the switch asks for it; `None`: it is.
-fn refused(frame_generation: bool, display: Option<Display>) -> Option<&'static str> {
+fn refused(frame_generation: bool, display: Option<Display>, present_ready: bool) -> Option<&'static str> {
     if frame_generation {
         Some("frame generation is on (VICTORY_FRAMEGEN), which has no HDR way yet")
     } else if display.is_none() {
         Some("no display with room above SDR white is known")
+    } else if !present_ready {
+        Some("the display has room, but the present cannot show HDR yet (the layer and its pipelines are still SDR)")
     } else {
         None
     }
@@ -64,8 +77,11 @@ pub fn display_info() -> Option<[f32; 3]> {
         }
         let frame_generation = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
         let screen = display();
-        if let Some(why) = refused(frame_generation, screen) {
-            tracing::warn!("{SWITCH}=1: HDR is not turned on: {why}; the title is told \"off\" and presents SDR as without the switch");
+        if let Some(why) = refused(frame_generation, screen, PRESENT_READY) {
+            tracing::warn!(
+                display = ?screen,
+                "{SWITCH}=1: HDR is not turned on: {why}; the title is told \"off\" and presents SDR as without the switch"
+            );
             return None;
         }
         let screen = screen?;
@@ -79,6 +95,24 @@ pub fn display_info() -> Option<[f32; 3]> {
         );
         Some(info)
     })
+}
+
+/// The 16 bytes at `at` in the title's memory, read so that a page that is
+/// not there gives `None`: what the title's struct for the luminance holds
+/// before the three floats are written into it (a review's precaution: the
+/// struct is three floats by the console's header, not checked against the
+/// title's image; what lies after the twelfth byte is said in the log).
+pub fn peek(at: usize) -> Option<[u8; 16]> {
+    #[cfg(windows)]
+    {
+        let mut bytes = [0u8; 16];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = at;
+        None
+    }
 }
 
 /// macOS gives no separate limit for the whole screen: the title gets the
@@ -122,9 +156,12 @@ mod tests {
     #[test]
     fn hdr_is_refused_with_frame_generation_or_without_a_display() {
         let display = Some(Display { max_nits: 1_000., paper_white: 203. });
-        assert!(refused(true, display).unwrap().contains("frame generation"));
-        assert!(refused(false, None).unwrap().contains("no display"));
-        assert_eq!(refused(false, display), None);
+        assert!(refused(true, display, true).unwrap().contains("frame generation"));
+        assert!(refused(false, None, true).unwrap().contains("no display"));
+        assert!(refused(false, display, false).unwrap().contains("cannot show HDR yet"));
+        assert_eq!(refused(false, display, true), None);
+        // (The present is not ready in this tree: nothing turns HDR on.)
+        assert!(!PRESENT_READY);
         // (The switch is not set in the tests: off.)
         assert_eq!(display_info(), None);
     }
