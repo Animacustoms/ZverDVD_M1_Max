@@ -2386,7 +2386,8 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
         }
         victory_gpu::title_memory_remapped(at, size);
         // mac (`VICTORY_XMEM_STATS=1`): the system's unmap of the view, timed for the mappings' line.
-        let _timed = victory_gpu::map_time::scoped(victory_gpu::map_time::Part::Address);
+        // (The call alone: the views put back below are not in it.)
+        let span = victory_gpu::map_time::start();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
@@ -2397,6 +2398,7 @@ fn unmap_as(physical: &mut Physical, base: usize, len: usize, detach: bool, over
                 MEM_PRESERVE_PLACEHOLDER,
             )
         };
+        victory_gpu::map_time::stop(span, victory_gpu::map_time::Part::Address);
         if at < base {
             map(physical, at, base - at, slice.clone());
         }
