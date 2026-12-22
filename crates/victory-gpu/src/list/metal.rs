@@ -1280,9 +1280,7 @@ impl Recording {
             self.wave_dry.dispatch(gap, &acc);
         }
         if let Some(began) = collecting {
-            // (A texture it names placed in the render targets' pool: its memory may be another target's.)
-            let pooled = acc.tex_reads.iter().chain(&acc.tex_writes).any(|&res| crate::metal::texture::texture(res as This).is_some_and(|t| t.in_pool()));
-            self.fence_runs.dispatch(&acc, began.elapsed().as_nanos() as u64, !self.pending_clears.is_empty(), p.handle, pooled);
+            self.fence_runs.dispatch(Some((&acc, began.elapsed().as_nanos() as u64)), !self.pending_clears.is_empty(), p.handle, fence_writes_buffers(p));
         }
         self.wave_dry.scratch = acc;
     }
@@ -2335,10 +2333,9 @@ impl Recording {
         // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only; one load without it): a pass ends the run
         // of dispatches before it, and its targets are the series' (`crate::metal::fence_deps`).
         if crate::metal::fence_deps::check() {
-            let targets = || self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
-            let pooled = targets().any(|res| crate::metal::texture::texture(res).is_some_and(|t| t.in_pool()));
-            let targets: Vec<(usize, u64)> = targets().map(|res| (res as usize, fence_texture(res as usize))).collect();
-            self.fence_runs.pass(targets.into_iter(), pooled);
+            let targets = self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
+            let targets: Vec<(usize, crate::metal::fence_deps::Place)> = targets.map(|res| (res as usize, fence_place(res as usize))).collect();
+            self.fence_runs.pass(targets.into_iter());
         }
         self.current.stream.pass(
             &colors,
@@ -2553,6 +2550,11 @@ impl Recording {
         if self.pass_rpipe != Some((handle, p.depth)) {
             s.render_pipeline(handle, p.depth);
             self.pass_rpipe = Some((handle, p.depth));
+            // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only; one load without it): the signs of the
+            // programs the series' draws run (`crate::metal::fence_deps`).
+            if crate::metal::fence_deps::check() {
+                self.fence_runs.drawn(fence_draw_signs(p));
+            }
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -3606,8 +3608,11 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
             // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title's barrier, for the count by
             // runs (a call with groups was told from `barrier_groups`, with what its groups name).
             if crate::metal::fence_deps::check() {
+                // (A call of the older kind: a global one names nothing; else its resources, and what
+                // their states become is not looked at: taken as into a writing access.)
                 let named: Vec<usize> = touched.iter().map(|&res| res as usize).collect();
-                r.fence_runs.barrier(global_barrier, &named, fence_texture);
+                let barrier = crate::metal::fence_deps::Barrier { named: &named, unnamed: u32::from(global_barrier), global_not_render: 0, into_write: !named.is_empty() };
+                r.fence_runs.barrier(&barrier, fence_place);
             }
         }
         r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
@@ -3635,22 +3640,85 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 r.barrier_groups_seen(&call);
             }
             if by_runs {
+                // (General for the rule: only a record that names no resource. A named one is taken by
+                // its name whatever class its accesses give it, a depth texture changing sides too.)
                 let named: Vec<usize> = call.named.iter().map(|&res| res as usize).collect();
-                r.fence_runs.barrier(call.class >= crate::barrier_classes::GENERAL, &named, fence_texture);
+                let barrier = crate::metal::fence_deps::Barrier {
+                    named: &named,
+                    unnamed: call.unnamed,
+                    global_not_render: call.global_not_render,
+                    into_write: call.into_write,
+                };
+                r.fence_runs.barrier(&barrier, fence_place);
             }
         });
     } else if by_runs {
         // (No groups: it names nothing.)
-        with_state(this, |r| r.fence_runs.barrier(true, &[], fence_texture));
+        let barrier = crate::metal::fence_deps::Barrier { unnamed: 1, ..Default::default() };
+        with_state(this, |r| r.fence_runs.barrier(&barrier, fence_place));
     }
     barrier_for(this, 0, std::ptr::null(), true);
 }
 
-/// `VICTORY_METAL_FENCE_DEPS=check` (log only): the Metal texture of the
-/// title's resource at `res`, 0 if it is none known (a buffer, a resource
-/// with no texture yet): two resources of one texture are one target.
-fn fence_texture(res: usize) -> u64 {
-    crate::metal::texture::texture(res as This).map_or(0, |t| t.handle)
+/// `VICTORY_METAL_FENCE_DEPS=check` (log only): where the title's resource
+/// at `res` is: its Metal texture (0 if none is known: a buffer, a resource
+/// with no texture yet), the title memory its texture is laid out in, and
+/// whether it is placed in the render targets' pool. Two resources of one
+/// texture, or of memory that overlaps, are one target.
+fn fence_place(res: usize) -> crate::metal::fence_deps::Place {
+    crate::metal::texture::texture(res as This)
+        .map_or_else(Default::default, |t| crate::metal::fence_deps::Place { texture: t.handle, memory: t.memory_range(), pooled: t.in_pool() })
+}
+
+/// `VICTORY_METAL_FENCE_DEPS` (log only): another command of the title's
+/// that orders work is recorded on the list `this` (its method `slot`).
+fn fence_command(this: This, slot: u16) {
+    if crate::metal::fence_deps::check() {
+        with_state(this, |r| r.fence_runs.command(slot));
+    }
+}
+
+/// `VICTORY_METAL_FENCE_DEPS`: whether a compute program of `p` may write
+/// a buffer, by what its translation says alone: view marks, root
+/// unordered views, unordered views taken from the heap by index, or an
+/// unordered view of a buffer among those it names (a view of 8 dwords is
+/// a texture's). A program with no translation may.
+fn fence_writes_buffers(p: &crate::pipeline::metal::MetalPipeline) -> bool {
+    use victory_shader::ResourceType;
+    p.stages.iter().any(|(shader, _)| match shader.translated() {
+        None => true,
+        Some(t) => {
+            t.host.view_marks
+                || t.host.heap_writes
+                || !t.host.root_uavs.is_empty()
+                || t.used.iter().any(|u| matches!(u.kind, ResourceType::Uav) && u.dwords != 8)
+        }
+    })
+}
+
+/// `VICTORY_METAL_FENCE_DEPS`: the signs of a draw's programs
+/// (`crate::metal::fence_deps::sign`): one reads title memory by address,
+/// takes views from the heap by an index it computes, or indexes a table
+/// range; one takes an unordered view (named, a root one, or from the heap
+/// by index). A program with no translation has both.
+fn fence_draw_signs(p: &crate::pipeline::metal::MetalPipeline) -> u8 {
+    use crate::metal::fence_deps::sign;
+    use victory_shader::ResourceType;
+    let mut signs = 0;
+    for (shader, _) in &p.stages {
+        match shader.translated() {
+            None => signs |= sign::READS_ANYWHERE | sign::UNORDERED,
+            Some(t) => {
+                if t.host.memory || t.host.heap || t.used.iter().any(|u| matches!(u.root, RootType::Table) && u.stride != 0) {
+                    signs |= sign::READS_ANYWHERE;
+                }
+                if t.host.heap_writes || t.host.view_marks || !t.host.root_uavs.is_empty() || t.used.iter().any(|u| matches!(u.kind, ResourceType::Uav)) {
+                    signs |= sign::UNORDERED;
+                }
+            }
+        }
+    }
+    signs
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
@@ -3727,6 +3795,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
 }
 
 extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
+    fence_command(this, 15);
     let (Some((to, _)), Some((from, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else {
         return;
     };
@@ -3737,6 +3806,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if len == 0 {
         return;
     }
+    fence_command(this, 60);
     with(this, |r| {
         let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
         let (Some(to), Some(from)) = (to, from) else {
@@ -4443,6 +4513,7 @@ extern "system" fn copy_texture_region(
     src: *const super::CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    fence_command(this, 16);
     // SAFETY: the title passes both locations (null tolerated) and a box or null.
     let (Some(dst), Some(src), b) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { source_box.as_ref() }.copied())
     else {
@@ -4480,6 +4551,7 @@ extern "system" fn copy_texture_region_x(
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    fence_command(this, 17);
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
@@ -4497,7 +4569,23 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
-extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {}
+extern "system" fn resolve(this: This, _: This, _: u32, _: This, _: u32, _: u32) {
+    // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): a stub of ours the title may order work by.
+    if crate::metal::fence_deps::check() {
+        with_state(this, |r| r.fence_runs.stub(19));
+    }
+}
+
+/// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the list's
+/// `DriverHintX` (slot 99; the base table's answers 0 and records
+/// nothing): as that, and counted where it comes between a series of
+/// passes and a run of dispatches (`crate::metal::fence_deps`).
+extern "system" fn driver_hint_counted(this: This, _feature: u64, _value: u64) -> u64 {
+    if crate::metal::fence_deps::check() {
+        with_state(this, |r| r.fence_runs.stub(99));
+    }
+    0
+}
 
 extern "system" fn clear_unordered_uint(
     this: This,
@@ -4508,6 +4596,8 @@ extern "system" fn clear_unordered_uint(
     count: u32,
     rects: *const RECT,
 ) {
+    // (An unordered clear, slot 53 or 54: told as 53.)
+    fence_command(this, 53);
     // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
     if super::light_sets::on() {
         with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
@@ -4524,6 +4614,8 @@ extern "system" fn clear_unordered_float(
     count: u32,
     rects: *const RECT,
 ) {
+    // (An unordered clear, slot 53 or 54: told as 53.)
+    fence_command(this, 53);
     // mac (`VICTORY_LIGHT_SETS`, log only): W's clears of textures, by title resource.
     if super::light_sets::on() {
         with(this, |r| r.light.wrote("clear", &[(_resource as usize as u64, super::light_sets::Access::Written)], &[]));
@@ -4767,6 +4859,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    fence_command(this, 69);
     with_state(this, |r| r.current.after.push((address, what, bytes)));
 }
 
@@ -4780,6 +4873,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 }
 
 fn wait(this: This, wait: ValueWait) {
+    fence_command(this, 71);
     let uploads = list_uploads(this);
     with_state(this, |r| {
         // (A barrier owed: its clears and it go before the wait.)
@@ -4796,6 +4890,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     if n == 1 || n == 100 || n == 10_000 {
         tracing::info!(n, "metal: console pipeline sync recorded");
     }
+    fence_command(this, 129);
     with_state(this, |r| {
         r.flush_pending_clears(ClearWhy::Sync);
         r.end_pass();
@@ -4877,7 +4972,9 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (72, wait64 as *const ()),
         (78, dispatch_x as *const ()),
     ];
-    const MORE: [(usize, *const ()); 8] = [
+    const MORE: [(usize, *const ()); 9] = [
+        // mac: the base table's stub with a count beside it (`VICTORY_METAL_FENCE_DEPS=check`).
+        (99, driver_hint_counted as *const ()),
         (83, copy_texture_region_x as *const ()),
         (84, copy_resource_x as *const ()),
         (98, dispatch_mesh_x as *const ()),

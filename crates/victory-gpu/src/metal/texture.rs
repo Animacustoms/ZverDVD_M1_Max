@@ -1946,6 +1946,14 @@ impl MetalTexture {
     pub(crate) fn in_pool(&self) -> bool {
         self.pool.is_some()
     }
+
+    /// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title memory
+    /// it is laid out in, start and end (to the farthest subresource's
+    /// end); none without a layout.
+    pub(crate) fn memory_range(&self) -> Option<(usize, usize)> {
+        let end = self.spans.iter().map(|&(_, end)| end).max().filter(|&end| end != 0)?;
+        (self.memory != 0).then(|| (self.memory, self.memory.saturating_add(end)))
+    }
 }
 
 fn of_old_pool(t: &MetalTexture) -> bool {
