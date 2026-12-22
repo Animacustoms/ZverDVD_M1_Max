@@ -186,6 +186,21 @@ struct MainView: View {
                     model.choose(file: false, start: model.settings.cacheDir)
                 }
                 Text(t("paths.cache.note")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                // The Metal cache of the bridge (VICTORY_METAL_CACHE): a folder kept between runs.
+                PathRow(t: t, title: t("paths.metal_cache"), path: $model.settings.metalCacheDir, wine: "",
+                        placeholder: t("paths.metal_cache.placeholder")) {
+                    model.choose(file: false, start: model.settings.metalCacheDir)
+                }
+                Text(t(model.settings.metalCacheDir.isEmpty && model.settings.cacheDir.isEmpty ? "paths.metal_cache.none" : "paths.metal_cache.note"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                // The Wine prefix: the one a run uses is named, and whether it is there yet.
+                PathRow(t: t, title: t("paths.prefix"), path: $model.settings.winePrefix, wine: "",
+                        placeholder: t("paths.prefix.placeholder")) {
+                    model.choose(file: false, start: model.settings.winePrefix)
+                }
+                Text(t(model.prefixExists ? "paths.prefix.note" : "paths.prefix.new", model.prefix))
+                    .font(.caption).foregroundStyle(model.prefixExists ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

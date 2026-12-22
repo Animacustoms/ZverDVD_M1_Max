@@ -104,10 +104,13 @@ enum Snapshot {
     static var folder: String? { argument("--snapshot") }
     /// `--snapshot-exe <path>` fills the exe field for the picture.
     static var exe: String? { argument("--snapshot-exe") }
+    /// `--snapshot-advanced` draws the main window with Advanced open.
+    static var advanced: Bool { CommandLine.arguments.contains("--snapshot-advanced") }
 
     @MainActor
     static func take(model: LauncherModel, into dir: String) async {
         if let exe { model.settings.exePath = exe }
+        if advanced { model.settings.advancedOpen = true }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? await Task.sleep(for: .milliseconds(400))
         // What "Copy the command" gives for the default (Recommended) settings, to check against a dry run.

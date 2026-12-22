@@ -90,9 +90,9 @@ Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
 
-Version 0.3.1 (22 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
+Version 0.3.2 (22 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it.
 
-**What you start from.** The interface is in English unless you choose another language in the app's settings (⌘,: Russian, Portuguese, or "as the system"); the menu bar and the file dialog follow the same choice (a language changed in the settings reaches those two at the next start). The console is Xbox Series S, the one the profile is measured on. Settings saved by an older version are brought to the same start when 0.3.1 first loads them: a saved Series X goes back to Series S, a language that followed the system becomes English (one chosen by name stays), and a saved repository folder that has no `tools/macos/profile-zverdvd.txt` (an older checkout, or a place that is gone) is dropped and asked for again. Paths to the game and what you set by hand stay.
+**What you start from.** The interface is in English unless you choose another language in the app's settings (⌘,: Russian, Portuguese, or "as the system"); the menu bar and the file dialog follow the same choice (a language changed in the settings reaches those two at the next start). The console is Xbox Series S, the one the profile is measured on. Settings saved by an older version are brought to the same start when 0.3.1 or later first loads them: a saved Series X goes back to Series S, a language that followed the system becomes English (one chosen by name stays), and a saved repository folder that has no `tools/macos/profile-zverdvd.txt` (an older checkout, or a place that is gone) is dropped and asked for again. Paths to the game and what you set by hand stay.
 
 ### The main screen
 
@@ -100,7 +100,7 @@ Version 0.3.1 (22 December 2026) has a short main screen; everything else is und
 |---|---|
 | **Repository** | The built checkout (the folder with `tools/macos/forjavi-play.sh`). |
 | **Game** | Your copy of the game's executable. |
-| **Data folder** | Where the game keeps its data and saves (`VICTORY_DATA_DIR`). Under the field ZverDVD names the folder a run would really use and how many save files it holds; with none it says so in orange, because the game would then start from its beginning. Empty means the game's own folder inside the launcher's Wine prefix (`target/wineprefix-play` of the repository), which a new prefix has empty: if your saves are elsewhere (another prefix, a folder of your own), choose that folder here. |
+| **Data folder** | Where the game keeps its data and saves (`VICTORY_DATA_DIR`). Under the field ZverDVD names the folder a run would really use and how many save files it holds; with none it says so in orange, because the game then starts from its beginning (as it should for someone who has no saves yet). Empty means the game's own folder inside the launcher's Wine prefix (`target/wineprefix-play` of the repository), which a new prefix has empty: if your saves are elsewhere (another prefix, a folder of your own), choose that folder here. |
 | **Picture: 1080p / 720p** | Both sizes are always passed: `VICTORY_OUTPUT` and `VICTORY_UI_SIZE`, 1920x1080 for 1080p (what the profile's list has too) or 1280x720 for 720p. They are the only two switches of the set that name a size; the rest of the profile is the same. The set was measured at 1920x1080; 720p (and any other size, under Advanced) was not measured. |
 | **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1`; what else a pad wants (`VICTORY_PAD_REARM=1`, `VICTORY_PROMPTS=auto`, `VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`) is in the profile. Leave it off for another pad. An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile (a guard against a hang of the input). |
 | **Play**, **Stop**, **Copy the command** | As before; the command shown is exactly what Play runs. |
@@ -159,10 +159,14 @@ Settings saved by an older ZverDVD with 0.25 (then the default) load as "as on t
 | **Game executable** (required) | the script's second argument | — |
 | **Data folder** (saves; on the main screen) | `VICTORY_DATA_DIR` | `%LOCALAPPDATA%\victory\data` in the Wine prefix `target/wineprefix-play` |
 | **Caches** (shaders, pipelines) | `VICTORY_CACHE_DIR` | `%LOCALAPPDATA%\victory\cache` in the same prefix |
+| **Metal cache** | `VICTORY_METAL_CACHE` (a Mac path, passed as it is) | not passed: the bridge then keeps its Metal shader cache and pipeline archive only where a **Caches** folder is chosen, and with neither it keeps nothing between runs |
+| **Wine prefix** | `WINEPREFIX` | `target/wineprefix-play` of the repository |
 
 - **Path conversion.** You pick Mac paths. ZverDVD turns them into the paths Wine sees: `C:\…` inside the prefix's `drive_c`, `Z:\…` for anything else.
 - **Saves.** The data folder keeps one `<title id>/{saves, storage, temp}` folder per title. ZverDVD counts the save files there (files, at any depth: the game makes `saves/<user id>/` at its first start, before anything is saved) and shows the number under the field on the main screen.
 - **Caches.** A new cache folder means the first run is cold: shaders are translated again.
+- **Metal cache.** Choose a folder and keep it between runs: without one every run compiles its Metal shaders and pipelines again, which is stutter in the first minutes. It is the folder the repository's README passes as `VICTORY_METAL_CACHE` on the command line. A Metal cache set by hand among the switches wins over the field.
+- **Wine prefix.** The prefix holds the game's data and caches wherever the fields above are empty, so a run in another prefix has neither your saves nor the translated shaders. If you have run the game from a terminal in a prefix of your own, choose that prefix here (and your data folder on the main screen) to get the same run. Under the field ZverDVD names the prefix a run would use and says, in orange, when it is not there yet (Wine then makes a new, empty one). **Stop** ends everything that runs in the chosen prefix, and the launch script does the same before a run.
 
 ### Flag preset and Extra flags
 

@@ -98,7 +98,10 @@ final class LauncherModel {
 
     var repo: String { settings.repoRoot }
     func inRepo(_ rel: String) -> String { (repo as NSString).appendingPathComponent(rel) }
-    var prefix: String { inRepo("target/wineprefix-play") }
+    /// The Wine prefix a run uses: the one chosen under Advanced, else target/wineprefix-play of the repository.
+    var prefix: String { EnvBuilder.prefix(of: settings, repo: repo) }
+    /// Whether it is there already (else Wine makes a new, empty one at the first run).
+    var prefixExists: Bool { FileManager.default.fileExists(atPath: (prefix as NSString).appendingPathComponent("drive_c")) }
     var scriptPath: String { inRepo("tools/macos/forjavi-play.sh") }
     var logFolder: String { settings.logDir.isEmpty ? inRepo("runs") : settings.logDir }
 

@@ -1546,19 +1546,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "No saves in %@: the game would start from its beginning. Choose the folder that holds your saves (the one with <title id>/saves inside)."
+            "value": "No saves yet in %@: the game starts from its beginning. If your saves are elsewhere (another prefix, a folder of your own), choose that folder: the one with <title id>/saves inside."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sem saves em %@: o jogo começaria do início. Escolha a pasta que contém os seus saves (a que tem <id do título>/saves dentro)."
+            "value": "Ainda não há saves em %@: o jogo começa do início. Se os seus saves estão em outro lugar (outro prefixo, uma pasta sua), escolha essa pasta: a que tem <id do título>/saves dentro."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "В %@ нет сохранений: игра начнётся с самого начала. Выберите папку со своими сохранениями (ту, внутри которой <id тайтла>/saves)."
+            "value": "В %@ сохранений пока нет: игра начнётся с самого начала. Если ваши сохранения лежат в другом месте (другой префикс, своя папка), выберите ту папку: внутри неё <id тайтла>/saves."
           }
         }
       }
@@ -1568,19 +1568,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "The game's data and saves (VICTORY_DATA_DIR): %@. Save files found: %ld."
+            "value": "The game's data and saves (VICTORY_DATA_DIR): %@. Files in its saves folder: %ld."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dados e saves do jogo (VICTORY_DATA_DIR): %@. Arquivos de save encontrados: %ld."
+            "value": "Dados e saves do jogo (VICTORY_DATA_DIR): %@. Arquivos na pasta de saves: %ld."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Данные и сохранения игры (VICTORY_DATA_DIR): %@. Найдено файлов сохранений: %ld."
+            "value": "Данные и сохранения игры (VICTORY_DATA_DIR): %@. Файлов в папке сохранений: %ld."
           }
         }
       }
@@ -1972,6 +1972,182 @@
           "stringUnit": {
             "state": "translated",
             "value": "Путь к exe игры — обязательно"
+          }
+        }
+      }
+    },
+    "paths.metal_cache": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal cache"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache Metal"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Кэш Metal"
+          }
+        }
+      }
+    },
+    "paths.metal_cache.none": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: no folder is chosen, so the bridge keeps nothing between runs: every run compiles its Metal shaders and pipelines again (stutter in the first minutes). Choose a folder and keep it."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: nenhuma pasta escolhida, então a ponte não guarda nada entre execuções: cada execução compila de novo os shaders e pipelines Metal (travadas nos primeiros minutos). Escolha uma pasta e mantenha-a."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: папка не выбрана, и мост ничего не хранит между запусками: каждый запуск заново компилирует шейдеры и пайплайны Metal (рывки в первые минуты). Выберите папку и не удаляйте её."
+          }
+        }
+      }
+    },
+    "paths.metal_cache.note": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: the bridge's shader cache and pipeline archive. A new folder — the first run compiles for several minutes; keep the folder between runs."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: o cache de shaders e o arquivo de pipelines da ponte. Pasta nova — a primeira execução compila por vários minutos; mantenha a pasta entre execuções."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VICTORY_METAL_CACHE: кэш шейдеров и архив пайплайнов моста. Новая папка — первый запуск компилирует несколько минут; храните папку между запусками."
+          }
+        }
+      }
+    },
+    "paths.metal_cache.placeholder": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "none: a folder kept between runs"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nenhuma: uma pasta mantida entre execuções"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет: папка, которая хранится между запусками"
+          }
+        }
+      }
+    },
+    "paths.prefix": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wine prefix"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prefixo Wine"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Префикс Wine"
+          }
+        }
+      }
+    },
+    "paths.prefix.new": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@ — not there yet. Wine will make a new, empty prefix at the first run (a minute or two), with no saves and no translated shaders in it."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@ — ainda não existe. O Wine criará um prefixo novo e vazio na primeira execução (um ou dois minutos), sem saves e sem shaders traduzidos."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@ — его ещё нет. Wine создаст новый пустой префикс при первом запуске (минута-две), без сохранений и без переведённых шейдеров."
+          }
+        }
+      }
+    },
+    "paths.prefix.note": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@. The game's data and caches are in it where the fields above are empty. Stop ends everything that runs in this prefix."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@. Os dados e caches do jogo ficam nele quando os campos acima estão vazios. Parar encerra tudo o que roda neste prefixo."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WINEPREFIX: %@. Данные и кэши игры лежат в нём, когда поля выше пусты. «Стоп» завершает всё, что работает в этом префиксе."
+          }
+        }
+      }
+    },
+    "paths.prefix.placeholder": {
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "default: target/wineprefix-play in the repository"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "padrão: target/wineprefix-play no repositório"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "по умолчанию: target/wineprefix-play в репозитории"
           }
         }
       }

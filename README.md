@@ -70,7 +70,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 - `FORJAVI_DRY_RUN=1` prints what would run and starts nothing.
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
-> **ZverDVD 0.3.1, the macOS launcher app:** 1080p or 720p, a DualSense switch, the same `zverdvd` profile ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
+> **ZverDVD 0.3.2, the macOS launcher app:** 1080p or 720p, a DualSense switch, the same `zverdvd` profile ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
 
 ---
 

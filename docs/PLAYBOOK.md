@@ -203,6 +203,6 @@ The worst tenth of 5 s windows, 15.5 fps, is one place, the start of the drive (
 | **Frame pacing, third version** | the second version rounds the hold down, so three refreshes are held only from a frame of 50 ms, and at 46–50 ms the picture is held two; the third rounds to the nearest (three refreshes from 41.7 to 58.3 ms). 3–7 % of the title's frames still go without a generated frame shown | the title's frame nearer the middle of its pair | built, not yet driven |
 | **Trails with MetalFX interpolation** | no colour guard after generation in our path; two other ports added one against trails | picture | open |
 | **Tiles of light on sunlit asphalt with eight recording threads** | seen in one run; the logs of that run and of the base do not differ | picture; needs screenshots of a second run with eight threads | open |
-| **New launcher** | — | — | done: ZverDVD 0.3.1 (one profile, 1080p or 720p, DualSense) |
+| **New launcher** | — | — | done: ZverDVD 0.3.2 (one profile, 1080p or 720p, DualSense) |
 
 From the 17 Dec list, done and in the base: rectangles without mesh emulation (−1.7 ms against −0.8 expected), copies inside the compute encoder and one encoder for pulled meshes (−0.46 and −0.29 ms of gaps). The holes of more than 1 ms between buffers now have their instrument (`gpu holes over 1 ms`, by what the GPU waited for): in the worst windows most of the hole is "nothing sent by the title".

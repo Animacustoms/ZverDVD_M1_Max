@@ -453,6 +453,42 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertNil(bare["VICTORY_DATA_DIR"])
     }
 
+    /// The Wine prefix and the Metal cache folder chosen under Advanced are the run's: WINEPREFIX and
+    /// VICTORY_METAL_CACHE of the launcher's environment are those folders, the script run dry with it names the
+    /// same two, and paths inside the chosen prefix are named by drive C. With the fields empty neither is
+    /// passed: the prefix is the scripts' own in the repository and the bridge gets no Metal cache folder.
+    func testThePrefixAndTheMetalCacheChosenReachTheRun() throws {
+        var s = Settings()
+        XCTAssertEqual(EnvBuilder.prefix(of: s, repo: "/r"), "/r/target/wineprefix-play")
+        let none = Dictionary(uniqueKeysWithValues: EnvBuilder.build(s, prefix: EnvBuilder.prefix(of: s, repo: "/r"), numeric: [], renderSizeOK: true))
+        XCTAssertNil(none["WINEPREFIX"])
+        XCTAssertNil(none["VICTORY_METAL_CACHE"])
+        s.winePrefix = "/Users/someone/my prefix/"
+        s.metalCacheDir = "/Users/someone/metal cache"
+        s.dataDir = "/Users/someone/my prefix/drive_c/data"
+        let prefix = EnvBuilder.prefix(of: s, repo: "/r")
+        XCTAssertEqual(prefix, "/Users/someone/my prefix")
+        let built = EnvBuilder.build(s, prefix: prefix, numeric: [], renderSizeOK: true)
+        let chosen = Dictionary(uniqueKeysWithValues: built)
+        XCTAssertEqual(chosen["WINEPREFIX"], "/Users/someone/my prefix")
+        XCTAssertEqual(chosen["VICTORY_METAL_CACHE"], "/Users/someone/metal cache")
+        XCTAssertEqual(chosen["VICTORY_DATA_DIR"], "C:\\data")
+        // (The command shown quotes them for a shell.)
+        XCTAssertTrue(EnvBuilder.command(built, profile: ScriptProfile.name, exe: "C:\\g.exe").hasPrefix("WINEPREFIX='/Users/someone/my prefix' "))
+        // (Set by hand among the flags, the Metal cache wins over the field.)
+        var hand = s
+        hand.flags["VICTORY_METAL_CACHE"] = "/elsewhere"
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: EnvBuilder.build(hand, prefix: prefix, numeric: [], renderSizeOK: true))["VICTORY_METAL_CACHE"], "/elsewhere")
+        guard let ran = dryRun(chosen), let bare = dryRun([:]) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+        XCTAssertEqual(ran["WINEPREFIX"], "/Users/someone/my prefix")
+        XCTAssertEqual(ran["VICTORY_METAL_CACHE"], "/Users/someone/metal cache")
+        XCTAssertNil(bare["VICTORY_METAL_CACHE"])
+        XCTAssertTrue(bare["WINEPREFIX"]?.hasSuffix("/target/wineprefix-play") ?? false, bare["WINEPREFIX"] ?? "none")
+        // Settings saved before the fields existed load with both empty.
+        let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"repoRoot":"/r","settingsVersion":4}"#.utf8))
+        XCTAssertEqual([old.winePrefix, old.metalCacheDir], ["", ""])
+    }
+
     /// Save files are counted, not folders: a data folder the game has only just made (saves/<user id>/, empty)
     /// has none, and a folder with no saves folder at all is told apart from it.
     func testSavesAreCountedAsFiles() throws {

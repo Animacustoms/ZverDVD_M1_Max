@@ -29,6 +29,12 @@ public struct Settings: Codable, Equatable, Sendable {
     public var exePath: String = ""
     public var dataDir: String = ""
     public var cacheDir: String = ""
+    /// WINEPREFIX, as a macOS path; empty: <repo>/target/wineprefix-play (the scripts' own). The prefix holds the
+    /// game's data and caches where the fields above are empty, so a run in another prefix starts cold.
+    public var winePrefix: String = ""
+    /// VICTORY_METAL_CACHE, as a macOS path (the bridge is a Mac library: it takes the path as it is); empty: not
+    /// passed, and the bridge then keeps its Metal cache only where a cache folder is chosen above.
+    public var metalCacheDir: String = ""
     /// FORJA_LOG_DIR; empty: <repo>/runs.
     public var logDir: String = ""
     /// FORJA_TAG.
@@ -75,6 +81,8 @@ public struct Settings: Codable, Equatable, Sendable {
         dataDir = try c.decodeIfPresent(String.self, forKey: .dataDir) ?? d.dataDir
         cacheDir = try c.decodeIfPresent(String.self, forKey: .cacheDir) ?? d.cacheDir
         logDir = try c.decodeIfPresent(String.self, forKey: .logDir) ?? d.logDir
+        winePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? d.winePrefix
+        metalCacheDir = try c.decodeIfPresent(String.self, forKey: .metalCacheDir) ?? d.metalCacheDir
         tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? d.tag
         preset = try c.decodeIfPresent(String.self, forKey: .preset) ?? d.preset
         flags = try c.decodeIfPresent([String: String].self, forKey: .flags) ?? d.flags
@@ -154,8 +162,15 @@ public enum Wine {
 
 /// The variables the launcher gives tools/macos/forjavi-play.sh.
 public enum EnvBuilder {
+    /// The Wine prefix a run uses: the one chosen, else the scripts' own in the repository.
+    public static func prefix(of s: Settings, repo: String) -> String {
+        s.winePrefix.isEmpty ? (repo as NSString).appendingPathComponent("target/wineprefix-play")
+            : (s.winePrefix as NSString).standardizingPath
+    }
+
     /// - numeric: the switches whose values are numbers (written with a point whatever was typed).
     /// - renderSizeOK: whether `renderSize` fits the output (else it is not passed).
+    /// - prefix: the Wine prefix the run uses (`prefix(of:repo:)`), to name paths inside it by drive C.
     public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool) -> [(String, String)] {
         var env: [String: String] = [:]
         for (k, v) in s.flags where k != "VICTORY_TIME_STEP_MAX" {
@@ -177,7 +192,13 @@ public enum EnvBuilder {
         if s.console != "series-s", !s.console.isEmpty { env["VICTORY_CONSOLE"] = s.console }
         if !s.dataDir.isEmpty { env["VICTORY_DATA_DIR"] = Wine.path(s.dataDir, prefix: prefix) }
         if !s.cacheDir.isEmpty { env["VICTORY_CACHE_DIR"] = Wine.path(s.cacheDir, prefix: prefix) }
+        // (A Metal cache set by hand among the flags wins over the field.)
+        if !s.metalCacheDir.isEmpty, env["VICTORY_METAL_CACHE"] == nil {
+            env["VICTORY_METAL_CACHE"] = (s.metalCacheDir as NSString).standardizingPath
+        }
         var out = env.sorted { $0.key < $1.key }
+        // The prefix chosen: the scripts take WINEPREFIX from outside (theirs is target/wineprefix-play).
+        if !s.winePrefix.isEmpty { out.insert(("WINEPREFIX", (s.winePrefix as NSString).standardizingPath), at: 0) }
         if !s.logDir.isEmpty { out.insert(("FORJA_LOG_DIR", s.logDir), at: 0) }
         if !s.tag.isEmpty { out.insert(("FORJA_TAG", s.tag), at: 0) }
         return out
