@@ -103,7 +103,7 @@ const READ_LOCK_DEPTH: usize = 0x078f_6950;
 const NO_OWNER: u32 = u32::MAX;
 /// The owner's stack is looked at this many times a pause at most, this far
 /// apart (s), and not before the pause is this old (short ones are let be).
-const SHOTS: usize = 8;
+const SHOTS: usize = 16;
 const SHOTS_APART: f64 = 0.1;
 
 /// The period of the watch's look (ms).
