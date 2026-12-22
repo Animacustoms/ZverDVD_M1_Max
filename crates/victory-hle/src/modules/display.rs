@@ -69,8 +69,12 @@ type This = *const Object;
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some(nits) = victory_gpu::hdr::display_info() {
         if !info.is_null() {
+            // (What the struct held before: three floats by the console's
+            // header; the four bytes after them are not ours and are said.)
+            let before = victory_gpu::hdr::peek(info as usize);
             // SAFETY: the title's out struct of three floats (`XDisplayHdrModeInfo`).
             unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+            tracing::info!(?before, after = ?victory_gpu::hdr::peek(info as usize), "HDR mode: the title's luminance struct, 16 bytes before and after the three floats were written");
         }
         tracing::info!(preference, ?nits, "HDR mode: enabled (HDR10)");
         return 1;
