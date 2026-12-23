@@ -188,6 +188,14 @@ const RING: u64 = 448 << 20;
 const PLAIN_Z: f32 = 0.5;
 const MARK_Z: f32 = 0.25;
 
+/// A program's name no other draw has, for a draw into a ring of ours: the
+/// bridge's stays unwritten where it gave the draw a place, and
+/// `VICTORY_METAL_PULL_REPEATS=2` compares there: such a draw is a repeat of none.
+fn ones_own() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Bench {
     fn new(m: &'static Metal) -> Bench {
         let plain = [form(m, PLAIN_Z, false), form(m, PLAIN_Z, false)];
@@ -272,7 +280,7 @@ impl Bench {
             }
             bytes[f.bytes + 8..].copy_from_slice(&draw.other.to_le_bytes());
             // (The two pipelines are, to `VICTORY_METAL_PULL_REPEATS`, two forms of one program.)
-            let names = (7, draw.form.unwrap_or(draw.pipe as u64 + 1));
+            let names = (if own_ring { 7 } else { ones_own() }, draw.form.unwrap_or(draw.pipe as u64 + 1));
             s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4), names);
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
@@ -334,11 +342,7 @@ impl Bench {
                 bytes[f.ring_at..][..8].copy_from_slice(&self.ring.gpu.to_le_bytes());
                 ring_at = f.bytes;
             }
-            // Into a ring of ours the bridge's stays unwritten where it gave the draw a place, and `VICTORY_METAL_PULL_REPEATS=2`
-            // compares there: such a draw is a program of its own, a repeat of none.
-            static ONES_OWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
-            let program = if own_ring { f.pipeline } else { ONES_OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
-            let names = (program, f.pipeline);
+            let names = (if own_ring { f.pipeline } else { ones_own() }, f.pipeline);
             s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4), names);
             // SAFETY: the GPU is idle; the buffer holds 4096 records.
             unsafe { args.add(i).write([groups, 1, 1, 0]) };

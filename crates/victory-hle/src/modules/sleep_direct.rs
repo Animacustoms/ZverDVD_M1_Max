@@ -91,9 +91,12 @@ pub(crate) fn mode() -> Mode {
 }
 
 /// Whether the title's `Sleep` is taken at all (`VICTORY_SLEEP_ZERO=1`
-/// counts by it too, and changes none).
+/// counts by it too, and changes none; `VICTORY_SLEEP_ZERO_SKIP` leaves
+/// one `Sleep(0)` or two out).
 pub(crate) fn on() -> bool {
-    mode() != Mode::Off || super::sleep_zero::on()
+    // (Each asked, so that each says at the start what it does.)
+    let (zero, skip) = (super::sleep_zero::on(), super::sleep_yield::on());
+    mode() != Mode::Off || zero || skip
 }
 
 thread_local! {
@@ -207,6 +210,14 @@ extern "system" fn sleep(ms: u32, caller: usize) {
         std::time::Instant::now()
     });
     let before = std::time::Instant::now();
+    // mac (`VICTORY_SLEEP_ZERO_SKIP`; one load without it): the yields in the middle of the title's work.
+    let half_b = ms == 0 && super::sleep_yield::half_b();
+    if ms == 0 && super::sleep_yield::skip(caller, half_b) {
+        if super::sleep_zero::on() {
+            super::sleep_zero::note(caller, None, half_b, before - start);
+        }
+        return;
+    }
     match what {
         // SAFETY: the title's call, passed on.
         Action::Host => unsafe { Sleep(ms) },
@@ -230,7 +241,7 @@ extern "system" fn sleep(ms: u32, caller: usize) {
             note(ms, (after - before).as_micros() as u64, (after - start).as_micros() as u64);
         }
         if ms == 0 && super::sleep_zero::on() {
-            super::sleep_zero::note(caller, after - before, after - start);
+            super::sleep_zero::note(caller, Some(after - before), half_b, after - start);
         }
     }
 }
