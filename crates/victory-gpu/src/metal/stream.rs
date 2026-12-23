@@ -381,6 +381,7 @@ impl Stream {
     /// A barrier for one to eight Metal resources alone (`handles`), with
     /// hints; for none or more, [`Stream::barrier_scoped`]. It never joins
     /// a barrier before or after it.
+    #[cfg(test)]
     pub(crate) fn barrier_resources(&mut self, hints: u64, handles: &[Handle]) {
         if handles.is_empty() || handles.len() > 8 {
             return self.barrier_scoped(hints);
