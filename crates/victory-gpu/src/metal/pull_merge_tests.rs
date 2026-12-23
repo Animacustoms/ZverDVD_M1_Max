@@ -732,6 +732,7 @@ fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
         ("a branch", test_programs::mesh_branching_past_the_primitive, None),
         ("a guard", test_programs::mesh_guarding_the_primitive, None),
         ("either side", test_programs::mesh_with_a_primitive_on_either_side, Some([2, 1])),
+        ("a far branch", test_programs::mesh_branching_far_past_the_primitive, None),
         ("after a loop", test_programs::mesh_looping_before_the_primitive, Some([1, 2])),
         ("in a loop", test_programs::mesh_looping_over_the_primitive, Some([1, 2])),
     ] {

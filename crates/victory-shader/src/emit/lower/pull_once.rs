@@ -26,6 +26,12 @@ thread_local! {
     pub(crate) static STORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// [`STORES`], for a scan of programs.
+#[cfg(test)]
+pub(crate) fn stores() -> usize {
+    STORES.get()
+}
+
 /// The word of a primitive that is culled.
 const CULLED: u32 = 1 << 31;
 
@@ -209,8 +215,9 @@ mod tests {
 
     /// The form binds what the plain one does, has its vertex program and is
     /// another program; it has one store of a primitive where the plain one
-    /// has one and one for each export, and one more only where the loop
-    /// limit can stop a lane before it. Without `mesh_pull`, or with
+    /// has one and one for each export, and more only where the loop limit
+    /// can stop a lane before it or ways past the last export meet others.
+    /// Without `mesh_pull`, or with
     /// `mesh_pull_cull`, the option does nothing.
     #[test]
     fn a_form_that_writes_once_binds_as_the_plain_one() {
@@ -220,6 +227,8 @@ mod tests {
             ("a branch", test_programs::mesh_branching_past_the_primitive, (2, 1)),
             ("a guard", test_programs::mesh_guarding_the_primitive, (2, 1)),
             ("either side", test_programs::mesh_with_a_primitive_on_either_side, (3, 1)),
+            // (On two edges and in the block between them.)
+            ("a far branch", test_programs::mesh_branching_far_past_the_primitive, (2, 3)),
             ("after a loop", test_programs::mesh_looping_before_the_primitive, (2, 2)),
             ("in a loop", test_programs::mesh_looping_over_the_primitive, (2, 1)),
         ] {

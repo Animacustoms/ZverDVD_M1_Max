@@ -62,6 +62,13 @@ pub fn mesh_with_a_primitive_on_either_side(z: f32, options: Options) -> Result<
     mesh_built(z, false, false, Primitive::EitherSide, options)
 }
 
+/// [`mesh_branching_past_the_primitive`], but the branch leads to a block that
+/// one after the export leads to too: a store past the last export is made on
+/// the ways there, not where they meet.
+pub fn mesh_branching_far_past_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::FarBranch, options)
+}
+
 /// [`mesh`] with a loop of three rounds before the primitive's export, whose
 /// last block always goes back (so the loop limit stops a lane there).
 pub fn mesh_looping_before_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
@@ -81,6 +88,7 @@ enum Primitive {
     Branch,
     Guard,
     EitherSide,
+    FarBranch,
     AfterLoop,
     InLoop,
 }
@@ -162,6 +170,17 @@ fn mesh_built(z: f32, shared: bool, halves: bool, primitive: Primitive, options:
             0x0010_0800,
             0xF800_0941, // exp prim v15, off, off, off done
             0x0000_000F,
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        ],
+        Primitive::FarBranch => &[
+            0x361E_0281, // as with a branch
+            0x7D84_1E80,
+            0xBE8C_3C6A,
+            0xBF88_0004, // s_cbranch_execz far past the export
+            PRIM[0],
+            PRIM[1],
+            0xBF88_0001, // s_cbranch_execz to the same place
+            0x7E1E_0280, // v_mov_b32 v15, 0
             0xBEFE_030C, // s_mov_b32 exec_lo, s12
         ],
         Primitive::AfterLoop => &[

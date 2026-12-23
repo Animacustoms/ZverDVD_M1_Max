@@ -50,6 +50,8 @@ pub(crate) mod uav_order;
 mod valu16;
 mod wide;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
+#[cfg(test)]
+pub(crate) use pull_once::stores as pull_once_stores;
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
