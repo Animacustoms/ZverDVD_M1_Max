@@ -9520,7 +9520,9 @@ static double fd_walk(int n, int mode, int measure)
 static const char *const FD_STEP[FD_STEPS] = {
     "nothing between", "barriers with none of a pass's work before", "named barriers with drawing before, not told or everything",
     "general barriers with the same", "other commands of the title's", "barriers that name a target of the passes" };
-enum { FD_TOLD_ALL = 1, FD_TOLD_NOT = 2, FD_TOLD_CLEARS = 4 };
+enum { FD_TOLD_ALL = 1, FD_TOLD_NOT = 2, FD_TOLD_CLEARS = 4, FD_TOLD_COPY = 8 };
+// The first step that lets another command of the title's stand between.
+#define FD_COMMAND 4
 static struct {
     // The spans' sums, ms: as now; by step; by step without encoders whose series reaches the list's start; at step 1
     // without encoders right after a pass of clears put off.
@@ -9530,11 +9532,17 @@ static struct {
     // `absent`: encoders with no timestamps, by kind (compute, render, blit).
     u64 n[FD_STEPS + 1], clears_n, untold_n, cbs, bad, absent[3];
     double ms[FD_STEPS + 1], clears_ms, untold_ms;
+    // Encoders with a copy of the title's behind their last dispatch (FD_TOLD_COPY), which no dispatch's word tells:
+    // held at the steps under FD_COMMAND in all the sums above. `loose`: the spans of those steps with them let go as
+    // their dispatches say; and those a step under FD_COMMAND would let go but for the copy.
+    double loose[FD_COMMAND], copy_ms;
+    u64 copy_n;
 } fc;
 // A title dispatch goes into the encoder `r`: what its word says.
 static void fd_told(struct gt_rec *r, u64 header)
 {
     const uint32_t steps = (uint32_t)(header >> 34) & 63, start = (uint32_t)(header >> 40) & 63;
+    r->told &= ~(uint32_t)FD_TOLD_COPY; // (Its word has the copies before it.)
     if (!(header >> 32 & 1)) { r->steps = 0; r->told = (r->told & ~1u) | FD_TOLD_NOT; return; }
     if (!(r->told & (FD_TOLD_ALL | FD_TOLD_NOT))) { r->told |= FD_TOLD_ALL; r->steps = steps; }
     else r->steps &= steps;
@@ -9542,12 +9550,14 @@ static void fd_told(struct gt_rec *r, u64 header)
     if (header >> 33 & 1) r->told |= FD_TOLD_CLEARS;
 }
 // The walk of mode 3 with the encoders `k` lets go (-1: none, FD_STEPS: every one); `own`: but those whose series
-// reaches the list's start; `past`: but those right after a pass of clears put off.
-static double fd_step(int n, int k, int own, int past)
+// reaches the list's start; `past`: but those right after a pass of clears put off; `loose`: with those that have a
+// copy behind their last dispatch.
+static int fd_held(const struct fd_enc *e, int k) { return k < FD_COMMAND && (e->told & FD_TOLD_COPY); }
+static double fd_step(int n, int k, int own, int past, int loose)
 {
     for (int i = 0; i < n; i++) {
         struct fd_enc *e = &fd_e[i];
-        e->let = k == FD_STEPS || (k >= 0 && (e->steps >> k & 1) && !(own && (e->start >> k & 1)) && !(past && (e->told & FD_TOLD_CLEARS)));
+        e->let = k == FD_STEPS || (k >= 0 && (e->steps >> k & 1) && (loose || !fd_held(e, k)) && !(own && (e->start >> k & 1)) && !(past && (e->told & FD_TOLD_CLEARS)));
     }
     return fd_walk(n, 3, 0);
 }
@@ -9556,16 +9566,24 @@ static void fd_causes(int n, double now, double all)
 {
     fc.cbs++; fc.now += now; fc.all += all;
     // (The two ends are the schedules there were before: with none let go as now, with every one direction 1.)
-    if (fabs(fd_step(n, -1, 0, 0) - now) > 1e-9 || fabs(fd_step(n, FD_STEPS, 0, 0) - all) > 1e-9) fc.bad++;
-    for (int k = 0; k < FD_STEPS; k++) { fc.step[k] += fd_step(n, k, 0, 0); fc.own[k] += fd_step(n, k, 1, 0); }
-    fc.no_clears += fd_step(n, 1, 0, 1);
+    if (fabs(fd_step(n, -1, 0, 0, 0) - now) > 1e-9 || fabs(fd_step(n, FD_STEPS, 0, 0, 0) - all) > 1e-9) fc.bad++;
+    int copies = 0, differ = 0;
+    for (int i = 0; i < n; i++) copies |= fd_e[i].kind == 0 && (fd_e[i].told & FD_TOLD_COPY);
+    for (int k = 0; k < FD_STEPS; k++) {
+        const double step = fd_step(n, k, 0, 0, 0);
+        fc.step[k] += step; fc.own[k] += fd_step(n, k, 1, 0, 0);
+        if (k < FD_COMMAND) { const double loose = fd_step(n, k, 0, 0, 1); fc.loose[k] += loose; differ |= fabs(loose - step) > 1e-9; }
+    }
+    if (differ && !copies) fc.bad++; // (With no such copy the two are the same schedule.)
+    fc.no_clears += fd_step(n, 1, 0, 1, 0);
     for (int i = 0, pass_since = 0; i < n; i++) {
         const struct fd_enc *e = &fd_e[i];
         if (!e->there) { fc.absent[e->kind < 3 ? e->kind : 2]++; if (e->kind == 1) pass_since = 1; continue; }
         if (e->kind == 1) { pass_since = 1; continue; }
         if (e->kind == 0 && e->title && pass_since) {
             int k = 0;
-            while (k < FD_STEPS && !(e->steps >> k & 1)) k++;
+            while (k < FD_STEPS && (!(e->steps >> k & 1) || fd_held(e, k))) k++;
+            if ((e->told & FD_TOLD_COPY) && (e->steps & ((1u << FD_COMMAND) - 1))) { fc.copy_n++; fc.copy_ms += e->d1; }
             fc.n[k]++; fc.ms[k] += e->d1;
             if (e->told & FD_TOLD_CLEARS) { fc.clears_n++; fc.clears_ms += e->d1; }
             if ((e->told & FD_TOLD_NOT) || !(e->told & FD_TOLD_ALL)) { fc.untold_n++; fc.untold_ms += e->d1; }
@@ -9586,13 +9604,16 @@ static void fd_causes_say(double f)
     }
     fprintf(stderr, "victory_metal: fence causes (VICTORY_METAL_FENCE_DEPS=causes, 5 s; by the model of \"fence deps\"): ms a frame the command "
             "buffers' spans (as now %.3f) would be shorter if title compute did not wait for the shading before it where what the title put "
-            "between is no more than: %s (in brackets what each adds: it goes by this order, another order would share it otherwise); every "
+            "between is no more than: %s (in brackets what each adds: it goes by this order, another order would share it otherwise); the "
+            "first four are without title compute encoders with a copy of the title's behind their last dispatch, a lower bound; with them as "
+            "their dispatches alone say, an upper one: %.3f, %.3f, %.3f, %.3f; such encoders %.1f, %.3f ms; every "
             "title compute encoder let go %.3f; of the second sum without encoders right after a pass of clears put off %.3f; title compute "
             "encoders with a pass before them that no step lets go %.1f a frame, %.3f ms of their own time, of those with a dispatch that says "
             "nothing of what is before it %.1f, %.3f ms; right after a pass of clears put off %.1f, %.3f ms; encoders with no timestamps, a frame: compute %.1f, passes %.1f (each is a pass "
             "to the compute after it here, not to \"fence deps\" of =count and =check), blits %.1f; command buffers %llu, of them with a "
-            "self-check that failed %llu (none let go as now, all let go as \"fence deps\" says; it must be 0)\n",
-            fc.now / f, by, (fc.now - fc.all) / f, (fc.now - fc.no_clears) / f, (double)fc.n[FD_STEPS] / f, fc.ms[FD_STEPS] / f,
+            "self-check that failed %llu (none let go as now, all let go as \"fence deps\" says, both bounds the same where there is no such copy; it must be 0)\n",
+            fc.now / f, by, (fc.now - fc.loose[0]) / f, (fc.now - fc.loose[1]) / f, (fc.now - fc.loose[2]) / f, (fc.now - fc.loose[3]) / f,
+            (double)fc.copy_n / f, fc.copy_ms / f, (fc.now - fc.all) / f, (fc.now - fc.no_clears) / f, (double)fc.n[FD_STEPS] / f, fc.ms[FD_STEPS] / f,
             (double)fc.untold_n / f, fc.untold_ms / f, (double)fc.clears_n / f, fc.clears_ms / f,
             (double)fc.absent[0] / f, (double)fc.absent[1] / f, (double)fc.absent[2] / f, fc.cbs, fc.bad);
     memset(&fc, 0, sizeof fc);
@@ -11264,6 +11285,8 @@ static NTSTATUS submit(void *p)
                     const u64 run = copy_run(w, a->words, at, &end, &dispatch);
                     if (run && (compute || dispatch)) {
                         COMPUTE
+                        // (VICTORY_METAL_FENCE_DEPS=causes: until a dispatch behind it tells of it.)
+                        if (fd_on() == 2 && gt_cur && gt_cur->kind == 0) gt_cur->told |= FD_TOLD_COPY;
                         if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         [compute setComputePipelineState:copy_pipeline()];
                         RESET_COMPUTE_CACHE();
