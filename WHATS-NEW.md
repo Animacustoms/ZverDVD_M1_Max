@@ -8,7 +8,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 - **The launcher has two profiles, Max and Pro**, and a performance test. Pro has run on an M1 Max only, not yet on a Mac with 16 GB.
 - **The speed set of 22 and 23 December is in the profile.** The largest part is `VICTORY_THREAD_PRIORITY=record_high`, the title's recording threads one step above our own pools: frame 59.0 → 53.2 ms in one Rush Hour run, by halves (it ended before the motorway). With it `VICTORY_HEAP_SYNC_TYPED=1` (frame −1.1 ms, 95 % between −2.3 and 0) and `VICTORY_SLEEP_ZERO_SKIP=2` (recording −0.6 ms, the frame within noise).
-- **Known:** on the motorway streaming reads take longer with the new thread priority. Three full runs with diagnostics on had pauses of the world of 0.1 to 0.7 s there; four clean runs had none longer than about 0.1 s by the scenario's clock. `VICTORY_THREAD_PRIORITY=record_all_pool` is the value of before, and **Pro** keeps it.
+- **Known:** on the motorway streaming reads take longer with the new thread priority. Three full runs with diagnostics on had pauses of the world of 0.1 to 0.7 s there; five clean runs had none longer than about 0.1 s by the scenario's clock. `VICTORY_THREAD_PRIORITY=record_all_pool` is the value of before, for a Mac with fewer performance cores where the world loads slowly. In **Pro** at 720p the new one gave 23.1 fps against 21.1.
 - **Rush Hour, VODKA's benchmark, is our standard from now on.** The README's frame rates come from it alone; what was measured before is kept there under *Earlier measurements*.
 
 ## Picture fixes to try (22 December 2026)

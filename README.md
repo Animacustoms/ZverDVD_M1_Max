@@ -35,9 +35,11 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 |---|---|---|---|---|---|---|---|---|
 | **Max, 1080p** | **19.4** | 50.9 ms | 12.9 fps | 21.6 fps | 21.3 fps | 17.3 fps | 48.0 ms | 0.14 % |
 | **Max, 720p** | **20.2** | 48.7 ms | 13.5 fps | 23.1 fps | 22.5 fps | 17.6 fps | 40.2 ms | 0.16 % |
-| **Pro, 720p** | **21.1** | 46.4 ms | 12.7 fps | 24.0 fps | 23.7 fps | 18.4 fps | 36.5 ms | 0.25 % |
+| **Pro, 720p** | **23.1** | 42.5 ms | 14.8 fps | 27.8 fps | 26.8 fps | 20.3 fps | 35.8 ms | 0.12 % |
 
-**All tests were run on a MacBook Pro with M1 Max and 32 GB.** No crash and no GPU error in any of these three runs.
+**All tests were run on a MacBook Pro with M1 Max and 32 GB**, with the thread priority switch `VICTORY_THREAD_PRIORITY=record_high`, which is in both profiles. It gave Pro 23.1 fps against 21.1 without it. The M1 Max has 8 performance cores; on a Mac with fewer the world may load more slowly with it. If you see that, set `VICTORY_THREAD_PRIORITY=record_all_pool`, the value of before.
+
+No crash and no GPU error in any of these three runs.
 
 **How it plays now** (M1 Max, Max profile):
 
@@ -154,7 +156,7 @@ The figures at the top are of this profile. There has been no long session with 
 | `VICTORY_XMEM_BATCH=1`, `VICTORY_XMEM_LEAN=1`, `VICTORY_XMEM_WRAPS=1`, `VICTORY_UNWRAP_BATCH=1`, `VICTORY_MIRROR_VIEW_NOLOCK=1` | The title's page mappings go in portions with fewer waits for locks; they work as one set | in the profile | the pauses of the world before the motorway were gone; on the motorway two runs with the set, without the arena, still had 7 and 8 (Rush Hour, 22 Dec) |
 | `VICTORY_HEAP_SYNC_CALLER=1`, `RAYON_NUM_THREADS=4` | The thread that asks for a heap sync does its share itself; four helper threads instead of one a core | in the profile | with four threads 62 to 73 ms a frame less waiting for a core, summed over the threads; the frame within noise (Rush Hour, 22 Dec) |
 | `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | in the profile | the frame within noise (Rush Hour, 22 Dec) |
-| `VICTORY_THREAD_PRIORITY=record_high` | The title's recording threads run one step above our own pools (40 on macOS, 36 before) | in the profile (`record_all_pool` in `zverdvd_eco`) | frame 59.0 → 53.2 ms (Rush Hour, A/B within one run that ended before the motorway, 22 Dec). Streaming reads on the motorway take longer with it: three full runs with diagnostics on had pauses of the world of 0.1 to 0.7 s there; four clean runs of 23 Dec had none longer than about 0.1 s by the scenario's clock |
+| `VICTORY_THREAD_PRIORITY=record_high` | The title's recording threads run one step above our own pools (40 on macOS, 36 before) | in the profile | frame 59.0 → 53.2 ms (Rush Hour, A/B within one run that ended before the motorway, 22 Dec); in Pro at 720p 21.1 → 23.1 fps (a run each, 23 Dec). Streaming reads on the motorway take longer with it: three full runs with diagnostics on had pauses of the world of 0.1 to 0.7 s there; five clean runs of 23 Dec had none longer than about 0.1 s by the scenario's clock |
 | `VICTORY_HEAP_SYNC_TYPED=1` | Typed buffer views are kept between frames where they can be, instead of being made again | in the profile | frame −1.1 ms, 95 % between −2.3 and 0 (Rush Hour, A/B within one run, 23 Dec); no difference from the usual way in a checked run |
 | `VICTORY_SLEEP_ZERO_SKIP=2` | Two `Sleep(0)` calls the title makes once a frame each return at once | in the profile | recording −0.6 ms, the frame within noise (Rush Hour, 22 Dec) |
 | **Upscaler and frame generation** | | | |

@@ -33,6 +33,3 @@ VICTORY_METAL_BUF_HEAP_MB=64
 VICTORY_SPILL_SHADERS=1
 # The title's hang watchdog is off: on a slow Mac the world may load for longer than it allows.
 VICTORY_NO_HANG_WATCHDOG=1
-# The title's recording threads stay level with our pools, not one step above them as in the main list: with fewer
-# cores the streaming's reads would wait longer behind them. Neither was measured on such a Mac.
-VICTORY_THREAD_PRIORITY=record_all_pool
