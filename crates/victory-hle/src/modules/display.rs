@@ -64,8 +64,8 @@ type This = *const Object;
 /// with the display's luminance in the title's three floats
 /// (`XDisplayHdrModeInfo`: least, most, most over the whole screen, in
 /// nits), where `victory_gpu::hdr::display_info` says HDR is on: the switch,
-/// a display with room above SDR white, no frame generation. Until the
-/// bridge's part is there it never says so, and the answer is 2 as before.
+/// an HDR display (by the Metal bridge), no frame generation. Elsewhere the
+/// answer is 2 as before.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some(nits) = victory_gpu::hdr::display_info() {
         if !info.is_null() {

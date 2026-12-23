@@ -1694,8 +1694,10 @@ static CGSize fit_layer(void)
 //
 // The screen is asked of NSScreen once, on the main thread. "Now" is 1.0 until a layer with extended range is on the
 // screen, so before that the possible room is taken, held to 1,000 nits (the system counts it over the dimmest SDR
-// white, 16x on an XDR panel, not over PQ's 203 nits), and the room in effect is held to 1,600. These nits are an
-// estimate: the system gives a ratio, not a luminance.
+// white, 16x on an XDR panel, not over PQ's 203 nits), and the room in effect is held to 1,600. A room in effect under
+// HDR_LEAST_ROOM is not taken either (ours): another HDR picture on the screen, or a room still growing, has it at 1.1
+// to 1.5, and the title, which is told once a run, would keep to 220 to 300 nits. These nits are an estimate: the
+// system gives a ratio, not a luminance.
 //
 // Ours: the screen asked is the one the title's window opens on, not the best of all: the first (the one with the menu
 // bar: `fit_to_client` in victory-hle takes the primary monitor's area), or the one VICTORY_WINDOW_SECONDARY names. And
@@ -1737,7 +1739,7 @@ static int hdr_screen_of(const CGRect *frames, int n, const char *secondary)
 static double hdr_told(double most, double now)
 {
     if (!(most >= HDR_LEAST_ROOM)) return 0.0;
-    return now > 1.0 ? fmin(now, 1600.0 / HDR_REFERENCE_WHITE) : fmin(most, 1000.0 / HDR_REFERENCE_WHITE);
+    return now >= HDR_LEAST_ROOM ? fmin(now, 1600.0 / HDR_REFERENCE_WHITE) : fmin(most, 1000.0 / HDR_REFERENCE_WHITE);
 }
 static double hdr_headroom(void)
 {

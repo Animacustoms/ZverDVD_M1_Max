@@ -139,6 +139,7 @@ fn hdr_is_decided_by_the_screen_the_window_opens_on() {
     };
     assert_eq!([told(1.0, 1.0), told(2.0, 1.0), told(2.0, 2.0), told(0.0, 0.0), told(f64::NAN, 1.0)], [0.; 5], "no HDR screen");
     assert_eq!([told(16.0, 1.0), told(16.0, 16.0), told(16.0, 3.2), told(5.0, 1.0), told(2.5, 1.0)], [1000., 1600., 650., 1000., 508.]);
+    assert_eq!([told(16.0, 1.2), told(16.0, 2.4)], [1000.; 2], "a room that is still growing, or another picture's, is not the screen's");
 }
 
 /// mac (`VICTORY_HDR=1` set for this test alone, by hand): what this Mac's
