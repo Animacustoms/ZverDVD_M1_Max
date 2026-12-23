@@ -1,10 +1,10 @@
 {
  "version": 3,
- "updated": "2026-12-22",
+ "updated": "2026-12-23",
  "provisional_note": {
-  "ru": "Каталог для v0.3.3. Набор ключей задаёт выбранный профиль, Max или Pro, — плоский список, который читают и скрипт запуска, и лаунчер (набор 22 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
-  "pt-BR": "Catálogo da v0.3.3. O conjunto de opções é o perfil escolhido, Max ou Pro — uma lista lida pelo script de execução e pelo launcher (conjunto de 22 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
-  "en-GB": "Catalogue for v0.3.3. The set of switches is the profile chosen, Max or Pro: a flat list which the launch script and the launcher both read (the set of 22 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
+  "ru": "Каталог для v0.4.0. Набор ключей задаёт выбранный профиль, Max или Pro, — плоский список, который читают и скрипт запуска, и лаунчер (набор 23 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.4.0. O conjunto de opções é o perfil escolhido, Max ou Pro — uma lista lida pelo script de execução e pelo launcher (conjunto de 23 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.4.0. The set of switches is the profile chosen, Max or Pro: a flat list which the launch script and the launcher both read (the set of 23 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {

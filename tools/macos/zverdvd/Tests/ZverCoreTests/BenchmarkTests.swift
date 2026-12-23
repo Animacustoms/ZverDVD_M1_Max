@@ -309,13 +309,13 @@ final class BenchmarkReportTests: XCTestCase {
         r.firstRun = true
         let mac = BenchmarkReport.Mac(model: "MacBook Pro", chip: "Apple M1 Max", memoryGiB: 32, system: "macOS 27.3")
         for lang in Lang.allCases {
-            let text = BenchmarkReport.text(r, mac: mac, profile: "Max", version: "0.3.3", own: 2, Loc(lang, resources: res))
+            let text = BenchmarkReport.text(r, mac: mac, profile: "Max", version: "0.4.0", own: 2, Loc(lang, resources: res))
             for word in [NSUserName(), NSFullUserName(), "/Users", "Z:\\", "bench.", "%@", "%d", "$@"] where !word.isEmpty {
                 XCTAssertFalse(text.contains(word), "\(lang.rawValue): \(word): \(text)")
             }
             XCTAssertTrue(text.contains("Apple M1 Max") && text.contains("1280x720") && text.contains("0123abcd"), text)
         }
-        let ru = BenchmarkReport.text(r, mac: mac, profile: "Max", version: "0.3.3", own: 0, Loc(.ru, resources: res))
+        let ru = BenchmarkReport.text(r, mac: mac, profile: "Max", version: "0.4.0", own: 0, Loc(.ru, resources: res))
         XCTAssertTrue(ru.contains("Худшие 5 секунд: 20,0 к/с"), ru)
         XCTAssertTrue(ru.contains("1 % низких: ≈18,2 к/с"), ru)
     }
