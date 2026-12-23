@@ -1,6 +1,6 @@
 # ZverDVD
 
-**Console runtime for Apple Silicon, tuned and measured on the MacBook Pro M1 Max.**
+**Console runtime for Apple Silicon. Made for M1 and M2, tuned on the MacBook Pro M1 Max with 32 GB.**
 
 > **A word from the author**
 >
@@ -33,15 +33,22 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 ---
 
-## What it does
+## Why ZverDVD
 
-- **Native Metal.** The console's GPU programs are translated to Metal, and mesh draws run as compute ahead of their pass, since the M1 has no mesh shading.
+- **Made for M1 and M2, tuned on the M1 Max with 32 GB.** These chips have no hardware ray tracing and no hardware mesh shading. The port is built around that: mesh draws run as compute ahead of their pass, and the ray chain's empty work is left out.
+- **Native Metal.** The console's GPU programs are translated to Metal and run on a graphics layer of our own.
+- **The full world, no freezes.** Streets, buildings and textures load in full, at top speed too.
+- **The picture comes first.** The Max profile does not trade the picture for frame rate. A lighter picture is a choice of its own: the Pro profile.
+- **DualSense done right.** Over USB or Bluetooth: adaptive triggers (including the throttle notch in vehicles), rumble with the DualSense motor curve, haptic feedback over USB, and PlayStation button pictures in the game.
+- **Measured, not promised.** Speed changes are checked by measurement, and frame rates come from one shared benchmark.
+- **Open source.** All of the code is here under the GPL, and what comes from other ports is credited.
+
+Also inside:
+
 - **MetalFX upscaler.** Apple's temporal upscaler in place of the title's own, with a sharpening pass.
 - **Frame generation.** One generated frame between two real ones, from the title's motion vectors (`mvfg`) or with Apple's frame interpolator (`metalfx`).
-- **DualSense.** PlayStation pads over USB or Bluetooth: adaptive triggers (including the throttle notch in vehicles), rumble with the DualSense motor curve, haptic feedback over USB, and PlayStation button pictures in the game.
 - **Screen effects on demand.** Vignette, dark screen edges, depth of field, heat haze and the aiming vignette can each be left out.
 - **Smoother fast turns.** The title's cap on camera turn between frames is removed, so the upscaler and the frame generator get true motion vectors.
-- **A memory leak found and fixed.** Shadow buffers of typed views that no slot used any more were never freed (about 50 MiB a minute while driving). `VICTORY_SHADOW_TYPED_EVICT` frees them: in a check run 1,321 of 1,415 were freed. It is now being checked in long drives.
 
 The patches of the game executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
 
