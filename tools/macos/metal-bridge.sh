@@ -9395,15 +9395,17 @@ static u64 gp_h[GP_MAX], gp_enc[GP_MAX], gp_calls[GP_MAX], gp_pchg[GP_MAX];
 static double gp_ms[GP_MAX];
 static int gp_n;
 // And render passes by the first render pipeline they set (a pass has many: its time goes to the first, as a
-// compute encoder's does), with the passes' vertex stage and fragment stage times apart (four samples an encoder): the 30
+// compute encoder's does), with the passes' vertex stage and fragment stage times apart (four samples an encoder): the GR_TOP
 // costliest every 5 s. `victory-gpu` logs each handle's shaders ("metal render pipeline").
 #define GR_MAX 1024
 static u64 gr_h[GR_MAX], gr_enc[GR_MAX], gr_calls[GR_MAX], gr_pchg[GR_MAX];
 static uint32_t gr_w[GR_MAX], gr_h_px[GR_MAX]; // the size of the first pass counted
 static double gr_ms[GR_MAX], gr_vms[GR_MAX], gr_fms[GR_MAX];
 static int gr_n;
-// How many of each the 5 s lines name (the rest are summed in a line of their own).
-#define GP_TOP 30
+// How many of each the 5 s lines name (the rest are summed in a line of their own): of the compute pipelines all the
+// table holds, as in the runs of 23 December 5 ms a frame of compute lay in those past the 30 costliest.
+#define GP_TOP GP_MAX
+#define GR_TOP 30
 // Four samples an encoder (`GT_AT`): its start and end, and for a render pass (start of its vertex stage, end of its
 // fragment stage) also the end of its vertex stage and the start of its fragment stage, so a pass's time splits
 // into its geometry (vertex, or object and mesh stages as far as the GPU counts them there), the wait between the
@@ -10263,7 +10265,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
         }
         gp_n = 0;
         if (gt.last_ns && gr_n) {
-            for (int r = 0; r < GP_TOP; r++) {
+            for (int r = 0; r < GR_TOP; r++) {
                 int best = -1;
                 for (int j = 0; j < gr_n; j++) if (gr_ms[j] > 0 && (best < 0 || gr_ms[j] > gr_ms[best])) best = j;
                 if (best < 0) break;
