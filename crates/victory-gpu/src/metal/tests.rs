@@ -404,9 +404,18 @@ fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
 /// clear alone, which has no timestamps here, and such a dispatch: both are
 /// let go, so 5.0 at the first step and not 3.0, and one pass a command
 /// buffer has no timestamps.
+///
+/// Then copies of the title's (with `VICTORY_METAL_COPIES_IN_COMPUTE=1`):
+/// 10. as the first, then a copy in the same encoder: let go from "other
+///     commands" on, and one of the encoders the upper bounds have besides;
+/// 11. a copy, then a dispatch told so (let go from "other commands" on);
+/// 12. a copy alone, with no compute beside it: a blit encoder.
+///
+/// So 2.0 at "other commands", and 1.0 encoders with a copy behind their
+/// last dispatch; the upper bounds are over the first four sums.
 #[cfg(victory_dxc_metal)]
 #[test]
-#[ignore = "11 seconds, read by eye; needs VICTORY_METAL_FENCE_DEPS=causes VICTORY_METAL_RR_FRAG_WAIT=3 VICTORY_METAL_GPU_TIMES=1; alone, with --nocapture"]
+#[ignore = "11 seconds, read by eye; needs VICTORY_METAL_FENCE_DEPS=causes VICTORY_METAL_RR_FRAG_WAIT=3 VICTORY_METAL_GPU_TIMES=1 VICTORY_METAL_COPIES_IN_COMPUTE=1; alone, with --nocapture"]
 fn the_fence_causes_line_at_set_bits() {
     use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let name = "the_fence_causes_line_at_set_bits";
@@ -447,7 +456,7 @@ fn the_fence_causes_line_at_set_bits() {
         unsafe { m.bridge.call(Call::Present, &mut shown) };
         let mut s = Stream::default();
         let arguments = w.gpu.to_le_bytes();
-        for case in 0..10 {
+        for case in 0..13 {
             let clear = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
             s.pass(&[(clear, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
             // (9: the pass of a clear alone.)
@@ -467,14 +476,22 @@ fn the_fence_causes_line_at_set_bits() {
                 3 => &[told(0b11_1111) | 0b11_1111 << Stream::RUN_START_SHIFT],
                 4 => &[told(0b11_1111) | Stream::RUN_AFTER_CLEARS_BIT],
                 5 => &[told(0b11_1111), told(0b11_1000)],
+                10 => &[told(0b11_1111)],
+                11 => &[told(0b11_0000)],
                 _ => &[],
             };
+            if matches!(case, 11 | 12) {
+                s.copy((w.handle, 0x9000), (w.handle, 0xa000), 64);
+            }
             for &bits in dispatches {
                 s.run_bits(bits);
                 s.dispatch(p.handle, p.threads, (0, 0), &arguments, [64, 1, 1]);
             }
             if case == 6 {
                 s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+            }
+            if case == 10 {
+                s.copy((w.handle, 0x9000), (w.handle, 0xa000), 64);
             }
             if case == 7 {
                 s.run_bits(told(0b11_1110));
