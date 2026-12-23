@@ -81,25 +81,24 @@ struct MainView: View {
                 Text(model.isEco ? t("main.resolution.note.eco", model.effectiveOutput, model.ecoRender ?? "?")
                     : t(model.resolution == "720p" ? "main.resolution.note.720" : "main.resolution.note.1080"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(t("main.profile.note", model.profile, model.scriptValues.count))
+                Text(t("main.profile.note", ScriptProfile.title(model.profile), model.scriptValues.count))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// zverdvd or zverdvd_eco: zverdvd until the other is chosen, on every Mac. One with 16 GB or less is told of
-    /// zverdvd_eco; nothing is switched for it.
+    /// Max (zverdvd) or Pro (zverdvd_eco), with the description of the one chosen under it: Max until the other is
+    /// chosen, on every Mac. One with 16 GB or less is told of Pro; nothing is switched for it.
     @ViewBuilder
     private func profileChoice(_ t: Loc) -> some View {
         Picker(t("main.profile"), selection: Binding(get: { model.profile }, set: { model.settings.profile = $0 })) {
-            Text("ZverDVD").tag(ScriptProfile.name)
-            Text("ZverDVD Eco").tag(ScriptProfile.ecoName)
+            ForEach(ScriptProfile.names, id: \.self) { Text(ScriptProfile.title($0)).tag($0) }
         }
         .pickerStyle(.segmented)
         .frame(width: 300)
         .help(t("main.profile.help"))
-        Text(t("main.profile.eco"))
+        Text(t(ScriptProfile.aboutKey(model.profile)))
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         if !model.isEco, ScriptProfile.suggestsEco(memory: model.mac.memoryBytes) {
             Text(t("main.profile.suggest", Int(model.mac.memoryBytes / 1_073_741_824)))
@@ -110,7 +109,7 @@ struct MainView: View {
     /// What the script sets by itself on this Mac: the profile's list (the file the script reads) and the
     /// script's rules, every switch with its value, to be seen. A test compares it with a dry run of the script.
     private func profileBox(_ t: Loc) -> some View {
-        GroupBox(t("main.profile.title", model.profile, model.scriptValues.count)) {
+        GroupBox(t("main.profile.title", ScriptProfile.title(model.profile), model.scriptValues.count)) {
             ScrollView {
                 Text(model.scriptValues.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n"))
                     .font(.system(.caption2, design: .monospaced))

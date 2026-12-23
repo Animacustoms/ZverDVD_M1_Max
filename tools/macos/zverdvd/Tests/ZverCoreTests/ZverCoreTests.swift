@@ -179,6 +179,49 @@ final class LanguageTests: XCTestCase {
         XCTAssertEqual(ru("mac.cpu", 10, 8, 2), "CPU 10 ядер (8 произв. + 2 энергоэфф.)")
     }
 
+    /// The two profiles in the window: each has a name and a description of its own in every language, and the
+    /// text changes with the choice, both ways.
+    func testTheProfilesHaveNamesAndDescriptionsOfTheirOwn() throws {
+        let res = try XCTUnwrap(compiledStrings, "xcstringstool not available")
+        XCTAssertEqual(ScriptProfile.names.map(ScriptProfile.title), ["Max", "Pro"])
+        XCTAssertEqual(ScriptProfile.title(Settings().profile), "Max")
+        for lang in Lang.allCases {
+            let t = Loc(lang, resources: res)
+            var s = Settings()
+            let about = { (s: Settings) in t(ScriptProfile.aboutKey(s.profile)) }
+            let max = about(s)
+            s.profile = ScriptProfile.ecoName
+            let pro = about(s)
+            XCTAssertNotEqual(max, pro, lang.rawValue)
+            for text in [max, pro] { XCTAssertFalse(text.contains("main.profile"), "\(lang.rawValue): no text: \(text)") }
+            s.profile = ScriptProfile.name
+            XCTAssertEqual(about(s), max, lang.rawValue)
+        }
+        let en = Loc(.enGB, resources: res)
+        XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.name)), "For Max chips. Full picture.")
+        XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
+                       "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution.")
+        let ru = Loc(.ru, resources: res)
+        XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.name)), "Для чипов Max. Полная картинка.")
+        XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
+                       "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже.")
+    }
+
+    /// The profiles' working names (the script's and the files') are in no text of the window or the catalogue.
+    func testNoWorkingNameIsShown() throws {
+        for file in ["Localizable.xcstrings", "flags.json"] {
+            var texts: [String] = []
+            func walk(_ o: Any) {
+                if let d = o as? [String: Any] { d.values.forEach(walk) }
+                if let a = o as? [Any] { a.forEach(walk) }
+                if let s = o as? String { texts.append(s) }
+            }
+            walk(try JSONSerialization.jsonObject(with: Data(contentsOf: launcher.appendingPathComponent(file))))
+            XCTAssertGreaterThan(texts.count, 100)
+            for s in texts { XCTAssertNil(s.firstMatch(of: #/zverdvd|\bEco\b/#), "\(file): \(s)") }
+        }
+    }
+
     /// British spelling in en-GB.
     func testBritishSpelling() throws {
         var en: [String] = []
@@ -441,7 +484,8 @@ final class ScriptProfileTests: XCTestCase {
         }
     }
 
-    /// Eco is spoken of on a Mac with 16 GB or less, and on no other; an older checkout has no Eco to choose.
+    /// zverdvd_eco (Pro in the window) is spoken of on a Mac with 16 GB or less, and on no other; an older
+    /// checkout has none to choose.
     func testEcoIsOfferedByMemory() throws {
         for (gib, said) in [(0, false), (8, true), (16, true), (18, false), (24, false), (32, false)] as [(UInt64, Bool)] {
             XCTAssertEqual(ScriptProfile.suggestsEco(memory: gib * 1_073_741_824), said, "\(gib) GB")

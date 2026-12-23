@@ -19,6 +19,12 @@ public struct ScriptProfile: Sendable, Equatable {
     /// The second one's: for Macs with 16 GB, with a simpler picture.
     public static let ecoName = "zverdvd_eco"
     public static let names = [name, ecoName]
+
+    /// What a profile is called in the window, in every language: by Apple's chips it is for. The names above are
+    /// the script's and the files', and are not shown (but in the command, which has to be the one that runs).
+    public static func title(_ name: String) -> String { name == ecoName ? "Pro" : "Max" }
+    /// The key of its description in Localizable.xcstrings: one of its own for each.
+    public static func aboutKey(_ name: String) -> String { name == ecoName ? "main.profile.about.pro" : "main.profile.about.max" }
     /// The list's file, from the repository's root.
     public static let listPath = "tools/macos/profile-zverdvd.txt"
     /// The lines zverdvd_eco has over it.

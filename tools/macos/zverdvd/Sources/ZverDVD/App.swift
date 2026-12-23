@@ -137,12 +137,14 @@ enum Snapshot {
         // The second profile chosen, with what Copy the command gives for it.
         var plain = ZverCore.Settings()
         plain.repoRoot = model.settings.repoRoot
-        plain.language = Lang.ru.rawValue
         model.settings = plain
         model.settings.profile = ScriptProfile.ecoName
-        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_eco.png")
-        try? (model.command + "\n").write(toFile: dir + "/command-eco.txt", atomically: true, encoding: .utf8)
-        written.append("main_ru_eco")
+        for lang in Lang.allCases {
+            model.settings.language = lang.rawValue
+            render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_pro.png")
+            written.append("main_\(lang.rawValue)_pro")
+        }
+        try? (model.command + "\n").write(toFile: dir + "/command-pro.txt", atomically: true, encoding: .utf8)
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)
     }
