@@ -190,6 +190,11 @@ pub(crate) struct Segment {
     pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
     /// mac (`VICTORY_WIRE_OVERLAY`): it ends with an upscale; the wires kept so far are drawn over its output.
     pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
+    /// mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; empty without it): what it recorded, for
+    /// `crate::metal::barrier_journal`, and the `ExecuteCommandLists` and queue that submit it.
+    pub(crate) journal: Vec<crate::metal::barrier_journal::Event>,
+    pub(crate) call: std::sync::atomic::AtomicU64,
+    pub(crate) queue: std::sync::atomic::AtomicUsize,
 }
 
 impl Segment {
@@ -1387,18 +1392,30 @@ impl Recording {
     /// the title's may come between the two.
     fn fence_clear(&mut self, resource: This) {
         if crate::metal::fence_causes::on() {
-            self.fence_causes.clear((resource as usize, fence_place(resource as usize)));
+            let target = (resource as usize, fence_place(resource as usize));
+            self.fence_causes.clear(target);
+            self.current.journal.push(crate::metal::barrier_journal::Event::Drawn(vec![target]));
         }
     }
 
     /// `VICTORY_METAL_FENCE_DEPS=causes` (log only; one load without it):
     /// the title's dispatch recorded next says in its word what stands
     /// between it and the passes before it.
-    fn fence_dispatch(&mut self) {
+    fn fence_dispatch(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         if crate::metal::fence_causes::on() {
             let bits = self.fence_causes.dispatch();
             self.current.stream.run_bits(bits);
+            self.current.journal.push(crate::metal::barrier_journal::Event::Dispatch { writes: fence_writes_buffers(p) });
         }
+    }
+
+    /// `VICTORY_METAL_FENCE_DEPS=causes` (log only, called with it alone):
+    /// a barrier call's records, each with where its resource is, for
+    /// `crate::metal::barrier_journal`.
+    fn journal_barrier(&mut self, records: impl Iterator<Item = crate::barrier_classes::Raw>) {
+        let records = records.map(|r| (r, if r.resource == 0 { Default::default() } else { fence_place(r.resource) })).collect::<Vec<_>>();
+        crate::metal::barrier_journal::colours_named(&records);
+        self.current.journal.push(crate::metal::barrier_journal::Event::Barrier(records));
     }
 
     /// One clear in passes of its own (a layered target's, or a 3D
@@ -2368,7 +2385,14 @@ impl Recording {
         // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): the same, for the causes.
         if crate::metal::fence_causes::on() {
             let targets = self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
-            self.fence_causes.pass(targets.map(|res| (res as usize, fence_place(res as usize))));
+            let targets: Vec<(usize, crate::metal::fence_deps::Place)> = targets.map(|res| (res as usize, fence_place(res as usize))).collect();
+            self.fence_causes.pass(targets.iter().copied());
+            self.current.journal.push(crate::metal::barrier_journal::Event::Drawn(targets));
+            for c in self.colors.iter().flatten() {
+                if let Some(t) = crate::metal::texture::texture(c.resource) {
+                    crate::metal::barrier_journal::colour_drawn(&t);
+                }
+            }
         }
         self.current.stream.pass(
             &colors,
@@ -2587,6 +2611,10 @@ impl Recording {
             // programs the series' draws run (`crate::metal::fence_deps`).
             if crate::metal::fence_deps::check() {
                 self.fence_runs.drawn(fence_draw_signs(p));
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): the same, for the journal.
+            if crate::metal::fence_causes::on() {
+                self.current.journal.push(crate::metal::barrier_journal::Event::Signs(fence_draw_signs(p)));
             }
         }
         let r = p.raster;
@@ -3513,7 +3541,7 @@ impl Recording {
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
-        r.fence_dispatch();
+        r.fence_dispatch(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -3656,6 +3684,8 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
                 records[0][crate::barrier_classes::Before::Unknown as usize] = named.len() as u32;
                 records[1][crate::barrier_classes::Before::Unknown as usize] = u32::from(global_barrier);
                 r.fence_causes.barrier(&named, &records, fence_place);
+                let general = global_barrier.then_some(0);
+                r.journal_barrier(named.iter().copied().chain(general).map(|resource| crate::barrier_classes::Raw { resource, ..Default::default() }));
             }
         }
         r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
@@ -3698,6 +3728,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if causes {
                 let named: Vec<usize> = call.named.iter().map(|&res| res as usize).collect();
                 r.fence_causes.barrier(&named, &call.before, fence_place);
+                r.journal_barrier(call.raw.iter().copied());
             }
         });
     } else if by_runs {
@@ -3708,7 +3739,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // (No groups: nothing is told.)
         let mut records = crate::barrier_classes::Records::default();
         records[1][crate::barrier_classes::Before::Unknown as usize] = 1;
-        with_state(this, |r| r.fence_causes.barrier(&[], &records, fence_place));
+        with_state(this, |r| {
+            r.fence_causes.barrier(&[], &records, fence_place);
+            r.journal_barrier([crate::barrier_classes::Raw::default()].into_iter());
+        });
     }
     barrier_for(this, 0, std::ptr::null(), true);
 }
@@ -3730,7 +3764,10 @@ fn fence_command(this: This, slot: u16) {
         with_state(this, |r| r.fence_runs.command(slot));
     }
     if crate::metal::fence_causes::on() {
-        with_state(this, |r| r.fence_causes.command());
+        with_state(this, |r| {
+            r.fence_causes.command();
+            r.current.journal.push(crate::metal::barrier_journal::Event::Command);
+        });
     }
 }
 
@@ -3977,7 +4014,7 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
-            self.fence_dispatch();
+            self.fence_dispatch(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
