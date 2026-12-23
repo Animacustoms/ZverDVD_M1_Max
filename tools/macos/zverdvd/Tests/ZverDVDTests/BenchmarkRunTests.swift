@@ -116,6 +116,26 @@ final class BenchmarkRunTests: XCTestCase {
         XCTAssertFalse(needsSave)
     }
 
+    /// A run that broke off after the scene began is to be tried again; the save is not at fault, nor spoken of.
+    func testABrokenSceneAsksForAnotherTryNotForASave() throws {
+        for f in [BenchmarkFailure.scenario("rush: failed off the route"), .stalled, .gameEnded(1)] {
+            run.show(.failure(f))
+            guard case .failed(let title, let why, let needsSave) = run.phase else { return XCTFail("\(run.phase)") }
+            XCTAssertEqual(title, model.t("bench.no_result"))
+            XCTAssertFalse(needsSave, "\(f)")
+            XCTAssertFalse(why.isEmpty)
+        }
+        // Its texts, in every language, ask for another try.
+        let catalog = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Localizable.xcstrings")
+        let strings = (try JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])?["strings"] as? [String: Any]
+        for key in ["bench.fail.scenario", "bench.fail.stalled", "bench.fail.ended"] {
+            let said = (strings?[key] as? [String: Any])?["localizations"] as? [String: [String: [String: String]]]
+            for (lang, again) in [("en-GB", "ry once more"), ("ru", "опробуйте ещё раз"), ("pt-BR", "ente mais uma vez")] {
+                XCTAssertTrue(said?[lang]?["stringUnit"]?["value"]?.contains(again) ?? false, "\(key) \(lang)")
+            }
+        }
+    }
+
     /// Stopped by the person; and while a game still runs the copy stays, for the next test to remove.
     func testStoppedByHandWithTheGameStillClosing() throws {
         try script(head, after: "exec sleep 60")

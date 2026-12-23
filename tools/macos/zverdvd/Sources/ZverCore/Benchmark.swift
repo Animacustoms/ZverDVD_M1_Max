@@ -7,6 +7,9 @@ public enum Benchmark {
     public static let switches: [(String, String)] = [
         ("VICTORY_RUSH", "1"), ("VICTORY_RUSH_EXIT", "1"), ("VICTORY_RUSH_SETTLE", "15"), ("VICTORY_RUSH_CLOCK", "game"),
         ("VICTORY_RUSH_PRESS_HOLD", "1"), ("VICTORY_EXIT_BY_HOST", "1"),
+        // The first screens are passed by what they show: the profile's presses at 20, 30 and 40 s come before
+        // those screens do on a slow start, and the run then stands there.
+        ("VICTORY_KEYS", "menu:Enter"),
     ]
 
     /// The variables of a benchmark run: those of an ordinary one (`base`), on the copy (`data`, as Wine sees it).
@@ -15,8 +18,6 @@ public enum Benchmark {
         for (k, v) in switches { env[k] = v }
         env["VICTORY_DATA_DIR"] = data
         env["FORJA_TAG"] = "benchmark"
-        // (Turned off by hand, the presses that pass the first screens would leave the run standing there.)
-        if env["VICTORY_KEYS"] == "" { env["VICTORY_KEYS"] = nil }
         return env.sorted { $0.key < $1.key }
     }
 

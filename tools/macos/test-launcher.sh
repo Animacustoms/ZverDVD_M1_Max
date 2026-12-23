@@ -84,6 +84,10 @@ run "zverdvd_eco: a share of the 1080p output" 0 "VICTORY_FFX_SCALE=0.533334" ""
 run "zverdvd_eco: half of the 720p output" 0 "VICTORY_FFX_SCALE=0.5" "VICTORY_FFX_SCALE=0.53" VICTORY_OUTPUT=1280x720
 run "zverdvd_eco: a share from outside wins at 720p" 0 "VICTORY_FFX_SCALE=0.6" "VICTORY_FFX_SCALE=0.5" VICTORY_OUTPUT=1280x720 VICTORY_FFX_SCALE=0.6
 PROFILE=zverdvd
+# The performance test's keys (ZverDVD's Benchmark.switches): the start screens' rule alone, no timed press beside it.
+run "the test's keys take the place of the profile's" 0 "VICTORY_KEYS=menu:Enter" "20:Enter" VICTORY_KEYS=menu:Enter VICTORY_RUSH=1
+PROFILE=zverdvd_eco run "zverdvd_eco: the test's keys as well" 0 "VICTORY_KEYS=menu:Enter" "20:Enter" VICTORY_KEYS=menu:Enter VICTORY_RUSH=1
+PROFILE=zverdvd
 run "zverdvd: nothing of zverdvd_eco's" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_LOD_SCALE"
 # Two profiles: the four of before are refused with words that say so, before anything else is looked at.
 for old in recomendado balanceado baja ultra-calidad; do

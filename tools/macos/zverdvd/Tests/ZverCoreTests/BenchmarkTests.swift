@@ -169,7 +169,7 @@ final class BenchmarkWatchTests: XCTestCase {
             [("VICTORY_DATA_DIR", "Z:\\own"), ("VICTORY_RUSH", "0"), ("VICTORY_KEYS", ""), ("VICTORY_OUTPUT", "1280x720")], data: "Z:\\copy"))
         XCTAssertEqual(env["VICTORY_DATA_DIR"], "Z:\\copy")
         XCTAssertEqual(env["VICTORY_OUTPUT"], "1280x720")
-        XCTAssertNil(env["VICTORY_KEYS"])
+        XCTAssertEqual(env["VICTORY_KEYS"], "menu:Enter")
         for (k, v) in Benchmark.switches { XCTAssertEqual(env[k], v) }
     }
 }

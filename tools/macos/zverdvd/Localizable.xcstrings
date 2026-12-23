@@ -375,19 +375,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "The game closed before the end of the test (code %d). The log says more."
+            "value": "The game closed before the end of the test (code %d). Try once more. The log says more."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O jogo fechou antes do fim do teste (código %d). O log diz mais."
+            "value": "O jogo fechou antes do fim do teste (código %d). Tente mais uma vez. O log diz mais."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Игра закрылась раньше конца теста (код %d). Подробности в логе."
+            "value": "Игра закрылась раньше конца теста (код %d). Попробуйте ещё раз. Подробности в логе."
           }
         }
       }
