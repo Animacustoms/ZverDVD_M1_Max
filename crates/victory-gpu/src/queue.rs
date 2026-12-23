@@ -803,8 +803,9 @@ fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -
 }
 
 /// Logs what the title presents whenever it changes: each plane's
-/// resources as (width, height, host format) (#15: the first plane held a
-/// black 1920x1080 texture while a larger render target held the picture).
+/// resources as (width, height, host format; with Metal the title's own
+/// format number) (#15: the first plane held a black 1920x1080 texture while
+/// a larger render target held the picture).
 #[cfg(windows)]
 fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     use std::sync::Mutex;
