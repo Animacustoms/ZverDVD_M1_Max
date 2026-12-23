@@ -671,6 +671,16 @@ pub(crate) fn ab_second() -> Option<Second> {
     })
 }
 
+/// mac: `VICTORY_METAL_PULL_REPEATS=1` or `2` (off by default; log only): the
+/// bridge counts the pulled draws that prepare what the frame has already
+/// (`pull_repeats` in tools/macos/metal-bridge.sh, which reads the switch
+/// itself); here the pull variants are given the names it tells them by.
+#[cfg(windows)]
+pub(crate) fn pull_repeats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PULL_REPEATS").is_ok_and(|v| v == "1" || v == "2"))
+}
+
 /// mac: `VICTORY_METAL_RECT_VERTEX=1` (off by default; G1 of the 17 December
 /// plan): rectangle lists whose vertex program allows it (the tiled lighting's
 /// and weathering's) are drawn as triangle lists by a vertex program that

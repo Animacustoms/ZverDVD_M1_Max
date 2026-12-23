@@ -621,6 +621,21 @@ pub(crate) struct PullPipeline {
     /// without the halves (the variant is then the lean one itself, where
     /// there is one) and where the lean one is not made.
     pub(crate) lean: Option<Box<PullPipeline>>,
+    /// `VICTORY_METAL_PULL_REPEATS` ([`pull_names`]): a hash of the mesh
+    /// program and one of its compute form; zeros without the switch.
+    pub(crate) names: (u64, u64),
+}
+
+/// `VICTORY_METAL_PULL_REPEATS` (log only; the bridge counts): what tells
+/// mesh program `ms` from another, whatever form it runs as, and its compute
+/// form `pulled` from another: two pipelines whose pixel programs read the
+/// same channels have a form each with the same code, and so the same name.
+fn pull_names(ms: &Shader, pulled: &super::Pulled) -> (u64, u64) {
+    if !crate::mac_switches::pull_repeats() {
+        return (0, 0);
+    }
+    let program = ms.full_hash.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b));
+    (program, pulled.compute.translated().map_or(0, |t| bridge_fnv(&t.host.dxil)))
 }
 
 impl Drop for PullPipeline {
@@ -940,7 +955,8 @@ impl PullPipeline {
         note_graphics(shaders, render, "mesh pull", false);
         // mac (`VICTORY_METAL_NOBOUNDS_PS`): its second without the pixel program's bounds checks.
         pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
-        let mut made = PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, lean: None };
+        let names = pull_names(ms, &pulled);
+        let mut made = PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, lean: None, names };
         // The lean variant beside the plain one, for the lists of half B.
         if let Some(lean) = lean.filter(|_| halves) {
             let beside = || -> Result<PullPipeline, String> {
@@ -953,7 +969,8 @@ impl PullPipeline {
                 let render = m.render_pipeline(Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]).map_err(|e| e.to_string())?.handle;
                 note_graphics(shaders, render, "mesh pull (lean)", false);
                 pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
-                Ok(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(lean.stride), merged: None, user, lean: None })
+                let names = pull_names(ms, &lean);
+                Ok(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(lean.stride), merged: None, user, lean: None, names })
             };
             match beside() {
                 Ok(lean) => made.lean = Some(Box::new(lean)),

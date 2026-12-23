@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 39
+#define ABI 40
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5919,7 +5919,8 @@ enum {
                      // sampler heap, the byte offsets of the record's and of the scratch ring's address, the compute
                      // pipeline, the bytes of a vertex in the ring, threads x y z, the compute pipeline for a run of
                      // such draws (VICTORY_METAL_PULL_MERGE; 0: none), where the arguments hold the user data (bytes
-                     // in, dwords)
+                     // in, dwords), then for VICTORY_METAL_PULL_REPEATS (0 without it) a hash of the mesh program
+                     // and one of its compute form
     K_UPSCALE = 29,  // one upscaling by MetalFX (VICTORY_METAL_UPSCALER=metalfx): colour, depth, motion vector,
                      // exposure (0: none) and output textures, const_ptr, const_len (16 dwords: render w h,
                      // output w h, jitter x y, motion-vector scale x y, flags, pre-exposure, sharpening, the
@@ -7735,6 +7736,10 @@ static const char *PULL_SOURCE =
     "                      uint lane [[thread_index_in_threadgroup]]) {\n"
     "    threadgroup ulong sums[64];\n"
     "    threadgroup ulong run[3];\n"
+    // VICTORY_METAL_PULL_REPEATS=2: the header's units once this pass has its place, for dword 15 of its records.
+    "#ifdef PULL_UNITS\n"
+    "    threadgroup uint units_after;\n"
+    "#endif\n"
     "    const uint tiles = (p.jobs + 63u) / 64u;\n"
     "    const ulong limit = ulong(p.ring_bytes);\n"
     // 1: the pass's bytes, and its place.
@@ -7784,6 +7789,9 @@ static const char *PULL_SOURCE =
     "        }\n"
     "        atomic_store_explicit(&head.cursor, from + take, memory_order_relaxed);\n"
     "        atomic_fetch_add_explicit(&head.units, (take + 63u) / 64u, memory_order_relaxed);\n"
+    "#ifdef PULL_UNITS\n"
+    "        units_after = atomic_load_explicit(&head.units, memory_order_relaxed);\n"
+    "#endif\n"
     "        if (take > atomic_load_explicit(&head.pass_most, memory_order_relaxed)) atomic_store_explicit(&head.pass_most, take, memory_order_relaxed);\n"
     "        run[0] = 0ul;\n"
     "        run[1] = ulong(from);\n"
@@ -7850,6 +7858,9 @@ static const char *PULL_SOURCE =
     "        out[8] = slots * 3u; out[9] = out[5]; out[10] = indices_at / 4u; out[11] = 0u; out[12] = 0u;\n"
     // VICTORY_METAL_PULL_CULL=count: the byte in the ring of the cells the compute form counts in.
     "        out[14] = p.ring_bytes;\n"
+    "#ifdef PULL_UNITS\n"
+    "        out[15] = units_after;\n"
+    "#endif\n"
     "    }\n"
     "}\n"
     // VICTORY_METAL_PULL_MERGE, a thread group a run and a thread a draw: each draw's first group in the run's grid
@@ -7879,13 +7890,24 @@ static const char *PULL_SOURCE =
     "        g[0] = end; g[1] = end != 0u ? 1u : 0u; g[2] = g[1]; g[3] = 0u;\n"
     "    }\n"
     "}\n";
+static int pull_repeats(void);
+static MTLCompileOptions *pull_prep_options(void)
+{
+    MTLCompileOptions *co = mesh_n00_options();
+    if (pull_repeats() != 2) return co;
+    if (!co) co = [MTLCompileOptions new];
+    NSMutableDictionary *macros = [NSMutableDictionary dictionaryWithDictionary:co.preprocessorMacros ?: @{}];
+    macros[@"PULL_UNITS"] = @1;
+    co.preprocessorMacros = macros;
+    return co;
+}
 static id<MTLComputePipelineState> pull_prep_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:mesh_n00_options() error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:PULL_SOURCE] options:pull_prep_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"pull_prep"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "victory_metal: mesh pull: the prep compute did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -7914,7 +7936,9 @@ static id<MTLBuffer> pull_ring(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!pull_prep_pipeline()) return;
-        id<MTLBuffer> ring = lg_buffer(LG_RING, PULL_RING_BYTES, MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked);
+        // (VICTORY_METAL_PULL_REPEATS=2 reads vertices there.)
+        const MTLResourceOptions ring_kept = pull_repeats() == 2 ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        id<MTLBuffer> ring = lg_buffer(LG_RING, PULL_RING_BYTES, ring_kept | MTLResourceHazardTrackingModeUntracked);
         id<MTLBuffer> head = lg_buffer(LG_RING, 4 * PH_WORDS, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (!ring || !head) {
             fprintf(stderr, "victory_metal: mesh pull: NO %llu MiB SCRATCH RING: pulled draws draw nothing (run without VICTORY_METAL_MESH_PULL)\n", PULL_RING_BYTES >> 20);
@@ -7945,6 +7969,308 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
     if (kind == 0) { pull_kernel_ms += ms; pull_kernel_n++; }
     else if (kind == 1) { pull_pass_ms += ms; pull_pass_n++; if (vms >= 0) { pull_pass_vms += vms; pull_pass_fms += fms; } }
     os_unfair_lock_unlock(&pull_lock);
+}
+
+// VICTORY_METAL_PULL_REPEATS=1 or 2 (off by default; log only, with VICTORY_METAL_MESH_PULL=1): how many pulled draws
+// of a frame prepare what an earlier draw of the same frame prepared already, and what that is of the kernels' time.
+// The submitting thread notes a line a pulled draw (`pr_note`: a hash of its mesh program, heaps and root arguments,
+// its compute form, and how many of the title's dispatches, copies, clears and uploads were encoded before it); when
+// the command buffer is done, a queue of its own reads each draw's groups from the scratch, where `pull_prep` wrote
+// them (an indirect draw's too), and looks for an earlier draw in the frame's table (`pr_take`). So a draw of no group
+// neither is a repeat nor has any, and equal draws whose groups differ are none. In the order looked for:
+//   as it is: the same program, heaps, arguments, groups and compute form: that draw's vertices would do;
+//   another form: the same but for the compute form (VICTORY_METAL_PULL_LEAN makes one a set of channels read);
+//   other addresses: the same program, user data and groups, other root arguments: what the title may have copied to
+//   another address, and as well another model drawn with the same constants: at most so many.
+// The earlier draw is the last such one. In the same pass it is safe to use: a pass's kernels all run before it. In
+// an earlier pass: "nothing between" is no dispatch, copy, clear or upload of the title's encoded between the two;
+// otherwise the data may have changed, and the line says what was between. Not seen at all: what the title's own
+// threads write into memory, and what a pixel or mesh program writes.
+// The kernels' time (VICTORY_METAL_GPU_TIMES=1; with VICTORY_METAL_PULL_ONE_ENC the prep's is in it) is shared out in
+// each pass by vertices, and by bytes written: two estimates, neither knows how long a program is.
+// =2: a few of the "as it is" repeats a frame are compared vertex by vertex in the ring, which is then shared memory
+// and not private (so the kernels' time is not to be compared with other runs'); `pr_check`.
+static int pull_repeats(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_PULL_REPEATS");
+        on = v && (strcmp(v, "1") == 0 || strcmp(v, "2") == 0) ? v[0] - '0' : 0;
+        if (v && v[0] && !on && strcmp(v, "0")) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%s: unknown (1, 2), off\n", v);
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%d: pulled draws that prepare what the frame has already are counted%s\n", on,
+                        on == 2 ? "; =2: THE SCRATCH RING IS SHARED MEMORY: do not compare the kernels' time with other runs'" : "");
+    }
+    return on;
+}
+enum { PR_COMPUTE, PR_COPIES, PR_CLEARS, PR_UPLOADS, PR_EPOCHS };
+static uint32_t pr_epoch[PR_EPOCHS], pr_pass_no; // so far (under the submit lock)
+enum { PR_INDIRECT = 1, PR_OTHERS = 2, PR_CLEARING = 4 }; // the draw is indirect; its pass has other draws; clears a target
+struct pr_draw { u64 full, loose, form; uint32_t pass, out_off, threads, stride, flags, epoch[PR_EPOCHS]; int32_t enc; float ms; };
+enum { PR_AS_IS, PR_FORM, PR_ADDRESSES, PR_NEW, PR_CLASSES };
+enum { PR_SAME_PASS, PR_NOTHING, PR_ONE, PR_MORE_COMPUTE = PR_ONE + PR_EPOCHS, PR_MORE, PR_STATES }; // PR_ONE + k: epoch k alone
+struct pr_sum { u64 draws, indirect, groups, vertices; double by_vertices, by_bytes; };
+// What a comparison gave: the same, not, its place in the ring perhaps taken again, no budget left.
+enum { PR_SAME, PR_DIFFERS, PR_TAKEN, PR_BUDGET, PR_CHECKS };
+struct pr_counts {
+    struct pr_sum sum[PR_CLASSES][PR_STATES];
+    u64 frames, empty, bytes, passes, empty_passes, alone_passes, idle_passes, untimed, unplaced, late, most;
+    u64 check[2][PR_CHECKS], check_bytes, note_ns, take_ns, check_ns; // check[0]: repeats in the same pass, [1]: in another
+    double ms, empty_ms;
+};
+// The frame's draws by key (a place of another frame is free), used by `pr_queue` alone, as all below.
+enum { PR_PLACES = 1 << 15, PR_PLACES_MOST = PR_PLACES / 4 * 3, PR_KEYS = 3 };
+struct pr_place { u64 key, frame; uint32_t pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units; };
+static struct pr_place *pr_places;
+static struct pr_counts pr_now, pr_all;
+static u64 pr_frame, pr_used, pr_said_ns;
+static _Atomic u64 pr_note_ns;
+static dispatch_queue_t pr_queue(void)
+{
+    static dispatch_queue_t made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pr_places = calloc(PR_PLACES, sizeof *pr_places);
+        made = dispatch_queue_create("victory.pull-repeats", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    return made;
+}
+static u64 pr_mix(u64 h, const void *bytes, u64 n)
+{
+    const uint8_t *b = bytes;
+    while (n) {
+        u64 v = 0;
+        const u64 k = n < 8 ? n : 8;
+        memcpy(&v, b, k);
+        h = (h ^ v) * 0x9e3779b97f4a7c15ull;
+        h ^= h >> 32;
+        b += k; n -= k;
+    }
+    return h;
+}
+static u64 pr_mix2(u64 h, u64 a, u64 b) { const u64 v[2] = {a, b}; return pr_mix(h, v, sizeof v); }
+// One pulled draw's line (under the submit lock). `pa`: its K_PARGS operands; its record's and the ring's address are
+// still 0 in the arguments there.
+static struct pr_draw pr_note(const struct pull_draw *pd, int indirect, uint32_t flags)
+{
+    const u64 *pa = pd->pa;
+    const uint8_t *args = (const uint8_t *)(uintptr_t)pa[0];
+    struct pr_draw d = { .pass = pr_pass_no, .out_off = (uint32_t)pd->out_off, .threads = (uint32_t)(pa[8] * pa[9] * pa[10]),
+                         .stride = (uint32_t)pa[7], .flags = flags | (indirect ? PR_INDIRECT : 0), .enc = -1, .ms = -1 };
+    d.full = pr_mix(pr_mix(pr_mix2(1, pa[14], pa[1]), pa + 2, 16), args, pa[1]);
+    const u64 user = pa[12] <= pa[1] ? pa[12] : pa[1], user_bytes = 4 * pa[13] <= pa[1] - user ? 4 * pa[13] : pa[1] - user;
+    d.loose = pr_mix(pr_mix2(2, pa[14], pa[1]), args + user, user_bytes);
+    d.form = pr_mix2(3, pa[15], pd->mode); // (VICTORY_METAL_PULL_CULL: what a form leaves out goes by the draw's mode)
+    memcpy(d.epoch, pr_epoch, sizeof d.epoch);
+    return d;
+}
+// The place of `key` in the frame's table, or the free one where it would go.
+static struct pr_place *pr_find(u64 key)
+{
+    uint32_t i = (uint32_t)(key >> 49);
+    while (pr_places[i].frame == pr_frame && pr_places[i].key != key) i = (i + 1) & (PR_PLACES - 1);
+    return &pr_places[i];
+}
+// =2: whether what was written in the ring when its header counted `units` may have been written over since. The place
+// goes round, so it may once the bytes taken since come to the ring's size less what a wrap can skip (the largest pass)
+// and what a command buffer still running may have taken unseen (the most one took so far).
+static u64 pr_buffer_most;
+static int pr_taken_again(uint32_t units)
+{
+    const uint32_t now = ((volatile const uint32_t *)pull_head_buf.contents)[PH_UNITS];
+    return (u64)(uint32_t)(now - units) * 64 + ph_largest() + pr_buffer_most >= PULL_RING_BYTES;
+}
+// =2: at most so many repeats a frame are compared, in the same pass (a check of the check: they must be the same) and
+// in another, and so many bytes of the ring read for it.
+static const u64 PR_CHECK_PAIRS[2] = {4, 24}, PR_CHECK_BYTES = 4ull << 20;
+static u64 pr_pairs[2], pr_pairs_before[2], pr_checked[2], pr_frame_bytes;
+static int pr_check(const struct pr_place *was, const struct pr_place *is, u64 vertices, uint32_t stride)
+{
+    static uint64_t seen[1024];
+    const u64 bytes = 2 * vertices * (stride + 12);
+    if (vertices > 64 * 1024 || pr_frame_bytes + bytes > PR_CHECK_BYTES) return PR_BUDGET;
+    if (pr_taken_again(was->units)) return PR_TAKEN;
+    pr_frame_bytes += bytes;
+    pr_now.check_bytes += bytes;
+    memset(seen, 0, sizeof seen);
+    const uint8_t *ring = pull_ring_buf.contents;
+    const uint32_t *ia = (const uint32_t *)(const void *)(ring + was->indices_at), *ib = (const uint32_t *)(const void *)(ring + is->indices_at);
+    int same = 1;
+    // (By the indices: a vertex none names may never have been written.)
+    for (u64 i = 0; same && i < 3 * vertices; i++) {
+        const uint32_t a = ia[i] - was->first, b = ib[i] - is->first;
+        if (a != b) same = 0;
+        else if (a < vertices && !(seen[a >> 6] >> (a & 63) & 1)) {
+            seen[a >> 6] |= 1ull << (a & 63);
+            same = memcmp(ring + was->vertices_at + (u64)a * stride, ring + is->vertices_at + (u64)a * stride, stride) == 0;
+        }
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    return pr_taken_again(was->units) ? PR_TAKEN : same ? PR_SAME : PR_DIFFERS;
+}
+static void pr_say(void)
+{
+    static const char *const class_name[PR_CLASSES] = {"as it is", "another form", "other addresses", "not seen before"};
+    static const char *const state_name[PR_STATES] = {"same pass", "another pass, nothing between", "dispatches between", "copies between", "clears between",
+                                                      "uploads between", "several with dispatches", "several without"};
+    const u64 now = now_ns();
+    if (!pr_said_ns) pr_said_ns = now;
+    if (now - pr_said_ns < 5000000000ull) return;
+    pr_said_ns = now;
+    struct pr_counts *c = &pr_now;
+    c->note_ns = atomic_exchange(&pr_note_ns, 0);
+    const double f = c->frames ? (double)c->frames : 1.0;
+    char line[2400];
+    int n;
+    #define PR_ADD(...) do { if (n < (int)sizeof line - 1) n += snprintf(line + n, sizeof line - (size_t)n, __VA_ARGS__); } while (0)
+    struct pr_sum all = {0};
+    for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) {
+        all.draws += c->sum[k][s].draws; all.indirect += c->sum[k][s].indirect;
+        all.groups += c->sum[k][s].groups; all.vertices += c->sum[k][s].vertices;
+    }
+    n = 0;
+    PR_ADD("victory_metal: pull repeats (VICTORY_METAL_PULL_REPEATS=%d, 5 s, %llu frames; all a frame): pulled draws with groups %.0f (indirect %.0f), "
+           "empty %.0f; groups %.0f, vertices %.0f, %.1f MiB; kernels %.2f ms, of them in passes of empty draws alone %.2f; passes with pulled draws %.1f, "
+           "all of them empty %.1f, of those no other draw %.1f, and no clear %.1f; own cost: submitting thread %.3f ms, its own queue %.3f ms",
+           pull_repeats(), c->frames, (double)all.draws / f, (double)all.indirect / f, (double)c->empty / f, (double)all.groups / f, (double)all.vertices / f,
+           (double)c->bytes / f / 1048576.0, c->ms / f, c->empty_ms / f, (double)c->passes / f, (double)c->empty_passes / f, (double)c->alone_passes / f,
+           (double)c->idle_passes / f, (double)c->note_ns / f * 1e-6, (double)c->take_ns / f * 1e-6);
+    if (pull_repeats() == 2) PR_ADD(" (comparing %.3f ms of it)", (double)c->check_ns / f * 1e-6);
+    PR_ADD("; table: at most %llu of %d places, NO ROOM %llu draws; passes without a time %llu; command buffers out of order %llu",
+           c->most, PR_PLACES_MOST, c->unplaced, c->untimed, c->late);
+    fprintf(stderr, "%s\n", line);
+    for (int k = 0; k < PR_CLASSES; k++) {
+        int any = 0;
+        n = 0;
+        PR_ADD("victory_metal: pull repeats, %s (a frame: draws/indirect of them/groups/vertices/kernel ms by vertices/by bytes):", class_name[k]);
+        for (int s = 0; s < (k == PR_NEW ? 1 : PR_STATES); s++) {
+            const struct pr_sum *q = &c->sum[k][s];
+            if (!q->draws) continue; // (a line names only what came)
+            PR_ADD("%s%s %.1f/%.1f/%.0f/%.0f/%.2f/%.2f", any++ ? "; " : " ", k == PR_NEW ? "all" : state_name[s], (double)q->draws / f, (double)q->indirect / f,
+                   (double)q->groups / f, (double)q->vertices / f, q->by_vertices / f, q->by_bytes / f);
+        }
+        if (!any) PR_ADD(" none");
+        fprintf(stderr, "%s\n", line);
+    }
+    if (pull_repeats() == 2) {
+        n = 0;
+        PR_ADD("victory_metal: pull repeats, vertices compared (5 s; at most %llu MiB a frame read, %.2f read)", PR_CHECK_BYTES >> 20,
+               (double)c->check_bytes / f / 1048576.0);
+        for (int w = 0; w < 2; w++)
+            PR_ADD("; %s: the same %llu, DIFFERENT %llu, not compared: the ring's place perhaps taken again %llu, past the limit %llu",
+                   w ? "in another pass" : "in the same pass (must be the same)", c->check[w][PR_SAME], c->check[w][PR_DIFFERS], c->check[w][PR_TAKEN], c->check[w][PR_BUDGET]);
+        fprintf(stderr, "%s\n", line);
+    }
+    #undef PR_ADD
+    // (The tests' totals: whole numbers alone.)
+    for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) pr_all.sum[k][s].draws += c->sum[k][s].draws;
+    for (int w = 0; w < 2; w++) for (int q = 0; q < PR_CHECKS; q++) pr_all.check[w][q] += c->check[w][q];
+    pr_all.empty += c->empty; pr_all.passes += c->passes; pr_all.empty_passes += c->empty_passes; pr_all.alone_passes += c->alone_passes;
+    pr_all.idle_passes += c->idle_passes; pr_all.unplaced += c->unplaced;
+    memset(c, 0, sizeof *c);
+}
+// The draws of a command buffer that is done, in the order of their encoding (on `pr_queue`).
+static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *scratch)
+{
+    const u64 began = now_ns();
+    struct pr_counts *c = &pr_now;
+    if (!pr_places || frame < pr_frame) { c->late++; return; }
+    if (frame > pr_frame) {
+        pr_frame = frame; pr_used = 0; c->frames++;
+        for (int w = 0; w < 2; w++) { pr_pairs_before[w] = pr_pairs[w]; pr_pairs[w] = pr_checked[w] = 0; }
+        pr_frame_bytes = 0;
+    }
+    #define PR_RECORD(q_) ((const uint32_t *)(const void *)(scratch + d[q_].out_off))
+    if (n && pull_repeats() == 2) {
+        // (The header's count is as it stood after a draw's pass: the first pass's own bytes are not in the difference.)
+        const u64 took = (u64)(uint32_t)(PR_RECORD(n - 1)[15] - PR_RECORD(0)[15]) * 64 + ph_largest();
+        if (took > pr_buffer_most) pr_buffer_most = took;
+    }
+    for (u64 at = 0; at < n;) {
+        u64 end = at, vertices = 0, bytes = 0;
+        for (; end < n && d[end].pass == d[at].pass; end++) {
+            const u64 v = (u64)PR_RECORD(end)[4] * d[end].threads;
+            vertices += v; bytes += v * (d[end].stride + 12);
+        }
+        const double ms = d[at].ms;
+        c->passes++;
+        if (ms >= 0) c->ms += ms;
+        else c->untimed++;
+        if (!vertices) {
+            c->empty_passes++;
+            if (ms >= 0) c->empty_ms += ms;
+            if (!(d[at].flags & PR_OTHERS)) { c->alone_passes++; if (!(d[at].flags & PR_CLEARING)) c->idle_passes++; }
+        }
+        c->bytes += bytes;
+        for (; at < end; at++) {
+            const uint32_t *r = PR_RECORD(at);
+            const u64 groups = r[4], v = groups * d[at].threads;
+            if (!v) { c->empty++; continue; }
+            const u64 keys[PR_KEYS] = { pr_mix2(d[at].full, groups, d[at].form), pr_mix2(d[at].full, groups, 0), pr_mix2(d[at].loose, groups, 0) };
+            struct pr_place is = { .frame = pr_frame, .pass = d[at].pass, .vertices_at = r[0], .indices_at = r[1], .first = r[2], .units = r[15] };
+            memcpy(is.epoch, d[at].epoch, sizeof is.epoch);
+            int class = PR_NEW, state = 0;
+            for (int k = 0; k < PR_KEYS && class == PR_NEW; k++) {
+                const struct pr_place *was = pr_find(keys[k]);
+                if (was->frame != pr_frame) continue;
+                class = k;
+                if (was->pass == is.pass) state = PR_SAME_PASS;
+                else {
+                    int kinds = 0, last = 0;
+                    for (int q = 0; q < PR_EPOCHS; q++) if (was->epoch[q] != is.epoch[q]) { kinds++; last = q; }
+                    state = !kinds ? PR_NOTHING : kinds == 1 ? PR_ONE + last : was->epoch[PR_COMPUTE] != is.epoch[PR_COMPUTE] ? PR_MORE_COMPUTE : PR_MORE;
+                }
+                if (class == PR_AS_IS && pull_repeats() == 2) {
+                    // One in so many, by the frame before's number of them, so that they come from all over the frame.
+                    const int w = state != PR_SAME_PASS;
+                    const u64 every = pr_pairs_before[w] / PR_CHECK_PAIRS[w] + 1;
+                    if ((pr_pairs[w]++ + frame) % every == 0 && pr_checked[w] < PR_CHECK_PAIRS[w]) {
+                        const u64 t0 = now_ns();
+                        pr_checked[w]++;
+                        c->check[w][pr_check(was, &is, v, d[at].stride)]++;
+                        c->check_ns += now_ns() - t0;
+                    }
+                }
+            }
+            int placed = 1;
+            for (int k = 0; k < PR_KEYS; k++) {
+                struct pr_place *to = pr_find(keys[k]);
+                if (to->frame != pr_frame) {
+                    if (pr_used >= PR_PLACES_MOST) { placed = 0; continue; }
+                    pr_used++;
+                }
+                is.key = keys[k];
+                *to = is;
+            }
+            if (!placed) c->unplaced++;
+            struct pr_sum *s = &c->sum[class][state];
+            s->draws++; s->indirect += d[at].flags & PR_INDIRECT; s->groups += groups; s->vertices += v;
+            if (ms >= 0) {
+                s->by_vertices += ms * (double)v / (double)vertices;
+                s->by_bytes += ms * (double)(v * (d[at].stride + 12)) / (double)bytes;
+            }
+        }
+    }
+    #undef PR_RECORD
+    if (pr_used > c->most) c->most = pr_used;
+    c->take_ns += now_ns() - began;
+    pr_say();
+}
+// (Tests.) `ring`: 1 + the ring's storage mode, 0 without one; then the counts since the start.
+struct pr_test_args { u64 on, ring, draws[PR_CLASSES][PR_STATES], empty, passes, empty_passes, alone_passes, idle_passes, unplaced, check[2][PR_CHECKS]; };
+static NTSTATUS pr_test(void *p)
+{
+    struct pr_test_args *a = p;
+    a->on = (u64)pull_repeats();
+    a->ring = pull_ring_buf ? 1 + (u64)pull_ring_buf.storageMode : 0;
+    if (!a->on) return 0;
+    dispatch_sync(pr_queue(), ^{
+        for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) a->draws[k][s] = pr_all.sum[k][s].draws + pr_now.sum[k][s].draws;
+        for (int w = 0; w < 2; w++) for (int q = 0; q < PR_CHECKS; q++) a->check[w][q] = pr_all.check[w][q] + pr_now.check[w][q];
+        a->empty = pr_all.empty + pr_now.empty; a->passes = pr_all.passes + pr_now.passes;
+        a->empty_passes = pr_all.empty_passes + pr_now.empty_passes; a->alone_passes = pr_all.alone_passes + pr_now.alone_passes;
+        a->idle_passes = pr_all.idle_passes + pr_now.idle_passes; a->unplaced = pr_all.unplaced + pr_now.unplaced;
+    });
+    return 0;
 }
 
 // What the converter's emulated stages read at buffer 5 (object and mesh).
@@ -8141,7 +8467,8 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; double took; };
+// `took`: its GPU time in ms, which `gt_account` writes (0: not known).
 // `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
 // how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
 // The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
@@ -8688,7 +9015,7 @@ static void fd_say(void)
             (double)fd.edge / f);
     memset(&fd, 0, sizeof fd);
 }
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
+static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
 {
     const u64 own0 = now_ns();
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
@@ -8718,6 +9045,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
             if (a == ~0ull || b == ~0ull || b < a || (a == 0 && b != 0)) continue;
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            rec[i].took = ms;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 0) {
@@ -9528,7 +9856,7 @@ static NTSTATUS submit(void *p)
                 // The merged draw's arguments and the restored ones after it; its table rows.
                 tlab_bytes += 2 * ((w[i + 3] + 15) & ~15ull);
                 scratch_bytes += 4 * w[i + 7] + 16;
-            } else if (k == K_PARGS && l == 15) {
+            } else if (k == K_PARGS && l == 17) {
                 // A pulled draw's arguments; its record, groups and indexed draw (64 bytes) and its prep job.
                 pargs++;
                 tlab_bytes += (w[i + 2] + 15) & ~15ull;
@@ -9548,6 +9876,7 @@ static NTSTATUS submit(void *p)
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
+        static _Atomic int scratch_held[32]; // VICTORY_METAL_PULL_REPEATS: command buffers whose records there are still to be read
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, dmesh_seen = 0;
@@ -9560,6 +9889,8 @@ static NTSTATUS submit(void *p)
         int32_t *pull_ind = NULL, *pull_dir = NULL;
         uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
         u64 pull_n = 0;
+        const int pr_on = pull_repeats();
+        struct pr_draw *pr_lines = NULL; // VICTORY_METAL_PULL_REPEATS: a line for each of `pull_draws`
         int pull_vb = 0, pargs_pending = 0;
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on();
@@ -9608,7 +9939,7 @@ static NTSTATUS submit(void *p)
         u64 done_serial = (indirect || direct_runs || tlab_bytes) ? event.signaledValue : 0;
         if (indirect || direct_runs || pargs) {
             for (int i = 0; i < 32; i++) {
-                if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
+                if (scratch_buf[i] && scratch_serial[i] <= done_serial && !atomic_load(&scratch_held[i]) && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
                     scratch_slot = i;
                     break;
@@ -9637,6 +9968,7 @@ static NTSTATUS submit(void *p)
             if (pargs && scratch && pull_ring()) {
                 pull_draws = calloc(pargs, sizeof *pull_draws);
                 if (pull_draws && pull_sort() && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
+                if (pull_draws && pr_on) pr_lines = calloc(pargs, sizeof *pr_lines);
                 if (pull_draws && indirect) pull_ind = calloc(indirect, sizeof(int32_t));
                 if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
             }
@@ -9779,6 +10111,14 @@ static NTSTATUS submit(void *p)
                     if (dk == DK_VERTEX || dk == DK_VERTEX_INDIRECT || dk == DK_PULL) gt_cur->vtx = 1;
                     else if (!gt_cur->vtx) gt_cur->mesh_first++;
                 }
+            }
+            if (pr_on) {
+                // VICTORY_METAL_PULL_REPEATS: what may change the data of pulled draws after it.
+                if (kind == K_DISPATCH ? !SKIPPED(o[0]) : kind == K_INDIRECT ? len == 17 && o[0] == 2 && o[4] && !SKIPPED(o[8])
+                    : kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_UPSCALE || kind == K_WIRE_RESOLVE) pr_epoch[PR_COMPUTE]++;
+                else if (kind == K_COPY || kind == K_COPY_TEXTURE || kind == K_DOWNLOAD) pr_epoch[PR_COPIES]++;
+                else if (kind == K_FILL || kind == K_CLEAR_UAV) pr_epoch[PR_CLEARS]++;
+                else if (kind == K_UPLOAD) pr_epoch[PR_UPLOADS]++;
             }
             switch (kind) {
             case K_INDIRECT: {
@@ -10570,6 +10910,7 @@ static NTSTATUS submit(void *p)
                     // is encoded after this, so they are read here as the scan meets them), in this half.
                     const u64 *cull_raster = NULL, *cull_viewports = NULL;
                     const int cull_on = pull_cull() && AB_ON("cull");
+                    u64 pr_draws = 0; // the draw commands of the pass (VICTORY_METAL_PULL_REPEATS), those of no group left out
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
                         if (pull_n < pargs && tlab_ptr && plen && tlab_used + plen <= tlab_cap && pp[4] + 8 <= plen && pp[5] + 8 <= plen \
@@ -10589,7 +10930,7 @@ static NTSTATUS submit(void *p)
                         u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
                         if (l == 0 || PH_SCAN_END(i, hk)) break;
                         const u64 *c = w + i + 1;
-                        if (hk == K_PARGS && l == 15) pp = c;
+                        if (hk == K_PARGS && l == 17) pp = c;
                         else if (hk == K_RASTER && l == 8) cull_raster = c;
                         else if (hk == K_VIEWPORTS && l >= 2 && c[0] <= 16 && l == 2 + 3 * c[0]) cull_viewports = c;
                         else if (hk == K_INDIRECT && l == 17) {
@@ -10599,6 +10940,7 @@ static NTSTATUS submit(void *p)
                             }
                             pp = NULL;
                             k++;
+                            pr_draws += c[0] != 2;
                         } else if (hk == K_DRAW_MESH && l == 7) {
                             if (pp && c[1] == 1 && c[2] == 1 && c[0] == 0 && pull_dir && dk < dmesh) {
                                 pull_dir[dk] = -1; // a direct draw of no group: no kernel, no draw
@@ -10607,7 +10949,8 @@ static NTSTATUS submit(void *p)
                                 PULL_TAKE(pull_dir[dk], 0, c[0]);
                             pp = NULL;
                             dk++;
-                        }
+                            pr_draws += c[0] && c[1] && c[2];
+                        } else if (hk == K_DRAW || hk == K_DRAW_INDEXED || hk == K_DRAW_GEOMETRY) pr_draws++;
                         i += l;
                     }
                     #undef PULL_TAKE
@@ -10619,6 +10962,17 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&pull_unplaced, pulled);
                         pull_n = pull_first;
                         pulled = 0;
+                    }
+                    if (pulled && pr_lines) {
+                        const u64 pr_began = now_ns();
+                        uint32_t flags = pr_draws > pulled ? PR_OTHERS : 0;
+                        for (int q = 0; q < 10; q++) {
+                            const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
+                            if (o[i] && (o[i + 2] & 0xff) == 1) flags |= PR_CLEARING;
+                        }
+                        pr_pass_no++;
+                        for (u64 q = pull_first; q < pull_n; q++) pr_lines[q] = pr_note(&pull_draws[q], pull_draws[q].args_gpu != 0, flags);
+                        atomic_fetch_add(&pr_note_ns, now_ns() - pr_began);
                     }
                     if (pulled) {
                         struct pull_job *jobs = (struct pull_job *)((uint8_t *)scratch.contents + jobs_off);
@@ -10975,6 +11329,7 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipe = PULL_PIPE(&pull_draws[pull_first]);
                         gt_cur->tx = (uint32_t)pull_draws[pull_first].pa[8]; gt_cur->ty = (uint32_t)pull_draws[pull_first].pa[9];
                         gt_cur->tz = (uint32_t)pull_draws[pull_first].pa[10];
+                        for (u64 q = pull_first; pr_lines && q < pull_n; q++) pr_lines[q].enc = (int32_t)(gt_cur - gt_rec);
                     }
                     #undef PULL_PIPE
                     compute_dirty = 3;
@@ -11182,7 +11537,7 @@ static NTSTATUS submit(void *p)
                 if (len != 10) ok = 0;
                 break;
             case K_PARGS:
-                if (len != 15) ok = 0;
+                if (len != 17) ok = 0;
                 pargs_pending = 1;
                 break;
             case K_ARGS: {
@@ -11725,6 +12080,7 @@ static NTSTATUS submit(void *p)
             free(bfc_pairs);
             free(gq);
             free(mq);
+            free(pr_lines);
             pull_seq = pull_seq_0;
             pfence_armed[0] = pfence_armed_0[0]; pfence_armed[1] = pfence_armed_0[1];
             a->bad = at;
@@ -11775,6 +12131,8 @@ static NTSTATUS submit(void *p)
             if (gt_copy[q].kind == 0) { tl_nec++; tl_nd += gt_copy[q].calls; }
             else if (gt_copy[q].kind == 1) { tl_ner++; tl_ndraw += gt_copy[q].calls; }
         }
+        const u64 pr_count = pull_n, pr_frame_no = pr_lines ? atomic_load(&present_no) + 1 : 0;
+        if (pr_lines && scratch_slot >= 0) atomic_fetch_add(&scratch_held[scratch_slot], 1);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
@@ -11829,7 +12187,20 @@ static NTSTATUS submit(void *p)
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
                     gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of);
+                for (u64 q = 0; pr_lines && q < pr_count; q++) {
+                    const int32_t e = pr_lines[q].enc;
+                    if (e >= 0 && e < gt_count && gt_copy[e].took > 0) pr_lines[q].ms = (float)gt_copy[e].took;
+                }
                 free(gt_copy);
+            }
+            if (pr_lines) {
+                // (On a queue of its own: the title waits for this handler.)
+                const int whole = done.status == MTLCommandBufferStatusCompleted;
+                dispatch_async(pr_queue(), ^{
+                    if (whole && pr_count) pr_take(pr_lines, pr_count, pr_frame_no, scratch.contents);
+                    free(pr_lines);
+                    if (scratch_slot >= 0) atomic_fetch_sub(&scratch_held[scratch_slot], 1);
+                });
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (atomic_load(&rb_n) || atomic_load(&rb_sets)) rb_say();
@@ -12242,6 +12613,7 @@ static NTSTATUS promote_texture(void *p)
         pthread_mutex_lock(&submit_lock);
         recover_queue_locked();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        pr_epoch[PR_COPIES]++;
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         [blit waitForFence:fence];
         for (NSUInteger level = 0; level < from.mipmapLevelCount; level++) {
@@ -12670,6 +13042,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     tls_key,
     present_test,
     process_exit,
+    pr_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
