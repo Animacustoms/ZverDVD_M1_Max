@@ -57,7 +57,9 @@ open tools/macos/zverdvd/build/ZverDVD.app
 `build.sh` does these steps:
 1. Runs `swift build -c release --arch arm64`.
 2. Puts the result together as `build/ZverDVD.app`: the app's `Info.plist`, a copy of `flags.json`, and the interface strings compiled with `xcrun xcstringstool` into `ru.lproj`, `pt-BR.lproj` and `en-GB.lproj`.
-3. Signs the app ad hoc (`codesign -s -`). No developer account is needed.
+3. Takes the debugging records out (`strip -S`): they name the folders the app was built in, your user name among them.
+4. Signs the app ad hoc (`codesign -s -`). No developer account is needed.
+5. Looks through the finished app for such paths (`check-app.sh`) and stops if one is left.
 
 There are no third-party dependencies, and `build/` and `.build/` are not tracked by git.
 

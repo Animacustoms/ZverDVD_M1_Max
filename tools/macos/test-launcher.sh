@@ -102,4 +102,20 @@ for old in recomendado balanceado baja ultra-calidad; do
     PROFILE=$old run "the profile \"$old\" of before is refused" 2 "the profiles are zverdvd and zverdvd_eco" "forjavi-play: built"
 done
 PROFILE=nonesuch run "an unknown profile is refused" 2 "the profiles are zverdvd and zverdvd_eco" ""
+# The app that is given away (zverdvd/build.sh): nothing in it names this Mac's folders. Made-up apps, and the built one
+# where there is one.
+app_says() {
+    name=$1; want=$2; dir=$3
+    sh "$R/tools/macos/zverdvd/check-app.sh" "$dir" > "$t/app.log" 2>&1; got=$?
+    if [ "$got" -eq "$want" ]; then echo "ok   $name"; else echo "FAIL $name: exit $got (wanted $want)"; sed 's/^/    /' "$t/app.log"; fails=$((fails + 1)); fi
+}
+mkdir -p "$t/clean.app/Contents/MacOS" "$t/home.app/Contents/MacOS" "$t/name.app/Contents/MacOS"
+printf 'a\000/Users/\000b' > "$t/clean.app/Contents/MacOS/X"
+printf 'a\000%s/x/main.swift\000b' "${HOME%/}" > "$t/home.app/Contents/MacOS/X"
+printf 'a\000/Volumes/%s/x\000b' "$(id -un)" > "$t/name.app/Contents/MacOS/X"
+app_says "an app without this Mac's paths" 0 "$t/clean.app"
+app_says "an app with the home folder in it is refused" 1 "$t/home.app"
+app_says "an app with the user's folder in it is refused" 1 "$t/name.app"
+app_says "no app at all is refused" 1 "$t/none.app"
+[ ! -d "$R/tools/macos/zverdvd/build/ZverDVD.app" ] || app_says "the app built here" 0 "$R/tools/macos/zverdvd/build/ZverDVD.app"
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

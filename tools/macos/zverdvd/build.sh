@@ -10,6 +10,8 @@ app="$here/build/ZverDVD.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/ZverDVD"
+# Without the debugging records: they name the folders it was built in, the user's name among them.
+strip -S "$app/Contents/MacOS/ZverDVD"
 # A copy of the catalog, used only if the repository's tools/macos/zverdvd/flags.json is not found.
 cp "$here/flags.json" "$app/Contents/Resources/flags.json"
 # The interface strings: Localizable.xcstrings compiled into ru.lproj, pt-BR.lproj and en-GB.lproj.
@@ -37,4 +39,5 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 codesign --force --sign - "$app"
+sh "$here/check-app.sh" "$app"
 echo "built $app"
