@@ -904,6 +904,7 @@ impl Module {
             let V::Inst(i) = v else { return format!("{inside}no instruction") };
             // What the walk asks for in its turn, and what to say if all of it has programs.
             let (parts, own): (Vec<V>, String) = match &self.insts[i as usize].op {
+                Op::Bin(b, ..) if self.types[self.type_of(v).0 as usize] != TypeDef::Int(32) => (Vec::new(), format!("{b:?} not of 32-bit integers")),
                 Op::Bin(b @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), x, y) => (vec![*x, *y], format!("too long at {b:?}")),
                 Op::Bin(b @ (Bin::Shl | Bin::LShr | Bin::AShr), x, y) => (vec![*x, *y], format!("{b:?} by an amount not constant")),
                 Op::Bin(b, ..) => (Vec::new(), format!("{b:?}")),
@@ -928,11 +929,17 @@ impl Module {
                             None if from.is_some_and(|h| self.heap_handle_index(h).is_some()) => " of the heap".to_owned(),
                             None => String::new(),
                         };
-                        let parts = if name.starts_with("rawBufferLoad") {
-                            let index = from.and_then(|h| self.heap_handle_index(h));
-                            index.into_iter().chain(args.get(2).copied()).collect()
-                        } else {
-                            Vec::new()
+                        // (The walk looks at a load's offset only where the load is the heap's or the stride table's: any
+                        // other ends it by itself, whatever its offset is made of.)
+                        let parts = match from {
+                            Some(h) if matches!(name, "rawBufferLoad.f32" | "rawBufferLoad.i32") && args.len() == 6 => {
+                                match self.heap_handle_index(h) {
+                                    _ if self.is_stride_table(h) => vec![args[2]],
+                                    Some(index) => vec![index, args[2]],
+                                    None => Vec::new(),
+                                }
+                            }
+                            _ => Vec::new(),
                         };
                         (parts, format!("{name}{place}"))
                     }
@@ -2358,6 +2365,63 @@ mod tests {
         let _ = m.call(exit, sink, vec![acc, cur[0]]);
         m.terminate(exit, Term::Ret);
         m
+    }
+
+    /// Mac (`light_sets`): what is said of a value with no program is where
+    /// its walk ends: a load of a binding is named itself, whatever its
+    /// offset is made of; a load of the heap or of the stride table only
+    /// where its index and offset have programs, else what is in them.
+    #[test]
+    fn the_stop_of_a_value_with_no_program_is_where_its_walk_ends() {
+        use super::super::{ROOT_CBV_SPACE, VIEW_STRIDES};
+        let mut m = Module::default();
+        let (i32t, f32t) = (m.int(32), m.float());
+        let handle = m.named_struct("handle", vec![i32t]);
+        let bind_ty = m.named_struct("bind", vec![i32t; 4]);
+        let ret = m.named_struct("ret", vec![i32t; 4]);
+        let fty = m.func_ty(handle, vec![]);
+        let from_binding = m.function("dx.op.createHandleFromBinding", fty, Some(Attr::ReadNone), false);
+        let from_heap = m.function("dx.op.createHandleFromHeap", fty, Some(Attr::ReadNone), false);
+        let fty = m.func_ty(ret, vec![]);
+        let load = m.function("dx.op.rawBufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let fty = m.func_ty(i32t, vec![]);
+        let thread = m.function("dx.op.threadId.i32", fty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let (k0, k7) = (m.i32(0), m.i32(7));
+        let lane = m.call(b, thread, vec![k0, k0]);
+        let binding = |m: &mut Module, low: u32, space: u32| {
+            let fields = [low, low, space, 0].map(|x| m.i32(x));
+            let bind = m.aggregate(bind_ty, &fields);
+            m.call(b, from_binding, vec![k0, bind, k0, k0])
+        };
+        let (pages, strides) = (binding(&mut m, 0, 2), binding(&mut m, u32::from(VIEW_STRIDES), ROOT_CBV_SPACE));
+        let (view, view_of_lane) = (m.call(b, from_heap, vec![k0, k7, k0, k0]), m.call(b, from_heap, vec![k0, lane, k0, k0]));
+        let dword = |m: &mut Module, h: V, at: V| {
+            let r = m.call(b, load, vec![k0, h, at, k0, k0, k0]);
+            m.extract(b, r, 0)
+        };
+        for (h, at, want) in [
+            (pages, lane, "rawBufferLoad.i32 of binding 0 space 2 class 0"),
+            (pages, k7, "rawBufferLoad.i32 of binding 0 space 2 class 0"),
+            (strides, lane, "threadId.i32"),
+            (view, lane, "threadId.i32"),
+            (view_of_lane, k7, "threadId.i32"),
+        ] {
+            let v = dword(&mut m, h, at);
+            assert!(m.slot_programs(v, None, &[]).is_none());
+            assert_eq!(m.slot_stop(v, None, &[]), want);
+            // And through what is made of it.
+            let v = m.bin(b, Bin::Add, k7, v);
+            assert_eq!(m.slot_stop(v, None, &[]), want);
+        }
+        for h in [strides, view] {
+            let v = dword(&mut m, h, k7);
+            assert!(m.slot_programs(v, None, &[]).is_some());
+        }
+        let x = m.cast(b, Cast::Bitcast, k7, f32t);
+        let sum = m.bin(b, Bin::Add, x, x);
+        assert!(m.slot_programs(sum, None, &[]).is_none());
+        assert_eq!(m.slot_stop(sum, None, &[]), "Add not of 32-bit integers");
     }
 
     /// FNV-1a, to pin a written module's exact bytes.
