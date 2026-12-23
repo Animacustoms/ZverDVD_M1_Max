@@ -200,11 +200,11 @@ final class LanguageTests: XCTestCase {
         let en = Loc(.enGB, resources: res)
         XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.name)), "For Max chips. Full picture.")
         XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
-                       "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution.")
+                       "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution, fewer people and cars.")
         let ru = Loc(.ru, resources: res)
         XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.name)), "Для чипов Max. Полная картинка.")
         XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
-                       "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже.")
+                       "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже, людей и машин меньше.")
     }
 
     /// Pro renders less than Max for either size of the picture.
