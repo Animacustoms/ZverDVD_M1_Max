@@ -1725,7 +1725,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
 }
 
 #[cfg(victory_dxc_metal)]
-const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
+pub(super) const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
 
 /// Indirect dispatches clamped on the GPU as the D3D12 path clamps them:
 /// records 16 bytes apart in title memory, {3, 1, 1}, {70000, 70000, 1}

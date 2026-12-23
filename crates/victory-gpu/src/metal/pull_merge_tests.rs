@@ -8,6 +8,8 @@ use std::time::Duration;
 use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
 use victory_shader::emit::{self, HostShader, Options, test_programs};
 
+#[cfg(victory_dxc_metal)]
+use super::bridge::PullRepeats;
 use super::stream::{Attachment, Indirect};
 use super::*;
 use crate::pipeline::layout::layout;
@@ -118,10 +120,15 @@ struct Draw {
     other: u64,
     /// Not 0: an indirect draw whose record is (`n00`, 0, 0) ([`n00`]).
     n00: u32,
+    /// Whose user data it has ([`user`]); none: its own number's.
+    user: Option<usize>,
+    /// The compute form it is said to run as (`VICTORY_METAL_PULL_REPEATS`);
+    /// none: its pipeline's.
+    form: Option<u64>,
 }
 
 const fn d(groups: u32) -> Draw {
-    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0 }
+    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0, user: None, form: None }
 }
 
 /// Whether the bridge runs an indirect mesh record (n, 0, 0) as (n, 1, 1):
@@ -250,6 +257,7 @@ impl Bench {
         s.scissors(&[[0, 0, SIDE, SIDE]]);
         for (i, draw) in draws.iter().enumerate() {
             let i = base + i;
+            let user = |_: usize| user(draw.user.unwrap_or(i));
             let f = &self.plain[draw.pipe];
             // The form's arguments, then a place for the ring's address
             // (where it is not to reach the program) and `other`.
@@ -263,7 +271,9 @@ impl Bench {
                 ring_at = f.bytes;
             }
             bytes[f.bytes + 8..].copy_from_slice(&draw.other.to_le_bytes());
-            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4));
+            // (The two pipelines are, to `VICTORY_METAL_PULL_REPEATS`, two forms of one program.)
+            let names = (7, draw.form.unwrap_or(draw.pipe as u64 + 1));
+            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4), names);
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
             } else {
@@ -324,7 +334,12 @@ impl Bench {
                 bytes[f.ring_at..][..8].copy_from_slice(&self.ring.gpu.to_le_bytes());
                 ring_at = f.bytes;
             }
-            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4));
+            // Into a ring of ours the bridge's stays unwritten where it gave the draw a place, and `VICTORY_METAL_PULL_REPEATS=2`
+            // compares there: such a draw is a program of its own, a repeat of none.
+            static ONES_OWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+            let program = if own_ring { f.pipeline } else { ONES_OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+            let names = (program, f.pipeline);
+            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4), names);
             // SAFETY: the GPU is idle; the buffer holds 4096 records.
             unsafe { args.add(i).write([groups, 1, 1, 0]) };
             s.indirect(Indirect::Mesh { threads: f.threads }, (self.args.handle, 16 * i as u64), 16, 1, None, 1 << 20);
@@ -1296,4 +1311,201 @@ fn pulled_passes_in_a_group_draw_as_one_pass_does() {
         (true, false) => &[&[1, 2, 2, 2], &[1, 1, 1, 1]],
     };
     assert!(want.contains(&counts.as_slice()), "{name}: the group's counts {counts:?}, not one of {want:?}");
+}
+
+/// The lines and the cost of `VICTORY_METAL_PULL_REPEATS` at about the
+/// title's numbers: frames of 14 command buffers, 42 passes and 5,376 pulled
+/// draws, a third of them empty, 2,000 different ones. Read by eye (the lines
+/// go to the bridge's stderr).
+#[test]
+#[ignore = "12 seconds, read by eye; needs VICTORY_METAL_PULL_REPEATS=1 or 2 and VICTORY_METAL_GPU_TIMES=1; alone, with --nocapture"]
+fn the_pull_repeats_lines_at_the_titles_numbers() {
+    let m = metal().expect("the bridge");
+    let b = Bench::new(m);
+    let start = std::time::Instant::now();
+    let (mut frames, mut submitting) = (0u32, Duration::ZERO);
+    while start.elapsed() < Duration::from_secs(12) {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let mut last = 0;
+        for c in 0..14usize {
+            let mut s = Stream::default();
+            for p in 0..3 {
+                // (The last eight of a pass are its first eight again.)
+                let of = |i: usize| (c * 3 + p) * 128 + i % 120;
+                let draws: Vec<Draw> =
+                    (0..128).map(|i| Draw { user: Some(of(i) % 2000), ..d([4, 0, 12][of(i) % 2000 % 3]) }).collect();
+                b.record_from(&mut s, &draws, 0, true, 128 * p, p == 0);
+            }
+            let began = std::time::Instant::now();
+            last = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            submitting += began.elapsed();
+        }
+        assert!(m.wait(last, Duration::from_secs(20)) >= last, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        frames += 1;
+    }
+    println!("{frames} frames; submitting {:.3} ms a frame", submitting.as_secs_f64() * 1e3 / f64::from(frames));
+}
+
+/// `VICTORY_METAL_PULL_REPEATS`: pulled draws that prepare what the frame has
+/// already, told by what they repeat (the same draw, the same in another
+/// compute form, the same at other addresses) and by what the stream has
+/// between the two (the same pass, nothing, a dispatch, a copy, a clear, an
+/// upload, several); a draw of other groups and an empty one repeat nothing,
+/// direct and indirect draws of the same groups are the same, and a present
+/// ends the frame. With `=2` the vertices of equal draws are the same, and of
+/// two draws said to be equal whose programs write another z they are found
+/// different. The ring is private but for `=2`. Run it without the switch in
+/// the shell's environment (the bridge reads that one), with `=1` and with
+/// `=2`; and with them the tests above, whose bytes and pictures stay.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn pulled_draws_that_repeat_are_counted() {
+    let name = "pulled_draws_that_repeat_are_counted";
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED {name}: no Metal bridge or converter");
+        return;
+    }
+    let on = match std::env::var("VICTORY_METAL_PULL_REPEATS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0u64,
+    };
+    println!("{name}: VICTORY_METAL_PULL_REPEATS: {on}");
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    // The second pipeline's program writes another z.
+    b.plain[1] = form(m, MARK_Z, false);
+    let count = {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
+    let (marks, staged) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    let present = || {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+    };
+    // The counts, once `draws` draws more than `before` are in them.
+    let after = |before: PullRepeats, draws: u64| {
+        let seen = |c: &PullRepeats| c.empty + c.draws.iter().flatten().sum::<u64>();
+        let start = std::time::Instant::now();
+        loop {
+            let now = m.bridge.pull_repeats();
+            if on == 0 || seen(&now) >= seen(&before) + draws {
+                return now;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "{name}: {} of {draws} draws counted", seen(&now) - seen(&before));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let submit = |s: &mut Stream| {
+        let serial = m.submit(s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    };
+    // Model `u` in `groups` groups.
+    let model = |u: usize, groups: u32| Draw { user: Some(u), ..d(groups) };
+    let a = model(0, 2);
+
+    // A frame of one draw after what the earlier tests drew, which is counted by then (its handlers ran).
+    present();
+    b.run(&[d(1)], 0, true);
+    std::thread::sleep(Duration::from_millis(300));
+    present();
+    let before = m.bridge.pull_repeats();
+    let passes: [(&[Draw], bool); 11] = [
+        // New, new, the same, empty, another form, other addresses.
+        (&[a, model(1, 3), a, d(0), Draw { form: Some(9), ..a }, Draw { other: 5, ..a }], true),
+        // Nothing between: the same, and other groups (new).
+        (&[a, model(1, 4)], false),
+        (&[a], false),                         // a copy between
+        (&[a], false),                         // a fill
+        (&[a], false),                         // a dispatch
+        (&[a], false),                         // an upload
+        (&[a], false),                         // a copy and a fill
+        (&[a], false),                         // a copy and a dispatch
+        (&[Draw { direct: true, ..a }], false), // nothing: a direct draw of the same groups
+        (&[d(0), d(0)], false),                // empty draws alone
+        (&[d(0)], true),                       // the same, on a target it clears
+    ];
+    let (mut s, mut base) = (Stream::default(), 0);
+    let copy = |s: &mut Stream| s.copy((staged.handle, 0), (marks.handle, 4096), 16);
+    let fill = |s: &mut Stream| s.fill(marks.handle, 8192, 16, 3);
+    let dispatch = |s: &mut Stream| s.dispatch(count.handle, count.threads, (0, 0), &marks.gpu.to_le_bytes(), [1, 1, 1]);
+    for (p, &(draws, clear)) in passes.iter().enumerate() {
+        s.barrier();
+        match p {
+            2 => copy(&mut s),
+            3 => fill(&mut s),
+            4 => dispatch(&mut s),
+            5 => s.upload(staged.handle, 0, 16, 16, b.target.handle, 0, 0, [0; 3], [1, 1, 1]),
+            6 => {
+                copy(&mut s);
+                fill(&mut s);
+            }
+            7 => {
+                copy(&mut s);
+                dispatch(&mut s);
+            }
+            _ => {}
+        }
+        b.record_from(&mut s, draws, 0, true, base, clear);
+        base += draws.len();
+        *b.cursor += draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
+    }
+    submit(&mut s);
+    let got = after(before, base as u64);
+    let less = |now: PullRepeats, was: PullRepeats| {
+        let mut draws = now.draws;
+        for (n, w) in draws.iter_mut().flatten().zip(was.draws.iter().flatten()) {
+            *n -= w;
+        }
+        let mut check = now.check;
+        for (n, w) in check.iter_mut().flatten().zip(was.check.iter().flatten()) {
+            *n -= w;
+        }
+        let passes = [now.passes - was.passes, now.empty_passes - was.empty_passes, now.alone_passes - was.alone_passes, now.idle_passes - was.idle_passes];
+        (draws, now.empty - was.empty, passes, check)
+    };
+    assert_eq!(got.on, on, "{name}: the bridge's switch");
+    assert_eq!(got.ring, if on == 2 { 1 } else { 3 }, "{name}: the ring's storage: shared for =2 alone");
+    // (Every "as it is" repeat compared, and the same, whatever was between.)
+    let all_same = if on == 2 { [1, 2, 1, 1, 1, 1, 1, 1].map(|n| [n, 0, 0, 0]) } else { [[0; 4]; 8] };
+    let want = if on == 0 {
+        ([[0; 8]; 4], 0, [0; 4], [[0; 4]; 8])
+    } else {
+        // (The same pass; nothing, a dispatch, a copy, a fill, an upload between; several with a dispatch, without.)
+        ([[1, 2, 1, 1, 1, 1, 1, 1], [1, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0, 0], [3, 0, 0, 0, 0, 0, 0, 0]], 4, [11, 2, 2, 1], all_same)
+    };
+    assert_eq!(less(got, before), want, "{name}: the first frame");
+
+    // Another frame: nothing there is a repeat of the one before; and two draws said to be the same whose vertices
+    // are not (in one pass, in the next, and in one after a dispatch).
+    present();
+    let wrong = Draw { pipe: 1, form: Some(1), ..a };
+    let mut s = Stream::default();
+    b.record_from(&mut s, &[a, wrong], 0, true, 0, true);
+    b.record_from(&mut s, &[a], 0, true, 2, false);
+    s.barrier();
+    dispatch(&mut s);
+    b.record_from(&mut s, &[wrong], 0, true, 3, false);
+    *b.cursor += 4 * need(2);
+    submit(&mut s);
+    let next = after(got, 4);
+    let differ = if on == 2 { [1, 1, 1, 0, 0, 0, 0, 0].map(|n| [0, n, 0, 0]) } else { [[0; 4]; 8] };
+    let want = if on == 0 {
+        want
+    } else {
+        ([[1, 1, 1, 0, 0, 0, 0, 0], [0; 8], [0; 8], [1, 0, 0, 0, 0, 0, 0, 0]], 0, [3, 0, 0, 0], differ)
+    };
+    assert_eq!(less(next, got), want, "{name}: the second frame");
+    assert_eq!(next.unplaced, before.unplaced, "{name}: the table has room");
+
+    for h in [marks.handle, staged.handle, count.handle] {
+        m.release(h);
+    }
 }

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 39;
+pub(crate) const ABI: u64 = 40;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -75,6 +75,33 @@ pub(crate) enum Call {
     PresentTest = 34,
     /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 39): the process ends in the library, by the system's own call.
     ProcessExit = 35,
+    /// `VICTORY_METAL_PULL_REPEATS`'s counts ([`PullRepeats`]; ABI 40).
+    #[cfg(test)]
+    PullRepeats = 36,
+}
+
+/// `pr_test`: what `VICTORY_METAL_PULL_REPEATS` counted since the start.
+/// `on`: the switch; `ring`: one more than the storage mode of the mesh
+/// pull's scratch ring (1 shared, 3 private), 0 without one; `draws` by what
+/// a draw repeats (as it is, another form, other addresses, nothing) and what
+/// came between (the same pass, another pass with nothing between, dispatches,
+/// copies, clears, uploads alone, several with dispatches, several without);
+/// `check`, for `=2`, by what came between: the same vertices, different
+/// ones, not compared for the ring's place, for the limit.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PullRepeats {
+    pub(crate) on: u64,
+    pub(crate) ring: u64,
+    pub(crate) draws: [[u64; 8]; 4],
+    pub(crate) empty: u64,
+    pub(crate) passes: u64,
+    pub(crate) empty_passes: u64,
+    pub(crate) alone_passes: u64,
+    pub(crate) idle_passes: u64,
+    pub(crate) unplaced: u64,
+    pub(crate) check: [[u64; 4]; 8],
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
@@ -899,6 +926,15 @@ impl Bridge {
         // SAFETY: the entry's struct, which it writes; no stream is read.
         unsafe { self.call(Call::PhTest, &mut a) };
         a.end
+    }
+
+    /// [`PullRepeats`] as it stands.
+    #[cfg(test)]
+    pub(crate) fn pull_repeats(&self) -> PullRepeats {
+        let mut count = PullRepeats::default();
+        // SAFETY: the entry's struct, which it writes.
+        unsafe { self.call(Call::PullRepeats, &mut count) };
+        count
     }
 
     /// [`BarrierFreeCount`] as it stands.

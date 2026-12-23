@@ -90,9 +90,10 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// Whether the title's `Sleep` is taken at all.
+/// Whether the title's `Sleep` is taken at all (`VICTORY_SLEEP_ZERO=1`
+/// counts by it too, and changes none).
 pub(crate) fn on() -> bool {
-    mode() != Mode::Off
+    mode() != Mode::Off || super::sleep_zero::on()
 }
 
 thread_local! {
@@ -189,9 +190,12 @@ fn note(asked: u32, took_us: u64, now_us: u64) {
     }
 }
 
-/// `Sleep(ms)` for the title: the host's, or the one without the yield.
+/// `Sleep(ms)` for the title, called from `caller` (the return address): the
+/// host's, or the one without the yield.
 #[cfg(windows)]
-pub(crate) fn sleep(ms: u32) {
+extern "system" fn sleep(ms: u32, caller: usize) {
+    #[cfg(test)]
+    tests::CALLER.with(|c| c.set(caller));
     use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, Sleep, WaitForSingleObject};
     static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
     let audio = AUDIO.with(Cell::get);
@@ -222,13 +226,22 @@ pub(crate) fn sleep(ms: u32) {
     }
     if ms != u32::MAX {
         let after = std::time::Instant::now();
-        note(ms, (after - before).as_micros() as u64, (after - start).as_micros() as u64);
+        if mode() != Mode::Off {
+            note(ms, (after - before).as_micros() as u64, (after - start).as_micros() as u64);
+        }
+        if ms == 0 && super::sleep_zero::on() {
+            super::sleep_zero::note(caller, after - before, after - start);
+        }
     }
 }
 
+/// The title's import: the return address is on the stack only here, before
+/// any frame of ours (the title may jump here from a function of its own:
+/// it is then that one's caller).
 #[cfg(windows)]
-extern "system" fn Sleep(ms: u32) {
-    sleep(ms);
+#[unsafe(naked)]
+extern "system" fn Sleep(_ms: u32) {
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {f}", f = sym sleep)
 }
 
 #[cfg(windows)]
@@ -243,6 +256,40 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The return address the last `Sleep` of the thread was given.
+        pub(super) static CALLER: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The import's `Sleep` hands on where its call returns to, called
+    /// outright and jumped to from a function that ends in it (as the
+    /// recording task's does: then it is that one's caller), and the sleep
+    /// takes its time.
+    #[cfg(windows)]
+    #[test]
+    fn the_import_hands_on_the_return_address() {
+        /// `Sleep(ecx)` by a jump.
+        #[unsafe(naked)]
+        extern "system" fn ends_in_sleep(_ms: u32) {
+            core::arch::naked_asm!("jmp {f}", f = sym Sleep)
+        }
+        for f in [Sleep as *const () as usize, ends_in_sleep as *const () as usize] {
+            for ms in [0u32, 20] {
+                let start = std::time::Instant::now();
+                let after: usize;
+                // SAFETY: a call by the Windows convention with its 32 bytes of home space on an aligned stack.
+                unsafe {
+                    core::arch::asm!(
+                        "mov r12, rsp", "and rsp, -16", "sub rsp, 32", "call r10", "2:", "mov rsp, r12", "lea rax, [rip + 2b]",
+                        in("r10") f, lateout("rax") after, in("ecx") ms, out("r12") _, clobber_abi("system"),
+                    );
+                }
+                assert_eq!(CALLER.with(Cell::get), after, "Sleep({ms})");
+                assert!(start.elapsed().as_millis() as u32 + 1 >= ms, "Sleep({ms}) took {:?}", start.elapsed());
+            }
+        }
+    }
 
     #[test]
     fn switch_values() {

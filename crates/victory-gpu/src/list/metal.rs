@@ -2629,7 +2629,7 @@ impl Recording {
             match pull {
                 Some(q) if *stage == RenderStage::Mesh => {
                     let merged = q.merged.as_ref().map_or(0, |m| m.handle);
-                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads, merged, q.user)
+                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads, merged, q.user, q.names)
                 }
                 _ => s.args(*stage, heaps, args),
             }
