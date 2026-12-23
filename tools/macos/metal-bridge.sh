@@ -11350,9 +11350,9 @@ static NTSTATUS submit(void *p)
                             atomic_fetch_add(&bar_sent, 1);
                             if (eff != 3) atomic_fetch_add(&bar_narrow, 1);
                             compute_dirty &= ~eff;
-                        } else atomic_fetch_add(&bar_no_compute, 1);
+                        } else { atomic_fetch_add(&bar_no_compute, 1); br_place_ends |= 1; }
                     }
-                }
+                } else if (compute && !(header & K_BARRIER_NO_COMPUTE)) br_place_ends |= 1; // (not sent, one of ours stands there: the title's place)
                 if (render && render_dirty) {
                     const MTLRenderStages before = (header & K_BARRIER_FRAGMENT) ? MTLRenderStageFragment : ALL_RENDER;
                     if (header & K_BARRIER_NO_RENDER) atomic_fetch_add(&bar_no_render, 1);
@@ -11389,7 +11389,7 @@ static NTSTATUS submit(void *p)
                         for (u64 c = at; c < end; c += (w[c] >> 16) & 0xffff) {
                             if ((w[c] & 0xffff) != K_COPY) {
                                 // The title's own barrier between two copies stays one (several in a row: one).
-                                if (since < c) BR_BAR(BR_BY_COPY_TITLES, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                                if (since < c) { BR_BAR(BR_BY_COPY_TITLES, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]); br_place_ends |= 1; }
                                 since = c + ((w[c] >> 16) & 0xffff);
                                 continue;
                             }
