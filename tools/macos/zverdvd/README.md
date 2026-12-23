@@ -1,5 +1,7 @@
 # ZverDVD
 
+> **The launcher is experimental.** It was not tested in the game when 0.4.0 was published. It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
+
 ZverDVD is a native macOS app (SwiftUI) for starting the console runtime in this repository on an Apple Silicon Mac. It sets the switches, paths and profile in one window and then runs the repository's own launch script, `tools/macos/forjavi-play.sh`, from the repository root. A run started from ZverDVD is the same as one typed into Terminal: **Copy the command** gives you that exact command.
 
 ZverDVD changes no scripts and no code. It only builds the environment the script is started with.

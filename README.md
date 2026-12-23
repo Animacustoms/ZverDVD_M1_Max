@@ -72,6 +72,8 @@ The figures at the top are of this profile. There has been no long session with 
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
 > **ZverDVD 0.4.0, the macOS launcher app:** the profiles **Max** and **Pro**, 1080p or 720p, a DualSense switch, an HDR switch on displays that have HDR, and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
+>
+> **The launcher is experimental.** It was not tested in the game when 0.4.0 was published. It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
 
 ---
 
