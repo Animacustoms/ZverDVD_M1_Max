@@ -37,7 +37,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 | **Max, 720p** | **20.2** | 48.7 ms | 13.5 fps | 23.1 fps | 22.5 fps | 17.6 fps | 40.2 ms | 0.16 % |
 | **Pro, 720p** | **23.1** | 42.5 ms | 14.8 fps | 27.8 fps | 26.8 fps | 20.3 fps | 35.8 ms | 0.12 % |
 
-**All tests were run on a MacBook Pro with M1 Max and 32 GB**, with the thread priority switch `VICTORY_THREAD_PRIORITY=record_high`, which is in both profiles. It gave Pro 23.1 fps against 21.1 without it. The M1 Max has 8 performance cores; on a Mac with fewer the world may load more slowly with it. If you see that, set `VICTORY_THREAD_PRIORITY=record_all_pool`, the value of before.
+**All tests were run on a MacBook Pro with M1 Max and 32 GB.** The three runs above had the thread priority switch on, `VICTORY_THREAD_PRIORITY=record_high`; it is in both profiles. It gave Pro 23.1 fps against 21.1 without it (one run each). The M1 Max has 8 performance cores; on a Mac with fewer the world may load more slowly with it. If you see that, set `VICTORY_THREAD_PRIORITY=record_all_pool`, the value of before.
 
 No crash and no GPU error in any of these three runs.
 
