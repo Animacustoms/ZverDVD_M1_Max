@@ -1738,6 +1738,69 @@ fn edges_across(page: u32, pages: u32) -> std::ops::Range<usize> {
     (page / STEP_PAGES + 1) as usize..((page + pages - 1) / STEP_PAGES + 1) as usize
 }
 
+/// mac (`VICTORY_METAL_STEP_PLACE`): a step of the arena: its number, its
+/// start and its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepAt {
+    pub(crate) number: usize,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+}
+
+/// The step `at` lies in; none outside the arena (or without one, and in a
+/// GPU window of its own).
+pub(crate) fn step_of(at: usize) -> Option<StepAt> {
+    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    if at < base || at - base >= size {
+        return None;
+    }
+    let number = (at - base) / STEP;
+    Some(StepAt { number, start: base + number * STEP, len: STEP })
+}
+
+/// Whether `[at, at + len)` reaches into the arena.
+pub(crate) fn touches_arena(at: usize, len: usize) -> bool {
+    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    size != 0 && at < base + size && at.saturating_add(len) > base
+}
+
+/// Whether no hand-out lies across the end of step `number`: where
+/// [`within_step`] cuts a window of that step at its end.
+pub(crate) fn end_clean(number: usize) -> bool {
+    CROSSING.get(number + 1).is_some_and(|c| c.load(Relaxed) == 0)
+}
+
+/// An arena of `size` bytes at `base` for a test of the wraps, its steps the
+/// test's own to make; none again when it is dropped. (The pager's own
+/// tests wait meanwhile.)
+#[cfg(test)]
+pub(crate) fn test_arena(base: usize, size: usize) -> TestArena {
+    let turn = tests::turn();
+    CROSSING.iter().for_each(|c| c.store(0, Relaxed));
+    ARENA[0].store(base, Relaxed);
+    ARENA[1].store(size, Relaxed);
+    TestArena(turn)
+}
+
+#[cfg(test)]
+pub(crate) struct TestArena(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl TestArena {
+    /// A hand-out lies across the edge where step `edge` begins, or goes.
+    pub(crate) fn hand_out_over(&self, edge: usize, there: bool) {
+        CROSSING[edge].store(u32::from(there), Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestArena {
+    fn drop(&mut self) {
+        CROSSING.iter().for_each(|c| c.store(0, Relaxed));
+        ARENA[1].store(0, Relaxed);
+    }
+}
+
 /// mac: the window `[lo, hi)` the Metal backend would look for wraps in
 /// around the address `at` of a view whose length it does not know
 /// (`crate::metal::memory::translate_root_view`), cut to the step `at` lies

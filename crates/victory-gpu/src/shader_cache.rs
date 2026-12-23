@@ -873,6 +873,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a pulled mesh program that writes each primitive once
+    // (`VICTORY_METAL_PULL_ONCE=1`); off, nothing.
+    let key = if options.mesh_pull && options.mesh_pull_once {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull once");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And stores kept inside their buffer views (`VICTORY_METAL_NOBOUNDS`,
     // the programs it lists); off, nothing.
     let key = if options.store_guard {
@@ -1021,6 +1031,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         // Only for a pull variant's compute form, which asks for it
         // (`VICTORY_METAL_PULL_CULL`).
         mesh_pull_cull: 0,
+        // The same (`VICTORY_METAL_PULL_ONCE`).
+        mesh_pull_once: false,
         // Only for a pull variant's lean form, which asks for it
         // (`VICTORY_METAL_PULL_LEAN=reads`).
         pull_keep: None,

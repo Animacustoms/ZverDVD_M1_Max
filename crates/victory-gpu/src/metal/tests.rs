@@ -464,6 +464,50 @@ fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_BARRIER_RUNS=1`: our own barriers by cause and by where
+/// they stand. A frame is one compute encoder: a dispatch, a clear, a
+/// dispatch, the title's barrier, a clear. The clears' barriers between the
+/// two dispatches part them alone; those of the second clear stand at the
+/// title's barrier and the encoder's end. The line "other ones of ours by
+/// cause" is to say, a present, "after a clear 2.0 = 1.0 + 0.0 + 1.0",
+/// "before a clear" 1.0 of ours alone (the title's barrier leaves the second
+/// clear nothing to wait for), nothing of another cause, and 1.0 places.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "6 seconds, read by eye; needs VICTORY_METAL_BARRIER_RUNS=1; alone, with --nocapture"]
+fn our_own_barriers_are_told_by_cause_and_place() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let Some(m) = bridge("our_own_barriers_are_told_by_cause_and_place") else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let p = m.compute_pipeline(&container).expect("a pipeline");
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(5600) {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let mut s = Stream::default();
+        let arguments = w.gpu.to_le_bytes();
+        s.dispatch(p.handle, p.threads, (0, 0), &arguments, [1, 1, 1]);
+        s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+        s.dispatch(p.handle, p.threads, (0, 0), &arguments, [1, 1, 1]);
+        s.barrier();
+        s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    m.release(p.handle);
+    m.release(w.handle);
+}
+
 /// `VICTORY_METAL_FENCE_DEPS=causes`: the "fence causes" line of the bridge at
 /// set bits. A frame is eight passes, each with one compute encoder after it:
 /// 0. told, let go at every step;

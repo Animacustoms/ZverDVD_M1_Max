@@ -106,6 +106,17 @@
 //!   and the main one (any recording thread the title set above normal) goes
 //!   with the workers: 36 in half A, 40 in half B, reading back above normal.
 //!
+//! - mac: `record_high_read` (23 December): `record_high`, and our
+//!   DirectStorage workers highest too (40 on macOS, not 36), level with the
+//!   recording threads. With `VICTORY_METAL_AB=read` only in half B: in half
+//!   A they are at 36, as `record_high` has them; the recording threads are
+//!   at 40 in both. The thread that turns the halves sets each worker
+//!   through a handle, so that one that sleeps wakes at its half's level.
+//!   Why: under `record_high` the reads of a drive waited about three times
+//!   as long for a worker as before it, while a worker's unpacking was as
+//!   fast; whether they wait for a core is what this is to say, with the
+//!   "dstorage read halves" line (`dstorage/read_halves.rs`).
+//!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
 
@@ -140,6 +151,8 @@ pub struct Mode {
     /// With `high`: and so does a recording thread the title set above
     /// normal itself (the main one).
     pub main: bool,
+    /// With `high`: and so do our DirectStorage workers.
+    pub reads: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
@@ -152,12 +165,12 @@ pub(crate) const IDLE: i32 = -15;
 pub(crate) const LOWEST: i32 = -2;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false, high: false, main: false }
+    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false, high: false, main: false, reads: false }
 }
 
 /// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle`, `record`,
 /// `record_frame`, `record_feed`, `record_all`, the last two with `_pool`,
-/// `record_high` or `record_high_main`; anything else is off.
+/// `record_high`, `record_high_main` or `record_high_read`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
@@ -174,6 +187,7 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
         Some("record_all_pool") => Mode { record: true, frame: true, feed: true, pool: true, ..Mode::default() },
         Some("record_high") => Mode { record: true, frame: true, feed: true, pool: true, high: true, ..Mode::default() },
         Some("record_high_main") => Mode { main: true, ..parse(Some("record_high")) },
+        Some("record_high_read") => Mode { reads: true, ..parse(Some("record_high")) },
         _ => Mode::default(),
     }
 }
@@ -189,6 +203,34 @@ fn record_level(mode: Mode, lifted: bool) -> i32 {
         (true, false) | (false, true) => ABOVE_NORMAL,
         (false, false) => NORMAL,
     }
+}
+
+/// The priority a DirectStorage worker runs at under `record_feed` and its
+/// kin: above normal, and with `record_high_read` highest (`lifted`: in half
+/// B, or always without `VICTORY_METAL_AB=read`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn worker_level(mode: Mode, lifted: bool) -> i32 {
+    if mode.reads && lifted { HIGHEST } else { ABOVE_NORMAL }
+}
+
+/// Whether the DirectStorage workers turn with the halves
+/// (`VICTORY_METAL_AB=read` with `record_high_read`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_halves_named(mode: Mode, ab: Option<&str>) -> bool {
+    mode.reads && ab.map(str::trim) == Some("read")
+}
+
+/// [`read_halves_named`] of the run, read once.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn read_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let ab = std::env::var("VICTORY_METAL_AB").ok();
+        if !mode().reads && ab.as_deref().map(str::trim) == Some("read") {
+            tracing::warn!("VICTORY_METAL_AB=read does nothing: its switch (VICTORY_THREAD_PRIORITY=record_high_read) is off");
+        }
+        read_halves_named(mode(), ab.as_deref())
+    })
 }
 
 /// The base priority macOS has for a thread given `priority` (the three that
@@ -225,19 +267,20 @@ impl Levels {
 /// The line's words on the recording threads' priorities by half
 /// (`record_high` with `VICTORY_METAL_AB=record`).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn level_words(mode: Mode, mut threads: Vec<(u32, [Levels; 2])>) -> String {
+fn level_words(mode: Mode, threads: Vec<(u32, [Levels; 2])>) -> String {
+    half_level_words("recording threads", [record_level(mode, false), record_level(mode, true)], threads)
+}
+
+/// [`level_words`] for threads called `what`, given `levels` in half A and in B.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn half_level_words(what: &str, levels: [i32; 2], mut threads: Vec<(u32, [Levels; 2])>) -> String {
     threads.sort_unstable_by_key(|t| t.0);
     let one = |l: &Levels| match l.mac {
         Some([base, current]) => format!("mac {base}/{current} (reads {}, not at the half's level {})", l.reads, l.other),
         None => "not read".to_owned(),
     };
     let each: Vec<String> = threads.iter().map(|(id, [a, b])| format!("{id} A {} B {}", one(a), one(b))).collect();
-    format!(
-        "; recording threads by half (A {}, B {}): {}",
-        mac_base(record_level(mode, false)),
-        mac_base(record_level(mode, true)),
-        each.join(", ")
-    )
+    format!("; {what} by half (A {}, B {}): {}", mac_base(levels[0]), mac_base(levels[1]), each.join(", "))
 }
 
 /// The switch's value as the 5 s line names it (`record` and its kin).
@@ -245,6 +288,7 @@ fn level_words(mode: Mode, mut threads: Vec<(u32, [Levels; 2])>) -> String {
 fn value_name(mode: Mode) -> &'static str {
     match (mode.frame, mode.feed, mode.pool) {
         _ if mode.main => "record_high_main",
+        _ if mode.reads => "record_high_read",
         _ if mode.high => "record_high",
         (true, true, true) => "record_all_pool",
         (false, true, true) => "record_feed_pool",
@@ -272,6 +316,7 @@ pub(crate) fn mode() -> Mode {
                 pool = mode.pool,
                 high = mode.high,
                 main = mode.main,
+                reads = mode.reads,
                 halves = halves_of(mode).is_some(),
                 "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
                  streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2); \
@@ -279,7 +324,8 @@ pub(crate) fn mode() -> Mode {
                  frame = the title's frame thread at highest; feed = our streaming workers and XMA decoder at above normal, \
                  the title's idle thread that orders reads at normal; pool = rayon's global pool at above normal; \
                  high = the recording threads at highest, not above normal (by halves: above normal in half A, highest in half B); \
-                 main = with them the recording thread the title set above normal itself"
+                 main = with them the recording thread the title set above normal itself; \
+                 reads = with them our streaming workers (with VICTORY_METAL_AB=read in half B alone)"
             );
         }
         #[cfg(windows)]
@@ -493,7 +539,11 @@ pub(crate) fn dstorage_worker() {
     if mode.streaming {
         host::raise_current();
     } else if mode.feed {
-        host::raise_ours("dstorage");
+        if mode.reads {
+            host::raise_worker();
+        } else {
+            host::raise_ours("dstorage");
+        }
     }
 }
 
@@ -533,8 +583,8 @@ mod host {
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
     use super::{
-        ABOVE_NORMAL, HIGHEST, Halves, IDLE, LOWEST, Levels, Mode, NORMAL, given_in, half_words, halves, level_words, mac_base, mode, read_back, record_level,
-        value_name,
+        ABOVE_NORMAL, HIGHEST, Halves, IDLE, LOWEST, Levels, Mode, NORMAL, given_in, half_level_words, half_words, halves, level_words, mac_base, mode, read_back,
+        record_level, value_name, worker_level,
     };
 
     /// What a thread is listed for.
@@ -671,12 +721,22 @@ mod host {
                     tracing::warn!("VICTORY_THREAD_PRIORITY=record_high: the thread that turns the halves was not raised; the turns may be late");
                 }
                 let mut was = victory_gpu::ab_half_b();
+                // (`VICTORY_METAL_AB=read`: a worker that started before this thread looked may have the other half's.)
+                if super::read_halves() {
+                    turn_workers(was);
+                }
                 loop {
                     std::thread::sleep(Duration::from_millis(20));
                     let now = victory_gpu::ab_half_b();
                     if now != was {
                         was = now;
-                        turn_listed(now);
+                        // (One name of halves a run: with `read` the listed threads of the title's stay as they are.)
+                        if super::read_halves() {
+                            turn_workers(now);
+                            crate::modules::dstorage::halves_turned(now);
+                        } else {
+                            turn_listed(now);
+                        }
                     }
                 }
             };
@@ -949,6 +1009,9 @@ mod host {
         if let Some(t) = OURS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|t| t.1 == id) {
             t.2 = mac;
         }
+        if super::read_halves() {
+            note_worker(id);
+        }
     }
 
     /// `record_frame` (`victory_gpu::on_title_present`): the calling thread,
@@ -1011,6 +1074,81 @@ mod host {
         }
         OURS.lock().unwrap_or_else(|e| e.into_inner()).push((part, id, victory_gpu::metal_thread_mac_priority()));
         record_line();
+    }
+
+    /// A DirectStorage worker of `VICTORY_METAL_AB=read`: its number, a
+    /// handle of ours to it (never closed: the workers do not end), and its
+    /// reads of its own priority by half since the last line.
+    struct Worker {
+        id: u32,
+        handle: usize,
+        by_half: [Levels; 2],
+    }
+
+    /// Those workers, and whether they have half B's priority. They are set
+    /// under this lock alone, so that a worker that reads its priority under
+    /// it knows which it was given.
+    static WORKERS: Mutex<(bool, Vec<Worker>)> = Mutex::new((false, Vec::new()));
+
+    fn workers() -> std::sync::MutexGuard<'static, (bool, Vec<Worker>)> {
+        WORKERS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `record_high_read`: the calling DirectStorage worker runs highest
+    /// from its start on; with `VICTORY_METAL_AB=read` as its half has it,
+    /// and it is turned with them.
+    pub(super) fn raise_worker() {
+        let by_halves = super::read_halves();
+        // SAFETY: a plain query.
+        let id = unsafe { GetCurrentThreadId() };
+        let mut list = workers();
+        // (Under the lock: a turn of the halves is either before this or sees the worker.)
+        let half_b = !by_halves || victory_gpu::ab_half_b();
+        // SAFETY: a plain call on our own thread.
+        if unsafe { set(GetCurrentThread(), worker_level(mode(), half_b)) } == 0 {
+            tracing::warn!("VICTORY_THREAD_PRIORITY=record_high_read: a DirectStorage worker was not raised");
+            return;
+        }
+        if by_halves {
+            let handle = handle_of(id);
+            if handle == 0 {
+                tracing::warn!(thread = id, half_b, "VICTORY_METAL_AB=read: no handle to a DirectStorage worker; it stays as set now, and the halves are not to be compared");
+            } else {
+                list.1.push(Worker { id, handle, by_half: Default::default() });
+            }
+        }
+        drop(list);
+        OURS.lock().unwrap_or_else(|e| e.into_inner()).push(("dstorage", id, victory_gpu::metal_thread_mac_priority()));
+        record_line();
+        if by_halves {
+            turn_with_the_halves();
+        }
+    }
+
+    /// `VICTORY_METAL_AB=read`: every worker gets half B's priority
+    /// (`half_b`) or A's.
+    pub(super) fn turn_workers(half_b: bool) {
+        let mut list = workers();
+        list.0 = half_b;
+        for worker in &list.1 {
+            // SAFETY: a handle of ours to a thread that does not end.
+            if unsafe { set(worker.handle as *mut c_void, worker_level(mode(), half_b)) } == 0 {
+                static REFUSED: AtomicU32 = AtomicU32::new(0);
+                if REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(thread = worker.id, half_b, "VICTORY_METAL_AB=read: the system refused a DirectStorage worker's turn; it keeps its priority");
+                }
+            }
+        }
+    }
+
+    /// `VICTORY_METAL_AB=read`: the calling worker (`id`) reads its priority
+    /// as macOS has it, for the words by half.
+    fn note_worker(id: u32) {
+        let mut list = workers();
+        let half_b = list.0;
+        if let Some(worker) = list.1.iter_mut().find(|w| w.id == id) {
+            worker.by_half[usize::from(half_b)].read(victory_gpu::metal_thread_mac_priority(), mac_base(worker_level(mode(), half_b)));
+        }
     }
 
     /// `record`'s words for the line (`value`: the switch's value): how many
@@ -1084,6 +1222,10 @@ mod host {
                     let mut words = record_words(value_name(mode()), threads, &others, &ours, &left);
                     if let Some(levels) = levels.filter(|l| !l.is_empty()) {
                         words += &level_words(mode(), levels);
+                    }
+                    if super::read_halves() {
+                        let levels = workers().1.iter_mut().map(|w| (w.id, std::mem::take(&mut w.by_half))).collect();
+                        words += &half_level_words("dstorage workers", [false, true].map(|b| worker_level(mode(), b)), levels);
                     }
                     if again != [0; 2] {
                         words += &format!("; lifted again after the title set them since (5 s): frame threads {}, read orderers {}", again[0], again[1]);
@@ -1248,6 +1390,9 @@ mod host {
 
     #[allow(dead_code)]
     pub(super) fn raise_ours(_: &'static str) {}
+
+    #[allow(dead_code)]
+    pub(super) fn raise_worker() {}
 }
 
 #[cfg(test)]
@@ -1439,6 +1584,66 @@ mod tests {
             "; recording threads by half (A 36, B 40): 4 A mac 36/35 (reads 2, not at the half's level 1) B mac 40/41 (reads 1, not at the half's \
              level 0), 9 A not read B not read"
         );
+    }
+
+    /// `record_high_read` is `record_high` with the DirectStorage workers
+    /// highest, by halves of `VICTORY_METAL_AB=read` in half B alone; the
+    /// recording threads are highest in both.
+    #[test]
+    fn record_high_read_lifts_the_workers_alone() {
+        let (high, read) = (parse(Some("record_high")), parse(Some("record_high_read")));
+        assert_eq!(read, Mode { reads: true, ..high });
+        assert_eq!(value_name(read), "record_high_read");
+        let levels = |mode| [worker_level(mode, false), worker_level(mode, true)];
+        assert_eq!([levels(read), levels(high)], [[ABOVE_NORMAL, HIGHEST], [ABOVE_NORMAL; 2]]);
+        assert!(read_halves_named(read, Some(" read ")));
+        for (mode, ab) in [(high, Some("read")), (read, Some("record")), (read, None)] {
+            assert!(!read_halves_named(mode, ab), "{ab:?}");
+        }
+        assert_eq!((halves_named(read, Some("read")), halves_named(read, Some("record"))), (None, Some(NORMAL)));
+        assert_eq!(
+            half_level_words("dstorage workers", [ABOVE_NORMAL, HIGHEST], vec![(5, Default::default())]),
+            "; dstorage workers by half (A 36, B 40): 5 A not read B not read"
+        );
+    }
+
+    /// `record_high_read` as a run has it: a worker runs highest, or by
+    /// halves turns, asleep too, as macOS has it.
+    #[test]
+    #[cfg(windows)]
+    fn a_worker_turns_with_the_halves_while_it_sleeps() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
+        let name = "a_worker_turns_with_the_halves_while_it_sleeps";
+        if !mode().reads {
+            println!("SKIPPED {name}: needs VICTORY_THREAD_PRIORITY=record_high_read (and VICTORY_METAL_AB=read for the halves)");
+            return;
+        }
+        let by_halves = read_halves();
+        let (wake, asleep) = std::sync::mpsc::channel::<i32>();
+        let (say, said) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            host::raise_worker();
+            say.send(()).unwrap();
+            for want in asleep {
+                // SAFETY: the pseudo-handle of this thread.
+                assert_eq!(unsafe { real(GetCurrentThread()) }, want, "{name}");
+                if let Some([base, _]) = victory_gpu::metal_thread_mac_priority() {
+                    assert_eq!(base, mac_base(want), "{name}: as macOS has it");
+                }
+                say.send(()).unwrap();
+            }
+        });
+        said.recv().unwrap();
+        // (No frame is presented here: the halves' own thread sees half A and turns nothing after its start.)
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for half_b in [true, false, true, false] {
+            host::turn_workers(half_b);
+            wake.send(if half_b || !by_halves { HIGHEST } else { ABOVE_NORMAL }).unwrap();
+            said.recv().unwrap();
+        }
+        drop(wake);
+        worker.join().unwrap();
+        println!("RAN {name}: by halves {by_halves}, macOS's priority read {}", victory_gpu::metal_thread_mac_priority().is_some());
     }
 
     /// The system's own answer (`record_high`): a thread set to each of the

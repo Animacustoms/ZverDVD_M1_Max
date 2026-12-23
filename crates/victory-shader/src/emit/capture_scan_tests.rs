@@ -1095,7 +1095,10 @@ fn minmax_scan() {
 /// translated as a run on Metal translates it, as its compute form, as that
 /// with clip distances and as a run's form, and one number for the lot: two
 /// builds whose numbers are the same make the same forms, byte for byte.
-/// Ignored by default and does nothing without `PULL_HASH_DIR`.
+/// Ignored by default and does nothing without `PULL_HASH_DIR`. With
+/// `PULL_ONCE_OUT=<folder>` it writes there, for a converter outside, the
+/// compute programs of the forms that write each primitive once and of
+/// those they are to be compared with (`<hash>_<0, or 1 a run's>_<form>.dxil`).
 /// Usage: PULL_HASH_DIR=<folder>
 ///   cargo test -p victory-shader --lib pull_forms_hash -- --ignored --nocapture
 #[test]
@@ -1120,6 +1123,10 @@ fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
     let mut all = std::collections::hash_map::DefaultHasher::new();
     // By form: translated, refused, bytes.
     let mut counts = [[0u64; 3]; 4];
+    // With each primitive written once: applies, keeps the form, refused.
+    let mut once = [[0u64; 3]; 2];
+    // By the stores such a form has: how many have so many.
+    let mut once_stores = std::collections::BTreeMap::new();
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let Some(hash) = name.get(..16) else { continue };
@@ -1151,10 +1158,38 @@ fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
                 }
             }
         }
+        // `Options::mesh_pull_once`, beside the hash (which is to compare
+        // with a tree before it): another program than the plain form where
+        // it applies.
+        for (k, plain) in [(0, forms[2]), (1, crate::emit::Options { mesh_pull_merged: true, ..forms[2] })] {
+            let make = |options| catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, options)));
+            let Ok(Ok(before)) = make(plain) else { continue };
+            match make(crate::emit::Options { mesh_pull_once: true, ..plain }) {
+                Ok(Ok(s)) if s.dxil == before.dxil => once[k][1] += 1,
+                Ok(Ok(s)) => {
+                    once[k][0] += 1;
+                    *once_stores.entry(crate::emit::lower::pull_once_stores()).or_insert(0u64) += 1;
+                    if let Ok(dir) = std::env::var("PULL_ONCE_OUT") {
+                        for (form, dxil) in [("plain", &before.dxil), ("once", &s.dxil)] {
+                            let (_, _, compute) = crate::emit::pull_parts(dxil).unwrap();
+                            std::fs::write(format!("{dir}/{hash}_{k}_{form}.dxil"), compute).unwrap();
+                        }
+                    }
+                }
+                _ => {
+                    once[k][2] += 1;
+                    println!("pull_forms_hash: {hash}: refused with each primitive written once");
+                }
+            }
+        }
     }
     for (name, [made, refused, bytes]) in ["mesh", "pull", "pull with clip", "pull for a run"].into_iter().zip(counts) {
         println!("pull_forms_hash: {name}: translated {made}, refused {refused}, {bytes} bytes");
     }
+    for (name, [applies, as_plain, refused]) in ["pull with clip", "the same for a run"].into_iter().zip(once) {
+        println!("pull_forms_hash: each primitive once, {name}: applies to {applies}, {as_plain} keep their form, {refused} refused");
+    }
+    println!("pull_forms_hash: each primitive once: forms by the stores they have (stores: forms) {once_stores:?}");
     println!("pull_forms_hash: {} programs, the lot {:016x}", files.len(), all.finish());
 }
 

@@ -372,7 +372,7 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
                 }
             }
             FLYING.fetch_sub(1, Ordering::AcqRel);
-            drop(super::complete(scheduler, &flying.job, result, flying.started));
+            drop(super::complete(scheduler, &flying.job, result, flying.started, super::read_halves::By::Helper));
             ended = true;
         }
         // Nothing ended: until the oldest is, or half of them are, or the
@@ -410,7 +410,7 @@ impl Drop for Hands {
             let Some(flying) = next else { break };
             let result = super::execute(&flying.job.request, &mut input);
             FLYING.fetch_sub(1, Ordering::AcqRel);
-            drop(super::complete(self.scheduler, &flying.job, result, flying.started));
+            drop(super::complete(self.scheduler, &flying.job, result, flying.started, super::read_halves::By::Helper));
         }
     }
 }

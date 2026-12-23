@@ -31,6 +31,8 @@ pub(crate) mod barrier_stats;
 pub(crate) mod fence_deps;
 // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): what each of the title's dispatches after a pass waits for.
 pub(crate) mod fence_causes;
+// mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): which of those waits the title's own barriers give leave to drop.
+pub(crate) mod barrier_journal;
 pub(crate) mod clear_stats;
 pub(crate) mod evict_limits;
 pub(crate) mod evict_watch;
@@ -958,6 +960,10 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_METAL_STEP_PLACE`): the places in the arena answered by their step, and those looked up.
+            if let Some(line) = memory::step_place::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_PAGER_ARENA=1`; from WinMac ab1d7f8): the allocator of streamed memory's line (nothing
             // where it does not stand in the title's pager's place).
             crate::pager::line(frames as f64);
@@ -971,6 +977,11 @@ impl Metal {
             }
             // mac (`VICTORY_METAL_FENCE_DEPS=causes`): its dispatches by what stands between them and the passes before.
             if let Some(line) = fence_causes::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`): what the title's own barriers give leave to drop, and
+            // the colour targets it may write from a shader.
+            for line in [barrier_journal::line(frames as f64), barrier_journal::colours_line(frames as f64)].into_iter().flatten() {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.
