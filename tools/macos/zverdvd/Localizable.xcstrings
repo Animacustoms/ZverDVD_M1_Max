@@ -2873,52 +2873,6 @@
         }
       }
     },
-    "main.hdr.help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The game draws in HDR10: highlights such as the sun, lamps and reflections go brighter than white. It needs an HDR display, such as the one of a MacBook Pro. The display the game opens on decides, not the Mac. New, and not played with yet: if the picture looks wrong, turn it off."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O jogo desenha em HDR10: o sol, as lâmpadas e os reflexos ficam mais claros que o branco. É preciso uma tela com HDR, como a do MacBook Pro. Quem decide é a tela em que o jogo abre, não o Mac. É novo e ainda não foi usado para jogar: se a imagem parecer errada, desligue."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Игра рисует в HDR10: солнце, фонари и блики становятся ярче белого. Нужен экран с HDR, например у MacBook Pro. Решает экран, на котором открывается игра, а не модель Mac. Функция новая, с ней ещё не играли: если картинка выглядит неправильно, выключите."
-          }
-        }
-      }
-    },
-    "main.hdr.none": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This display does not support HDR"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Esta tela não oferece suporte a HDR"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Этот экран не поддерживает HDR"
-          }
-        }
-      }
-    },
     "main.profile": {
       "extractionState": "manual",
       "localizations": {
@@ -2994,19 +2948,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has not been tried in the game yet."
+            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has run on an M1 Max only, not yet on a Mac with 16 GB."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro ainda não foi testado no jogo."
+            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro só rodou em um M1 Max, ainda não em um Mac com 16 GB."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. В игре профиль Pro ещё не пробовали."
+            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. Pro запускали только на M1 Max, на Mac с 16 ГБ ещё нет."
           }
         }
       }
@@ -3178,19 +3132,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. The set was measured at 1920x1080; 720p was not measured."
+            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. Most of the measurements were made at 1920x1080; 720p was measured in one run on an M1 Max."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. O conjunto foi medido em 1920x1080; 720p não foi medido."
+            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. A maioria das medições foi feita em 1920x1080; 720p foi medido em uma execução em um M1 Max."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p не измерялся."
+            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Большинство замеров сделано в 1920x1080; 720p измерен одним прогоном на M1 Max."
           }
         }
       }
@@ -3201,19 +3155,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "The output and the interface are set to %1$@; with Pro the game is rendered at %2$@ and scaled up. Pro was not measured."
+            "value": "The output and the interface are set to %1$@; with Pro the game is rendered at %2$@ and scaled up. Pro was measured only at 720p, on an M1 Max."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "A saída e a interface ficam em %1$@; com o Pro o jogo é renderizado em %2$@ e ampliado. O Pro não foi medido."
+            "value": "A saída e a interface ficam em %1$@; com o Pro o jogo é renderizado em %2$@ e ampliado. O Pro só foi medido em 720p, em um M1 Max."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Вывод и интерфейс ставятся в %1$@; с профилем Pro игра рисуется в %2$@ и увеличивается. Pro не измерялся."
+            "value": "Вывод и интерфейс ставятся в %1$@; с профилем Pro игра рисуется в %2$@ и увеличивается. Pro измеряли только в 720p, на M1 Max."
           }
         }
       }

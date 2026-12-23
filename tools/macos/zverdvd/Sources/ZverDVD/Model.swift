@@ -349,8 +349,13 @@ final class LauncherModel {
                          renderSizeOK: renderOptions.contains(settings.renderSize), hdrScreen: hasHDR && hdrScreen)
     }
 
+    /// Whether the window offers HDR. Not now: in the game's first run with it (23 December 2026) the scene was black
+    /// and the interface's colours were wrong. Its switch is out of the window (`MainView`), and a choice saved by a
+    /// build that had one is not passed; VICTORY_HDR typed by hand under Advanced still is. The tests turn this on.
+    @ObservationIgnored var offersHDR = false
+
     /// Whether the checkout's game knows HDR at all (an older one would take no notice of the switch).
-    var hasHDR: Bool { !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
+    var hasHDR: Bool { offersHDR && !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
 
     /// Whether the screen the game opens on is an HDR one.
     var hdrScreen: Bool {

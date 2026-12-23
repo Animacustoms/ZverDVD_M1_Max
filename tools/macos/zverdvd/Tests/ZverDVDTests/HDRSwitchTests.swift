@@ -3,7 +3,8 @@ import XCTest
 import ZverCore
 @testable import ZverDVD
 
-/// The HDR switch on the main screen, with made-up screens and a made-up checkout.
+/// The HDR switch's side of the model (the window does not offer it now: `offersHDR`), with made-up screens and a
+/// made-up checkout.
 final class HDRSwitchTests: XCTestCase {
     private var base = ""
     private var model: LauncherModel!
@@ -17,6 +18,7 @@ final class HDRSwitchTests: XCTestCase {
         model = LauncherModel(snapshot: true)
         model.settings.repoRoot = base
         model.settings.exePath = "/game.exe"
+        model.offersHDR = true
     }
 
     override func tearDown() {
@@ -53,6 +55,20 @@ final class HDRSwitchTests: XCTestCase {
         model.hdr = false
         XCTAssertFalse(model.settings.hdr)
         XCTAssertEqual(model.command, plain)
+    }
+
+    /// As the app is now: a choice saved by a build that had the switch does not reach the game; one typed by hand does.
+    func testNotOfferedNow() {
+        XCTAssertFalse(LauncherModel(snapshot: true).offersHDR)
+        model.offersHDR = false
+        change(to: [xdr])
+        let plain = model.command
+        model.settings.hdr = true
+        XCTAssertFalse(model.hasHDR)
+        XCTAssertEqual(model.command, plain)
+        XCTAssertFalse(plain.contains("VICTORY_HDR"))
+        model.settings.flags["VICTORY_HDR"] = "1"
+        XCTAssertTrue(model.command.contains("VICTORY_HDR=1 "))
     }
 
     func testNoScreenAtAll() {
