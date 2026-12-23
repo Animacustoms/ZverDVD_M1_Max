@@ -268,6 +268,18 @@ pub fn run(
     ) {
         println!("range alloc    {line}");
     }
+    // mac: the title's crowd and traffic thinned out (`VICTORY_CROWD_DENSITY`,
+    // `VICTORY_TRAFFIC_DENSITY`, 0 to 1; off unless asked), from WinMac.
+    #[cfg(windows)]
+    for line in victory_loader::population::at_start(
+        std::env::var(victory_loader::population::CROWD).ok().as_deref(),
+        std::env::var(victory_loader::population::TRAFFIC).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("{line}");
+    }
     // The title's own async compute switched off (`VICTORY_TITLE_ASYNC_COMPUTE=0`;
     // on unless asked), the switch's store from the fork of the same base (larp).
     // (With `VICTORY_RECORD_THREADS=6|7|8` placed it is off already, by the

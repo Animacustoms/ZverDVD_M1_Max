@@ -13,6 +13,10 @@ All off by default and not seen in the game yet; without a switch the picture's 
 - **New:** `VICTORY_D16S8_BIAS=1`: the depth bias of surfaces drawn into the console's 16-bit depth with stencil counts in that format's steps. From larp-macos 5866f17d (GPL-3.0-or-later). Whether the game has such draws is what the log will say.
 - **New:** `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150`: out of doors by day, what the sun does not reach gets the sky's light and is no longer near black. A room with a large window in view gets it too. From larp-macos 53ccf413 (GPL-3.0-or-later).
 
+## Fewer people and vehicles (22 December 2026)
+
+- **New, off by default, not seen in the game yet and not measured:** `VICTORY_CROWD_DENSITY=0.5` and `VICTORY_TRAFFIC_DENSITY=0.5` leave half of the game's own crowd and traffic, for Macs whose processor is what holds the frame. Each works alone, from 0 to 1. From WinMac 769f306 (GPL-3.0-or-later).
+
 ## HDR10 (22 December 2026)
 
 - **New, off by default, not seen in the game yet:** `VICTORY_HDR=1`, in the ZverDVD app the **HDR** switch beside the picture's size. On an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
