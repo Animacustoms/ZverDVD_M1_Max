@@ -2212,11 +2212,13 @@ static id<MTLLibrary> present_library(int scene_pq, NSError **e)
 // On a PQ layer the passes that draw the picture are there twice, for an SDR one [0] and for the title's HDR10 one [1]:
 // the picture alone, and the three of VICTORY_METAL_PRESENT_ONE_PASS. `present_for` puts the four for this present's
 // picture where the present looks for them (presents run one at a time). The overlay's and the counter's are the same.
+// Where the pass for the HDR10 one did not build (said once, by `make_present_pipeline`), the SDR one's are taken: its
+// colours are wrong then, but there is a picture, and the shaders are not built anew at every present.
 static id<MTLRenderPipelineState> hdr_passes[2][4];
 static id<MTLRenderPipelineState> present_for(int pq)
 {
     if (hdr_layer) {
-        id<MTLRenderPipelineState> __strong *of = hdr_passes[pq != 0];
+        id<MTLRenderPipelineState> __strong *of = hdr_passes[pq && hdr_passes[1][0]];
         present_pipeline = of[0]; one_pipeline = of[1]; one_exact_pipeline = of[2]; sharp_exact_pipeline = of[3];
     }
     return present_pipeline;
