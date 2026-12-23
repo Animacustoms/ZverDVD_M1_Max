@@ -3,7 +3,7 @@ import XCTest
 @testable import ZverCore
 
 /// A made-up run in the form the game writes its log in: `fps` by the scenario's second.
-private func madeUpLog(fps: (Double) -> Double = { _ in 20 }, to last: Double = 150, extra: [String] = [], finish: Bool = true) -> [String] {
+private func madeUpLog(fps: (Double) -> Double = { _ in 20 }, to last: Double = 150, skipped: String = "0.00", extra: [String] = [], finish: Bool = true) -> [String] {
     func stamp(_ s: Double) -> String { String(format: "2026-12-22T10:%02d:%09.6fZ", Int(s) / 60, s.truncatingRemainder(dividingBy: 60)) }
     var out = ["forjavi-play: commit 0123abcd",
                "resolution: render scale the title's own 2/3: 1280x720 render for the 1920x1080 output",
@@ -15,7 +15,7 @@ private func madeUpLog(fps: (Double) -> Double = { _ in 20 }, to last: Double = 
     while s <= last {
         if s.truncatingRemainder(dividingBy: 5) == 0 {
             let n = Int(fps(max(0, s - 1)) * 5)
-            out.append("\u{1b}[2m\(stamp(60 + s))\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m victory_gpu::metal: metal frame summary \u{1b}[3mframe\u{1b}[0m\u{1b}[2m=\u{1b}[0m\(Int(frame)) fps=1.0 worst_ms=80 frame_hist=20:0,50:0,55:\(n - 1),75:0,80:0,90:1,100:0,+:0 waits=none")
+            out.append("\u{1b}[2m\(stamp(60 + s))\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m victory_gpu::metal: metal frame summary \u{1b}[3mframe\u{1b}[0m\u{1b}[2m=\u{1b}[0m\(Int(frame)) fps=1.0 skipped_unmade=0.00 skipped_refused=\(skipped) worst_ms=80 frame_hist=20:0,50:0,55:\(n - 1),75:0,80:0,90:1,100:0,+:0 waits=none")
         }
         out.append("\(stamp(60 + s))  INFO victory_loader::rush::rush_hour: Rush hour t=\(s) wall=\(s)")
         frame += fps(s)
@@ -49,14 +49,21 @@ final class BenchmarkLogTests: XCTestCase {
         XCTAssertFalse(r.firstRun || r.disturbed)
     }
 
-    /// Pipelines the Metal side refused are counted and said beside the numbers; a refused mesh pull variant is none.
-    func testRefusedPipelinesAreSaid() throws {
+    /// Refused pipelines are counted (a refused mesh pull variant is none), but only draws left out make a warning: a
+    /// pipeline made ahead and refused may be one the scene never asks for, and a draw may be left out without the line.
+    func testOnlyDrawsLeftOutAreAWarning() throws {
         let line = { (what: String) in "\u{1b}[2m2026-12-22T10:00:03.000000Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m victory_gpu::pipeline::metal: metal: \(what) pipeline refused error=dlopen" }
         let r = try XCTUnwrap(read(madeUpLog(extra: [line("render"), line("compute"), line("mesh pull: compute")])).result)
-        XCTAssertEqual(r.refused, 2)
-        XCTAssertEqual(try XCTUnwrap(read(madeUpLog()).result).refused, 0)
         let t = Loc(.enGB, resources: nil)
-        XCTAssertEqual(BenchmarkReport.notes(r, t), ["bench.refused"])
+        let mac = BenchmarkReport.Mac(model: "M", chip: "C", memoryGiB: 32, system: "S")
+        let rows = { (r: BenchmarkResult) in BenchmarkReport.run(r, mac: mac, profile: "Max", version: "1", own: 0, t).filter { $0.name == "bench.refused" }.map(\.value) }
+        XCTAssertEqual([Double(r.refused), r.skipped], [2, 0])
+        XCTAssertEqual(BenchmarkReport.notes(r, t), [])
+        XCTAssertEqual(rows(r), ["bench.refused.harmless"])
+        let left = try XCTUnwrap(read(madeUpLog(skipped: "2.50")).result)
+        XCTAssertEqual([Double(left.refused), left.skipped], [0, 2.5])
+        XCTAssertEqual(BenchmarkReport.notes(left, t), ["bench.skipped"])
+        XCTAssertEqual(rows(left), [])
     }
 
     /// Of 100 frames one is of 80 to 90 ms, the rest of 50 to 55: the 99% end at 55 ms. Of 50, one is 2%: the 1% low

@@ -9,6 +9,8 @@ public struct BenchmarkLog: Sendable {
         var at: Double
         var frame: Int
         var worst: Double
+        /// Draws and dispatches a frame left out because their shader or pipeline was refused (skipped_refused).
+        var skipped: Double
         /// Frames by their time, as in the line's frame_hist: the bucket's upper edge in ms (nil: the last, open one).
         var hist: [(edge: Double?, count: Int)]
     }
@@ -31,7 +33,8 @@ public struct BenchmarkLog: Sendable {
     var translated = 0
     var misses = 0
     var realInput = 0
-    /// Pipelines the Metal side refused ("metal: render pipeline refused"): what they draw is missing.
+    /// Pipelines the Metal side refused ("metal: render pipeline refused"). Many are made ahead, from the runs
+    /// before: whether anything was left out of the picture, only `Summary.skipped` says.
     var refused = 0
     var render: String?
     var output: String?
@@ -56,6 +59,7 @@ public struct BenchmarkLog: Sendable {
         } else if line.contains("metal frame summary") {
             guard let at = Self.time(line), let frame = Self.number(after: "frame=", in: line) else { return }
             summaries.append(Summary(at: at, frame: Int(frame), worst: Self.number(after: "worst_ms=", in: line) ?? 0,
+                                     skipped: Self.number(after: "skipped_refused=", in: line) ?? 0,
                                      hist: Self.hist(line)))
         } else if line.contains("Rush hour t=") {
             guard let at = Self.time(line), let t = Self.number(after: "Rush hour t=", in: line) else { return }
@@ -177,8 +181,11 @@ public struct BenchmarkResult: Equatable, Sendable {
     public var firstRun: Bool
     /// A key, a button or a stick was moved during the run.
     public var disturbed: Bool
-    /// Pipelines refused: something was not drawn, so the numbers are not to be compared.
+    /// Pipelines refused, in the whole run.
     public var refused = 0
+    /// The most draws and dispatches a frame left out for that in a report inside the count: over 0, the numbers are
+    /// not to be compared.
+    public var skipped = 0.0
     public var render: String?
     public var output: String?
     public var commit: String?
@@ -200,6 +207,7 @@ extension BenchmarkLog {
         return BenchmarkResult(average: Double(end.frame - begin.frame) / (end.at - begin.at), best: best, worst: worst,
                                low1: low1(counted.map(\.report)), sections: sections,
                                firstRun: translated + misses >= Self.firstRunFrom, disturbed: realInput > 0, refused: refused,
+                               skipped: counted.map(\.report.skipped).max() ?? 0,
                                render: render, output: output, commit: commit)
     }
 

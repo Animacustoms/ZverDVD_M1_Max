@@ -115,6 +115,9 @@ else
     || die "could not open ${eval_dmg[1]:t} inside ${dmg:t}"
   [[ -d $inner/redist/lib/external/D3DMetal.framework ]] \
     || die "${dmg:t} has no D3DMetal.framework where setup expects it (redist/lib/external). Download the newest Game Porting Toolkit and run ./setup.sh again"
+  # Without it setup would end well and the game not start, sending the player back here.
+  [[ -f $inner/redist/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib ]] \
+    || die "${dmg:t} has no shader converter (libmetalirconverter.dylib) in its D3DMetal.framework: version 4.0 beta 3 or newer is needed. Download it, move the older .dmg out of Downloads and run ./setup.sh again"
   # A half-copied framework would make the next run skip this step, so remove
   # it if the copy fails.
   ditto "$inner/redist/lib/" "$WINE_DIR/lib/" || {

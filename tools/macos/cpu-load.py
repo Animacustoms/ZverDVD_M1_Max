@@ -80,9 +80,12 @@ def processes():
 
 
 def wine_root():
-    """The folder of the Wine the launcher uses (tools/macos/victory.sh: WINE, else target/wine-cx/bin/wine)."""
+    """The folder of the Wine the launcher uses (tools/macos/victory.sh: WINE, else target/wine-cx/bin/wine, else
+    the one behind the link in ~/Library/Caches/victory-macos)."""
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     wine = os.environ.get("WINE") or os.path.join(repo, "target/wine-cx/bin/wine")
+    if not os.environ.get("WINE") and not os.access(wine, os.X_OK):
+        wine = os.path.expanduser("~/Library/Caches/victory-macos/target/wine-cx/bin/wine")
     if not os.path.isabs(wine):
         wine = os.path.join(repo, wine)
     return os.path.realpath(os.path.dirname(os.path.dirname(wine))) + "/"

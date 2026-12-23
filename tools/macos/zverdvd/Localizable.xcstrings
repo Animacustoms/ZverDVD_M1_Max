@@ -996,19 +996,42 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shader pipelines refused: %d. Something was not drawn, so do not compare this result with others. The log says why."
+            "value": "Pipelines refused"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pipelines de shader recusados: %d. Algo não foi desenhado, então não compare este resultado com outros. O log diz por quê."
+            "value": "Pipelines recusados"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Отклонено конвейеров шейдеров: %d. Что-то не рисовалось, поэтому этот результат нельзя сравнивать с другими. Причина в журнале."
+            "value": "Отклонено конвейеров"
+          }
+        }
+      }
+    },
+    "bench.refused.harmless": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d, no draw left out"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d, nenhum desenho omitido"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d, отрисовки не пропускались"
           }
         }
       }
@@ -1147,6 +1170,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Пешком"
+          }
+        }
+      }
+    },
+    "bench.skipped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Part of the picture was not drawn: up to %@ draws a frame were left out because their shaders were refused. Do not compare this result with others; the log says why."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parte da imagem não foi desenhada: até %@ desenhos por quadro foram omitidos porque seus shaders foram recusados. Não compare este resultado com outros; o log diz por quê."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Часть картинки не рисовалась: пропущено до %@ отрисовок на кадр, потому что их шейдеры отклонены. Не сравнивайте этот результат с другими; причина в журнале."
           }
         }
       }

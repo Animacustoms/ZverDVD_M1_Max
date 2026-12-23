@@ -5,6 +5,8 @@
 # Everything runs with FORJAVI_DRY_RUN=1 in a temporary clone of this checkout, with this checkout's launchers, a
 # stand-in victory.exe, bridge and Wine: nothing is built and no game starts. The clone is removed at the end.
 set -u
+# (The switches of the shell this is run from are not the ones under test: they win over what the script works out.)
+unset $(env | sed -n 's/^\(VICTORY_[A-Z0-9_]*\)=.*/\1/p') WINE WINEPREFIX
 R=$(cd "$(dirname "$0")/../.." && pwd)
 t=$(mktemp -d "${TMPDIR:-/tmp}/forjavi-launcher-test.XXXXXX")
 trap 'rm -rf "$t"' EXIT
@@ -105,6 +107,8 @@ for old in recomendado balanceado baja ultra-calidad; do
 done
 PROFILE=nonesuch run "an unknown profile is refused" 2 "the profiles are zverdvd and zverdvd_eco" ""
 # Apple's shader converter: the one of the Wine that runs, one named from outside before it, and no start without it.
+# (sh, unlike bash, keeps a `PROFILE=… run` after the call.)
+PROFILE=zverdvd
 built "$(gc rev-parse HEAD)" clean
 run "the converter of the Wine that runs" 0 "VICTORY_MSC_LIB=$t/wine/$msc" "NOT STARTED"
 : > "$t/other.dylib"

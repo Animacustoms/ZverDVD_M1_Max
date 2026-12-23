@@ -108,7 +108,7 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 1. **Builds during counted runs.** A run in one arm had 5.16 cores of background load (a Rust build in the background). Cutscenes started at 149 s instead of 59–62 s, and the run was useless (prologue autorun, 13 Dec). Bridge builds were also done twice under someone else's lock, and one database reload overlapped a counted run of a static series.
    **Lesson:** the lock is checked in the same command that does the work. Builds use `CARGO_BUILD_JOBS=1 nice -n 19`, and only when the lock is free. A queue runner may drop the lock between runs, so wait for the runner process to exit, not only for the lock file to disappear.
 2. **Black screen from a missing translator library.** A run in a fresh worktree had no `wine-cx` in its `target`, so `libmetalirconverter` was not found. Every pipeline was refused (≈ 2600–2900 skipped) and the picture stayed black. At first it looked like an effect of the change under test.
-   **Lesson:** a dry run checks that the converter library loads. A run with `skipped_refused > 0` is void.
+   **Lesson:** a dry run checks that the converter library is there. Since 23 Dec `forjavi-play.sh` takes it from the Wine that runs and does not start without it (exit 4). A run with `skipped_refused > 0` is void.
 3. **Auto-press lost.**
    - With `VICTORY_DUALSENSE=1` the HID pad took slot 0 and the keyboard's stand-in pad went away. The script's Enter presses reached nobody. Fix: 882bec21, in the current build; not yet verified in play.
    - When a background build slowed the start, the presses at 20/30/40 s came before the "press a key" screen. Fix: extra presses at 60/90/120 s.

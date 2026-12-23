@@ -128,12 +128,15 @@ public enum BenchmarkReport {
                    Line(name: t("bench.picture"), value: t("bench.picture.value", r.output ?? "?", r.render ?? "?")),
                    Line(name: t("bench.version"), value: "ZverDVD \(version)")]
         if let c = r.commit { out[3].value += ", \(c)" }
+        if r.refused > 0 {
+            out.append(Line(name: t("bench.refused"), value: r.skipped > 0 ? "\(r.refused)" : t("bench.refused.harmless", r.refused)))
+        }
         return out
     }
 
     public static func notes(_ r: BenchmarkResult, _ t: Loc) -> [String] {
         (r.firstRun ? [t("bench.first_run")] : []) + (r.disturbed ? [t("bench.disturbed")] : [])
-            + (r.refused > 0 ? [t("bench.refused", r.refused)] : [])
+            + (r.skipped > 0 ? [t("bench.skipped", t.number(r.skipped, fraction: 2))] : [])
     }
 
     public static func text(_ r: BenchmarkResult, mac: Mac, profile: String, version: String, own: Int, _ t: Loc) -> String {
