@@ -351,6 +351,12 @@ impl Client {
     /// nor a handle to end it by): it ends with either of them, however
     /// that one ends.
     pub fn start(program: &Path, threads: usize, wait: Duration, shared: &Path, named: &OsStr) -> std::io::Result<Client> {
+        Client::start_with(program, threads, wait, shared, named, || {})
+    }
+
+    /// [`Client::start`]; `replies` is called once on the thread that hears
+    /// the helper's replies, before it hears any (for its priority).
+    pub fn start_with(program: &Path, threads: usize, wait: Duration, shared: &Path, named: &OsStr, replies: impl FnOnce() + Send + 'static) -> std::io::Result<Client> {
         use std::hash::{BuildHasher, Hasher};
         let until = Instant::now() + wait;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -427,6 +433,7 @@ impl Client {
         let (ready, said) = (Arc::new((Mutex::new(false), Condvar::new())), (turns.clone(), gone.clone()));
         let heard = ready.clone();
         std::thread::Builder::new().name("unpack replies".into()).spawn(move || {
+            replies();
             let mut bytes = [0u8; 64];
             let mut first = true;
             loop {

@@ -582,6 +582,15 @@ pub(crate) fn dstorage_worker() {
     }
 }
 
+/// `VICTORY_DSTORAGE_UNPACK_PRIORITY=high` (asked by the caller, whatever
+/// `VICTORY_THREAD_PRIORITY` says): the calling thread, `part`, runs at
+/// highest, as `record_high_read` has the DirectStorage workers. Whether it
+/// was set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn unpack_thread(part: &'static str) -> bool {
+    host::raise_unpack(part)
+}
+
 /// A thread of ours raised under `record_feed` at work (a read done, a
 /// decoder round): every 64th time it reads its priority as macOS has it
 /// again, for the line (a review's note). One load without the switch.
@@ -1185,6 +1194,26 @@ mod host {
         record_line();
     }
 
+    /// The calling thread, `part`, to highest; a line with what it had and
+    /// has, as Windows and as macOS have it.
+    pub(super) fn raise_unpack(part: &'static str) -> bool {
+        let look = || {
+            // SAFETY: a plain query of our own thread.
+            let windows = unsafe { get(GetCurrentThread()) };
+            let mac = victory_gpu::metal_thread_mac_priority().map_or_else(|| "not known".to_owned(), |[base, now]| format!("{base} (now {now})"));
+            (windows, mac)
+        };
+        let (before, mac_before) = look();
+        // SAFETY: a plain call on our own thread.
+        if unsafe { set(GetCurrentThread(), HIGHEST) } == 0 {
+            tracing::warn!("VICTORY_DSTORAGE_UNPACK_PRIORITY=high: the thread \"{part}\" was not raised, it stays at {before}, on macOS {mac_before}");
+            return false;
+        }
+        let (after, mac_after) = look();
+        tracing::info!("VICTORY_DSTORAGE_UNPACK_PRIORITY=high: the thread \"{part}\" from {before} to {after}, on macOS from {mac_before} to {mac_after}");
+        true
+    }
+
     /// A DirectStorage worker of `VICTORY_METAL_AB=read`: its number, a
     /// handle of ours to it (never closed: the workers do not end), and its
     /// reads of its own priority by half since the last line.
@@ -1506,6 +1535,11 @@ mod host {
 
     #[allow(dead_code)]
     pub(super) fn raise_worker() {}
+
+    #[allow(dead_code)]
+    pub(super) fn raise_unpack(_: &'static str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1827,6 +1861,31 @@ mod tests {
         drop(wake);
         worker.join().unwrap();
         println!("RAN {name}: by halves {by_halves}, macOS's priority read {}", victory_gpu::metal_thread_mac_priority().is_some());
+    }
+
+    /// `VICTORY_DSTORAGE_UNPACK_PRIORITY=high`: the thread that asks is at
+    /// highest then, as Windows and as macOS have it, without
+    /// `VICTORY_THREAD_PRIORITY`; no other is.
+    #[test]
+    #[cfg(windows)]
+    fn an_unpack_thread_is_raised_to_highest_by_itself() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
+        std::thread::spawn(|| {
+            // SAFETY: the pseudo-handle of this thread.
+            let now = || unsafe { real(GetCurrentThread()) };
+            assert_eq!(now(), NORMAL);
+            assert!(unpack_thread("a test's"));
+            assert_eq!(now(), HIGHEST);
+            let mac = victory_gpu::metal_thread_mac_priority();
+            if let Some([base, _]) = mac {
+                assert_eq!(base, mac_base(HIGHEST));
+            }
+            // SAFETY: as above.
+            assert_eq!(std::thread::spawn(|| unsafe { real(GetCurrentThread()) }).join().unwrap(), NORMAL);
+            println!("RAN an_unpack_thread_is_raised_to_highest_by_itself: macOS's priority {mac:?}");
+        })
+        .join()
+        .unwrap();
     }
 
     /// The system's own answer (`record_high`): a thread set to each of the

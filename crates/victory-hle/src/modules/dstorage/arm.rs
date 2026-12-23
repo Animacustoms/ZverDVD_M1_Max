@@ -66,6 +66,18 @@ struct Settings {
     wait: Duration,
     /// The collector is woken for every read ended (`VICTORY_DSTORAGE_UNPACK_WAKE=each`).
     each: bool,
+    /// The collector and the thread that hears the helper run at highest
+    /// (`VICTORY_DSTORAGE_UNPACK_PRIORITY=high`).
+    high: bool,
+}
+
+/// `VICTORY_DSTORAGE_UNPACK_PRIORITY`: whether our two threads of the helper's are raised; `Err`: not a value of its.
+fn priority_from(value: &str) -> Result<bool, ()> {
+    match value.trim() {
+        "" | "0" => Ok(false),
+        "high" | "1" => Ok(true),
+        _ => Err(()),
+    }
 }
 
 /// `VICTORY_DSTORAGE_UNPACK_WAKE`: whether the collector is woken for every read; `Err`: not a value of its.
@@ -109,9 +121,15 @@ fn settings() -> &'static Settings {
             tracing::warn!("VICTORY_DSTORAGE_UNPACK_WAKE={wake}: not each; off");
             false
         });
+        let level = std::env::var("VICTORY_DSTORAGE_UNPACK_PRIORITY").unwrap_or_default();
+        let high = priority_from(&level).unwrap_or_else(|()| {
+            tracing::warn!("VICTORY_DSTORAGE_UNPACK_PRIORITY={level}: not high; off");
+            false
+        });
         let settings = Settings {
             mode,
             each,
+            high,
             from: number("VICTORY_DSTORAGE_UNPACK_FROM", 256 << 10, victory_unpack::batch::AREA),
             // (Ten: of 4, 6 and 10 measured outside the game with the cores
             // taken, the only number with which the reads were faster and
@@ -125,6 +143,7 @@ fn settings() -> &'static Settings {
                 threads = settings.threads,
                 wait_ms = settings.wait.as_millis() as u64,
                 wake_each = settings.each,
+                high = settings.high,
                 "VICTORY_DSTORAGE_UNPACK={}: zlib streams of `from` bytes and more are unpacked by the helper process (log: only counted)",
                 asked.trim()
             );
@@ -226,20 +245,32 @@ pub(super) fn start(scheduler: &'static Scheduler) {
     if !matches!(settings().mode, Mode::Arm | Mode::Check) {
         return;
     }
-    let started = std::thread::Builder::new().name("dstorage unpack".into()).spawn(move || match begin() {
-        Ok(state) => {
-            let state = STATE.get_or_init(|| state);
-            tracing::info!("dstorage unpack: the helper is started and has the shared memory");
-            collect(state, scheduler);
-        }
-        Err(why) => {
-            STOPPED.store(true, Ordering::Release);
-            tracing::warn!("dstorage unpack: the helper did not start ({why}); zlib streams are unpacked here");
+    let started = std::thread::Builder::new().name("dstorage unpack".into()).spawn(move || {
+        raise("dstorage unpack");
+        match begin() {
+            Ok(state) => {
+                let state = STATE.get_or_init(|| state);
+                tracing::info!("dstorage unpack: the helper is started and has the shared memory");
+                collect(state, scheduler);
+            }
+            Err(why) => {
+                STOPPED.store(true, Ordering::Release);
+                tracing::warn!("dstorage unpack: the helper did not start ({why}); zlib streams are unpacked here");
+            }
         }
     });
     if let Err(error) = started {
         STOPPED.store(true, Ordering::Release);
         tracing::warn!(%error, "dstorage unpack: no thread for the collector; zlib streams are unpacked here");
+    }
+}
+
+/// `VICTORY_DSTORAGE_UNPACK_PRIORITY=high`: the calling thread, `part`, runs
+/// at highest from here on (a read the helper ends is heard by one of these
+/// two threads and taken back by the other).
+fn raise(part: &'static str) {
+    if settings().high {
+        crate::modules::priority::unpack_thread(part);
     }
 }
 
@@ -252,7 +283,7 @@ fn begin() -> Result<State, String> {
     // (Left by a run that ended before its helper had it.)
     let _ = std::fs::remove_file(&shared);
     let named = host_name_of(&shared).ok_or("the shared file has no name on the host")?;
-    let client = Client::start(&program, settings().threads, Duration::from_secs(5), &shared, &named).map_err(|e| format!("{}: {e}", program.display()))?;
+    let client = Client::start_with(&program, settings().threads, Duration::from_secs(5), &shared, &named, || raise("unpack replies")).map_err(|e| format!("{}: {e}", program.display()))?;
     if !client.native() {
         // (Dropped here: its connection closes, and it ends.)
         return Err(format!("{}: not built for Apple silicon, it would unpack no faster than we do", program.display()));
@@ -628,6 +659,8 @@ mod tests {
     fn the_wake_switch_is_off_unless_asked_for() {
         assert_eq!(["", "0", "each", " 1 "].map(wake_from), [Ok(false), Ok(false), Ok(true), Ok(true)]);
         assert_eq!(wake_from("half"), Err(()));
+        assert_eq!((priority_from(""), priority_from(" 0 "), priority_from(" high"), priority_from("1")), (Ok(false), Ok(false), Ok(true), Ok(true)));
+        assert_eq!(priority_from("40"), Err(()));
     }
 
     /// A read the helper has ended is put in the queue 40 ms late: until
