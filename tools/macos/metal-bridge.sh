@@ -7736,7 +7736,7 @@ static const char *PULL_SOURCE =
     "                      uint lane [[thread_index_in_threadgroup]]) {\n"
     "    threadgroup ulong sums[64];\n"
     "    threadgroup ulong run[3];\n"
-    // VICTORY_METAL_PULL_REPEATS=2: the header's units once this pass has its place, for dword 15 of its records.
+    // VICTORY_METAL_PULL_REPEATS=2 or 3: the header's units once this pass has its place, for dword 15 of its records.
     "#ifdef PULL_UNITS\n"
     "    threadgroup uint units_after;\n"
     "#endif\n"
@@ -7894,7 +7894,7 @@ static int pull_repeats(void);
 static MTLCompileOptions *pull_prep_options(void)
 {
     MTLCompileOptions *co = mesh_n00_options();
-    if (pull_repeats() != 2) return co;
+    if (pull_repeats() < 2) return co;
     if (!co) co = [MTLCompileOptions new];
     NSMutableDictionary *macros = [NSMutableDictionary dictionaryWithDictionary:co.preprocessorMacros ?: @{}];
     macros[@"PULL_UNITS"] = @1;
@@ -7936,8 +7936,8 @@ static id<MTLBuffer> pull_ring(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!pull_prep_pipeline()) return;
-        // (VICTORY_METAL_PULL_REPEATS=2 reads vertices there.)
-        const MTLResourceOptions ring_kept = pull_repeats() == 2 ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        // (VICTORY_METAL_PULL_REPEATS=2 and 3 read vertices there.)
+        const MTLResourceOptions ring_kept = pull_repeats() >= 2 ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         id<MTLBuffer> ring = lg_buffer(LG_RING, PULL_RING_BYTES, ring_kept | MTLResourceHazardTrackingModeUntracked);
         id<MTLBuffer> head = lg_buffer(LG_RING, 4 * PH_WORDS, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (!ring || !head) {
@@ -7971,7 +7971,7 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
     os_unfair_lock_unlock(&pull_lock);
 }
 
-// VICTORY_METAL_PULL_REPEATS=1 or 2 (off by default; log only, with VICTORY_METAL_MESH_PULL=1): how many pulled draws
+// VICTORY_METAL_PULL_REPEATS=1, 2 or 3 (off by default; log only, with VICTORY_METAL_MESH_PULL=1): how many pulled draws
 // of a frame prepare what an earlier draw of the same frame prepared already, and what that is of the kernels' time.
 // The submitting thread notes a line a pulled draw (`pr_note`: a hash of its mesh program, heaps and root arguments,
 // its compute form, and how many of the title's dispatches, copies, clears and uploads were encoded before it); when
@@ -7980,8 +7980,11 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
 // neither is a repeat nor has any, and equal draws whose groups differ are none. In the order looked for:
 //   as it is: the same program, heaps, arguments, groups and compute form: that draw's vertices would do;
 //   another form: the same but for the compute form (VICTORY_METAL_PULL_LEAN makes one a set of channels read);
-//   other addresses: the same program, user data and groups, other root arguments: what the title may have copied to
-//   another address, and as well another model drawn with the same constants: at most so many.
+//   same user data, other root views: the same program, user data and groups, other root arguments. The user data are
+//   the title's root constants and, with them, where in the view heap its tables begin and a root view's index and
+//   offset there: so a draw whose tables or root views the title put at a new place is NOT found, equal or not. None
+//   in these three lines says only that no two draws had the same arguments, not that no two made the same vertices
+//   (=3 looks at that).
 // The earlier draw is the last such one. In the same pass it is safe to use: a pass's kernels all run before it. In
 // an earlier pass: "nothing between" is no dispatch, copy, clear or upload of the title's encoded between the two;
 // otherwise the data may have changed, and the line says what was between. Not seen at all: what the title's own
@@ -7990,37 +7993,43 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
 // each pass by vertices, and by bytes written: two estimates, neither knows how long a program is.
 // =2: a few of the "as it is" repeats a frame are compared vertex by vertex in the ring, which is then shared memory
 // and not private (so the kernels' time is not to be compared with other runs'); `pr_check`.
+// =3 (the ring shared as well): of every 8th frame, what the kernels wrote, whatever the arguments were: `pr_output`.
 static int pull_repeats(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("VICTORY_METAL_PULL_REPEATS");
-        on = v && (strcmp(v, "1") == 0 || strcmp(v, "2") == 0) ? v[0] - '0' : 0;
-        if (v && v[0] && !on && strcmp(v, "0")) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%s: unknown (1, 2), off\n", v);
+        on = v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+        if (v && v[0] && !on && strcmp(v, "0")) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%s: unknown (1, 2, 3), off\n", v);
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%d: pulled draws that prepare what the frame has already are counted%s\n", on,
-                        on == 2 ? "; =2: THE SCRATCH RING IS SHARED MEMORY: do not compare the kernels' time with other runs'" : "");
+                        on >= 2 ? "; =2 and =3: THE SCRATCH RING IS SHARED MEMORY: do not compare the kernels' time with other runs'" : "");
     }
     return on;
 }
 enum { PR_COMPUTE, PR_COPIES, PR_CLEARS, PR_UPLOADS, PR_EPOCHS };
 static uint32_t pr_epoch[PR_EPOCHS], pr_pass_no; // so far (under the submit lock)
 enum { PR_INDIRECT = 1, PR_OTHERS = 2, PR_CLEARING = 4 }; // the draw is indirect; its pass has other draws; clears a target
-struct pr_draw { u64 full, loose, form; uint32_t pass, out_off, threads, stride, flags, epoch[PR_EPOCHS]; int32_t enc; float ms; };
+struct pr_draw { u64 full, loose, form, program; uint32_t pass, out_off, threads, stride, flags, epoch[PR_EPOCHS]; int32_t enc; float ms; };
 enum { PR_AS_IS, PR_FORM, PR_ADDRESSES, PR_NEW, PR_CLASSES };
 enum { PR_SAME_PASS, PR_NOTHING, PR_ONE, PR_MORE_COMPUTE = PR_ONE + PR_EPOCHS, PR_MORE, PR_STATES }; // PR_ONE + k: epoch k alone
 struct pr_sum { u64 draws, indirect, groups, vertices; double by_vertices, by_bytes; };
 // What a comparison gave: the same, not, its place in the ring perhaps taken again, no budget left.
 enum { PR_SAME, PR_DIFFERS, PR_TAKEN, PR_BUDGET, PR_CHECKS };
+// =3: what a draw wrote, against the frame's earlier draws: all of it the same; the first four dwords of each vertex
+// alone, by the same mesh program or by another; neither; no triangle left to look at; the ring's place taken again.
+enum { PR_OUT_WHOLE, PR_OUT_FOUR, PR_OUT_FOUR_OTHER, PR_OUT_NEW, PR_OUT_BLANK, PR_OUT_UNREAD, PR_OUTS };
 struct pr_counts {
     struct pr_sum sum[PR_CLASSES][PR_STATES];
     u64 frames, empty, bytes, passes, empty_passes, alone_passes, idle_passes, untimed, unplaced, late, most;
     u64 check[PR_STATES][PR_CHECKS], check_bytes, note_ns, take_ns, check_ns; // the repeats compared, by what was between
+    u64 out[PR_OUTS], out_frames, pairs[2], differ[2]; // =3 (`pr_output`): draws by what they wrote; pairs and their dwords
+    double out_ms[PR_OUTS];
     u64 thinner; // draws of "another form" whose earlier one wrote fewer bytes a vertex: its vertices would not do
     double ms, empty_ms;
 };
 // The frame's draws by key (a place of another frame is free), used by `pr_queue` alone, as all below.
 enum { PR_PLACE_BITS = 16, PR_PLACES = 1 << PR_PLACE_BITS, PR_PLACES_MOST = PR_PLACES / 4 * 3, PR_KEYS = 3 };
-struct pr_place { u64 key, frame; uint32_t pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units, stride; };
+struct pr_place { u64 key, frame, program, out; uint32_t kept, pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units, stride; };
 static struct pr_place *pr_places;
 static struct pr_counts pr_now, pr_all;
 static u64 pr_frame, pr_used, pr_said_ns;
@@ -8061,6 +8070,7 @@ static struct pr_draw pr_note(const struct pull_draw *pd, int indirect, uint32_t
     const u64 user = pa[12] <= pa[1] ? pa[12] : pa[1], user_bytes = 4 * pa[13] <= pa[1] - user ? 4 * pa[13] : pa[1] - user;
     d.loose = pr_mix(pr_mix2(2, pa[14], pa[1]), args + user, user_bytes);
     d.form = pr_mix2(3, pa[15], pd->mode); // (VICTORY_METAL_PULL_CULL: what a form leaves out goes by the draw's mode)
+    d.program = pa[14];
     memcpy(d.epoch, pr_epoch, sizeof d.epoch);
     return d;
 }
@@ -8109,9 +8119,154 @@ static int pr_check(const struct pr_place *was, const struct pr_place *is, u64 v
     atomic_thread_fence(memory_order_seq_cst);
     return pr_taken_again(was->units) ? PR_TAKEN : same ? PR_SAME : PR_DIFFERS;
 }
+// =3: whether two draws made the same vertices, by the ring and not by their arguments: 64 of a draw's triangles, evenly
+// spread, their indices and their vertices, bit for bit. Two draws whose arguments differ in an address alone and whose
+// data are equal write the same; so where no two write the same no two could share their vertices, whatever address or
+// offset is left out of a comparison. (The other way round "the same" is of the triangles looked at.) Then what hides
+// or tells such draws from each other: of a draw and the last earlier one with its output, and of a draw and the last
+// earlier one of its program and groups whose output differs, which dwords of the root arguments differ. A dword of the
+// user data is called u<number>, one outside them b<its byte>; what each is the runtime's "pull words" lines say, by
+// program (a root constant, a table's place in the view heap, a root view's index or offset).
+enum { PR_WORDS = 96, PR_KEPT = 8192, PR_PROGRAMS = 256, PR_EVERY = 8, PR_TRIANGLES = 64 };
+struct pr_args { uint32_t n, user, user_n, words[PR_WORDS]; };
+struct pr_program { u64 program; uint32_t user, user_n, pairs[2], differ[2], times[2][PR_WORDS], example[2][PR_WORDS][2][2]; };
+static struct pr_args *pr_kept_args;     // of the frame looked at, PR_KEPT of them
+static struct pr_program *pr_programs;   // since the last line
+static uint32_t pr_kept_n, pr_programs_n;
+static u64 pr_out_frame, pr_kept_none, pr_programs_none;
+// (Under the submit lock, beside `pr_note`.)
+static void pr_note_args(struct pr_args *to, const u64 *pa)
+{
+    const u64 n = pa[1] / 4 < PR_WORDS ? pa[1] / 4 : PR_WORDS, user = pa[12] / 4 < n ? pa[12] / 4 : n;
+    to->n = (uint32_t)n; to->user = (uint32_t)user; to->user_n = (uint32_t)(pa[13] < n - user ? pa[13] : n - user);
+    memcpy(to->words, (const void *)(uintptr_t)pa[0], n * 4);
+}
+static void pr_pair(u64 program, int other, const struct pr_args *was, const struct pr_args *is)
+{
+    struct pr_program *p = NULL;
+    for (uint32_t i = 0; i < pr_programs_n && !p; i++) if (pr_programs[i].program == program) p = &pr_programs[i];
+    if (!p) {
+        if (pr_programs_n == PR_PROGRAMS) { pr_programs_none++; return; }
+        p = &pr_programs[pr_programs_n++];
+        memset(p, 0, sizeof *p);
+        p->program = program; p->user = is->user; p->user_n = is->user_n;
+    }
+    p->pairs[other]++; pr_now.pairs[other]++;
+    for (uint32_t k = 0; k < is->n && k < was->n; k++) {
+        if (is->words[k] == was->words[k]) continue;
+        const uint32_t t = p->times[other][k]++;
+        if (t < 2) { p->example[other][k][t][0] = was->words[k]; p->example[other][k][t][1] = is->words[k]; }
+        p->differ[other]++; pr_now.differ[other]++;
+    }
+}
+// Finds `key`'s earlier draw, if the frame has one (copied to `was`), and puts `is` in its place.
+static int pr_swap(u64 key, const struct pr_place *is, struct pr_place *was)
+{
+    struct pr_place *at = pr_find(key);
+    const int found = at->frame == pr_frame;
+    if (found) *was = *at;
+    else if (pr_used >= PR_PLACES_MOST) { pr_now.unplaced++; return 0; }
+    else pr_used++;
+    *at = *is;
+    at->key = key;
+    return found;
+}
+static void pr_output(struct pr_place is, const struct pr_args *args, u64 program, u64 groups, u64 v, double ms)
+{
+    struct pr_counts *c = &pr_now;
+    const uint8_t *ring = pull_ring_buf.contents;
+    const uint32_t *index = (const uint32_t *)(const void *)(ring + is.indices_at);
+    const uint32_t stride = is.stride & ~3u, four = stride < 16 ? stride : 16;
+    u64 whole = pr_mix2(5, groups, v), first = pr_mix2(6, groups, v), live = 0;
+    int class = PR_OUT_UNREAD;
+    if (!pr_taken_again(is.units)) {
+        const u64 looked = v < PR_TRIANGLES ? v : PR_TRIANGLES;
+        for (u64 k = 0; k < looked; k++) {
+            const uint32_t *t = index + 3 * (k * v / looked);
+            const uint32_t a[3] = { t[0] - is.first, t[1] - is.first, t[2] - is.first };
+            whole = pr_mix(whole, a, sizeof a); first = pr_mix(first, a, sizeof a);
+            // (A triangle left out has one vertex three times; a vertex it names may never have been written.)
+            if (a[0] == a[1] || a[1] == a[2] || a[0] == a[2] || a[0] >= v || a[1] >= v || a[2] >= v) continue;
+            live++;
+            for (int q = 0; q < 3; q++) {
+                const uint8_t *at = ring + is.vertices_at + (u64)a[q] * stride;
+                first = pr_mix(first, at, four);
+                whole = pr_mix(whole, at, stride);
+            }
+        }
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!pr_taken_again(is.units)) class = live ? PR_OUT_NEW : PR_OUT_BLANK;
+    }
+    if (class == PR_OUT_NEW) {
+        if (pr_kept_n == PR_KEPT) { pr_kept_none++; return; }
+        is.kept = pr_kept_n++;
+        pr_kept_args[is.kept] = *args;
+        is.program = program; is.out = whole;
+        struct pr_place was;
+        // (Every key gets this draw, so the earlier draw is always the last one with it.)
+        const int same = pr_swap(pr_mix(pr_mix2(7, program, stride), &whole, 8), &is, &was);
+        if (same) { class = PR_OUT_WHOLE; pr_pair(program, 0, &pr_kept_args[was.kept], args); }
+        if (pr_swap(pr_mix2(8, first, 0), &is, &was) && !same) class = was.program == program ? PR_OUT_FOUR : PR_OUT_FOUR_OTHER;
+        if (pr_swap(pr_mix(pr_mix2(9, program, groups), &v, 8), &is, &was) && was.out != whole) pr_pair(program, 1, &pr_kept_args[was.kept], args);
+    }
+    c->out[class]++;
+    c->out_ms[class] += ms;
+}
+static void pr_say_output(void)
+{
+    static const char *const name[PR_OUTS] = {"the same vertices as an earlier draw of the program", "the same first four dwords of each vertex, the same program",
+                                              "the same first four dwords, another mesh program", "neither", "no triangle left among those looked at",
+                                              "not read, the ring's place perhaps taken again"};
+    struct pr_counts *c = &pr_now;
+    const double f = c->out_frames ? (double)c->out_frames : 1.0;
+    char line[2400];
+    int n = 0;
+    #define PR_ADD(...) do { if (n < (int)sizeof line - 1) n += snprintf(line + n, sizeof line - (size_t)n, __VA_ARGS__); } while (0)
+    PR_ADD("victory_metal: pull output (VICTORY_METAL_PULL_REPEATS=3; %llu frames looked at, one in %d; %d triangles a draw; a frame: draws/kernel ms by vertices):",
+           c->out_frames, PR_EVERY, PR_TRIANGLES);
+    for (int k = 0; k < PR_OUTS; k++) PR_ADD("%s %s %.1f/%.2f", k ? ";" : "", name[k], (double)c->out[k] / f, c->out_ms[k] / f);
+    PR_ADD("; dwords of the arguments that differ from the earlier draw's: with the same vertices %.1f (%.1f pairs), same program and groups but other vertices %.1f (%.1f)",
+           c->pairs[0] ? (double)c->differ[0] / (double)c->pairs[0] : 0.0, (double)c->pairs[0] / f,
+           c->pairs[1] ? (double)c->differ[1] / (double)c->pairs[1] : 0.0, (double)c->pairs[1] / f);
+    if (pr_kept_none | pr_programs_none) PR_ADD("; NO ROOM: draws %llu, programs' pairs %llu", pr_kept_none, pr_programs_none);
+    fprintf(stderr, "%s\n", line);
+    // The programs with the most pairs of the same vertices, then the most of other ones: four of each at most.
+    uint64_t said[PR_PROGRAMS / 64] = {0};
+    for (int lines = 0; lines < 8; lines++) {
+        const int other = lines >= 4;
+        int best = -1;
+        for (uint32_t i = 0; i < pr_programs_n; i++)
+            if (pr_programs[i].pairs[other] && !(said[i >> 6] >> (i & 63) & 1) && (best < 0 || pr_programs[i].pairs[other] > pr_programs[best].pairs[other])) best = (int)i;
+        if (best < 0) continue;
+        said[best >> 6] |= 1ull << (best & 63);
+        struct pr_program *p = &pr_programs[best];
+        n = 0;
+        PR_ADD("victory_metal: pull words, program %016llx (user data: %u dwords from byte %u):", p->program, p->user_n, 4 * p->user);
+        for (int o = 0; o < 2; o++) {
+            PR_ADD("%s %s %u pairs, %.1f dwords differ:", o ? ";" : "", o ? "OTHER vertices" : "the SAME vertices", p->pairs[o],
+                   p->pairs[o] ? (double)p->differ[o] / p->pairs[o] : 0.0);
+            // (The dwords that differ the most often; `times` is used up by it.)
+            for (int m = 0; m < 10; m++) {
+                int k = -1;
+                for (int q = 0; q < PR_WORDS; q++) if (p->times[o][q] && (k < 0 || p->times[o][q] > p->times[o][k])) k = q;
+                if (k < 0) break;
+                const uint32_t t = p->times[o][k], w = (uint32_t)k;
+                if (w >= p->user && w < p->user + p->user_n) PR_ADD(" u%u", w - p->user);
+                else PR_ADD(" b%u", 4 * w);
+                PR_ADD(" x%u (%x>%x", t, p->example[o][k][0][0], p->example[o][k][0][1]);
+                if (t > 1) PR_ADD(", %x>%x", p->example[o][k][1][0], p->example[o][k][1][1]);
+                PR_ADD(")");
+                p->times[o][k] = 0;
+            }
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    #undef PR_ADD
+    pr_programs_n = 0; pr_kept_none = pr_programs_none = 0;
+}
 static void pr_say(void)
 {
-    static const char *const class_name[PR_CLASSES] = {"as it is", "another form", "other addresses", "not seen before"};
+    static const char *const class_name[PR_CLASSES] = {"as it is", "another form", "same user data, other root views", "not seen before"};
     static const char *const state_name[PR_STATES] = {"same pass", "another pass, nothing between", "dispatches between", "copies between", "clears between",
                                                       "uploads between", "several with dispatches", "several without"};
     const u64 now = now_ns();
@@ -8171,15 +8326,20 @@ static void pr_say(void)
         fprintf(stderr, "%s\n", line);
     }
     #undef PR_ADD
+    if (pull_repeats() == 3) pr_say_output();
     // (The tests' totals: whole numbers alone.)
+    for (int k = 0; k < PR_OUTS; k++) pr_all.out[k] += c->out[k];
+    for (int k = 0; k < 2; k++) { pr_all.pairs[k] += c->pairs[k]; pr_all.differ[k] += c->differ[k]; }
+    pr_all.out_frames += c->out_frames;
     for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) pr_all.sum[k][s].draws += c->sum[k][s].draws;
     for (int w = 0; w < PR_STATES; w++) for (int q = 0; q < PR_CHECKS; q++) pr_all.check[w][q] += c->check[w][q];
     pr_all.empty += c->empty; pr_all.passes += c->passes; pr_all.empty_passes += c->empty_passes; pr_all.alone_passes += c->alone_passes;
     pr_all.idle_passes += c->idle_passes; pr_all.unplaced += c->unplaced;
     memset(c, 0, sizeof *c);
 }
-// The draws of a command buffer that is done, in the order of their encoding (on `pr_queue`).
-static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *scratch)
+// The draws of a command buffer that is done, in the order of their encoding (on `pr_queue`); `args`: theirs, in a frame
+// that =3 looks at.
+static void pr_take(const struct pr_draw *d, const struct pr_args *args, u64 n, u64 frame, const uint8_t *scratch)
 {
     const u64 began = now_ns();
     struct pr_counts *c = &pr_now;
@@ -8189,6 +8349,12 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
         for (int w = 0; w < PR_STATES; w++) { pr_pairs_before[w] = pr_pairs[w]; pr_pairs[w] = pr_checked[w] = 0; }
         pr_frame_bytes = 0;
     }
+    if (args && !pr_kept_args) {
+        pr_kept_args = calloc(PR_KEPT, sizeof *pr_kept_args);
+        pr_programs = calloc(PR_PROGRAMS, sizeof *pr_programs);
+    }
+    if (!pr_kept_args || !pr_programs || !pull_ring_buf) args = NULL;
+    if (args && pr_out_frame != frame) { pr_out_frame = frame; pr_kept_n = 0; c->out_frames++; }
     #define PR_RECORD(q_) ((const uint32_t *)(const void *)(scratch + d[q_].out_off))
     u64 buffer = 0; // what the ring gave the buffer's passes
     for (u64 at = 0; at < n;) {
@@ -8254,6 +8420,7 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
                 *to = is;
             }
             if (!placed) c->unplaced++;
+            if (args) pr_output(is, &args[at], d[at].program, groups, v, ms >= 0 ? ms * (double)v / (double)vertices : 0.0);
             struct pr_sum *s = &c->sum[class][state];
             s->draws++; s->indirect += d[at].flags & PR_INDIRECT; s->groups += groups; s->vertices += v;
             if (ms >= 0) {
@@ -8282,6 +8449,12 @@ static NTSTATUS pr_test(void *p)
         a->empty = pr_all.empty + pr_now.empty; a->passes = pr_all.passes + pr_now.passes;
         a->empty_passes = pr_all.empty_passes + pr_now.empty_passes; a->alone_passes = pr_all.alone_passes + pr_now.alone_passes;
         a->idle_passes = pr_all.idle_passes + pr_now.idle_passes; a->unplaced = pr_all.unplaced + pr_now.unplaced;
+        // (=3 compares no pairs the way =2 does: its own counts are there.)
+        if (a->on == 3) {
+            for (int k = 0; k < PR_OUTS; k++) a->check[k / 4][k % 4] = pr_all.out[k] + pr_now.out[k];
+            a->check[1][2] = pr_all.out_frames + pr_now.out_frames;
+            for (int k = 0; k < 2; k++) { a->check[2][2 * k] = pr_all.pairs[k] + pr_now.pairs[k]; a->check[2][2 * k + 1] = pr_all.differ[k] + pr_now.differ[k]; }
+        }
     });
     return 0;
 }
@@ -9904,6 +10077,7 @@ static NTSTATUS submit(void *p)
         u64 pull_n = 0;
         const int pr_on = pull_repeats();
         struct pr_draw *pr_lines = NULL; // VICTORY_METAL_PULL_REPEATS: a line for each of `pull_draws`
+        struct pr_args *pr_args = NULL; // =3, one frame in PR_EVERY: and its arguments
         int pull_vb = 0, pargs_pending = 0;
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on();
@@ -9985,6 +10159,7 @@ static NTSTATUS submit(void *p)
                 pull_draws = calloc(pargs, sizeof *pull_draws);
                 if (pull_draws && pull_sort() && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
                 if (pull_draws && pr_on) pr_lines = calloc(pargs, sizeof *pr_lines);
+                if (pr_lines && pr_on == 3 && (atomic_load(&present_no) + 1) % PR_EVERY == 0) pr_args = calloc(pargs, sizeof *pr_args);
                 if (pull_draws && indirect) pull_ind = calloc(indirect, sizeof(int32_t));
                 if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
             }
@@ -10987,7 +11162,10 @@ static NTSTATUS submit(void *p)
                             if (o[i] && (o[i + 2] & 0xff) == 1) flags |= PR_CLEARING;
                         }
                         pr_pass_no++;
-                        for (u64 q = pull_first; q < pull_n; q++) pr_lines[q] = pr_note(&pull_draws[q], pull_draws[q].args_gpu != 0, flags);
+                        for (u64 q = pull_first; q < pull_n; q++) {
+                            pr_lines[q] = pr_note(&pull_draws[q], pull_draws[q].args_gpu != 0, flags);
+                            if (pr_args) pr_note_args(&pr_args[q], pull_draws[q].pa);
+                        }
                         atomic_fetch_add(&pr_note_ns, now_ns() - pr_began);
                     }
                     if (pulled) {
@@ -12097,6 +12275,7 @@ static NTSTATUS submit(void *p)
             free(gq);
             free(mq);
             free(pr_lines);
+            free(pr_args);
             pull_seq = pull_seq_0;
             pfence_armed[0] = pfence_armed_0[0]; pfence_armed[1] = pfence_armed_0[1];
             a->bad = at;
@@ -12213,8 +12392,9 @@ static NTSTATUS submit(void *p)
                 // (On a queue of its own: the title waits for this handler.)
                 const int whole = done.status == MTLCommandBufferStatusCompleted;
                 dispatch_async(pr_queue(), ^{
-                    if (whole && pr_count) pr_take(pr_lines, pr_count, pr_frame_no, scratch.contents);
+                    if (whole && pr_count) pr_take(pr_lines, pr_args, pr_count, pr_frame_no, scratch.contents);
                     free(pr_lines);
+                    free(pr_args);
                     if (scratch_slot >= 0) atomic_fetch_sub(&scratch_held[scratch_slot], 1);
                 });
             }

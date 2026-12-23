@@ -671,14 +671,20 @@ pub(crate) fn ab_second() -> Option<Second> {
     })
 }
 
-/// mac: `VICTORY_METAL_PULL_REPEATS=1` or `2` (off by default; log only): the
-/// bridge counts the pulled draws that prepare what the frame has already
-/// (`pull_repeats` in tools/macos/metal-bridge.sh, which reads the switch
-/// itself); here the pull variants are given the names it tells them by.
+/// mac: `VICTORY_METAL_PULL_REPEATS=1`, `2` or `3` (off, 0, by default; log
+/// only): the bridge counts the pulled draws that prepare what the frame has
+/// already (`pull_repeats` in tools/macos/metal-bridge.sh, which reads the
+/// switch itself); here the pull variants are given the names it tells them
+/// by, and with `3` a line says what each dword of a program's arguments is.
 #[cfg(windows)]
-pub(crate) fn pull_repeats() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_PULL_REPEATS").is_ok_and(|v| v == "1" || v == "2"))
+pub(crate) fn pull_repeats() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_PULL_REPEATS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
 }
 
 /// mac: `VICTORY_METAL_RECT_VERTEX=1` (off by default; G1 of the 17 December

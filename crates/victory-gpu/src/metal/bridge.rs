@@ -83,11 +83,15 @@ pub(crate) enum Call {
 /// `pr_test`: what `VICTORY_METAL_PULL_REPEATS` counted since the start.
 /// `on`: the switch; `ring`: one more than the storage mode of the mesh
 /// pull's scratch ring (1 shared, 3 private), 0 without one; `draws` by what
-/// a draw repeats (as it is, another form, other addresses, nothing) and what
+/// a draw repeats (as it is, another form, other root views, nothing) and what
 /// came between (the same pass, another pass with nothing between, dispatches,
 /// copies, clears, uploads alone, several with dispatches, several without);
 /// `check`, for `=2`, by what came between: the same vertices, different
-/// ones, not compared for the ring's place, for the limit.
+/// ones, not compared for the ring's place, for the limit. For `=3`, by what
+/// a draw wrote: [0] the same vertices, the same first four dwords by the
+/// program, by another, neither; [1] no triangle left, not read, the frames
+/// looked at; [2] pairs that wrote the same, the dwords of the arguments that
+/// differ in them, and both for pairs that did not.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
