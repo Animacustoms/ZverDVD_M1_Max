@@ -821,14 +821,15 @@ impl Metal {
     }
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
-    /// height) when known, in VIctory's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    /// height) when known, in VIctory's window. `pq`: that plane is the
+    /// title's HDR10 one (`crate::hdr`).
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: u64::from(frame % REFIT == 0), texture, overlay, pq: u64::from(pq), ..Default::default() };
         let presenting = Instant::now();
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
@@ -1053,7 +1054,9 @@ impl Metal {
                 }
             },
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        // (The layer is in PQ exactly when the title was told HDR is on: one answer, worked out once.)
+        let hdr = u64::from(crate::hdr::display_info().is_some());
+        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, hdr, err: [0; 128] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {

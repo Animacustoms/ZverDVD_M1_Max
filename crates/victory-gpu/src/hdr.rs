@@ -1,13 +1,12 @@
-//! mac (`VICTORY_HDR=1`, off by default): HDR10 output. Not whole yet: this
-//! is its first part, and with it alone the title is still told "off".
+//! mac (`VICTORY_HDR=1`, off by default): HDR10 output. Not seen in the title
+//! yet: its passes are checked by a test on the GPU, its look by nobody.
 //!
 //! From Florida Driving Sim ab50149 (`crates/fds-gpu/src/hdr.rs`,
 //! GPL-3.0-or-later; there `FDS_HDR`): the three numbers the title is given,
 //! the override of the peak, and the scene's plane told by its colour space.
 //!
-//! How it is to go, as there: with the switch, and a display that has room
-//! above SDR white, the title's question (`XDisplayTryEnableHdrMode`) is
-//! answered "on" with the display's luminance (least, most, most over the
+//! How it goes, as there: with the switch, and an HDR display, the title's
+//! question (`XDisplayTryEnableHdrMode`) is answered "on" with the display's luminance (least, most, most over the
 //! whole screen, in nits). The title then presents its scene as a plane of
 //! its own in HDR10 (BT.2020, PQ: colour space 12) and its interface as a
 //! second plane in sRGB, where with HDR off it presents one SDR picture; its
@@ -15,11 +14,10 @@
 //! PQ, the SDR parts converted with white at `VICTORY_HDR_PAPER_WHITE` nits.
 //!
 //! Ours: HDR is not turned on while frame generation is (`VICTORY_FRAMEGEN`):
-//! that mixes finished frames and has no PQ way yet; a line says so, and the
-//! title is told "off". And until the present can show HDR (the layer in PQ
-//! and the PQ ways of its pipelines: `PRESENT_READY`) the answer is "off"
-//! with the switch too; the line then gives what the display has, which the
-//! bridge is asked for already.
+//! that mixes finished frames and has no PQ way yet. Nor on a screen that is
+//! no HDR one, by the bridge's rule (`hdr_headroom`: 2.5 times SDR white and
+//! more, on the screen the window opens on). A line says why, the title is
+//! told "off", and everything is as without the switch.
 
 /// The switch.
 pub const SWITCH: &str = "VICTORY_HDR";
@@ -35,11 +33,16 @@ pub struct Display {
     pub paper_white: f32,
 }
 
-/// The display, if it has room above SDR white: asked of the bridge
-/// (`hdr_display`: the screens' room, once, on the main thread).
+/// The display, if it is an HDR one: asked of the bridge (`hdr_display`: the
+/// screens' room, once, on the main thread).
 fn display() -> Option<Display> {
     #[cfg(windows)]
     {
+        // The title asks before it makes its window, and Wine loads its Mac
+        // driver, whose main thread the screens are asked on, for a process's
+        // first call about windows: this is one.
+        // SAFETY: a plain question.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) };
         let asked = crate::metal::metal()?.hdr_display();
         (asked.on != 0).then_some(Display { max_nits: asked.max_nits, paper_white: asked.paper_white })
     }
@@ -47,18 +50,12 @@ fn display() -> Option<Display> {
     None
 }
 
-/// Whether the present can show HDR: the layer in PQ and the PQ ways of its
-/// pipelines. Not yet: until it can, HDR is refused whatever the display.
-const PRESENT_READY: bool = false;
-
 /// Why HDR is not turned on though the switch asks for it; `None`: it is.
-fn refused(frame_generation: bool, display: Option<Display>, present_ready: bool) -> Option<&'static str> {
+fn refused(frame_generation: bool, display: Option<Display>) -> Option<&'static str> {
     if frame_generation {
         Some("frame generation is on (VICTORY_FRAMEGEN), which has no HDR way yet")
     } else if display.is_none() {
-        Some("no display with room above SDR white is known")
-    } else if !present_ready {
-        Some("the display has room, but the present cannot show HDR yet (the layer and its pipelines are still SDR)")
+        Some("the title's screen is not an HDR one, or there is no Metal bridge to ask it through (its lines \"HDR:\" say what was found)")
     } else {
         None
     }
@@ -77,7 +74,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         }
         let frame_generation = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
         let screen = display();
-        if let Some(why) = refused(frame_generation, screen, PRESENT_READY) {
+        if let Some(why) = refused(frame_generation, screen) {
             tracing::warn!(
                 display = ?screen,
                 "{SWITCH}=1: HDR is not turned on: {why}; the title is told \"off\" and presents SDR as without the switch"
@@ -156,13 +153,12 @@ mod tests {
     #[test]
     fn hdr_is_refused_with_frame_generation_or_without_a_display() {
         let display = Some(Display { max_nits: 1_000., paper_white: 203. });
-        assert!(refused(true, display, true).unwrap().contains("frame generation"));
-        assert!(refused(false, None, true).unwrap().contains("no display"));
-        assert!(refused(false, display, false).unwrap().contains("cannot show HDR yet"));
-        assert_eq!(refused(false, display, true), None);
-        // (The present is not ready in this tree: nothing turns HDR on.)
-        assert!(!PRESENT_READY);
-        // (The switch is not set in the tests: off.)
-        assert_eq!(display_info(), None);
+        assert!(refused(true, display).unwrap().contains("frame generation"));
+        assert!(refused(false, None).unwrap().contains("not an HDR one"));
+        assert_eq!(refused(false, display), None);
+        // Without the switch it is off, whatever the display.
+        if std::env::var_os(SWITCH).is_none() {
+            assert_eq!(display_info(), None);
+        }
     }
 }

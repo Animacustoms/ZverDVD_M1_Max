@@ -77,6 +77,8 @@ pub(crate) enum Call {
     ProcessExit = 35,
     /// mac (`VICTORY_HDR=1`; ABI 42): what the display can show above SDR white.
     HdrDisplay = 36,
+    #[cfg(test)]
+    HdrTest = 37,
 }
 
 /// `hdr_display` (`VICTORY_HDR=1`; from Florida Driving Sim ab50149,
@@ -88,6 +90,33 @@ pub(crate) struct HdrDisplay {
     pub(crate) on: u32,
     pub(crate) max_nits: f32,
     pub(crate) paper_white: f32,
+}
+
+/// `hdr_test` (tests; `VICTORY_HDR`). `op` 0: the passes of a PQ layer
+/// against the same sums done on the CPU, as the largest difference of a
+/// channel of 1,023: `scene`, the title's HDR10 plane; `sdr`, an SDR
+/// picture; `ui`, the interface over the HDR10 plane; `one`, one pass
+/// against two; `white`, the code of SDR white. `op` 1: which of `n` screens
+/// `frames` (x, y, width, height each) the window opens on by `secondary`
+/// (`at`, -1: none). `op` 2: the nits said for a screen's room.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HdrTestArgs {
+    pub(crate) op: u64,
+    pub(crate) ok: u64,
+    pub(crate) scene: u64,
+    pub(crate) sdr: u64,
+    pub(crate) ui: u64,
+    pub(crate) one: u64,
+    pub(crate) white: u64,
+    pub(crate) n: u64,
+    pub(crate) at: i64,
+    pub(crate) frames: [f64; 16],
+    pub(crate) most: f64,
+    pub(crate) now: f64,
+    pub(crate) nits: f64,
+    pub(crate) secondary: [u8; 32],
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
@@ -533,6 +562,8 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
+    /// 1: a layer in PQ (`crate::hdr`: the title was told HDR is on).
+    pub(crate) hdr: u64,
     pub(crate) err: [u8; 128],
 }
 
@@ -550,6 +581,8 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// 1: `texture` is the title's HDR10 plane (`crate::hdr`).
+    pub(crate) pq: u64,
 }
 
 #[repr(C)]

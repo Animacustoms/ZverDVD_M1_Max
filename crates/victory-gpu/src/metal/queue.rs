@@ -236,6 +236,7 @@ enum SubmitJob {
         frame: u64,
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
+        pq: bool,
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
@@ -374,10 +375,12 @@ fn note_present_on_submit(frame: u64) {
 /// stalls the title's render thread waiting for command-buffer encoding or
 /// drawable acquisition; runs synchronously only when attaching or refitting
 /// the window layer (`macdrv->on_main_thread`) and caps async presents at 1.
+/// `pq`: `texture` is the title's HDR10 plane (`crate::hdr`).
 pub(crate) fn present(
     frame: u64,
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
+    pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
@@ -412,7 +415,7 @@ pub(crate) fn present(
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h);
+        m.present(frame, size, tex_h, pq, ov_h);
         return;
     }
     {
@@ -426,7 +429,7 @@ pub(crate) fn present(
         super::waits::add(super::waits::Wait::PresentQueue, queued.elapsed());
         super::frame_thread::add(super::frame_thread::Part::PresentQueue, queued.elapsed());
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
 }
 
 /// Diagnostic (`VICTORY_METAL_SYNC=1`, off by default): each submission
@@ -1227,11 +1230,11 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, pq, overlay } => {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h);
+                        m.present(frame, size, tex_h, pq, ov_h);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());

@@ -85,6 +85,77 @@ fn the_display_has_no_hdr_room_without_the_switch() {
     assert_eq!((display.on, display.max_nits, display.paper_white), (0, 0.0, 203.0));
 }
 
+/// mac (`VICTORY_HDR`): the passes of a PQ layer, drawn on the GPU against
+/// the same sums on the CPU, in steps of 1,023: the title's HDR10 plane is
+/// shown as it is, an SDR picture and the interface are brought to BT.2020
+/// PQ with white at 203 nits (code 594, 0.58 of the range), and the picture
+/// with the interface in one pass is what two passes give.
+#[test]
+fn a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it() {
+    let Some(m) = bridge("a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it") else { return };
+    let mut a = bridge::HdrTestArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+    println!("{a:?}");
+    if std::env::var("VICTORY_METAL_PRESENT_SHARP").is_ok_and(|v| v == "0") {
+        println!("SKIPPED a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it: VICTORY_METAL_PRESENT_SHARP=0");
+        return;
+    }
+    assert_eq!(a.ok, 1, "the passes did not build");
+    assert_eq!(a.scene, 0, "the HDR10 plane is changed on its way");
+    assert!(a.sdr <= 1, "an SDR picture is {} steps off", a.sdr);
+    assert!(a.ui <= 1, "the interface is {} steps off", a.ui);
+    assert!(a.one <= 1, "one pass is {} steps off two", a.one);
+    if std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_none() {
+        assert!((593..=595).contains(&a.white), "SDR white is code {}", a.white);
+    }
+}
+
+/// mac (`VICTORY_HDR`): the screen asked is the one the title's window opens
+/// on, and only one with 2.5 times SDR white and more is an HDR one.
+#[test]
+fn hdr_is_decided_by_the_screen_the_window_opens_on() {
+    let Some(m) = bridge("hdr_is_decided_by_the_screen_the_window_opens_on") else { return };
+    // The first screen, and one to its right whose lower edge is 100 points higher, in the system's coordinates.
+    let on = |n: u64, secondary: &str| {
+        let mut a = bridge::HdrTestArgs { op: 1, n, ..Default::default() };
+        a.frames[..12].copy_from_slice(&[0., 0., 1728., 1117., 1728., 100., 1920., 1080., -1000., 0., 1000., 800.]);
+        a.secondary[..secondary.len()].copy_from_slice(secondary.as_bytes());
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+        a.at
+    };
+    assert_eq!([on(1, ""), on(2, ""), on(3, "")], [0, 0, 0]);
+    assert_eq!([on(1, "1"), on(2, "1"), on(3, "1")], [-1, 1, -1], "\"1\" is the only other screen, or none");
+    // Points of the Windows desktop go down from the first screen's upper edge: the second spans -63 to 1017.
+    assert_eq!([on(3, "1800,-60"), on(3, "1800,1016"), on(3, "1800,1018"), on(3, "-5,400"), on(3, "10,10")], [1, 1, -1, 2, 0]);
+    assert_eq!(on(2, "left"), 0, "not a display by the title's window rule: the first screen");
+    assert_eq!(on(0, ""), -1);
+    let told = |most: f64, now: f64| {
+        let mut a = bridge::HdrTestArgs { op: 2, most, now, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+        a.nits.round()
+    };
+    assert_eq!([told(1.0, 1.0), told(2.0, 1.0), told(2.0, 2.0), told(0.0, 0.0), told(f64::NAN, 1.0)], [0.; 5], "no HDR screen");
+    assert_eq!([told(16.0, 1.0), told(16.0, 16.0), told(16.0, 3.2), told(5.0, 1.0), told(2.5, 1.0)], [1000., 1600., 650., 1000., 508.]);
+}
+
+/// mac (`VICTORY_HDR=1` set for this test alone, by hand): what this Mac's
+/// screen says, through Wine's driver as in a run. Prints; asserts nothing
+/// of the screen.
+#[test]
+fn what_the_screen_says_with_the_switch() {
+    let Some(m) = bridge("what_the_screen_says_with_the_switch") else { return };
+    if !crate::switch::on("VICTORY_HDR") {
+        println!("SKIPPED what_the_screen_says_with_the_switch: VICTORY_HDR is not set");
+        return;
+    }
+    let told = crate::hdr::display_info();
+    println!("{told:?}, {:?}", m.bridge.hdr_display());
+    assert_eq!(told.is_some(), m.bridge.hdr_display().on != 0);
+}
+
 #[test]
 fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     let Some(m) = bridge("wrapped_memory_is_filled_then_copied_by_the_gpu_in_order") else { return };
