@@ -1875,6 +1875,20 @@ static NTSTATUS make_layer(void *p)
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
                 if (hdr_layer) hdr_tag_layer(layer);
+                // VICTORY_LAYER_SRGB=1 (off by default; from Florida Driving Sim ab50149, scripts/build/metal-bridge.sh,
+                // GPL-3.0-or-later): the SDR layer is said to be sRGB, which the title's picture is, so that a P3 screen
+                // does not stretch its colours. The line says what the layer had: a layer newly made has sRGB by the
+                // system already (macOS 27.3), Wine's was not looked at.
+                const char *srgb = getenv("VICTORY_LAYER_SRGB");
+                if (!hdr_layer && srgb && !strcmp(srgb, "1")) {
+                    CFStringRef had = layer.colorspace ? CGColorSpaceCopyName(layer.colorspace) : NULL;
+                    fprintf(stderr, "victory_metal: VICTORY_LAYER_SRGB=1: the layer is said to be sRGB (it had: %s)\n",
+                            had ? ((__bridge NSString *)had).UTF8String : layer.colorspace ? "a colour space without a name" : "none");
+                    if (had) CFRelease(had);
+                    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    layer.colorspace = space;
+                    if (space) CGColorSpaceRelease(space);
+                }
                 // VICTORY_METAL_SHOT reads the drawable back.
                 if (getenv("VICTORY_METAL_SHOT")) layer.framebufferOnly = NO;
                 // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
