@@ -2,13 +2,24 @@
 
 **Console runtime for Apple Silicon. Made for M1 and M2, tuned on the MacBook Pro M1 Max with 32 GB.**
 
-> **A word from the author**
->
-> I work on this alone, and I do not manage to test everything. I have one computer; I work alone, test alone, look for ways to make it faster alone and fix the bugs alone.
->
-> So please tell me about the bugs of the launcher and of the game itself WHEN you find them: open an issue in this repository and say what you did, what happened, which Mac you have and which version of macOS. It helps the project a great deal, because what I am after first of all is a steady 30 fps in every mode of the game.
->
-> Thank you to everyone who has tested the port so far. If you have not tested it yet, please do, and write what you see.
+## About ZverDVD
+
+- **Made for M1 and M2, tuned on the M1 Max with 32 GB.** These chips have no hardware ray tracing and no hardware mesh shading. The port is built around that: mesh draws run as compute ahead of their pass, and the ray chain's empty work is left out.
+- **Native Metal.** The console's GPU programs are translated to Metal and run on a graphics layer of our own.
+- **The full world, no freezes.** Streets, buildings and textures load in full, at top speed too.
+- **The picture comes first.** The Max profile does not trade the picture for frame rate. A lighter picture is a choice of its own: the Pro profile.
+- **DualSense done right.** Over USB or Bluetooth: adaptive triggers (including the throttle notch in vehicles), rumble with the DualSense motor curve, haptic feedback over USB, and PlayStation button pictures in the game.
+- **Measured, not promised.** Speed changes are checked by measurement, and frame rates come from one shared benchmark.
+- **Open source.** All of the code is here under the GPL, and what comes from other ports is credited.
+
+Also inside:
+
+- **MetalFX upscaler.** Apple's temporal upscaler in place of the title's own, with a sharpening pass.
+- **Frame generation.** One generated frame between two real ones, from the title's motion vectors (`mvfg`) or with Apple's frame interpolator (`metalfx`).
+- **Screen effects on demand.** Vignette, dark screen edges, depth of field, heat haze and the aiming vignette can each be left out.
+- **Smoother fast turns.** The title's cap on camera turn between frames is removed, so the upscaler and the frame generator get true motion vectors.
+
+---
 
 Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 23 December 2026 · License: GPL-3.0-or-later
 
@@ -30,27 +41,6 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 - Earlier runs (free play, drives, a standing scene, cutscenes) are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
 - **Pro** (`zverdvd_eco`) and the 1280x720 output have no figures yet.
-
----
-
-## About ZverDVD
-
-- **Made for M1 and M2, tuned on the M1 Max with 32 GB.** These chips have no hardware ray tracing and no hardware mesh shading. The port is built around that: mesh draws run as compute ahead of their pass, and the ray chain's empty work is left out.
-- **Native Metal.** The console's GPU programs are translated to Metal and run on a graphics layer of our own.
-- **The full world, no freezes.** Streets, buildings and textures load in full, at top speed too.
-- **The picture comes first.** The Max profile does not trade the picture for frame rate. A lighter picture is a choice of its own: the Pro profile.
-- **DualSense done right.** Over USB or Bluetooth: adaptive triggers (including the throttle notch in vehicles), rumble with the DualSense motor curve, haptic feedback over USB, and PlayStation button pictures in the game.
-- **Measured, not promised.** Speed changes are checked by measurement, and frame rates come from one shared benchmark.
-- **Open source.** All of the code is here under the GPL, and what comes from other ports is credited.
-
-Also inside:
-
-- **MetalFX upscaler.** Apple's temporal upscaler in place of the title's own, with a sharpening pass.
-- **Frame generation.** One generated frame between two real ones, from the title's motion vectors (`mvfg`) or with Apple's frame interpolator (`metalfx`).
-- **Screen effects on demand.** Vignette, dark screen edges, depth of field, heat haze and the aiming vignette can each be left out.
-- **Smoother fast turns.** The title's cap on camera turn between frames is removed, so the upscaler and the frame generator get true motion vectors.
-
-The patches of the game executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
 
 ---
 
@@ -277,6 +267,7 @@ What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 
 ## Known limitations
 
+- The patches of the game executable apply only to the one build they were written for: its hash and the bytes at each place must match, otherwise they log a line and change nothing.
 - **Most frames are bound by the GPU, the slowest by the CPU.** In Rush Hour the GPU works about 48 ms of a 52 ms frame; in the slowest frames it waits for the next frame's work, which the title's own code under Rosetta prepares too slowly.
 - `VICTORY_METAL_TEX_MIP_DROP=0` needs `VICTORY_MIPS_ON_CARD=1`: without it memory runs out (21.8 GiB on the device), and `MIP_DROP=2` is the fallback, with part of the loading screen's 2D art softer.
 - The first start with an empty shader cache translates shaders for several minutes.
@@ -302,6 +293,16 @@ sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
 Step-by-step guide: [docs/USAGE.md](docs/USAGE.md). Every switch is documented under [docs/](docs/).
+
+---
+
+## A word from the author
+
+I work on this alone, and I do not manage to test everything. I have one computer; I work alone, test alone, look for ways to make it faster alone and fix the bugs alone.
+
+So please tell me about the bugs of the launcher and of the game itself WHEN you find them: open an issue in this repository and say what you did, what happened, which Mac you have and which version of macOS. It helps the project a great deal, because what I am after first of all is a steady 30 fps in every mode of the game.
+
+Thank you to everyone who has tested the port so far. If you have not tested it yet, please do, and write what you see.
 
 ---
 
