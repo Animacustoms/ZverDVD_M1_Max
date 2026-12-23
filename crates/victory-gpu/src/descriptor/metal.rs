@@ -97,12 +97,17 @@ struct SlotMeta {
     kind: u8,
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): set where the entry may
     /// be kept by its view record: a raw or structured buffer view, or a
-    /// constant buffer view, all of whose bytes one wrap holds; the memory
-    /// named for the page table at its making (address, bytes).
+    /// constant buffer view, all of whose bytes one wrap holds (and with
+    /// `VICTORY_HEAP_SYNC_TYPED=1` a typed one with a texture buffer of its
+    /// own over that wrap); the memory named for the page table at its
+    /// making (address, bytes).
     named: Option<(u64, u64)>,
     /// mac (`made`, log only): why a buffer or constant buffer view's entry
     /// may not be kept ([`unkept`]; 0: it may, or it is no such view).
     unkept: u8,
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): what a typed buffer view was made
+    /// from ([`made::typed`]; `made::typed::NO`: it is none).
+    typed: u8,
     /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
     /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
     /// none yet (the entry made is null).
@@ -122,6 +127,8 @@ struct SlotMeta {
 pub(crate) fn kept_line(frames: f64) -> Option<String> {
     made::on().then(|| {
         let line = made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked));
+        // mac (`VICTORY_HEAP_SYNC_TYPED=1`; without it why typed views are not kept is said all the same).
+        let line = line + &made::typed_line(frames.max(1.0), made::typed_mode(), made::take_typed());
         if made::by_thread2() {
             line + &made::thread2_line(frames.max(1.0), made::take_thread2())
         } else if made::by_thread() {
@@ -135,7 +142,8 @@ pub(crate) fn kept_line(frames: f64) -> Option<String> {
 /// Why a buffer or constant buffer view is not kept by its view record
 /// (`crate::metal::upload_stats::add_unkept` counts them).
 mod unkept {
-    /// A typed view: its texture buffer has a life of its own.
+    /// A typed view: its texture buffer has a life of its own. (With
+    /// `VICTORY_HEAP_SYNC_TYPED=1` only one that may not be kept even so.)
     pub(super) const TYPED: u8 = 1;
     /// A wrap holds only the first part of it.
     pub(super) const PART: u8 = 2;
@@ -1031,6 +1039,173 @@ mod made {
         pub(super) named: (u64, u64),
         /// `crate::metal::upload_stats::kind`.
         pub(super) kind: u8,
+        /// A typed view's ([`typed_mode`]): its entry names a texture buffer
+        /// over the wrap, which is given back when the wrap goes.
+        pub(super) typed: bool,
+    }
+
+    /// What a typed buffer view was made from (`SlotMeta::typed`).
+    pub(super) mod typed {
+        /// No typed view.
+        pub(crate) const NO: u8 = 0;
+        /// A texture buffer over the wrap that holds all of it: this one may be kept.
+        pub(crate) const WHOLE: u8 = 1;
+        /// A shadow copy (a format of three channels, or an offset Metal does
+        /// not take): with `VICTORY_SHADOW_TYPED_REFILL=1` it is filled again
+        /// at every lookup, and a sweep may take it.
+        pub(crate) const SHADOW: u8 = 2;
+        /// Its wrap ends inside it.
+        pub(crate) const CUT: u8 = 3;
+        /// No wrap holds it (yet).
+        pub(crate) const NO_WRAP: u8 = 4;
+        /// No texture buffer was made (a format or offset not taken): the stand-in.
+        pub(crate) const REFUSED: u8 = 5;
+    }
+
+    /// Whether typed buffer views are kept.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Typed {
+        Off,
+        On,
+        /// In every other 64 frames (`VICTORY_METAL_AB=typed`).
+        Halves,
+    }
+
+    /// The setting for `VICTORY_HEAP_SYNC_TYPED` (`on`), whether the records
+    /// are kept by thread by the ring of wraps released (`thread2`), and
+    /// `VICTORY_METAL_AB`; and what does nothing, to be said.
+    pub(super) fn typed_rule(on: bool, thread2: bool, ab: Option<&str>) -> (Typed, Option<&'static str>) {
+        let halves = ab.map(str::trim) == Some("typed");
+        match (on, thread2, halves) {
+            (true, true, false) => (Typed::On, None),
+            (true, true, true) => (Typed::Halves, None),
+            (true, false, _) => (Typed::Off, Some("VICTORY_HEAP_SYNC_TYPED=1 does nothing without VICTORY_HEAP_SYNC_CACHE=thread2")),
+            (false, _, true) => (Typed::Off, Some("VICTORY_METAL_AB=typed does nothing: its switch (VICTORY_HEAP_SYNC_TYPED=1) is off")),
+            (false, _, false) => (Typed::Off, None),
+        }
+    }
+
+    /// Tests set the mode for the process (0: the environment's; else 1 off, 2 on).
+    #[cfg(test)]
+    pub(super) static TEST_TYPED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// mac: `VICTORY_HEAP_SYNC_TYPED=1` (off by default; only with
+    /// `VICTORY_HEAP_SYNC_CACHE=thread2`): a typed buffer view's slot is kept
+    /// by its view record too, where one wrap holds all of the view and its
+    /// texture buffer is one over that wrap ([`typed::WHOLE`]). About 6,700
+    /// such slots a frame were made the usual way in the runs of 22 December,
+    /// at about 2.4 us each against 0.6 to 0.8 for one written from what was
+    /// kept.
+    ///
+    /// A kept record goes as every other's does. The texture buffer it names
+    /// lives exactly as long as its wrap: `super::wrap_gone` puts the wrap
+    /// into the ring first and only then gives its views back, both under
+    /// `BUILDING` held alone, and a slot is written from a record under
+    /// `BUILDING` held shared. That order must stay: Metal may give the
+    /// number of a view that went to a new one, and a record found past its
+    /// wrap would then show other data, not zeros.
+    pub(super) fn typed_mode() -> Typed {
+        #[cfg(test)]
+        match TEST_TYPED.load(Ordering::Relaxed) {
+            1 => return Typed::Off,
+            2 => return Typed::On,
+            _ => {}
+        }
+        static MODE: OnceLock<Typed> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let (mode, nothing) =
+                typed_rule(crate::switch::on("VICTORY_HEAP_SYNC_TYPED"), on() && by_thread2(), std::env::var("VICTORY_METAL_AB").ok().as_deref());
+            if let Some(why) = nothing {
+                tracing::warn!("{why}");
+            }
+            if mode != Typed::Off {
+                tracing::info!(
+                    halves = mode == Typed::Halves,
+                    "VICTORY_HEAP_SYNC_TYPED=1: typed buffer views whose bytes one wrap holds are kept by view record too (the \"typed views\" \
+                     part of the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            mode
+        })
+    }
+
+    /// Whether typed views are kept, and written from what is kept, in the frame now.
+    pub(super) fn typed_now() -> bool {
+        match typed_mode() {
+            Typed::Off => false,
+            Typed::On => true,
+            Typed::Halves => crate::frame::half_b(crate::frame::current()),
+        }
+    }
+
+    /// The counts of typed views: found kept; made and kept; made and not
+    /// kept though they may be (the switch is off, or it is half A); then
+    /// not kept by why ([`typed::SHADOW`] and on).
+    pub(super) const TYPED_FOUND: usize = 0;
+    pub(super) const TYPED_KEPT: usize = 1;
+    pub(super) const TYPED_LEFT: usize = 2;
+    pub(super) const TYPED_COUNTS: usize = TYPED_LEFT + typed::REFUSED as usize;
+
+    /// Since the last [`take_typed`], by half (A, and all without halves; B).
+    static TYPED_SAID: [[AtomicU64; TYPED_COUNTS]; 2] = [const { [const { AtomicU64::new(0) }; TYPED_COUNTS] }; 2];
+
+    thread_local! {
+        /// `VICTORY_SLOT_COUNT_LOCAL=1`: this thread's, not poured out yet.
+        static TYPED_LOCAL: std::cell::Cell<[[u64; TYPED_COUNTS]; 2]> = const { std::cell::Cell::new([[0; TYPED_COUNTS]; 2]) };
+    }
+
+    fn typed_count(at: usize) {
+        let half = usize::from(typed_mode() == Typed::Halves && typed_now());
+        if super::count_local() {
+            TYPED_LOCAL.with(|c| {
+                let mut counts = c.get();
+                counts[half][at] += 1;
+                c.set(counts);
+            });
+        } else {
+            TYPED_SAID[half][at].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A typed view was made the usual way from `what` ([`typed`]), and kept or not.
+    pub(super) fn typed_made(what: u8, kept: bool) {
+        typed_count(match what {
+            typed::WHOLE if kept => TYPED_KEPT,
+            typed::WHOLE => TYPED_LEFT,
+            why => TYPED_LEFT + usize::from(why - typed::WHOLE),
+        });
+    }
+
+    /// The counts by half since the last call, and the frames of each half.
+    pub(super) fn take_typed() -> [(u64, [u64; TYPED_COUNTS]); 2] {
+        static FROM: AtomicU64 = AtomicU64::new(0);
+        let now = crate::frame::current();
+        let frames = crate::list::metal::frames_by_half(FROM.swap(now, Ordering::Relaxed), now);
+        std::array::from_fn(|half| (frames[half], std::array::from_fn(|at| TYPED_SAID[half][at].swap(0, Ordering::Relaxed))))
+    }
+
+    /// What [`super::kept_line`] says of the typed views: over `frames`
+    /// frames, or with halves each half's over its own.
+    pub(super) fn typed_line(frames: f64, mode: Typed, halves: [(u64, [u64; TYPED_COUNTS]); 2]) -> String {
+        let text = |frames: f64, counts: [u64; TYPED_COUNTS]| {
+            let [found, kept, left, shadow, cut, no_wrap, refused] = counts.map(|n| n as f64 / frames);
+            format!(
+                "{found:.0} a frame found kept, {kept:.0} made and kept, {left:.0} made that may be kept and were not; not to be kept: \
+                 {shadow:.0} of a shadow copy, {cut:.0} cut short by their wrap's end, {no_wrap:.0} with no wrap, {refused:.0} refused"
+            )
+        };
+        let [(in_a, a), (in_b, b)] = halves;
+        match mode {
+            Typed::Halves => format!(
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=1, VICTORY_METAL_AB=typed): A, {in_a} frames: {}; B, {in_b} frames: {}",
+                text(in_a.max(1) as f64, a),
+                text(in_b.max(1) as f64, b)
+            ),
+            mode => {
+                let all = std::array::from_fn(|at| a[at] + b[at]);
+                format!("; typed views (VICTORY_HEAP_SYNC_TYPED={}): {}", u8::from(mode == Typed::On), text(frames, all))
+            }
+        }
     }
 
     const SLOTS: usize = 1 << 17;
@@ -1096,7 +1271,12 @@ mod made {
                 t.sync_now();
                 t.get(key)
             });
-            if found.is_some() {
+            // mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view's, but in half A of its halves.
+            let found = found.filter(|m| !m.typed || typed_now());
+            if let Some(m) = &found {
+                if m.typed {
+                    typed_count(TYPED_FOUND);
+                }
                 // mac (`VICTORY_SLOT_COUNT_LOCAL=1`): counted by the thread, poured out once a sync.
                 if super::count_local() {
                     FOUND_LOCAL.with(|c| c.set(c.get() + 1));
@@ -1537,6 +1717,12 @@ mod made {
         if n != 0 {
             THREAD2_SAID[0].fetch_add(n, Ordering::Relaxed);
         }
+        let typed = TYPED_LOCAL.with(|c| c.replace([[0; TYPED_COUNTS]; 2]));
+        for (shared, n) in TYPED_SAID.iter().flatten().zip(typed.into_iter().flatten()) {
+            if n != 0 {
+                shared.fetch_add(n, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(super) fn take_thread2() -> [u64; 5] {
@@ -1671,6 +1857,7 @@ mod made {
                 wrap_handle: 0,
                 named: (0x1000, 64),
                 kind: crate::metal::upload_stats::kind::BUFFER,
+                typed: false,
             }
         }
 
@@ -1713,6 +1900,39 @@ mod made {
                 thread_line(10.0, [400_000, 30, 640, 15, 20]),
                 "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread): 40000 records a frame found; a thread's records let go 3.0 times a frame \
                  for places moved, 64.0 for a wrap or span gone, 1.5 for a view's resource released; 2 records a frame took another's place"
+            );
+        }
+
+        /// `VICTORY_HEAP_SYNC_TYPED=1` is on only with `=thread2`, by halves
+        /// with `VICTORY_METAL_AB=typed`, and what does nothing is said; the
+        /// line gives each half's counts over its own frames.
+        #[test]
+        fn typed_views_are_kept_by_the_switch_and_its_halves_and_the_line_says_them() {
+            assert_eq!(typed_rule(false, true, None), (Typed::Off, None));
+            assert_eq!(typed_rule(true, true, None), (Typed::On, None));
+            assert_eq!(typed_rule(true, true, Some("record")), (Typed::On, None));
+            assert_eq!(typed_rule(true, true, Some(" typed ")), (Typed::Halves, None));
+            for (on, thread2, ab, said) in [
+                (true, false, None, "without VICTORY_HEAP_SYNC_CACHE=thread2"),
+                (true, false, Some("typed"), "without VICTORY_HEAP_SYNC_CACHE=thread2"),
+                (false, true, Some("typed"), "its switch (VICTORY_HEAP_SYNC_TYPED=1) is off"),
+            ] {
+                let (mode, why) = typed_rule(on, thread2, ab);
+                assert_eq!(mode, Typed::Off);
+                assert!(why.is_some_and(|why| why.contains(said)), "{why:?}");
+            }
+            let halves = [(4, [0, 0, 26_400, 400, 40, 8, 4]), (2, [12_000, 1_200, 0, 200, 20, 4, 2])];
+            assert_eq!(
+                typed_line(6.0, Typed::Halves, halves),
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=1, VICTORY_METAL_AB=typed): A, 4 frames: 0 a frame found kept, 0 made and kept, \
+                 6600 made that may be kept and were not; not to be kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no \
+                 wrap, 1 refused; B, 2 frames: 6000 a frame found kept, 600 made and kept, 0 made that may be kept and were not; not to be \
+                 kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no wrap, 1 refused"
+            );
+            assert_eq!(
+                typed_line(6.0, Typed::Off, halves),
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=0): 2000 a frame found kept, 200 made and kept, 4400 made that may be kept and were \
+                 not; not to be kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no wrap, 1 refused"
             );
         }
 
@@ -3104,6 +3324,7 @@ impl MetalHeap {
             // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`; one load without it): against what was found kept.
             made::check(key, &entry, &words, stride);
         }
+        let mut kept_now = false;
         if keeping
             && has_view
             && let Some(named) = meta.named
@@ -3124,10 +3345,16 @@ impl MetalHeap {
                 wrap_handle: meta.wrap_handle,
                 named,
                 kind: meta.kind,
+                typed: meta.typed != made::typed::NO,
             });
+            kept_now = true;
         } else if keeping && has_view && meta.unkept != 0 {
             // mac (log only): why a buffer view is not kept.
             crate::metal::upload_stats::add_unkept(meta.unkept);
+        }
+        if keeping && meta.typed != made::typed::NO {
+            // mac (log only): what the typed views are made from, with `VICTORY_HEAP_SYNC_TYPED=1` or not.
+            made::typed_made(meta.typed, kept_now);
         }
         let kind = meta.kind;
         let slot = MadeSlot { entry, meta, words, stride, has_view, epoch_before };
@@ -4544,7 +4771,22 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let stand = stand_in(desc.map_or(0, |d| d[0])).unwrap_or(0);
     meta.null_view = stand;
     if let Some(d) = typed {
-        match typed_view(place, at + offset, size, d[0], unordered, meta) {
+        let made_typed = typed_view(place, at + offset, size, d[0], unordered, meta);
+        meta.typed = match (&made_typed, &place) {
+            (_, None) => made::typed::NO_WRAP,
+            (Ok(_), Some(_)) if meta.typed == made::typed::SHADOW => made::typed::SHADOW,
+            (Ok(_), Some(p)) if p.wrap_id == 0 => made::typed::NO_WRAP,
+            (Ok(_) | Err(3), Some(p)) if size > p.left as u64 => made::typed::CUT,
+            (Ok(_), Some(_)) => made::typed::WHOLE,
+            (Err(_), Some(_)) => made::typed::REFUSED,
+        };
+        // mac (`VICTORY_HEAP_SYNC_TYPED=1`, [`made::typed_mode`]): a texture buffer over the wrap that
+        // holds all of the view lives as long as the wrap: kept by the view record as other buffer views are.
+        if meta.typed == made::typed::WHOLE && made::typed_now() {
+            meta.named = Some((at + offset, size));
+            meta.unkept = 0;
+        }
+        match made_typed {
             Ok(id) => return Entry { view: id, ..entry },
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
@@ -4897,6 +5139,7 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
+        meta.typed = made::typed::SHADOW;
         return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
     }
     let format = format::pixel(pc);
@@ -4908,6 +5151,7 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
+        meta.typed = made::typed::SHADOW;
         return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
     }
     let key = (place.handle, place.offset, width, format);
@@ -5011,6 +5255,7 @@ pub(crate) fn slots_naming(ids: &[u64], empty: bool) -> u64 {
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
     // longer good (remembered whether or not a slot still names the wrap).
+    // (Before its typed views are given back below: a kept typed view's record names one of them, `made::typed_mode`.)
     made::wrap_gone(wrap_id);
     forget_uses(wrap_id);
     let mut views = Vec::new();
@@ -6857,6 +7102,295 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// The tests of `VICTORY_HEAP_SYNC_TYPED=1`: the records kept by thread by
+    /// the ring of wraps released, typed views too, for the process while
+    /// this lives (and `made::RING_TESTS` held); then as it was. A wrap of
+    /// ours over the first half of `data`'s 128 KiB; `bare` has none.
+    struct TypedRig {
+        _alone: std::sync::MutexGuard<'static, ()>,
+        was_on: bool,
+        data: u64,
+        records: u64,
+        bare: u64,
+    }
+
+    impl TypedRig {
+        fn new(name: &str) -> Option<Self> {
+            if crate::metal::metal().is_none() {
+                println!("SKIPPED {name}: no Metal bridge");
+                return None;
+            }
+            let alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if made::checking() || made::by_thread() {
+                println!("SKIPPED {name}: another mode of VICTORY_HEAP_SYNC_CACHE is on for the process");
+                return None;
+            }
+            // SAFETY: fresh allocations of ours.
+            let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let (data, records, bare) = (alloc(), alloc(), alloc());
+            crate::metal::memory::wrap(data as usize, 1 << 16);
+            let was_on = made::TEST_ON.swap(true, Ordering::Relaxed);
+            made::TEST_THREAD2.store(true, Ordering::Relaxed);
+            made::TEST_TYPED.store(2, Ordering::Relaxed);
+            Some(Self { _alone: alone, was_on, data, records, bare })
+        }
+
+        /// The record of a typed view of `count` texels of `format` from the
+        /// `first` one, of a placed buffer at `at`, written for slot `slot`:
+        /// its key.
+        fn record(&self, slot: u64, at: u64, unordered: bool, format: u32, first: u32, count: u32) -> u64 {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, 1);
+            if unordered {
+                (desc[2], desc[4]) = (first, count);
+            } else {
+                (desc[2], desc[4], desc[6]) = (0x1688, first, count);
+            }
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let [i, generation] = super::super::inline::words(&View::Placed(unordered, resource, desc), true).expect("named whole in its record");
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((self.records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+            u64::from(generation) << 32 | u64::from(i)
+        }
+
+        /// A new heap whose eight slots are made from the records.
+        fn heap(&self) -> Arc<MetalHeap> {
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            heap.sync_ranges(&[(0, 8)], self.records, 16);
+            heap
+        }
+    }
+
+    impl Drop for TypedRig {
+        fn drop(&mut self) {
+            made::TEST_TYPED.store(0, Ordering::Relaxed);
+            made::TEST_THREAD2.store(false, Ordering::Relaxed);
+            made::TEST_CHECK.store(false, Ordering::Relaxed);
+            made::TEST_ON.store(self.was_on, Ordering::Relaxed);
+            crate::metal::memory::unwrap(self.data as usize, 0);
+            for at in [self.data, self.records, self.bare] {
+                // SAFETY: ours, no longer used.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// What is written of slot `slot`: its entry, address words, stride,
+    /// key, wrap and stand-in.
+    fn slot_written(heap: &MetalHeap, slot: usize) -> (Entry, [u32; 4], u32, u64, u64, u64) {
+        // SAFETY: inside the heap's entries and tables, a slot of the eight.
+        unsafe {
+            (
+                heap.entries.add(slot).read(),
+                heap.memory.as_ref().expect("tables").1.at.cast::<[u32; 4]>().add(slot).read(),
+                heap.strides.as_ref().expect("strides").at.cast::<u32>().add(slot).read(),
+                heap.keys[slot].load(Ordering::Acquire),
+                heap.slot_wraps[slot].load(Ordering::Relaxed),
+                heap.slot_nulls[slot].load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    /// `step` until it answers, for up to ten seconds: another test's
+    /// resource released meanwhile lets go all a thread keeps, by the
+    /// switch's own rule.
+    fn until_kept<T>(mut step: impl FnMut() -> Option<T>) -> Option<T> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(done) = step() {
+                return Some(done);
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    const RGBA32_FLOAT: u32 = 2;
+    const RGBA32_UINT: u32 = 3;
+    const RGB32_FLOAT: u32 = 6;
+    const R32_FLOAT: u32 = 41;
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view all of which one wrap
+    /// holds is kept by its record, and a slot of the same record is written
+    /// from that (told by a mark on what is kept), its wrap pinned and all
+    /// else as the usual way writes it; one address in two formats is two
+    /// records. Once the wrap is released what was kept is found no more,
+    /// and the slot is made from the wrap that came to the same address.
+    #[test]
+    fn a_typed_view_is_written_from_what_its_record_was_made_until_its_wrap_goes() {
+        let name = "a_typed_view_is_written_from_what_its_record_was_made_until_its_wrap_goes";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let keys = [
+            rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32),
+            rig.record(1, rig.data + 0x1000, false, RGBA32_UINT, 4, 32),
+            rig.record(2, rig.data + 0x2000, true, RGBA32_UINT, 2, 16),
+        ];
+        assert!(keys[0] != keys[1] && keys[1] != keys[2], "{name}: one record for two views");
+        let place = |at: u64| crate::metal::memory::translate(at, 1).expect("wrapped");
+        let mut stale = 0;
+        for (slot, (key, at, bytes)) in keys.into_iter().zip([(0x1040u64, 512u64), (0x1040, 512), (0x2020, 256)]).map(|(k, (a, b))| (k, a, b)).enumerate() {
+            let stand = stand_in(if slot == 0 { RGBA32_FLOAT } else { RGBA32_UINT }).expect("a stand-in");
+            let written = until_kept(|| {
+                let usual = slot_written(&rig.heap(), slot);
+                let kept = made::get(key, &mut stale)?;
+                assert_eq!((usual.0.gpu, usual.0.metadata), (place(rig.data + at).gpu, bytes), "{name}: slot {slot}");
+                assert!(usual.0.view != 0 && usual.0.view != stand, "{name}: slot {slot} has no texture buffer of its own");
+                assert_eq!((kept.entry, kept.words, kept.stride, kept.key, kept.wrap_id, kept.null_view), usual, "{name}: slot {slot}");
+                assert!(kept.typed && kept.wrap_id != 0);
+                assert_eq!((kept.named, kept.wrap_handle), ((rig.data + at, bytes), place(rig.data + at).handle));
+                assert_eq!(kept.null_view, stand, "{name}: slot {slot}: the stand-in of its format's kind");
+                made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+                let (heap, pins) = crate::metal::memory::collecting(|| rig.heap());
+                let marked = slot_written(&heap, slot);
+                if marked.0.metadata != 48 {
+                    return None;
+                }
+                assert!(pins.holds(kept.wrap_handle), "{name}: slot {slot}: the wrap is not pinned");
+                assert_eq!((marked.0.gpu, marked.0.view), (usual.0.gpu, usual.0.view));
+                assert_eq!((marked.1, marked.2, marked.3, marked.4, marked.5), (usual.1, usual.2, usual.3, usual.4, usual.5), "{name}: slot {slot}");
+                Some(usual)
+            });
+            assert!(written.is_some(), "{name}: slot {slot} is not written from what was kept");
+        }
+        // Two formats at one address: two texture buffers.
+        let both = rig.heap();
+        assert_ne!(slot_written(&both, 0).0.view, slot_written(&both, 1).0.view, "{name}: one texture buffer for two formats");
+
+        // The wrap goes, and another comes to the same address: the marked records are found no more.
+        let old = until_kept(|| {
+            rig.heap();
+            let kept = made::get(keys[0], &mut stale)?;
+            made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+            made::get(keys[0], &mut stale)
+        })
+        .expect("kept");
+        crate::metal::memory::unwrap(rig.data as usize, 0);
+        assert_eq!(slot_written(&both, 0).3, FORGOTTEN_KEY, "{name}: a slot still names the wrap released");
+        assert_ne!(slot_written(&both, 0).0.view, old.entry.view, "{name}: a slot names a texture buffer given back");
+        assert!(!wrap_has_views(old.wrap_id), "{name}: the wrap's texture buffers are not given back with it");
+        for key in keys {
+            assert_eq!(made::get(key, &mut stale), None, "{name}: kept after its wrap was released");
+        }
+        // No wrap there: the stand-in, not kept.
+        let none = slot_written(&rig.heap(), 0);
+        assert_eq!((none.0.view, none.4), (stand_in(RGBA32_FLOAT).expect("a stand-in"), 0));
+        assert_eq!(made::get(keys[0], &mut stale), None);
+        crate::metal::memory::wrap(rig.data as usize, 1 << 16);
+        let anew = slot_written(&rig.heap(), 0);
+        assert_eq!((anew.0.gpu, anew.0.metadata), (place(rig.data + 0x1040).gpu, 512), "{name}: written from what was kept of a wrap released");
+        assert_ne!(anew.4, old.wrap_id);
+        assert_ne!(anew.4, 0);
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view read through a shadow
+    /// copy (three channels, or an offset Metal does not take), one its wrap
+    /// ends inside, one with no wrap and one no texture buffer is made for
+    /// are not kept, and counted by why. A shadow's slot made again copies
+    /// the title's memory again (`VICTORY_SHADOW_TYPED_REFILL=1`).
+    #[test]
+    fn a_typed_view_of_a_shadow_or_part_of_a_wrap_is_not_kept() {
+        let name = "a_typed_view_of_a_shadow_or_part_of_a_wrap_is_not_kept";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let floats = (rig.data + 0x3000) as *mut f32;
+        // SAFETY: inside `data`, twelve floats of ours.
+        let fill = |from: f32| (0..12).for_each(|i| unsafe { floats.add(i).write_volatile(from + i as f32) });
+        fill(100.0);
+        let keys = [
+            rig.record(0, rig.data + 0x3000, false, RGB32_FLOAT, 0, 4),
+            rig.record(1, rig.data + 0x3000, false, R32_FLOAT, 1, 8),
+            rig.record(2, rig.data + 0xff00, false, RGBA32_FLOAT, 0, 32),
+            rig.record(3, rig.bare + 0x1000, false, RGBA32_FLOAT, 0, 32),
+            // (A three-channel format is not taken for a view that is written.)
+            rig.record(4, rig.data + 0x3000, true, RGB32_FLOAT, 0, 4),
+        ];
+        let _ = made::take_typed();
+        let heap = rig.heap();
+        let counts = made::take_typed()[0].1;
+        for (n, least) in [(made::typed::SHADOW, 2), (made::typed::CUT, 1), (made::typed::NO_WRAP, 1), (made::typed::REFUSED, 1)] {
+            // (Other tests' heaps may make slots meanwhile: at least these.)
+            assert!(counts[made::TYPED_LEFT + usize::from(n - made::typed::WHOLE)] >= least, "{name}: why {n}: {counts:?}");
+        }
+        let mut stale = 0;
+        for (slot, key) in keys.into_iter().enumerate() {
+            assert_eq!(slot_written(&heap, slot).3, key, "{name}: slot {slot} is not written");
+            assert_eq!(made::get(key, &mut stale), None, "{name}: slot {slot} is kept");
+        }
+        // What the shaders read of the two shadows: their buffers' memory.
+        let shadow = |slot: usize| {
+            let (view, wrap) = (slot_written(&heap, slot).0.view, slot_written(&heap, slot).4);
+            let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+            let cpu = guard.as_ref().and_then(|m| m.get(&wrap)).and_then(|w| w.values().find(|s| s.resource_id == view)).expect("a shadow").buf_cpu;
+            // SAFETY: a live shared buffer of at least 64 KiB.
+            unsafe { (cpu as *const [f32; 8]).read_volatile() }
+        };
+        assert_eq!(shadow(0), [100.0, 101.0, 102.0, 1.0, 103.0, 104.0, 105.0, 1.0]);
+        assert_eq!(shadow(1), std::array::from_fn(|i| 101.0 + i as f32));
+        if !shadow_refill() {
+            println!("{name}: VICTORY_SHADOW_TYPED_REFILL is off: the second copy is not looked at");
+            return;
+        }
+        fill(500.0);
+        rig.heap();
+        assert_eq!(shadow(0), [500.0, 501.0, 502.0, 1.0, 503.0, 504.0, 505.0, 1.0], "{name}: old data in a slot made again");
+        assert_eq!(shadow(1), std::array::from_fn(|i| 501.0 + i as f32), "{name}: old data in a slot made again");
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1` with
+    /// `VICTORY_HEAP_SYNC_CACHE_CHECK=1`): a typed record kept right differs
+    /// in nothing; one kept wrong is told, and the slot is right all the same.
+    #[test]
+    fn the_check_tells_a_typed_view_kept_wrong() {
+        let name = "the_check_tells_a_typed_view_kept_wrong";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let key = rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32);
+        let mut stale = 0;
+        let told = until_kept(|| {
+            made::TEST_CHECK.store(false, Ordering::Relaxed);
+            let usual = slot_written(&rig.heap(), 0);
+            let kept = made::get(key, &mut stale)?;
+            made::TEST_CHECK.store(true, Ordering::Relaxed);
+            let [.., before] = made::take_checked();
+            assert_eq!(slot_written(&rig.heap(), 0), usual);
+            let [checked, _, same] = made::take_checked();
+            assert_eq!(same, before, "{name}: what was kept right differed");
+            // (Another texture buffer's number, as a record kept past its wrap would have.)
+            made::put(made::Made { entry: Entry { view: kept.null_view, ..kept.entry }, ..kept });
+            assert_eq!(slot_written(&rig.heap(), 0), usual, "{name}: written from what was kept, with the check on");
+            let [.., after] = made::take_checked();
+            (checked >= 1 && after == before + 1).then_some(())
+        });
+        assert!(told.is_some(), "{name}: the wrong record kept was not counted");
+    }
+
+    /// mac: without `VICTORY_HEAP_SYNC_TYPED=1` (and in half A of
+    /// `VICTORY_METAL_AB=typed`) a typed view is not kept, one kept before is
+    /// not taken, and the slot is the same.
+    #[test]
+    fn without_the_switch_no_typed_view_is_kept_or_taken() {
+        let name = "without_the_switch_no_typed_view_is_kept_or_taken";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let key = rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32);
+        let mut stale = 0;
+        let (usual, kept) = until_kept(|| Some((slot_written(&rig.heap(), 0), made::get(key, &mut stale)?))).expect("kept with the switch");
+        made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+        made::TEST_TYPED.store(1, Ordering::Relaxed);
+        assert_eq!(made::get(key, &mut stale), None, "{name}: a record kept before is taken");
+        // (A sync first: what this thread counted for the findings above is poured out at its end.)
+        rig.heap();
+        let _ = made::take_typed();
+        assert_eq!(slot_written(&rig.heap(), 0), usual);
+        let counts = made::take_typed()[0].1;
+        assert_eq!((counts[made::TYPED_FOUND], counts[made::TYPED_KEPT]), (0, 0), "{name}: {counts:?}");
+        assert!(counts[made::TYPED_LEFT] >= 1, "{name}: {counts:?}");
+        // Nothing was kept in the place of the marked one: with the switch again it is still that, or let go.
+        made::TEST_TYPED.store(2, Ordering::Relaxed);
+        assert!(made::get(key, &mut stale).is_none_or(|m| m.entry.metadata == 48), "{name}: kept without the switch");
     }
 
     /// mac (`VICTORY_SLOT_MOVES_LEAN=1`): a slot whose view's pin holds the
