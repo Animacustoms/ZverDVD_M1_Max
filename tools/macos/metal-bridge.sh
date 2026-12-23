@@ -1782,7 +1782,7 @@ static double hdr_headroom(void)
     pthread_mutex_unlock(&lock);
     return h;
 }
-// 36: on (0 or 1), the most in nits, the nits SDR white is shown at.
+// 37: on (0 or 1), the most in nits, the nits SDR white is shown at.
 struct hdr_display_args { uint32_t on; float max_nits; float paper_white; };
 static NTSTATUS hdr_display(void *p)
 {
@@ -13012,6 +13012,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     tls_key,
     present_test,
     process_exit,
+    entry_gone, // 36: pr_test (VICTORY_METAL_PULL_REPEATS) comes here with its branch
     hdr_display,
     hdr_test,
 };

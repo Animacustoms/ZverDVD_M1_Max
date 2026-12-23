@@ -75,10 +75,11 @@ pub(crate) enum Call {
     PresentTest = 34,
     /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 39): the process ends in the library, by the system's own call.
     ProcessExit = 35,
+    // 36: `VICTORY_METAL_PULL_REPEATS`'s counts, on a branch of its own.
     /// mac (`VICTORY_HDR=1`; ABI 42): what the display can show above SDR white.
-    HdrDisplay = 36,
+    HdrDisplay = 37,
     #[cfg(test)]
-    HdrTest = 37,
+    HdrTest = 38,
 }
 
 /// `hdr_display` (`VICTORY_HDR=1`; from Florida Driving Sim ab50149,
