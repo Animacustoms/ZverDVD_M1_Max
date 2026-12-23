@@ -234,8 +234,12 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(s.flags, [:])
         XCTAssertEqual([s.output, s.uiSize, s.mipDrop], ["", "", ""])
         XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
-        // (One profile: whichever of the four an older launcher saved, it is zverdvd.)
+        // (Whichever of the four of before an older launcher saved, it is zverdvd; zverdvd_eco, once chosen, stays.)
         XCTAssertEqual(s.profile, "zverdvd")
+        XCTAssertEqual(Settings().profile, "zverdvd")
+        var eco = Settings()
+        eco.profile = "zverdvd_eco"
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(eco)).profile, "zverdvd_eco")
         XCTAssertFalse(s.dualSense)
         let pad = #"{"repoRoot":"/r","flags":{"VICTORY_DUALSENSE":"1","VICTORY_DS_HAPTICS":"1"}}"#
         let withPad = try JSONDecoder().decode(Settings.self, from: Data(pad.utf8))
@@ -437,7 +441,21 @@ final class ScriptProfileTests: XCTestCase {
         }
     }
 
-    /// The second profile, zverdvd_eco (the script's alone: the launcher runs zverdvd): what the game gets is
+    /// Eco is spoken of on a Mac with 16 GB or less, and on no other; an older checkout has no Eco to choose.
+    func testEcoIsOfferedByMemory() throws {
+        for (gib, said) in [(0, false), (8, true), (16, true), (18, false), (24, false), (32, false)] as [(UInt64, Bool)] {
+            XCTAssertEqual(ScriptProfile.suggestsEco(memory: gib * 1_073_741_824), said, "\(gib) GB")
+        }
+        let old = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-no-eco-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: old) }
+        try FileManager.default.createDirectory(at: old.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "VICTORY_GPU=metal\n".write(to: old.appendingPathComponent(ScriptProfile.listPath), atomically: true, encoding: .utf8)
+        XCTAssertNotNil(ScriptProfile.load("zverdvd", root: old.path))
+        XCTAssertNil(ScriptProfile.load("zverdvd_eco", root: old.path))
+        XCTAssertNil(ScriptProfile.load("baja", root: old.path))
+    }
+
+    /// The second profile, zverdvd_eco: what the game gets is
     /// zverdvd's environment with the lines of profile-zverdvd_eco.txt over it, those and nothing else, on a Mac of
     /// any memory and for either console; a switch set from outside wins over its line; its list repeats no line
     /// of the main one and holds no instrument.
@@ -456,6 +474,9 @@ final class ScriptProfileTests: XCTestCase {
         // The arena is refused by the runtime without these two.
         XCTAssertEqual([eco.values["VICTORY_PAGER_ARENA"], main["VICTORY_MIPS_ON_CARD"]], ["1", "1"])
         XCTAssertGreaterThan(Int(eco.values["VICTORY_METAL_RESIDENCY_KEEP"] ?? "") ?? 0, 0)
+        // What the launcher shows for it, compared below with what runs.
+        let root = listURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+        let shown = try XCTUnwrap(ScriptProfile.load("zverdvd_eco", root: root))
         let bin = try fakeSysctl()
         defer { try? FileManager.default.removeItem(at: bin) }
         for gib in [16, 24, 32, 64] {
@@ -468,6 +489,9 @@ final class ScriptProfileTests: XCTestCase {
                     else { throw XCTSkip("forjavi-play.sh does not run dry here") }
                     let own = eco.values.filter { outside[$0.key] == nil }
                     XCTAssertEqual(ran, base.merging(own) { _, new in new }, "\(gib) GB, \(console), \(outside.count) from outside")
+                    let window = shown.environment(memory: UInt64(gib) * 1_073_741_824, outside: outside, console: console)
+                    XCTAssertEqual(Self.ofTheProfile(ran), window.merging(outside) { _, set in set },
+                                   "shown: \(gib) GB, \(console), \(outside.count) from outside")
                 }
             }
         }

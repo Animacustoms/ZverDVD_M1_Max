@@ -26,8 +26,15 @@ final class LauncherModel {
     var catalog: Catalog?
     var catalogURL: URL?
     var catalogError: String?
-    /// The profile's list (tools/macos/profile-zverdvd.txt), which the launch script reads too.
-    var script: ScriptProfile?
+    /// The profiles of the checkout by name, from the lists the launch script reads too
+    /// (tools/macos/profile-zverdvd.txt and profile-zverdvd_eco.txt).
+    var scripts: [String: ScriptProfile] = [:]
+    /// The profile a run gets: the one chosen, or zverdvd where the checkout has no zverdvd_eco (the window shows
+    /// this one, so what is shown is what runs).
+    var profile: String { settings.profile == ScriptProfile.ecoName && hasEco ? ScriptProfile.ecoName : ScriptProfile.name }
+    var hasEco: Bool { scripts[ScriptProfile.ecoName] != nil }
+    var isEco: Bool { profile == ScriptProfile.ecoName }
+    var script: ScriptProfile? { scripts[profile] }
     var running = false
     var output: [String] = []
     var lastExit: String?
@@ -127,7 +134,10 @@ final class LauncherModel {
     var saves: Int? { DataFolder.saves(in: dataFolder) }
 
     func reloadCatalog() {
-        script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: inRepo(ScriptProfile.listPath)))
+        scripts = [:]
+        if !repo.isEmpty {
+            for name in ScriptProfile.names { scripts[name] = ScriptProfile.load(name, root: repo) }
+        }
         let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/zverdvd/flags.json"),
                           Bundle.main.url(forResource: "flags", withExtension: "json")?.path].compactMap { $0 }
         for path in candidates where FileManager.default.fileExists(atPath: path) {
@@ -283,6 +293,12 @@ final class LauncherModel {
         }
     }
 
+    /// The render size zverdvd_eco gives for the output chosen (its VICTORY_FFX_SCALE of each side), to be seen.
+    var ecoRender: String? {
+        guard isEco, let scale = scriptValues["VICTORY_FFX_SCALE"].flatMap(Double.init), let (w, h) = Self.size(effectiveOutput) else { return nil }
+        return "\(Int(Double(w) * scale))x\(Int(Double(h) * scale))"
+    }
+
     static func size(_ s: String) -> (Int, Int)? {
         let parts = s.lowercased().split(separator: "x")
         guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
@@ -322,7 +338,7 @@ final class LauncherModel {
 
     /// The command for a terminal in the repository root, in the form the A/B runs are started with.
     var command: String {
-        EnvBuilder.command(environment, profile: ScriptProfile.name, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
+        EnvBuilder.command(environment, profile: profile, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
     }
 
     // MARK: - Checks
@@ -430,7 +446,7 @@ final class LauncherModel {
         guard canPlay else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptPath, ScriptProfile.name, exeWine]
+        p.arguments = [scriptPath, profile, exeWine]
         p.currentDirectoryURL = URL(fileURLWithPath: repo)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"

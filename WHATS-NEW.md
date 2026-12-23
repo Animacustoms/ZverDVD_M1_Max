@@ -8,6 +8,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 - **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
 - **`zverdvd` is not changed:** a dry run gives the same environment as before.
+- **In the ZverDVD app** the profile is chosen on the main screen: ZverDVD or ZverDVD Eco. ZverDVD is the default on every Mac; one with 16 GB or less is told that Eco is there, and nothing is switched for you.
 
 ## One profile, `zverdvd`, and a cleaner tree (22 December 2026)
 

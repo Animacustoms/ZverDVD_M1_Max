@@ -1631,6 +1631,75 @@
         }
       }
     },
+    "main.profile": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль"
+          }
+        }
+      }
+    },
+    "main.profile.eco": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD Eco: for Macs with 16 GB, a simpler picture"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD Eco: para Macs com 16 GB, imagem mais simples"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD Eco — для Mac с 16 ГБ, картинка проще"
+          }
+        }
+      }
+    },
+    "main.profile.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD is the main profile. ZverDVD Eco is the same with a smaller render size, detailed models kept to a shorter distance and less memory for textures. It has not been tried on a Mac with 16 GB yet."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD é o perfil principal. O ZverDVD Eco é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta e menos memória para texturas. Ainda não foi testado num Mac com 16 GB."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD — основной профиль. ZverDVD Eco — он же, но размер рендера меньше, подробные модели видны не так далеко и на текстуры отдано меньше памяти. На Mac с 16 ГБ его ещё не пробовали."
+          }
+        }
+      }
+    },
     "main.profile.note": {
       "extractionState": "manual",
       "localizations": {
@@ -1650,6 +1719,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Профиль «%@» сам ставит %d ключей (список и правила скрипта запуска для этого Mac); ZverDVD добавляет два размера и выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
+          }
+        }
+      }
+    },
+    "main.profile.suggest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac has %d GB of memory: ZverDVD Eco is meant for it. The profile stays as it is until you choose another."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este Mac tem %d GB de memória: o ZverDVD Eco foi feito para ele. O perfil fica como está até você escolher outro."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "У этого Mac %d ГБ памяти: для таких сделан ZverDVD Eco. Профиль не меняется, пока вы не выберете другой."
           }
         }
       }
@@ -1788,6 +1880,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p не измерялся."
+          }
+        }
+      }
+    },
+    "main.resolution.note.eco": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The output and the interface are set to %1$@; Eco renders the game at %2$@ and scales it up. Eco was not measured."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A saída e a interface ficam em %1$@; o Eco renderiza o jogo em %2$@ e amplia a imagem. O Eco não foi medido."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вывод и интерфейс ставятся в %1$@; игра в Eco рисуется в %2$@ и увеличивается. Eco не измерялся."
           }
         }
       }

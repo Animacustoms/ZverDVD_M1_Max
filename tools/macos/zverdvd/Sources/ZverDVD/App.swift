@@ -134,6 +134,15 @@ enum Snapshot {
         model.set("VICTORY_METAL_BUDGET_GB", "14,4")
         render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_step-0.1_series-x.png")
         written.append("main_ru_step-0.1_series-x")
+        // The second profile chosen, with what Copy the command gives for it.
+        var plain = ZverCore.Settings()
+        plain.repoRoot = model.settings.repoRoot
+        plain.language = Lang.ru.rawValue
+        model.settings = plain
+        model.settings.profile = ScriptProfile.ecoName
+        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_eco.png")
+        try? (model.command + "\n").write(toFile: dir + "/command-eco.txt", atomically: true, encoding: .utf8)
+        written.append("main_ru_eco")
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)
     }

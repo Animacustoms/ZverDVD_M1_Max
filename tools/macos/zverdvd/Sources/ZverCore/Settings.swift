@@ -10,8 +10,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var language: String = Lang.enGB.rawValue
     /// series-s (the scripts' default, not passed) or series-x (VICTORY_CONSOLE=series-x).
     public var console: String = "series-s"
-    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3, 22 December 2026: before it one of four
-    /// could be chosen); the field stays so that older settings still load, and what they chose is not kept.
+    /// forjavi-play.sh's profile: zverdvd unless zverdvd_eco is chosen. (Before 0.3, 22 December 2026, it was one
+    /// of four others: settings with one of those load, and get zverdvd.)
     public var profile: String = ScriptProfile.name
     /// VICTORY_OUTPUT; empty: the script's profile's.
     public var output: String = ""
@@ -66,8 +66,9 @@ public struct Settings: Codable, Equatable, Sendable {
         repoRoot = try c.decodeIfPresent(String.self, forKey: .repoRoot) ?? d.repoRoot
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? d.language
         console = try c.decodeIfPresent(String.self, forKey: .console) ?? d.console
-        // (One profile: whichever of the four an older launcher saved, it is zverdvd now.)
-        profile = d.profile
+        // (Whichever of the four of before 0.3 an older launcher saved, it is zverdvd now.)
+        let saved = try c.decodeIfPresent(String.self, forKey: .profile) ?? d.profile
+        profile = ScriptProfile.names.contains(saved) ? saved : d.profile
         output = try c.decodeIfPresent(String.self, forKey: .output) ?? d.output
         uiSize = try c.decodeIfPresent(String.self, forKey: .uiSize) ?? d.uiSize
         renderSize = try c.decodeIfPresent(String.self, forKey: .renderSize) ?? d.renderSize
