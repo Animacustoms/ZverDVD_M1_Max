@@ -86,8 +86,8 @@ pub(crate) enum Call {
 /// a draw repeats (as it is, another form, other addresses, nothing) and what
 /// came between (the same pass, another pass with nothing between, dispatches,
 /// copies, clears, uploads alone, several with dispatches, several without);
-/// `check`, for `=2`, in the same pass and in another: the same vertices,
-/// different ones, not compared for the ring's place, for the limit.
+/// `check`, for `=2`, by what came between: the same vertices, different
+/// ones, not compared for the ring's place, for the limit.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub(crate) struct PullRepeats {
     pub(crate) alone_passes: u64,
     pub(crate) idle_passes: u64,
     pub(crate) unplaced: u64,
-    pub(crate) check: [[u64; 4]; 2],
+    pub(crate) check: [[u64; 4]; 8],
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,

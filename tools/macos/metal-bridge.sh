@@ -8014,16 +8014,17 @@ enum { PR_SAME, PR_DIFFERS, PR_TAKEN, PR_BUDGET, PR_CHECKS };
 struct pr_counts {
     struct pr_sum sum[PR_CLASSES][PR_STATES];
     u64 frames, empty, bytes, passes, empty_passes, alone_passes, idle_passes, untimed, unplaced, late, most;
-    u64 check[2][PR_CHECKS], check_bytes, note_ns, take_ns, check_ns; // check[0]: repeats in the same pass, [1]: in another
+    u64 check[PR_STATES][PR_CHECKS], check_bytes, note_ns, take_ns, check_ns; // the repeats compared, by what was between
+    u64 thinner; // draws of "another form" whose earlier one wrote fewer bytes a vertex: its vertices would not do
     double ms, empty_ms;
 };
 // The frame's draws by key (a place of another frame is free), used by `pr_queue` alone, as all below.
-enum { PR_PLACES = 1 << 15, PR_PLACES_MOST = PR_PLACES / 4 * 3, PR_KEYS = 3 };
-struct pr_place { u64 key, frame; uint32_t pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units; };
+enum { PR_PLACE_BITS = 16, PR_PLACES = 1 << PR_PLACE_BITS, PR_PLACES_MOST = PR_PLACES / 4 * 3, PR_KEYS = 3 };
+struct pr_place { u64 key, frame; uint32_t pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units, stride; };
 static struct pr_place *pr_places;
 static struct pr_counts pr_now, pr_all;
 static u64 pr_frame, pr_used, pr_said_ns;
-static _Atomic u64 pr_note_ns;
+static _Atomic u64 pr_note_ns, pr_kept; // pr_kept: scratches made anew as one that was free had records still to be read
 static dispatch_queue_t pr_queue(void)
 {
     static dispatch_queue_t made;
@@ -8066,23 +8067,24 @@ static struct pr_draw pr_note(const struct pull_draw *pd, int indirect, uint32_t
 // The place of `key` in the frame's table, or the free one where it would go.
 static struct pr_place *pr_find(u64 key)
 {
-    uint32_t i = (uint32_t)(key >> 49);
+    uint32_t i = (uint32_t)(key >> (64 - PR_PLACE_BITS));
     while (pr_places[i].frame == pr_frame && pr_places[i].key != key) i = (i + 1) & (PR_PLACES - 1);
     return &pr_places[i];
 }
-// =2: whether what was written in the ring when its header counted `units` may have been written over since. The place
-// goes round, so it may once the bytes taken since come to the ring's size less what a wrap can skip (the largest pass)
-// and what a command buffer still running may have taken unseen (the most one took so far).
+// =2: whether what a pass wrote in the ring may have been written over since; `units`: the header's count before that
+// pass took its place. The place goes round, so it may once the bytes taken since (that pass's own with them) come to
+// the ring's size less what a wrap can skip (the largest pass) and what the command buffers still running may have
+// taken unseen (two of the largest seen so far).
 static u64 pr_buffer_most;
 static int pr_taken_again(uint32_t units)
 {
     const uint32_t now = ((volatile const uint32_t *)pull_head_buf.contents)[PH_UNITS];
-    return (u64)(uint32_t)(now - units) * 64 + ph_largest() + pr_buffer_most >= PULL_RING_BYTES;
+    return (u64)(uint32_t)(now - units) * 64 + ph_largest() + 2 * pr_buffer_most >= PULL_RING_BYTES;
 }
-// =2: at most so many repeats a frame are compared, in the same pass (a check of the check: they must be the same) and
-// in another, and so many bytes of the ring read for it.
-static const u64 PR_CHECK_PAIRS[2] = {4, 24}, PR_CHECK_BYTES = 4ull << 20;
-static u64 pr_pairs[2], pr_pairs_before[2], pr_checked[2], pr_frame_bytes;
+// =2: at most so many repeats a frame are compared, by what was between (those in the same pass check the check: they
+// must be the same), and so many bytes of the ring read for it.
+static const u64 PR_CHECK_PAIRS[PR_STATES] = {4, 6, 8, 2, 2, 2, 4, 2}, PR_CHECK_BYTES = 4ull << 20;
+static u64 pr_pairs[PR_STATES], pr_pairs_before[PR_STATES], pr_checked[PR_STATES], pr_frame_bytes;
 static int pr_check(const struct pr_place *was, const struct pr_place *is, u64 vertices, uint32_t stride)
 {
     static uint64_t seen[1024];
@@ -8135,8 +8137,9 @@ static void pr_say(void)
            (double)c->bytes / f / 1048576.0, c->ms / f, c->empty_ms / f, (double)c->passes / f, (double)c->empty_passes / f, (double)c->alone_passes / f,
            (double)c->idle_passes / f, (double)c->note_ns / f * 1e-6, (double)c->take_ns / f * 1e-6);
     if (pull_repeats() == 2) PR_ADD(" (comparing %.3f ms of it)", (double)c->check_ns / f * 1e-6);
-    PR_ADD("; table: at most %llu of %d places, NO ROOM %llu draws; passes without a time %llu; command buffers out of order %llu",
-           c->most, PR_PLACES_MOST, c->unplaced, c->untimed, c->late);
+    PR_ADD("; table: at most %llu of %d places, NO ROOM %llu draws; passes without a time %llu; command buffers out of order %llu; "
+           "scratches made anew as the free one was not read yet %llu",
+           c->most, PR_PLACES_MOST, c->unplaced, c->untimed, c->late, atomic_exchange(&pr_kept, 0));
     fprintf(stderr, "%s\n", line);
     for (int k = 0; k < PR_CLASSES; k++) {
         int any = 0;
@@ -8149,21 +8152,28 @@ static void pr_say(void)
                    (double)q->groups / f, (double)q->vertices / f, q->by_vertices / f, q->by_bytes / f);
         }
         if (!any) PR_ADD(" none");
+        if (k == PR_FORM && c->thinner) PR_ADD("; of them after one that wrote fewer bytes a vertex %.1f", (double)c->thinner / f);
         fprintf(stderr, "%s\n", line);
     }
     if (pull_repeats() == 2) {
         n = 0;
         PR_ADD("victory_metal: pull repeats, vertices compared (5 s; at most %llu MiB a frame read, %.2f read)", PR_CHECK_BYTES >> 20,
                (double)c->check_bytes / f / 1048576.0);
-        for (int w = 0; w < 2; w++)
-            PR_ADD("; %s: the same %llu, DIFFERENT %llu, not compared: the ring's place perhaps taken again %llu, past the limit %llu",
-                   w ? "in another pass" : "in the same pass (must be the same)", c->check[w][PR_SAME], c->check[w][PR_DIFFERS], c->check[w][PR_TAKEN], c->check[w][PR_BUDGET]);
+        PR_ADD(" (the same/DIFFERENT/not compared as the ring's place was perhaps taken again/not compared for the limit):");
+        int any = 0;
+        for (int w = 0; w < PR_STATES; w++) {
+            const u64 *q = c->check[w];
+            if (!(q[PR_SAME] | q[PR_DIFFERS] | q[PR_TAKEN] | q[PR_BUDGET])) continue;
+            PR_ADD("%s%s%s %llu/%llu/%llu/%llu", any++ ? "; " : " ", state_name[w], w == PR_SAME_PASS ? " (must be the same)" : "", q[PR_SAME], q[PR_DIFFERS], q[PR_TAKEN],
+                   q[PR_BUDGET]);
+        }
+        if (!any) PR_ADD(" none");
         fprintf(stderr, "%s\n", line);
     }
     #undef PR_ADD
     // (The tests' totals: whole numbers alone.)
     for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) pr_all.sum[k][s].draws += c->sum[k][s].draws;
-    for (int w = 0; w < 2; w++) for (int q = 0; q < PR_CHECKS; q++) pr_all.check[w][q] += c->check[w][q];
+    for (int w = 0; w < PR_STATES; w++) for (int q = 0; q < PR_CHECKS; q++) pr_all.check[w][q] += c->check[w][q];
     pr_all.empty += c->empty; pr_all.passes += c->passes; pr_all.empty_passes += c->empty_passes; pr_all.alone_passes += c->alone_passes;
     pr_all.idle_passes += c->idle_passes; pr_all.unplaced += c->unplaced;
     memset(c, 0, sizeof *c);
@@ -8176,21 +8186,21 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
     if (!pr_places || frame < pr_frame) { c->late++; return; }
     if (frame > pr_frame) {
         pr_frame = frame; pr_used = 0; c->frames++;
-        for (int w = 0; w < 2; w++) { pr_pairs_before[w] = pr_pairs[w]; pr_pairs[w] = pr_checked[w] = 0; }
+        for (int w = 0; w < PR_STATES; w++) { pr_pairs_before[w] = pr_pairs[w]; pr_pairs[w] = pr_checked[w] = 0; }
         pr_frame_bytes = 0;
     }
     #define PR_RECORD(q_) ((const uint32_t *)(const void *)(scratch + d[q_].out_off))
-    if (n && pull_repeats() == 2) {
-        // (The header's count is as it stood after a draw's pass: the first pass's own bytes are not in the difference.)
-        const u64 took = (u64)(uint32_t)(PR_RECORD(n - 1)[15] - PR_RECORD(0)[15]) * 64 + ph_largest();
-        if (took > pr_buffer_most) pr_buffer_most = took;
-    }
+    u64 buffer = 0; // what the ring gave the buffer's passes
     for (u64 at = 0; at < n;) {
-        u64 end = at, vertices = 0, bytes = 0;
+        u64 end = at, vertices = 0, bytes = 0, need = 0;
         for (; end < n && d[end].pass == d[at].pass; end++) {
             const u64 v = (u64)PR_RECORD(end)[4] * d[end].threads;
+            const u64 stride = d[end].stride >= 4 ? d[end].stride & ~3u : 4;
             vertices += v; bytes += v * (d[end].stride + 12);
+            if (v) need += v * (stride + 12) + stride; // (as `pull_prep`'s need_of)
         }
+        const u64 taken = (need + 63) / 64; // what the pass took in the ring, as the header counts it
+        buffer += taken * 64;
         const double ms = d[at].ms;
         c->passes++;
         if (ms >= 0) c->ms += ms;
@@ -8206,7 +8216,8 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
             const u64 groups = r[4], v = groups * d[at].threads;
             if (!v) { c->empty++; continue; }
             const u64 keys[PR_KEYS] = { pr_mix2(d[at].full, groups, d[at].form), pr_mix2(d[at].full, groups, 0), pr_mix2(d[at].loose, groups, 0) };
-            struct pr_place is = { .frame = pr_frame, .pass = d[at].pass, .vertices_at = r[0], .indices_at = r[1], .first = r[2], .units = r[15] };
+            struct pr_place is = { .frame = pr_frame, .pass = d[at].pass, .vertices_at = r[0], .indices_at = r[1], .first = r[2],
+                                   .units = r[15] - (uint32_t)taken, .stride = d[at].stride };
             memcpy(is.epoch, d[at].epoch, sizeof is.epoch);
             int class = PR_NEW, state = 0;
             for (int k = 0; k < PR_KEYS && class == PR_NEW; k++) {
@@ -8219,9 +8230,10 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
                     for (int q = 0; q < PR_EPOCHS; q++) if (was->epoch[q] != is.epoch[q]) { kinds++; last = q; }
                     state = !kinds ? PR_NOTHING : kinds == 1 ? PR_ONE + last : was->epoch[PR_COMPUTE] != is.epoch[PR_COMPUTE] ? PR_MORE_COMPUTE : PR_MORE;
                 }
+                if (class == PR_FORM && was->stride < is.stride) c->thinner++;
                 if (class == PR_AS_IS && pull_repeats() == 2) {
                     // One in so many, by the frame before's number of them, so that they come from all over the frame.
-                    const int w = state != PR_SAME_PASS;
+                    const int w = state;
                     const u64 every = pr_pairs_before[w] / PR_CHECK_PAIRS[w] + 1;
                     if ((pr_pairs[w]++ + frame) % every == 0 && pr_checked[w] < PR_CHECK_PAIRS[w]) {
                         const u64 t0 = now_ns();
@@ -8251,12 +8263,13 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
         }
     }
     #undef PR_RECORD
+    if (buffer > pr_buffer_most) pr_buffer_most = buffer;
     if (pr_used > c->most) c->most = pr_used;
     c->take_ns += now_ns() - began;
     pr_say();
 }
 // (Tests.) `ring`: 1 + the ring's storage mode, 0 without one; then the counts since the start.
-struct pr_test_args { u64 on, ring, draws[PR_CLASSES][PR_STATES], empty, passes, empty_passes, alone_passes, idle_passes, unplaced, check[2][PR_CHECKS]; };
+struct pr_test_args { u64 on, ring, draws[PR_CLASSES][PR_STATES], empty, passes, empty_passes, alone_passes, idle_passes, unplaced, check[PR_STATES][PR_CHECKS]; };
 static NTSTATUS pr_test(void *p)
 {
     struct pr_test_args *a = p;
@@ -8265,7 +8278,7 @@ static NTSTATUS pr_test(void *p)
     if (!a->on) return 0;
     dispatch_sync(pr_queue(), ^{
         for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) a->draws[k][s] = pr_all.sum[k][s].draws + pr_now.sum[k][s].draws;
-        for (int w = 0; w < 2; w++) for (int q = 0; q < PR_CHECKS; q++) a->check[w][q] = pr_all.check[w][q] + pr_now.check[w][q];
+        for (int w = 0; w < PR_STATES; w++) for (int q = 0; q < PR_CHECKS; q++) a->check[w][q] = pr_all.check[w][q] + pr_now.check[w][q];
         a->empty = pr_all.empty + pr_now.empty; a->passes = pr_all.passes + pr_now.passes;
         a->empty_passes = pr_all.empty_passes + pr_now.empty_passes; a->alone_passes = pr_all.alone_passes + pr_now.alone_passes;
         a->idle_passes = pr_all.idle_passes + pr_now.idle_passes; a->unplaced = pr_all.unplaced + pr_now.unplaced;
@@ -9938,14 +9951,17 @@ static NTSTATUS submit(void *p)
         const int direct_runs = dmesh >= 2 && merge_draws_on();
         u64 done_serial = (indirect || direct_runs || tlab_bytes) ? event.signaledValue : 0;
         if (indirect || direct_runs || pargs) {
+            int kept = 0; // VICTORY_METAL_PULL_REPEATS: one that would do has records still to be read
             for (int i = 0; i < 32; i++) {
-                if (scratch_buf[i] && scratch_serial[i] <= done_serial && !atomic_load(&scratch_held[i]) && scratch_buf[i].length >= scratch_bytes) {
+                if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
+                    if (atomic_load(&scratch_held[i])) { kept = 1; continue; }
                     scratch = scratch_buf[i];
                     scratch_slot = i;
                     break;
                 }
             }
             if (!scratch) {
+                if (kept) atomic_fetch_add(&pr_kept, 1);
                 u64 want = (scratch_bytes + 65535) & ~65535ull;
                 scratch = lg_buffer(LG_SCRATCH, want, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
                 if (scratch) {

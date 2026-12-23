@@ -1313,7 +1313,7 @@ fn pulled_passes_in_a_group_draw_as_one_pass_does() {
 /// draws, a third of them empty, 2,000 different ones. Read by eye (the lines
 /// go to the bridge's stderr).
 #[test]
-#[ignore = "6 seconds, read by eye; needs VICTORY_METAL_PULL_REPEATS=1 or 2 and VICTORY_METAL_GPU_TIMES=1; alone, with --nocapture"]
+#[ignore = "12 seconds, read by eye; needs VICTORY_METAL_PULL_REPEATS=1 or 2 and VICTORY_METAL_GPU_TIMES=1; alone, with --nocapture"]
 fn the_pull_repeats_lines_at_the_titles_numbers() {
     let m = metal().expect("the bridge");
     let b = Bench::new(m);
@@ -1468,9 +1468,10 @@ fn pulled_draws_that_repeat_are_counted() {
     };
     assert_eq!(got.on, on, "{name}: the bridge's switch");
     assert_eq!(got.ring, if on == 2 { 1 } else { 3 }, "{name}: the ring's storage: shared for =2 alone");
-    let all_same = if on == 2 { [[1, 0, 0, 0], [8, 0, 0, 0]] } else { [[0; 4]; 2] };
+    // (Every "as it is" repeat compared, and the same, whatever was between.)
+    let all_same = if on == 2 { [1, 2, 1, 1, 1, 1, 1, 1].map(|n| [n, 0, 0, 0]) } else { [[0; 4]; 8] };
     let want = if on == 0 {
-        ([[0; 8]; 4], 0, [0; 4], [[0; 4]; 2])
+        ([[0; 8]; 4], 0, [0; 4], [[0; 4]; 8])
     } else {
         // (The same pass; nothing, a dispatch, a copy, a fill, an upload between; several with a dispatch, without.)
         ([[1, 2, 1, 1, 1, 1, 1, 1], [1, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0, 0], [3, 0, 0, 0, 0, 0, 0, 0]], 4, [11, 2, 2, 1], all_same)
@@ -1478,20 +1479,23 @@ fn pulled_draws_that_repeat_are_counted() {
     assert_eq!(less(got, before), want, "{name}: the first frame");
 
     // Another frame: nothing there is a repeat of the one before; and two draws said to be the same whose vertices
-    // are not (in one pass, and in the next).
+    // are not (in one pass, in the next, and in one after a dispatch).
     present();
     let wrong = Draw { pipe: 1, form: Some(1), ..a };
     let mut s = Stream::default();
     b.record_from(&mut s, &[a, wrong], 0, true, 0, true);
     b.record_from(&mut s, &[a], 0, true, 2, false);
-    *b.cursor += 3 * need(2);
+    s.barrier();
+    dispatch(&mut s);
+    b.record_from(&mut s, &[wrong], 0, true, 3, false);
+    *b.cursor += 4 * need(2);
     submit(&mut s);
-    let next = after(got, 3);
-    let differ = if on == 2 { [[0, 1, 0, 0], [0, 1, 0, 0]] } else { [[0; 4]; 2] };
+    let next = after(got, 4);
+    let differ = if on == 2 { [1, 1, 1, 0, 0, 0, 0, 0].map(|n| [0, n, 0, 0]) } else { [[0; 4]; 8] };
     let want = if on == 0 {
         want
     } else {
-        ([[1, 1, 0, 0, 0, 0, 0, 0], [0; 8], [0; 8], [1, 0, 0, 0, 0, 0, 0, 0]], 0, [2, 0, 0, 0], differ)
+        ([[1, 1, 1, 0, 0, 0, 0, 0], [0; 8], [0; 8], [1, 0, 0, 0, 0, 0, 0, 0]], 0, [3, 0, 0, 0], differ)
     };
     assert_eq!(less(next, got), want, "{name}: the second frame");
     assert_eq!(next.unplaced, before.unplaced, "{name}: the table has room");
