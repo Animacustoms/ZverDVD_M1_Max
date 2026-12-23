@@ -93,6 +93,11 @@ PROFILE=zverdvd
 run "zverdvd: rayon's threads reach the game" 0 "RAYON_NUM_THREADS=4" ""
 run "zverdvd: the arena with the thread it needs" 0 "VICTORY_METAL_RESIDENCY_KEEP=250" "VICTORY_PAGER_ARENA=0"
 PROFILE=zverdvd_eco run "zverdvd_eco: no unpacking helper" 0 "VICTORY_DSTORAGE_UNPACK=0" "VICTORY_DSTORAGE_UNPACK=arm"
+# Two switches of the main list that Pro says 0 for: without its lines it would take them over unsaid.
+for key in VICTORY_METAL_PULL_ONCE VICTORY_METAL_STEP_PLACE; do
+    PROFILE=zverdvd_eco run "zverdvd_eco: $key off" 0 "$key=0" "$key=1"
+    PROFILE=zverdvd run "zverdvd: $key on" 0 "$key=1" "$key=0"
+done
 PROFILE=zverdvd
 run "zverdvd: nothing of zverdvd_eco's" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_LOD_SCALE"
 run "zverdvd: the title's own crowd" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_CROWD_DENSITY"

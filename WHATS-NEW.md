@@ -4,6 +4,13 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## In the Max profile since 0.4.0
+
+- **`VICTORY_METAL_PULL_ONCE=1`**: a pulled mesh program writes each primitive once. The geometry kernels took 5.95 → 5.49 ms of GPU time a frame, one run of 23 December against four earlier ones, taken together with `VICTORY_SHADER_CLEAN=1` (not in the profile); the average fps did not change.
+- **`VICTORY_METAL_STEP_PLACE=1`**: an address in the arena of streamed memory is answered without a lock, which was taken about 6,500 times a frame there. No difference is seen in the frame.
+- **Pro** (`zverdvd_eco`) has both off: they have not run on it yet.
+- **The first run after the update translates every shader again**: several minutes of stutter, once. Judge the second run.
+
 ## ZverDVD 0.4.0 (23 December 2026)
 
 - **The launcher has two profiles, Max and Pro**, and a performance test. Pro has run on an M1 Max only, not yet on a Mac with 16 GB.
