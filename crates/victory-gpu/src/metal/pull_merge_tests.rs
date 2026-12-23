@@ -334,7 +334,9 @@ impl Bench {
                 bytes[f.ring_at..][..8].copy_from_slice(&self.ring.gpu.to_le_bytes());
                 ring_at = f.bytes;
             }
-            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4), (0, 0));
+            // (Each form a program of its own: with one name for all `VICTORY_METAL_PULL_REPEATS=2` finds them to differ, and rightly.)
+            let names = (f.pipeline, f.pipeline);
+            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4), names);
             // SAFETY: the GPU is idle; the buffer holds 4096 records.
             unsafe { args.add(i).write([groups, 1, 1, 0]) };
             s.indirect(Indirect::Mesh { threads: f.threads }, (self.args.handle, 16 * i as u64), 16, 1, None, 1 << 20);
