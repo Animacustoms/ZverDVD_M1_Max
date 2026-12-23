@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 45;
+pub(crate) const ABI: u64 = 46;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -82,6 +82,23 @@ pub(crate) enum Call {
     HdrDisplay = 37,
     #[cfg(test)]
     HdrTest = 38,
+    /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`; ABI 46): [`ThreadLevel`].
+    ThreadLevel = 39,
+}
+
+/// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives
+/// the calling thread's Mach port with a right of its own, 1 sets the
+/// thread of `port` to 41 not timeshared, 2 to 40 timeshared, 3 nothing, 4
+/// gives the port back. Out but for 4: its priority as macOS has it, base
+/// and current, each plus 1 (0: not known), and the first refusal.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadLevel {
+    pub(crate) port: u64,
+    pub(crate) how: u64,
+    pub(crate) base: u64,
+    pub(crate) current: u64,
+    pub(crate) error: u64,
 }
 
 /// `pr_test`: what `VICTORY_METAL_PULL_REPEATS` counted since the start.
@@ -933,6 +950,14 @@ impl Bridge {
         let mut a = CoreWaitArgs { how, ..CoreWaitArgs::default() };
         // SAFETY: the entry's struct, which it fills.
         unsafe { self.call(Call::CoreWait, &mut a) };
+        a
+    }
+
+    /// [`ThreadLevel`] of `port` with `how`.
+    pub(crate) fn thread_level(&self, port: u64, how: u64) -> ThreadLevel {
+        let mut a = ThreadLevel { port, how, ..ThreadLevel::default() };
+        // SAFETY: the entry's struct, which it fills.
+        unsafe { self.call(Call::ThreadLevel, &mut a) };
         a
     }
 
