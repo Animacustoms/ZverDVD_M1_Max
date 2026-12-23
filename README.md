@@ -24,13 +24,13 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 **How it plays now**, on the M1 Max with the Max profile:
 
-- **The freezes are fixed.** The world no longer stops while it loads: in the clean runs of 23 December there was no freeze, and the longest single frame was under 0.2 s.
+- **The freezes are fixed.** The world no longer stops while it loads: in the clean runs of 23 December no freeze was seen, and the scenario's clock shows no pause longer than about 0.1 s.
 - **The picture is clean and looks very good.** No artefacts were seen in the world.
 - **The world loads in full at high speed.** Driving fast through the city and down the motorway, streets, buildings and textures are in place in time.
 
 If you see it otherwise on your Mac, please open an issue.
 
-- Earlier runs, all of them free play and drives, are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
+- Earlier runs (free play, drives, a standing scene, cutscenes) are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
 - **Pro** (`zverdvd_eco`) and the 1280x720 output have no figures yet.
 
 ---
@@ -148,13 +148,13 @@ The figures at the top are of this profile. There has been no long session with 
 | `VICTORY_DSTORAGE_INFLATE=libdeflate`, `VICTORY_DSTORAGE_INFLATE_CACHE=256` | Faster decompression of streamed data, with a cache of inflated data | `VICTORY_DSTORAGE_INFLATE=libdeflate`: in the profile; the cache: optional | works, not measured alone |
 | `VICTORY_DSTORAGE_SKIP_ADLER=1`, `VICTORY_DSTORAGE_BCPACK_DIRECT=1` | More decompression shortcuts | in the profile | `VICTORY_DSTORAGE_SKIP_ADLER=1`: 1.03 to 1.05 times the unpacking speed outside the game; in the game not measured |
 | `VICTORY_DSTORAGE_UNPACK=arm` | Large streamed blocks are unpacked by a helper process built for Apple silicon (`victory-unpack-host` beside `victory.exe`; without it the program unpacks by itself) | in the profile (not in `zverdvd_eco`) | outside the game 1.2 to 1.3 times the speed, on an M1 Max with ten helper threads; the frame not measured alone |
-| `VICTORY_PAGER_ARENA=1`, `VICTORY_METAL_RESIDENCY_KEEP=250` | The title's streaming pool is replaced by an arena of ours (from WinMac); the second is what it needs | in the profile | no pause of the world on the motorway in five runs with it, two short ones in a sixth, whose window was not the active one; the title's page mappings 743 to 25 ms of every 5 s; the recording threads wait 7 to 9 ms a frame longer. Not run on a Mac with 24 GB or less |
-| `VICTORY_XMEM_BATCH=1`, `VICTORY_XMEM_LEAN=1`, `VICTORY_XMEM_WRAPS=1`, `VICTORY_UNWRAP_BATCH=1`, `VICTORY_MIRROR_VIEW_NOLOCK=1` | The title's page mappings go in portions with fewer waits for locks; they work as one set | in the profile | the pauses of the world before the motorway were gone; on the motorway two runs with the set, without the arena, still had 7 and 8 |
-| `VICTORY_HEAP_SYNC_CALLER=1`, `RAYON_NUM_THREADS=4` | The thread that asks for a heap sync does its share itself; four helper threads instead of one a core | in the profile | with four threads 62 to 73 ms a frame less waiting for a core, summed over the threads; the frame within noise |
-| `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | in the profile | the frame within noise |
-| `VICTORY_THREAD_PRIORITY=record_high` | The title's recording threads run one step above our own pools (40 on macOS, 36 before) | in the profile (`record_all_pool` in `zverdvd_eco`) | frame 59.0 → 53.2 ms (Rush Hour, A/B within one run, 22 Dec). Texture reads on the motorway take longer with it; two runs with diagnostics on had pauses of the world of 0.3 to 0.7 s there, two clean runs of 23 Dec had no frame over 0.18 s |
-| `VICTORY_HEAP_SYNC_TYPED=1` | Typed buffer views are kept between frames instead of being made again | in the profile | frame −1.1 ms, 95 % between −2.3 and 0 (Rush Hour, A/B within one run, 23 Dec); no difference from the usual way in a checked run |
-| `VICTORY_SLEEP_ZERO_SKIP=2` | Two `Sleep(0)` calls inside the title's recording tasks return at once | in the profile | recording −0.6 ms, the frame within noise (Rush Hour, 22 Dec) |
+| `VICTORY_PAGER_ARENA=1`, `VICTORY_METAL_RESIDENCY_KEEP=250` | The title's streaming pool is replaced by an arena of ours (from WinMac); the second is what it needs | in the profile | no pause of the world on the motorway in five runs with it (Rush Hour, 22 Dec); with `VICTORY_THREAD_PRIORITY=record_high` as well see that row; the title's page mappings 743 to 25 ms of every 5 s; the recording threads wait 7 to 9 ms a frame longer. Not run on a Mac with 24 GB or less |
+| `VICTORY_XMEM_BATCH=1`, `VICTORY_XMEM_LEAN=1`, `VICTORY_XMEM_WRAPS=1`, `VICTORY_UNWRAP_BATCH=1`, `VICTORY_MIRROR_VIEW_NOLOCK=1` | The title's page mappings go in portions with fewer waits for locks; they work as one set | in the profile | the pauses of the world before the motorway were gone; on the motorway two runs with the set, without the arena, still had 7 and 8 (Rush Hour, 22 Dec) |
+| `VICTORY_HEAP_SYNC_CALLER=1`, `RAYON_NUM_THREADS=4` | The thread that asks for a heap sync does its share itself; four helper threads instead of one a core | in the profile | with four threads 62 to 73 ms a frame less waiting for a core, summed over the threads; the frame within noise (Rush Hour, 22 Dec) |
+| `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | in the profile | the frame within noise (Rush Hour, 22 Dec) |
+| `VICTORY_THREAD_PRIORITY=record_high` | The title's recording threads run one step above our own pools (40 on macOS, 36 before) | in the profile (`record_all_pool` in `zverdvd_eco`) | frame 59.0 → 53.2 ms (Rush Hour, A/B within one run that ended before the motorway, 22 Dec). Streaming reads on the motorway take longer with it: three full runs with diagnostics on had pauses of the world of 0.1 to 0.7 s there; two clean runs of 23 Dec had none longer than about 0.1 s by the scenario's clock |
+| `VICTORY_HEAP_SYNC_TYPED=1` | Typed buffer views are kept between frames where they can be, instead of being made again | in the profile | frame −1.1 ms, 95 % between −2.3 and 0 (Rush Hour, A/B within one run, 23 Dec); no difference from the usual way in a checked run |
+| `VICTORY_SLEEP_ZERO_SKIP=2` | Two `Sleep(0)` calls the title makes once a frame each return at once | in the profile | recording −0.6 ms, the frame within noise (Rush Hour, 22 Dec) |
 | **Upscaler and frame generation** | | | |
 | `VICTORY_METAL_UPSCALER=metalfx` | MetalFX temporal upscaler, then sharpening (`VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`) | in the profile | GPU 52.9 and 53.3 ms a frame against 55.5 ms with the title's own (single runs) |
 | `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | optional | 1.0 ms of GPU time a generated frame (20 Dec); frame rates in [Earlier measurements](#earlier-measurements) |
@@ -209,6 +209,7 @@ Everything measured before Rush Hour became the standard: free play, drives and 
 
 - Average, median, 1% low, GPU time and long frames are over the whole play after loading; the three 5 s window columns are over the game world alone (menus and the map run at the title's cap of 30 fps). The 17 December row is counted the same way.
 - The game world alone, without menus, the map and pauses (20.2 minutes): 22.6 fps on average, 1% low 13.0 fps, GPU 43.1 ms a frame. 47 of its 241 five-second windows ran at 25 fps or more, 12 at 27 or more; the best minute in a row ran at 25.8 fps.
+- The 20 December numbers were taken with a set of 79 switches written out in the command (it is in the history of git).
 - **By five-minute stretch:** 24.2 / 24.8 / 22.6 / 25.1 / 21.3 fps.
 - **No crash, no GPU error, no out-of-memory error.** The swap file did not grow (2,064 → 1,943 MB in use).
 - What moved since 17 December:
@@ -219,7 +220,7 @@ Everything measured before Rush Hour became the standard: free play, drives and 
   - **A store of kept texture levels** (`VICTORY_KEPT_MIPS_MB=1024`): half the reading for a delivered texture (70.9 → 34.5 KiB); the frame did not change, and GPU memory rose by 1.4 GiB.
   - **Lazy memory** (`VICTORY_METAL_PHYS_LAZY=map`, `VICTORY_METAL_LAZY_WRAPS=cpu,large`, `VICTORY_METAL_ALIAS_LAZY=1`): the Mac's wired memory while driving 18.9 GiB against 20.7 GiB (four runs against four); with the render targets sharing one heap as well (`VICTORY_METAL_ALIAS_SHARE=1`, from WinMac) its peak was 18.2 GiB (three runs). The frame stayed within run-to-run noise. This is wired memory of the whole Mac, not the GPU memory of the table above, whose peak did not fall.
   - **Six recording threads instead of the title's five** (`VICTORY_RECORD_THREADS=6`): each thread's recording is shorter, the frame is the same (52.9 ms against 53.0 ms, three runs against three).
-- Frame generation, measured on 20 December in four-minute drives: with `VICTORY_FRAMEGEN=mvfg` the real frame rate was 19.0–19.2 fps and a generated frame cost 1.0 ms of GPU time; with `VICTORY_FRAMEGEN=metalfx` 18.3 fps and 3.64 ms, and the owner saw trails behind moving things. The same drives without generation ran at 19.3 fps. The frame rate on screen was last measured on 13 December (`mvfg`: about 29–30 fps).
+- Frame generation, measured on 20 December in four-minute drives: with `VICTORY_FRAMEGEN=mvfg` the real frame rate was 19.0–19.2 fps and a generated frame cost 1.0 ms of GPU time; with `VICTORY_FRAMEGEN=metalfx` 18.3 fps and 3.64 ms, and the owner saw trails behind moving things. The same drives without generation ran at 19.3 fps. The frame rate on screen was last measured on 13 December (`mvfg`: about 29–30 fps from about 15 real).
 - Other pairs of 20 December: `VICTORY_RECORD_THREADS=8` 19.5 fps against 19.3 (two runs against two), within noise.
 - Before Rush Hour was the standard, frame rates were also given beside single switches; the effects in milliseconds in the [Switches](#switches) table are from those runs too, unless they say Rush Hour.
 
@@ -273,7 +274,6 @@ What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 
 - **Most frames are bound by the GPU, the slowest by the CPU.** In Rush Hour the GPU works about 48 ms of a 52 ms frame; in the slowest frames it waits for the next frame's work, which the title's own code under Rosetta prepares too slowly.
 - `VICTORY_METAL_TEX_MIP_DROP=0` needs `VICTORY_MIPS_ON_CARD=1`: without it memory runs out (21.8 GiB on the device), and `MIP_DROP=2` is the fallback, with part of the loading screen's 2D art softer.
-- **The picture is about 3 % too wide.** The 1920x1080 output is fitted into the 1720x938 window without keeping its proportions (16:9 into 1.83:1); a fix is in progress.
 - The first start with an empty shader cache translates shaders for several minutes.
 - The Series X console profile is slower on the M1 Max (frame +2.7 ms, twice the hitches, 3.3 GiB more memory).
 - Measured on one M1 Max with 32 GB; other chips and smaller memory have not been tried.
