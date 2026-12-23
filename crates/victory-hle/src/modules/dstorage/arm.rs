@@ -348,7 +348,10 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
         }
         state.client.kill();
     };
+    // Whether the last wait ended because the helper had ended something.
+    let mut woken = false;
     loop {
+        let had = hands.mine.len();
         {
             let mut posted = state.posted.lock().unwrap_or_else(|e| e.into_inner());
             while hands.mine.is_empty() && posted.is_empty() {
@@ -356,6 +359,7 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
             }
             hands.mine.extend(posted.drain(..));
         }
+        let came = hands.mine.len() > had;
         if state.client.reap().is_some_and(|kept| kept >= SILENCE) {
             stop("a read given up is still with the helper");
         }
@@ -428,10 +432,31 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
         // Nothing ended: until the oldest is, or half of them are (`each`:
         // or any one is, one posted since too), or the oldest has been
         // there as long as a read may (the next turn takes it for late).
-        if !ended && let Some(oldest) = hands.mine.front() {
+        if ended {
+            woken = false;
+        } else if let Some(oldest) = hands.mine.front() {
             let out = if settings.each { 1 } else { hands.mine.len() };
-            state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, out);
+            rest(&mut woken, came, &state.posted, &state.come, || state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, out));
         }
+    }
+}
+
+/// The collector's rest after a turn in which nothing of its was ended:
+/// `wait` (`true`: the helper has ended something). `offer` posts a read
+/// and only then puts it in `posted`: if the helper ends it between the
+/// two, `wait` is over at once and finds the collector nothing, turn after
+/// turn, for as long as the thread that posted it has no core. So a turn
+/// that was woken and in which no read `came` either rests until one is put
+/// there, 1 ms at most; the turn after it waits as ever.
+fn rest<T>(woken: &mut bool, came: bool, posted: &Mutex<VecDeque<T>>, come: &Condvar, wait: impl FnOnce() -> bool) {
+    if !*woken || came {
+        *woken = wait();
+        return;
+    }
+    *woken = false;
+    let queue = posted.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.is_empty() {
+        drop(come.wait_timeout(queue, Duration::from_millis(1)));
     }
 }
 
@@ -563,13 +588,15 @@ fn times_line(clocks: &Clocks, passed: &[(Moments, u64)], secs: f64, each: bool)
             part.push(ns);
         }
     }
+    // (The collector is one thread: near 1000 ms a second, reads lie ended because it is busy, not because it sleeps.)
+    let busy = parts[3].iter().sum::<u64>() as f64 / 1e6 / secs.max(1e-3);
     let [before, with, lay, written] = parts.map(|mut part| {
         part.sort_unstable();
         let at = |hundredth: usize| part[(part.len() * hundredth / 100).min(part.len() - 1)] as f64 / 1e6;
         format!("{:.2}/{:.2}/{:.2}", at(50), at(95), at(100))
     });
     Some(format!(
-        "dstorage unpack times ({secs:.1} s, the collector woken {}): {} streams; ms p50/p95/max: posted to taken {before}, with the helper {with}, ended to seen {lay}, seen to written {written}; \
+        "dstorage unpack times ({secs:.1} s, the collector woken {}): {} streams; ms p50/p95/max: posted to taken {before}, with the helper {with}, ended to seen {lay}, seen to written {written} ({busy:.1} ms a second in all); \
          the two clocks matched to {:.2} ms",
         if each { "for each" } else { "for the oldest or half" },
         passed.len(),
@@ -603,6 +630,39 @@ mod tests {
         assert_eq!(wake_from("half"), Err(()));
     }
 
+    /// A read the helper has ended is put in the queue 40 ms late: until
+    /// then every wait is over at once, and the collector's turns are few
+    /// all the same (without the rest, hundreds of thousands).
+    #[test]
+    fn a_read_ended_before_it_is_queued_does_not_keep_the_collector_turning() {
+        let (posted, come) = (Mutex::new(VecDeque::new()), Condvar::new());
+        let (mut woken, mut turns) = (false, 0u32);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(40));
+                posted.lock().unwrap().push_back(());
+                come.notify_one();
+            });
+            while posted.lock().unwrap().is_empty() {
+                turns += 1;
+                rest(&mut woken, false, &posted, &come, || true);
+            }
+        });
+        // (Two turns a millisecond at most; the sleep above may be longer.)
+        assert!((2..2000).contains(&turns), "{turns} turns");
+        // A read that came is waited for as ever, and so is one after a wait that ran out.
+        let mut waits = 0;
+        for (before, came) in [(true, true), (false, false)] {
+            woken = before;
+            rest(&mut woken, came, &posted, &come, || {
+                waits += 1;
+                false
+            });
+            assert!(!woken);
+        }
+        assert_eq!(waits, 2);
+    }
+
     /// The helper's clock is 7 s ahead; the first read is seen at once, the
     /// second lies ended for 20 ms.
     #[test]
@@ -620,7 +680,7 @@ mod tests {
             times_line(&clocks, &[(quick, 13 * MS), (lay, 35 * MS + MS / 2)], 5.0, true).as_deref(),
             Some(
                 "dstorage unpack times (5.0 s, the collector woken for each): 2 streams; ms p50/p95/max: posted to taken 1.00/1.00/1.00, with the helper 3.00/3.00/3.00, \
-                 ended to seen 20.00/20.00/20.00, seen to written 1.00/1.00/1.00; the two clocks matched to 0.00 ms"
+                 ended to seen 20.00/20.00/20.00, seen to written 1.00/1.00/1.00 (0.3 ms a second in all); the two clocks matched to 0.00 ms"
             )
         );
     }
