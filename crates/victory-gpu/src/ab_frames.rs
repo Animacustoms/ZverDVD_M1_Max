@@ -67,28 +67,39 @@ impl Half {
     }
 }
 
-#[derive(Default)]
-struct Window {
+/// The frames of `N` parts of a run: its halves, or the pairs of halves of
+/// two switches.
+struct Window<const N: usize> {
     /// The present before, and the line before.
     last: Option<Instant>,
     said: Option<Instant>,
-    halves: [Half; 2],
+    halves: [Half; N],
 }
 
-impl Window {
-    const NEW: Window = Window { last: None, said: None, halves: [Half::NONE; 2] };
+impl<const N: usize> Window<N> {
+    const NEW: Window<N> = Window { last: None, said: None, halves: [Half::NONE; N] };
 
-    /// A present at `now`, in half B or not: the halves' text if a line is
-    /// due (5 s from the last, or from the first present).
-    fn presented(&mut self, now: Instant, b: bool) -> Option<[String; 2]> {
-        if let Some(last) = self.last.replace(now) {
-            self.halves[usize::from(b)].add(now.duration_since(last));
+    /// A present at `now`, in a frame of part `at` (`None`: counted to none):
+    /// the parts' text if a line is due (5 s from the last, or from the
+    /// first present).
+    fn presented_in(&mut self, now: Instant, at: Option<usize>) -> Option<[String; N]> {
+        if let Some(last) = self.last.replace(now)
+            && let Some(at) = at
+        {
+            self.halves[at].add(now.duration_since(last));
         }
         if now.duration_since(*self.said.get_or_insert(now)) < Duration::from_secs(5) {
             return None;
         }
         self.said = Some(now);
-        Some(std::mem::take(&mut self.halves).map(|h| h.text()))
+        Some(std::mem::replace(&mut self.halves, [Half::NONE; N]).map(|h| h.text()))
+    }
+}
+
+impl Window<2> {
+    /// A present at `now`, in half B or not.
+    fn presented(&mut self, now: Instant, b: bool) -> Option<[String; 2]> {
+        self.presented_in(now, Some(usize::from(b)))
     }
 }
 
@@ -101,13 +112,37 @@ fn half_b(_frame: u64) -> bool {
 
 /// A frame was presented.
 pub(crate) fn presented() {
+    if let Some(second) = crate::frame::second_halves() {
+        presented_in_pair(second);
+    }
     let Some(name) = name() else { return };
-    static WINDOW: Mutex<Window> = Mutex::new(Window::NEW);
+    static WINDOW: Mutex<Window<2>> = Mutex::new(Window::NEW);
     let b = half_b(crate::frame::current());
     let due = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).presented(Instant::now(), b);
     if let Some([a, b]) = due {
         tracing::info!("ab frames {name} (5 s; halves by the frame's number): A {a}; B {b}");
     }
+}
+
+/// With `VICTORY_METAL_AB2`: a line of its own, by the pairs of both
+/// switches' halves ([`crate::frame::pair`]), without the frames after a turn.
+fn presented_in_pair(second: &str) {
+    static PAIRS: Mutex<Window<4>> = Mutex::new(Window::NEW);
+    let at = crate::frame::pair(crate::frame::current());
+    let due = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).presented_in(Instant::now(), at);
+    if let Some(parts) = due {
+        tracing::info!("{}", pairs_line(name().unwrap_or("none"), second, &parts));
+    }
+}
+
+fn pairs_line(first: &str, second: &str, parts: &[String; 4]) -> String {
+    let parts: Vec<String> = crate::frame::PAIRS.iter().zip(parts).map(|(pair, text)| format!("{pair} {text}")).collect();
+    format!(
+        "frames by both halves (5 s; first letter VICTORY_METAL_AB={first}, second VICTORY_METAL_AB2={second}; \
+         the first {} frames after a turn left out): {}",
+        crate::frame::TURN_FRAMES,
+        parts.join("; ")
+    )
 }
 
 #[cfg(test)]
@@ -135,7 +170,7 @@ mod tests {
     fn a_frame_is_of_the_half_its_present_falls_in() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut w = Window::default();
+        let mut w = Window::<2>::NEW;
         assert_eq!(w.presented(at(0), false), None, "the first present starts the count");
         assert_eq!(w.presented(at(40), false), None);
         assert_eq!(w.presented(at(160), false), None);
@@ -149,5 +184,31 @@ mod tests {
         let [a, b] = w.presented(at(10_000), true).expect("the second line");
         assert_eq!(a, "frames 0, frame time 0.0 ms, frames over 100 ms 0, the longest 0.0 ms");
         assert_eq!(b, "frames 2, frame time 5000.0 ms, frames over 100 ms 1, the longest 4970.0 ms");
+    }
+
+    /// A frame of no pair is not counted, and the next is timed from it.
+    #[test]
+    fn a_frame_after_a_turn_is_counted_to_no_pair() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut w = Window::<4>::NEW;
+        assert_eq!(w.presented_in(at(0), Some(0)), None);
+        assert_eq!(w.presented_in(at(50), Some(0)), None);
+        assert_eq!(w.presented_in(at(350), None), None);
+        assert_eq!(w.presented_in(at(390), Some(3)), None);
+        let parts = w.presented_in(at(5000), None).expect("5 s from the first present");
+        let none = "frames 0, frame time 0.0 ms, frames over 100 ms 0, the longest 0.0 ms";
+        assert_eq!(parts, [
+            "frames 1, frame time 50.0 ms, frames over 100 ms 0, the longest 50.0 ms",
+            none,
+            none,
+            "frames 1, frame time 40.0 ms, frames over 100 ms 0, the longest 40.0 ms",
+        ]);
+        let line = pairs_line("record", "once", &["w", "x", "y", "z"].map(String::from));
+        assert_eq!(
+            line,
+            "frames by both halves (5 s; first letter VICTORY_METAL_AB=record, second VICTORY_METAL_AB2=once; \
+             the first 3 frames after a turn left out): AA w; AB x; BA y; BB z"
+        );
     }
 }

@@ -109,6 +109,49 @@ enum Call {
     Close = 2,
 }
 
+/// What a thread spent in the frames of one pair of halves
+/// ([`crate::frame::pair`]): its processor time (100 ns units), the frames,
+/// its lists by the clock and its processor time inside them (ns).
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct Spent {
+    processor: u64,
+    frames: u64,
+    recording: u64,
+    recording_cpu: u64,
+}
+
+/// With `VICTORY_METAL_AB2`: a thread's times by the pairs of both switches'
+/// halves. The frames after a turn go to no pair, so its processor time is
+/// read twice every 32 frames: at a turn, and once those are over.
+struct Pairs {
+    /// Where the thread was last seen: the 32 frames' number and the pair
+    /// (`None` just after a turn), with its processor time and the frame then.
+    seen: (u64, Option<usize>),
+    processor: u64,
+    frame: u64,
+    spent: [Spent; 4],
+}
+
+impl Pairs {
+    fn place(frame: u64) -> (u64, Option<usize>) {
+        (frame / crate::frame::SECOND_HALF_FRAMES, crate::frame::pair(frame))
+    }
+
+    fn at(frame: u64, processor: u64) -> Pairs {
+        Pairs { seen: Pairs::place(frame), processor, frame, spent: [Spent::default(); 4] }
+    }
+
+    /// The thread's processor time is `processor` in frame `frame`: what it
+    /// spent since the last mark goes to the pair it was seen in then.
+    fn mark(&mut self, frame: u64, processor: u64) {
+        if let Some(at) = self.seen.1 {
+            self.spent[at].processor += processor.saturating_sub(self.processor);
+            self.spent[at].frames += frame.saturating_sub(self.frame);
+        }
+        (self.seen, self.processor, self.frame) = (Pairs::place(frame), processor, frame);
+    }
+}
+
 /// The calling thread's open window.
 struct Open {
     epoch: u64,
@@ -137,6 +180,8 @@ struct Open {
     recording_by_half: [u64; 2],
     /// And its processor time inside them ([`Part::RecordingCpu`], ns), so.
     recording_cpu_by_half: [u64; 2],
+    /// With `VICTORY_METAL_AB2` only.
+    pairs: Option<Pairs>,
     /// The cores it was seen on at its calls (`VICTORY_METAL_CORE_WAIT=1`):
     /// fast, slow, not known.
     cores: [u64; 3],
@@ -202,8 +247,15 @@ impl Open {
             by_half: [(0, 0); 2],
             recording_by_half: [0; 2],
             recording_cpu_by_half: [0; 2],
+            pairs: crate::frame::second_halves().map(|_| Pairs::at(frame, processor)),
             cores: [0; 3],
         }
+    }
+
+    /// What the thread spent in the frame now, if it is counted to a pair of halves.
+    fn spent_now(&mut self) -> Option<&mut Spent> {
+        let pairs = self.pairs.as_mut()?;
+        crate::frame::pair(crate::frame::current()).map(|at| &mut pairs.spent[at])
     }
 
     /// The thread's processor time is `processor` in frame `frame`: what it
@@ -223,10 +275,19 @@ impl Open {
         if half_b(frame) != self.half {
             self.mark_half(frame, processor_time());
         }
+        if let Some(pairs) = &mut self.pairs
+            && pairs.seen != Pairs::place(frame)
+        {
+            pairs.mark(frame, processor_time());
+        }
     }
 
     /// This window up to `next`, which begins now.
-    fn closed(&self, next: &Open) -> Window {
+    fn closed(&mut self, next: &Open) -> Window {
+        let pairs = self.pairs.as_mut().map(|pairs| {
+            pairs.mark(next.frame, next.processor);
+            pairs.spent
+        });
         // The time since the last turn of the halves belongs to the half the window ends in.
         let mut by_half = self.by_half;
         let last = &mut by_half[usize::from(self.half)];
@@ -242,6 +303,7 @@ impl Open {
             parts: self.ns.map(|ns| ns as f64 / 1e6),
             recording_by_half: self.recording_by_half.map(|ns| ns as f64 / 1e6),
             recording_cpu_by_half: self.recording_cpu_by_half.map(|ns| ns as f64 / 1e6),
+            pairs,
             cores: self.cores,
             calls: self.calls,
             waits: next.waits.saturating_sub(self.waits) as f64 / 1e6,
@@ -275,6 +337,9 @@ pub(crate) fn add(part: Part, time: Duration) {
             w.ns[part as usize] += time.as_nanos() as u64;
             if matches!(part, Part::Recording) {
                 w.recording_by_half[usize::from(half_b(crate::frame::current()))] += time.as_nanos() as u64;
+                if let Some(spent) = w.spent_now() {
+                    spent.recording += time.as_nanos() as u64;
+                }
             }
         });
     }
@@ -371,6 +436,9 @@ pub(crate) fn recorded_processor(at_reset: u64) {
         mine(false, |w| {
             w.ns[Part::RecordingCpu as usize] += ns;
             w.recording_cpu_by_half[usize::from(half_b(crate::frame::current()))] += ns;
+            if let Some(spent) = w.spent_now() {
+                spent.recording_cpu += ns;
+            }
         });
     }
 }
@@ -435,6 +503,8 @@ struct Window {
     recording_by_half: [f64; 2],
     /// And its processor time inside them.
     recording_cpu_by_half: [f64; 2],
+    /// By the pairs of halves, with `VICTORY_METAL_AB2` only.
+    pairs: Option<[Spent; 4]>,
     /// The cores it was seen on: fast, slow, not known.
     cores: [u64; 3],
 }
@@ -457,6 +527,32 @@ impl Window {
             per(self.parts[Part::CloseSlots as usize]),
             per(self.commands as f64),
         ) + &self.core_wait()
+            + &self.by_pair()
+    }
+
+    /// With `VICTORY_METAL_AB2`: per frame of each pair of halves, its
+    /// processor time, its lists by the clock and (`VICTORY_METAL_CORE_WAIT=1`)
+    /// its processor time inside them; the frames, by which lines are added up.
+    fn by_pair(&self) -> String {
+        let Some(pairs) = &self.pairs else { return String::new() };
+        let parts: Vec<String> = crate::frame::PAIRS
+            .iter()
+            .zip(pairs)
+            .map(|(pair, s)| {
+                if s.frames == 0 {
+                    return format!("{pair} 0 frames");
+                }
+                let per = |units: u64, a_ms: f64| units as f64 / a_ms / s.frames as f64;
+                format!(
+                    "{pair} {} frames: processor {:.2}, recording {:.2}, processor inside {:.2}",
+                    s.frames,
+                    per(s.processor, 1e4),
+                    per(s.recording, 1e6),
+                    per(s.recording_cpu, 1e6)
+                )
+            })
+            .collect();
+        format!(", by both halves (ms a frame; {})", parts.join("; "))
     }
 
     /// With `VICTORY_METAL_CORE_WAIT=1`: its processor time inside its lists
@@ -771,6 +867,48 @@ mod tests {
         assert_eq!((closed.frames, closed.processor), (110, 100.0));
     }
 
+    /// With both switches' halves a thread's time goes to the pair of them it
+    /// was spent in, and that of the frames after a turn to none.
+    #[test]
+    fn processor_time_is_counted_to_the_pair_of_halves_it_was_spent_in() {
+        // Frame 40 is of the pair AB (32 to 63); 100 ns units.
+        let mut p = Pairs::at(40, 1_000_000);
+        // The first Close after the turn, in frame 64: 24 frames, 20 ms.
+        p.mark(64, 1_200_000);
+        // Frames 64 to 66 count to none; from 67 on to BA.
+        assert_eq!(p.seen, (2, None));
+        p.mark(67, 1_290_000);
+        assert_eq!(p.seen, (2, Some(2)));
+        p.mark(96, 1_580_000);
+        let spent = |processor, frames| Spent { processor, frames, ..Spent::default() };
+        assert_eq!(p.spent, [spent(0, 0), spent(200_000, 24), spent(290_000, 29), spent(0, 0)]);
+        let mut pairs = p.spent;
+        (pairs[2].recording, pairs[2].recording_cpu) = (58_000_000, 14_500_000);
+        let w = Window {
+            id: 7,
+            ms: 5000.0,
+            frames: 100,
+            processor: 58.0,
+            parts: [0.0; PARTS],
+            calls: [0, 0, 100],
+            waits: 0.0,
+            commands: 0,
+            by_half: [(0.0, 0); 2],
+            recording_by_half: [0.0; 2],
+            recording_cpu_by_half: [0.0; 2],
+            pairs: Some(pairs),
+            cores: [0; 3],
+        };
+        assert!(
+            w.recording().ends_with(
+                " commands, by both halves (ms a frame; AA 0 frames; AB 24 frames: processor 0.83, recording 0.00, processor inside 0.00; \
+                 BA 29 frames: processor 1.00, recording 2.00, processor inside 0.50; BB 0 frames)"
+            ),
+            "{}",
+            w.recording()
+        );
+    }
+
     /// Every 16th batch of slots of a thread is timed, and counts for sixteen.
     #[cfg(windows)]
     #[test]
@@ -810,6 +948,7 @@ mod tests {
             // The lists' clock: 2/3 of it in half A.
             recording_by_half: [parts[Part::Recording as usize] * 2.0 / 3.0, parts[Part::Recording as usize] / 3.0],
             recording_cpu_by_half: [0.0; 2],
+            pairs: None,
             cores: [0; 3],
         };
         let out = lines(vec![
@@ -850,6 +989,7 @@ mod tests {
             by_half: [(1200.0, 60), (800.0, 40)],
             recording_by_half: [2000.0, 1000.0],
             recording_cpu_by_half: [1100.0, 700.0],
+            pairs: None,
             cores: [90, 10, 0],
         };
         assert!(
