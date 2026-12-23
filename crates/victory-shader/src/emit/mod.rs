@@ -339,6 +339,9 @@ mod mesh_size;
 // macOS port: screen effects left out before translation (`VICTORY_POSTFX_*`).
 mod postfx;
 pub use postfx::Strips;
+// macOS port: fixes in the water's and the fog's programs (`VICTORY_WATER_FIX`, `VICTORY_FOG_FIX`).
+mod water;
+pub use water::{code_fits, fog_fix_for, water_fix_for};
 // Apple's converter, for `msc_tests` alone.
 #[cfg(all(test, target_os = "macos"))]
 mod msc;
@@ -1319,6 +1322,10 @@ pub struct Options {
     /// `VICTORY_POSTFX_HEAT_HAZE`). None by default, and then every
     /// translation is the one without it. The shader cache keys on it.
     pub postfx: Strips,
+    /// macOS port: the program takes its fix of [`water`], if its code is the
+    /// one a fix is written for (`VICTORY_WATER_FIX`, `VICTORY_FOG_FIX`; the
+    /// host sets it by the program's hash). The shader cache keys on it.
+    pub code_fixes: bool,
     /// `VICTORY_HALVES_SITE_SLOTS=1` (mac; from the macbox-gdk fork,
     /// a7b3583, "per-site lockstep slots"): a group-lockstep branch
     /// (`emit::lockstep`, `emit::walk`'s group skips) hands the group's
@@ -1624,32 +1631,19 @@ struct Prepared<'a> {
 /// on entry the lanes a dispatch counted in threads launches
 /// ([`Options::thread_counts`]).
 /// `postfx`: the screen effects left out of the program first
-/// ([`Options::postfx`]).
+/// ([`Options::postfx`]). `code_fixes`: its fix made in it ([`Options::code_fixes`]).
 fn prepare_for(
     container: &[u8],
     thread_counts: bool,
     postfx: Strips,
+    code_fixes: bool,
 ) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+    let mut native = native_in(&c)?;
     // macOS port: the screen effects asked to be left out, in the console
     // code before anything reads it (as vodka-macos's `translate_for_host`).
     postfx::apply(&mut native, postfx);
+    water::apply(&mut native, code_fixes);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1668,6 +1662,31 @@ fn prepare_for(
         io,
         res,
     })
+}
+
+/// The program of `container` that is translated ([`native_in`]).
+fn native_of(container: &[u8]) -> Result<NativeProgram, ShaderError> {
+    native_in(&Container::parse(container)?)
+}
+
+/// The first vertex, pixel, compute or mesh program of a container.
+fn native_in(c: &Container<'_>) -> Result<NativeProgram, ShaderError> {
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute or mesh program",
+        })
 }
 
 /// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,
@@ -1713,7 +1732,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts, options.postfx)?;
+    let prep = prepare_for(container, options.thread_counts, options.postfx, options.code_fixes)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1751,7 +1770,8 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare_for(mesh, false, options.postfx)?;
+    // (No fix is for a mesh program or its pixel program.)
+    let mp = prepare_for(mesh, false, options.postfx, false)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1778,7 +1798,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare_for(ps_bytes, false, options.postfx)?;
+    let pp = prepare_for(ps_bytes, false, options.postfx, false)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
@@ -2091,6 +2111,7 @@ fn emit_form_with(
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),
             site_slots: options.halves_site_slots,
+            water_resolve: options.code_fixes && water::is_resolve(native),
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

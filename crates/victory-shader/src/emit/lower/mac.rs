@@ -350,6 +350,9 @@ pub(crate) struct Mac {
     /// after its loads ([`Lower::lockstep_stay`],
     /// `emit::Options::halves_site_slots`; from macbox-gdk a7b3583). Exact.
     pub site_slots: bool,
+    /// The program is the water's resolve and its fallback searches take the
+    /// ray-ID test ([`Lower::water_ray_kept`], `emit::Options::code_fixes`).
+    pub water_resolve: bool,
 }
 
 thread_local! {

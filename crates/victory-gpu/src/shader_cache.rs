@@ -812,6 +812,17 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the fix of the water's or the fog's programs (mac,
+    // `VICTORY_WATER_FIX`, `VICTORY_FOG_FIX`; the number is for a change of
+    // the fixes); any other program, nothing.
+    let key = if options.code_fixes {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"code fixes 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And a pulled mesh program with clip distances
     // (`VICTORY_METAL_MESH_PULL_MORE=clip`); off, nothing.
     let key = if options.mesh_pull && options.mesh_pull_clip {
@@ -1043,6 +1054,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         loop_constants: crate::mac_switches::loop_constants() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Loops),
         // mac: `VICTORY_POSTFX_*`.
         postfx: crate::mac_switches::postfx(),
+        // Per program (`options_of`, `VICTORY_WATER_FIX`, `VICTORY_FOG_FIX`).
+        code_fixes: false,
         // mac: `VICTORY_HALVES_SITE_SLOTS`.
         halves_site_slots: crate::mac_switches::site_slots() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Slots),
         // mac: `VICTORY_NOFENCE`.
@@ -1126,7 +1139,51 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
+    options.code_fixes = code_fixes_for(container);
     options
+}
+
+/// mac (`VICTORY_WATER_FIX=1`, `VICTORY_FOG_FIX=1`; both off by default):
+/// whether the program in `container` is one of the water's or the fog's and
+/// its switch is on (`victory_shader::emit::Options::code_fixes`): only those
+/// eight are then translated anew, under a cache key of their own. From WinMac
+/// 54821e1 (GPL-3.0-or-later), where both are on by default. Each program is
+/// said once in the log, with whether its code is the one the fix is written
+/// for: a fix for other code changes nothing.
+fn code_fixes_for(container: &[u8]) -> bool {
+    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = ["VICTORY_WATER_FIX", "VICTORY_FOG_FIX"].map(crate::switch::on);
+        if on != [false; 2] {
+            tracing::info!(water = on[0], fog = on[1], "VICTORY_WATER_FIX, VICTORY_FOG_FIX: fixes in the water's and the fog's programs, a line for each as it is met");
+        }
+        on
+    });
+    if on == [false; 2] {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex();
+    let Some(name) = code_fix_asked(on, &hash[..16]) else { return false };
+    static SAID: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(hash[..16].to_owned()) {
+        if victory_shader::emit::code_fits(container) {
+            tracing::info!(program = &hash[..16], "{name}: the fix is applied");
+        } else {
+            tracing::warn!(program = &hash[..16], "{name}: the code's fingerprint is not the one the fix is written for, NOT applied");
+        }
+    }
+    true
+}
+
+/// The switch of `on` (water, fog) that asks for a fix in the program `hash`.
+fn code_fix_asked(on: [bool; 2], hash: &str) -> Option<&'static str> {
+    if on[0] && victory_shader::emit::water_fix_for(hash) {
+        Some("VICTORY_WATER_FIX")
+    } else if on[1] && victory_shader::emit::fog_fix_for(hash) {
+        Some("VICTORY_FOG_FIX")
+    } else {
+        None
+    }
 }
 
 /// Linked translation of a mesh shader and optional paired pixel shader,
@@ -2026,6 +2083,21 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    /// The water's and the fog's fixes (`Options::code_fixes`) change the
+    /// translation, so the cache keys on them; each switch asks for its own
+    /// programs alone, and with both off none is asked for.
+    #[test]
+    fn the_code_fixes_are_keyed_and_asked_a_program_at_a_time() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { code_fixes: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let (water, fog, other) = ("24abbd85477b8da6", "022eb4531da1421b", "2dc602192abf6288");
+        assert_eq!([water, fog, other].map(|h| code_fix_asked([true, false], h)), [Some("VICTORY_WATER_FIX"), None, None]);
+        assert_eq!([water, fog, other].map(|h| code_fix_asked([false, true], h)), [None, Some("VICTORY_FOG_FIX"), None]);
+        assert_eq!([water, fog, other].map(|h| code_fix_asked([false, false], h)), [None; 3]);
+        assert!(!code_fixes_for(b"any other program"));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

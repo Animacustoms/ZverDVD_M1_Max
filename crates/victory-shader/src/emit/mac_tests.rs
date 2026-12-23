@@ -175,6 +175,7 @@ const EARLY: Mac = Mac {
     med3_nan: false,
     rcp_fast: false,
     site_slots: false,
+    water_resolve: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -372,6 +373,7 @@ const WRITERS: Mac = Mac {
     med3_nan: false,
     rcp_fast: false,
     site_slots: false,
+    water_resolve: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

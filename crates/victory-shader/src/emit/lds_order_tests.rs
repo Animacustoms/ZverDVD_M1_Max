@@ -70,6 +70,7 @@ const ORDER: Mac = Mac {
     med3_nan: false,
     rcp_fast: false,
     site_slots: false,
+    water_resolve: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

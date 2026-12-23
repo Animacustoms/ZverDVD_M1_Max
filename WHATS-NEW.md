@@ -4,6 +4,12 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Picture fixes to try (22 December 2026)
+
+All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.
+
+- **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
+
 ## HDR10 (22 December 2026)
 
 - **New, off by default, not seen in the game yet:** `VICTORY_HDR=1`, in the ZverDVD app the **HDR** switch beside the picture's size. On an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
