@@ -16,7 +16,7 @@ fn main() -> std::process::ExitCode {
     use std::io::{Seek, SeekFrom, Write};
     use std::time::Duration;
     use victory_unpack::KIND_ZLIB;
-    use victory_unpack::batch::{Client, Taken, host_name_of};
+    use victory_unpack::batch::{Client, Clocks, Moments, Taken, host_name_of};
 
     let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let Some(program) = arguments.first() else {
@@ -58,11 +58,22 @@ fn main() -> std::process::ExitCode {
         return fail("naming the data file to the helper", "the pipe to the helper is closed".into());
     };
     let mut right = 0;
+    // The jobs' moments, ours counted from here: Wine's clock is another one than the helper's.
+    let began = std::time::Instant::now();
+    let nanos = || began.elapsed().as_nanos() as u64;
+    let (mut clocks, mut times) = (Clocks::default(), Vec::new());
     for round in 0..if then == "stall" { 0 } else { 8 } {
+        let posted = nanos();
         let Some(job) = client.post(caller, KIND_ZLIB, 0, file, 4096, packed.len(), plain.len()) else {
             return fail("posting", format!("round {round}: no slot, no room, or the helper is gone ({})", client.gone()));
         };
         let in_time = client.wait(Duration::from_secs(5), &job, 1);
+        let seen = nanos();
+        if let Some([taken, ended]) = client.times(&job) {
+            let moments = Moments { posted, taken, ended, seen };
+            clocks.add(&moments);
+            times.push(moments);
+        }
         match client.look(&job) {
             Taken::Done(bytes) if bytes == plain => right += 1,
             Taken::Done(bytes) => return fail("the bytes", format!("round {round}: {} bytes, not ours", bytes.len())),
@@ -73,6 +84,11 @@ fn main() -> std::process::ExitCode {
     }
     let wakes = client.wakes();
     println!("4. {right} streams of 8 came back right; wakes to the helper {}, back {}", wakes[0], wakes[1]);
+    if let Some((apart, off)) = clocks.apart() {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let said: Vec<String> = times.iter().map(|m| m.parts(apart).map(|ns| format!("{:.3}", ms(ns))).join("/")).collect();
+        println!("   posted to taken/with the helper/ended to seen, ms: {}; the two clocks matched to {:.3} ms", said.join(" "), ms(off));
+    }
     let _ = std::fs::remove_file(&data);
 
     match then {
