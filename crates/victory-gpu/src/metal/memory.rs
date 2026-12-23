@@ -201,6 +201,7 @@ impl WrapsTable {
         }
         if let Some(old) = self.map.remove(&at) {
             self.left(at, old.len);
+            step_place::went(at, old.len);
             // mac (`VICTORY_METAL_WRAP_CACHE=ring`): a wrap replaced with no release (not known to happen):
             // counted for the ring's line, and its number put in the ring of released wraps.
             WRAP_RING_SAID[ring_said::REPLACED].fetch_add(1, Ordering::Relaxed);
@@ -215,6 +216,8 @@ impl WrapsTable {
     fn remove(&mut self, start: &usize) -> Option<Wrap> {
         let w = self.map.remove(start)?;
         self.left(*start, w.len);
+        // mac (`VICTORY_METAL_STEP_PLACE`): a wrap of the arena's went: the places kept by its step count no more.
+        step_place::went(*start, w.len);
         Some(w)
     }
 
@@ -775,6 +778,21 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    // mac (`VICTORY_METAL_STEP_PLACE`, one load without it): by the arena's step, before the thread's kept
+    // places (`=check`: the whole lookup answers, not they, and the step's place is compared with it).
+    match step_place::ask(va, 1, true) {
+        step_place::Said::Nothing => {}
+        step_place::Said::Place(p) => {
+            lazy_sections::settle();
+            return Some(p);
+        }
+        step_place::Said::Compare(would) => {
+            let found = root_view_place(va).map(|(p, _)| p);
+            lazy_sections::settle();
+            would.against(found);
+            return found;
+        }
+    }
     // mac (`VICTORY_METAL_ROOT_KEEP=1`, [`root_keep`]): a list being
     // recorded asks the thread's kept places first, the wraps' lock not
     // taken.
@@ -1164,6 +1182,7 @@ fn root_view_place(va: u64) -> Option<(Place, Option<(u64, u64, Option<(u64, u64
     // the window as it came where there is no arena.)
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
     let map = wraps_read_counted(true);
+    step_place::looked_up(va, true);
     let Some(Held { start: first, len: first_len, .. }) = map.holding(va_u, false) else {
         MISSES.fetch_add(1, Ordering::Relaxed);
         super::streaming::tick(super::streaming::C::WrapMiss);
@@ -1221,6 +1240,7 @@ fn root_view_place(va: u64) -> Option<(Place, Option<(u64, u64, Option<(u64, u64
     };
     if let Some(p) = found {
         collect(p.handle);
+        step_place::learn(&map, va, true);
     }
     found.map(|p| (p, Some((first as u64, first_end as u64, buf))))
 }
@@ -1850,7 +1870,22 @@ pub(crate) fn peek(va: u64) -> Option<(u64, u64)> {
     find(&map, va as usize).map(|p| (p.gpu, p.left as u64))
 }
 
+/// [`translate_checked`]'s place: by the arena's step where the thread keeps
+/// it (`VICTORY_METAL_STEP_PLACE`, one load without it), else looked up.
 fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
+    match step_place::ask(va, len, false) {
+        step_place::Said::Nothing => looked_place(va, len),
+        step_place::Said::Place(p) => Some((p, true)),
+        step_place::Said::Compare(would) => {
+            let found = looked_place(va, len);
+            would.against(found.map(|(p, _)| p));
+            found
+        }
+    }
+}
+
+/// [`checked_place`] by the thread's cache of wraps, else under the wraps' lock.
+fn looked_place(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
@@ -1897,7 +1932,11 @@ fn checked_place(va: u64, len: u64) -> Option<(Place, bool)> {
         (c.ring.as_mut().and_then(|ring| ring.find(va, end_need)), would_kept)
     });
     let map = wraps_read_counted(false);
+    step_place::looked_up(va, false);
     let place = find(&map, va as usize);
+    if place.is_some() {
+        step_place::learn(&map, va, false);
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match {
@@ -3679,6 +3718,9 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
 
 /// mac (`VICTORY_XMEM_WRAPS`): a portion's views under one hold of the wraps' lock.
 pub(crate) mod many;
+
+/// mac (`VICTORY_METAL_STEP_PLACE`): the places in the pager's arena by the step's number.
+pub(crate) mod step_place;
 
 #[cfg(test)]
 mod tests {

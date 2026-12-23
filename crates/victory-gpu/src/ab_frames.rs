@@ -1,6 +1,6 @@
 //! mac: the frames' times by half of a run whose `VICTORY_METAL_AB` names a
 //! switch of the runtime's (`skip_ready`, `delay`, `view_nolock`,
-//! `close_slots`, `w_cheap`, `buf_nowatch`, `tex_early`, `mips_outside`, `typed`, and `victory_hle`'s `idle`, `title`, `record`, `yield` and `read`): a line
+//! `close_slots`, `w_cheap`, `buf_nowatch`, `tex_early`, `mips_outside`, `typed`, `steps`, and `victory_hle`'s `idle`, `title`, `record`, `yield` and `read`): a line
 //! every 5 s with each half's frames, their time from one present to the
 //! next, the frames of over 100 ms and the longest. A mean alone does not
 //! say what a switch does to the slow frames.
@@ -17,9 +17,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The names whose halves are the runtime's.
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 15] = [
     "skip_ready", "delay", "view_nolock", "close_slots", "w_cheap", "buf_nowatch", "tex_early", "mips_outside", "typed", "idle", "title", "record", "yield",
     "read",
+    "steps",
 ];
 
 /// A frame longer than this is a slow one.
@@ -124,6 +125,7 @@ mod tests {
         assert_eq!(named(Some("record")), Some("record"));
         assert_eq!(named(Some("yield")), Some("yield"));
         assert_eq!(named(Some("read")), Some("read"));
+        assert_eq!(named(Some("steps")), Some("steps"));
         for other in [None, Some(""), Some("pad"), Some("sort"), Some("delays")] {
             assert_eq!(named(other), None, "{other:?}");
         }

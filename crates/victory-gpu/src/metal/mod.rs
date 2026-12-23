@@ -958,6 +958,10 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_METAL_STEP_PLACE`): the places in the arena answered by their step, and those looked up.
+            if let Some(line) = memory::step_place::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_PAGER_ARENA=1`; from WinMac ab1d7f8): the allocator of streamed memory's line (nothing
             // where it does not stand in the title's pager's place).
             crate::pager::line(frames as f64);
