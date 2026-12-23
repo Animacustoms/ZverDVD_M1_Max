@@ -39,6 +39,8 @@ use crate::queue::Written;
 use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
 
+pub(crate) mod plan;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -414,6 +416,11 @@ pub(crate) struct Recording {
     lean_values: Vec<u32>,
     lean_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     lean_heaps: Option<(Handle, Handle)>,
+    /// mac (`VICTORY_ARGS_PLAN`, [`plan`]): how this list makes its arguments, taken at its start; the
+    /// calls it made by the plan; and the slots of the view heap and of the sampler heap a call found changed.
+    plan_now: plan::Now,
+    planned: u32,
+    plan_changed: [Vec<(u32, u64)>; 2],
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -586,7 +593,7 @@ impl Recording {
     /// A new or reset list's recording: `Default`, but for the blend factor
     /// with `VICTORY_METAL_BLEND_ONES=1`.
     fn new_list() -> Recording {
-        Recording { blend: first_blend(blend_ones()), ..Recording::default() }
+        Recording { blend: first_blend(blend_ones()), plan_now: plan::now(), ..Recording::default() }
     }
 }
 
@@ -1684,8 +1691,28 @@ impl Recording {
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
     ) -> bool {
+        // mac (`VICTORY_ARGS_PLAN`, [`plan`]): the list's way, taken at its start.
+        if self.plan_now == plan::Now::Plan
+            && let Some(ok) = self.arguments_by_plan(p, stage, compute, out, arg_fixes, true)
+        {
+            self.planned += 1;
+            // (Tests compare each call with the usual way's.)
+            #[cfg(test)]
+            {
+                let noted = self.pending_twin_uses.len();
+                let (mut usual, mut usual_fixes) = (Vec::new(), ArgFixes::new());
+                let usual_ok = self.arguments_into_as(p, stage, compute, &mut usual, &mut usual_fixes, crate::args_lean::level() > 0);
+                self.pending_twin_uses.truncate(noted);
+                self.check_plan(p, stage, compute, (usual_ok, &usual, &usual_fixes));
+                assert_eq!((ok, &out[..]), (usual_ok, &usual[..]), "VICTORY_ARGS_PLAN: a call's arguments differ");
+            }
+            return ok;
+        }
         let lean = crate::args_lean::level() > 0;
         let ok = self.arguments_into_as(p, stage, compute, out, arg_fixes, lean);
+        if self.plan_now == plan::Now::Check {
+            self.check_plan(p, stage, compute, (ok, out, arg_fixes));
+        }
         // Tests run with `VICTORY_ARGS_LEAN` set make every call's arguments the plain way too and compare:
         // the bytes and the fixes are the same (the slots the first making made are made; the uses it
         // noted are noted once).
@@ -2997,6 +3024,8 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         put_off = std::mem::take(&mut r.put_off_any);
         reset_at = r.reset_at.take();
         reset_cpu = r.reset_cpu.take();
+        // mac (`VICTORY_ARGS_PLAN`, log only): the list's calls made by the plan.
+        plan::count(std::mem::take(&mut r.planned));
         // mac (`VICTORY_LIGHT_SETS`, log only): a chain of the light under way ends with the list.
         if crate::list::light_sets::on() {
             r.light.list_closed(&mut r.current.stream);
@@ -3046,10 +3075,11 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let arg_buf = std::mem::take(&mut r.arg_buf);
         // mac (`VICTORY_ARGS_LEAN`): and the lean calls' buffers.
         let (lean_values, lean_places) = (std::mem::take(&mut r.lean_values), std::mem::take(&mut r.lean_places));
+        let plan_changed = std::mem::take(&mut r.plan_changed);
         let stage_args = std::mem::take(&mut r.stage_args);
         // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
         let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, lean_values, lean_places, ..Recording::new_list() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, lean_values, lean_places, plan_changed, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
