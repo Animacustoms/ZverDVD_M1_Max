@@ -329,7 +329,7 @@ mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
-#[cfg(feature = "test-programs")]
+#[cfg(any(test, feature = "test-programs"))]
 pub mod test_programs;
 #[cfg(all(test, windows))]
 mod memory_tests;
@@ -1152,6 +1152,15 @@ pub struct Options {
     /// reason are counted in three cells of the ring, at the byte in dword
     /// 14 of the record. The shader cache keys on it.
     pub mesh_pull_cull: u8,
+    /// Mac (`VICTORY_METAL_PULL_ONCE=1`), with `mesh_pull` and not with
+    /// `mesh_pull_cull` (which writes at the program's end alone): the
+    /// compute form writes each thread's primitive to the ring once. As it
+    /// is, every thread first writes the group's first vertex thrice, for a
+    /// thread that exports none, and the export writes over it; here the
+    /// thread keeps what it exports and stores it where no export is ahead
+    /// of it any more (`lower::pull_once`). What the ring holds after the
+    /// program is the same. The shader cache keys on it.
+    pub mesh_pull_once: bool,
     /// Mac (`VICTORY_METAL_PULL_MERGE=1`), with `mesh_pull`: the compute form
     /// runs once for a run of 2 to 128 draws whose root arguments differ in
     /// their user data alone; each draw's place in the ring, and so what is
@@ -2093,6 +2102,7 @@ fn emit_form_with(
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
             mesh_pull_cull: if options.mesh_pull && !options.mesh_pull_merged { options.mesh_pull_cull } else { 0 },
+            mesh_pull_once: options.mesh_pull && options.mesh_pull_once,
             pull_keep: options.pull_keep.filter(|_| options.mesh_pull && !options.mesh_pull_merged),
             store_guard: options.store_guard,
             store_guard_all: options.store_guard && options.store_guard_all,

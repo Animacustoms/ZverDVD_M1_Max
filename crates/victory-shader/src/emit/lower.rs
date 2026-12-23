@@ -41,6 +41,7 @@ pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
 pub(crate) mod mesh;
+mod pull_once;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -444,6 +445,9 @@ struct Lower<'a> {
     /// And the block every way out of the program goes through, made on
     /// first use ([`Lower::pull_cull_end`]).
     pull_cull_end: Option<usize>,
+    /// Mac (`Mac::mesh_pull_once`): the thread's primitive on its way to its
+    /// one store ([`Lower::pull_once_begin`]).
+    pull_once: Option<pull_once::Once>,
     user_reads: BTreeMap<u32, UserData>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
@@ -1152,6 +1156,7 @@ impl<'a> Lower<'a> {
             pull: None,
             pull_cull: None,
             pull_cull_end: None,
+            pull_once: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
@@ -1942,6 +1947,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.pull_once_enter(b, &preds);
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -1978,8 +1984,10 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.level = self.cur;
+            self.pull_once_leave(b);
             self.exit(b)?;
         }
+        self.pull_once_fill();
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
@@ -10622,6 +10630,11 @@ impl<'a> Lower<'a> {
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        if self.pull_once.is_some() {
+            // Mac (`Mac::mesh_pull_once`): stored past the last export.
+            self.pull_once_export(x, guard);
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -10826,10 +10839,14 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
+                let abort = match self.pull_once_abort(b) {
+                    Some(abort) => abort,
+                    None => self.abort_block(),
+                };
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
+                self.pull_once_edge(b, t, self.cur);
                 self.enter_loop(b, t, self.cur);
                 Term::Br(self.block[t].expect("reachable"))
             }
@@ -10899,6 +10916,9 @@ impl<'a> Lower<'a> {
                         };
                         self.enter_loop(b, to, from);
                     }
+                    // Mac (`Mac::mesh_pull_once`; the edge then has a block:
+                    // `to` is come to from elsewhere too).
+                    self.pull_once_edge(b, to, via);
                 }
                 Term::CondBr(cond, t, f)
             }
@@ -10909,6 +10929,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
+                self.pull_once_end(b);
                 if self.pull_cull.is_some() {
                     // Mac (`Mac::mesh_pull_cull`): through the one end.
                     Term::Br(self.pull_cull_end())

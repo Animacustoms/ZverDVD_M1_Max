@@ -1120,6 +1120,8 @@ fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
     let mut all = std::collections::hash_map::DefaultHasher::new();
     // By form: translated, refused, bytes.
     let mut counts = [[0u64; 3]; 4];
+    // With each primitive written once: applies, keeps the form, refused.
+    let mut once = [[0u64; 3]; 2];
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let Some(hash) = name.get(..16) else { continue };
@@ -1151,9 +1153,27 @@ fn pull_forms_hash_files(files: &[std::path::PathBuf]) {
                 }
             }
         }
+        // `Options::mesh_pull_once`, beside the hash (which is to compare
+        // with a tree before it): another program than the plain form where
+        // it applies.
+        for (k, plain) in [(0, forms[2]), (1, crate::emit::Options { mesh_pull_merged: true, ..forms[2] })] {
+            let make = |options| catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, options)));
+            let Ok(Ok(before)) = make(plain) else { continue };
+            match make(crate::emit::Options { mesh_pull_once: true, ..plain }) {
+                Ok(Ok(s)) if s.dxil == before.dxil => once[k][1] += 1,
+                Ok(Ok(_)) => once[k][0] += 1,
+                _ => {
+                    once[k][2] += 1;
+                    println!("pull_forms_hash: {hash}: refused with each primitive written once");
+                }
+            }
+        }
     }
     for (name, [made, refused, bytes]) in ["mesh", "pull", "pull with clip", "pull for a run"].into_iter().zip(counts) {
         println!("pull_forms_hash: {name}: translated {made}, refused {refused}, {bytes} bytes");
+    }
+    for (name, [applies, as_plain, refused]) in ["pull with clip", "the same for a run"].into_iter().zip(once) {
+        println!("pull_forms_hash: each primitive once, {name}: applies to {applies}, {as_plain} keep their form, {refused} refused");
     }
     println!("pull_forms_hash: {} programs, the lot {:016x}", files.len(), all.finish());
 }

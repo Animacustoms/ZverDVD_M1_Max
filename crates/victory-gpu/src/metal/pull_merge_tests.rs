@@ -687,6 +687,88 @@ fn a_form_that_culls_draws_the_plain_forms_picture() {
     b.state = ([0; 3], viewports[0]);
 }
 
+/// `VICTORY_METAL_PULL_ONCE`: the compute form that writes each primitive
+/// once (`Options::mesh_pull_once`) leaves in the ring, byte for byte, what
+/// the plain form does, and draws its picture, for programs whose threads
+/// all export one, whose odd threads branch past the export or stand
+/// outside EXEC at it (theirs is the group's first vertex thrice) or have an
+/// export of their own, with a loop before it and with it in a loop. (The
+/// ring is filled with other bytes before each run, so a primitive no way
+/// writes would show.)
+#[test]
+fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring: no Metal bridge or converter");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let render = b.render;
+    const GROUPS: u32 = 3;
+    const DRAWS: usize = 8;
+    let slots = u64::from(GROUPS) * THREADS;
+    // Of each draw: the first vertex's number in the ring, the vertices'
+    // bits less it, and the indices less it.
+    let ring = |b: &Bench, from: u64| -> Vec<(Vec<u32>, Vec<[u32; 3]>)> {
+        (0..DRAWS as u64)
+            .map(|i| {
+                let first = (from + i * need(u64::from(GROUPS))).div_ceil(STRIDE);
+                let vertices = b.ring.cpu + (first * STRIDE) as usize;
+                let indices = b.ring.cpu + ((first + slots) * STRIDE) as usize;
+                // SAFETY: the GPU finished; the ranges are the draw's vertices and indices in the buffer.
+                let (vertices, indices) = unsafe {
+                    (
+                        std::slice::from_raw_parts(vertices as *const u32, (slots * STRIDE / 4) as usize),
+                        std::slice::from_raw_parts(indices as *const [u32; 3], slots as usize),
+                    )
+                };
+                (vertices.to_vec(), indices.iter().map(|t| t.map(|k| k.wrapping_sub(first as u32))).collect())
+            })
+            .collect()
+    };
+    // With the odd threads' last two indices; none: they export nothing.
+    for (name, program, odd) in [
+        ("all", test_programs::mesh as MeshProgram, Some([1, 2])),
+        ("a branch", test_programs::mesh_branching_past_the_primitive, None),
+        ("a guard", test_programs::mesh_guarding_the_primitive, None),
+        ("either side", test_programs::mesh_with_a_primitive_on_either_side, Some([2, 1])),
+        ("after a loop", test_programs::mesh_looping_before_the_primitive, Some([1, 2])),
+        ("in a loop", test_programs::mesh_looping_over_the_primitive, Some([1, 2])),
+    ] {
+        let plain_options = Options { mesh_pull: true, ..Options::default() };
+        let (plain, stride) = form_with(m, program, PLAIN_Z, plain_options);
+        let (once, _) = form_with(m, program, PLAIN_Z, Options { mesh_pull_once: true, ..plain_options });
+        assert_eq!(stride, STRIDE, "{name}");
+        assert_eq!(
+            (once.bytes, once.user_at, once.record_at, once.ring_at, once.threads, &once.vertex),
+            (plain.bytes, plain.user_at, plain.record_at, plain.ring_at, plain.threads, &plain.vertex),
+            "{name}: the plain form's arguments and vertex program fit it"
+        );
+        // 1. The pictures, from the bridge's ring.
+        b.run_form(DRAWS, GROUPS, &plain, STRIDE, render, true);
+        let want = b.texels();
+        b.run_form(DRAWS, GROUPS, &once, STRIDE, render, true);
+        assert!(want == b.texels(), "{name}: the picture");
+        assert!(want.iter().filter(|t| t[0] != 0).count() > 100, "{name}: something is drawn");
+        // 2. The bytes, in a ring of ours.
+        let from = b.run_form(DRAWS, GROUPS, &plain, STRIDE, render, false);
+        let want = ring(&b, from);
+        let from = b.run_form(DRAWS, GROUPS, &once, STRIDE, render, false);
+        let got = ring(&b, from);
+        for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+            assert!(want.0 == got.0, "{name}, draw {i}: the vertices");
+            for (t, (want, got)) in want.1.iter().zip(&got.1).enumerate() {
+                let group = (t as u64 / THREADS * THREADS) as u32;
+                let says = match if t % 2 == 1 { odd } else { Some([1, 2]) } {
+                    Some([b, c]) => [group + t as u32 % THREADS as u32, group + b, group + c],
+                    None => [group; 3],
+                };
+                assert_eq!((want, got), (&says, &says), "{name}, draw {i}, thread {t}: plain and once");
+            }
+        }
+    }
+}
+
 /// Copies beside compute work and pulled draws, one after another in one
 /// stream: each pass's records are copied into the one place all of them read
 /// theirs from, just before it, and what its kernels wrote is copied out just

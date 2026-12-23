@@ -40,14 +40,56 @@ pub fn mesh_sharing_a_product(z: f32, options: Options) -> Result<HostShader, Sh
 /// tint's bits and the last of the size's (the high halves are no part of
 /// it). For `VICTORY_METAL_PULL_LEAN=f16` (`Options::pull_keep`'s `half`).
 pub fn mesh_of_halves(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, false, true, options)
+    mesh_built(z, false, true, Primitive::All, options)
+}
+
+/// [`mesh`] whose odd threads export no primitive: they branch past the
+/// export. For `VICTORY_METAL_PULL_ONCE` (`Options::mesh_pull_once`).
+pub fn mesh_branching_past_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::Branch, options)
+}
+
+/// The same primitives, but every thread runs up to the export and past it,
+/// the odd ones outside EXEC there.
+pub fn mesh_guarding_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::Guard, options)
+}
+
+/// [`mesh`] with two exports of a primitive, as the title's programs have
+/// them: the even threads' (`t`, 1, 2) and, past a branch round that, the
+/// odd threads' (`t`, 2, 1).
+pub fn mesh_with_a_primitive_on_either_side(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::EitherSide, options)
+}
+
+/// [`mesh`] with a loop of three rounds before the primitive's export, whose
+/// last block always goes back (so the loop limit stops a lane there).
+pub fn mesh_looping_before_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::AfterLoop, options)
+}
+
+/// [`mesh`] that exports its primitive in a loop, three times the same.
+pub fn mesh_looping_over_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, false, Primitive::InLoop, options)
+}
+
+/// What is round the primitive's export of a [`mesh_built`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Primitive {
+    /// Nothing: every thread exports.
+    All,
+    Branch,
+    Guard,
+    EitherSide,
+    AfterLoop,
+    InLoop,
 }
 
 fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, shared, false, options)
+    mesh_built(z, shared, false, Primitive::All, options)
 }
 
-fn mesh_built(z: f32, shared: bool, halves: bool, options: Options) -> Result<HostShader, ShaderError> {
+fn mesh_built(z: f32, shared: bool, halves: bool, primitive: Primitive, options: Options) -> Result<HostShader, ShaderError> {
     // The vertex's y: `s10 + s8 * v3`, or `s10 + v14` with `v14 = s8 * t`.
     let y: &[u32] = if shared {
         &[
@@ -85,13 +127,67 @@ fn mesh_built(z: f32, shared: bool, halves: bool, options: Options) -> Result<Ho
         0x0020_0400,
         0xF800_020F, // exp param0 v12, v10 (the group) or v14 (the product), v11, v13
         if shared { 0x0D0B_0E0C } else { 0x0D0B_0A0C },
-        0xF800_0941, // exp prim v9, off, off, off done
-        0x0000_0009,
-        0xF800_08CF, // exp pos0 v4, v8, v6, v7 done
+    ];
+    // exp prim v9, off, off, off done
+    const PRIM: [u32; 2] = [0xF800_0941, 0x0000_0009];
+    let prim: &[u32] = match primitive {
+        Primitive::All => &PRIM,
+        Primitive::Branch => &[
+            0x361E_0281, // v_and_b32 v15, 1, v1
+            0x7D84_1E80, // v_cmp_eq_u32 vcc_lo, 0, v15
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            0xBF88_0002, // s_cbranch_execz past the export
+            PRIM[0],
+            PRIM[1],
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        ],
+        Primitive::Guard => &[
+            0x361E_0281, // the same without the branch
+            0x7D84_1E80,
+            0xBE8C_3C6A,
+            PRIM[0],
+            PRIM[1],
+            0xBEFE_030C,
+        ],
+        Primitive::EitherSide => &[
+            0x361E_0281, // as with a branch
+            0x7D84_1E80,
+            0xBE8C_3C6A,
+            0xBF88_0002,
+            PRIM[0],
+            PRIM[1],
+            0x8A7E_7E0C, // s_andn2_b32 exec_lo, s12, exec_lo
+            0xBF88_0004, // s_cbranch_execz past the other
+            0x381E_02FF, // v_or_b32 v15, 2 << 10 | 1 << 20, v1
+            0x0010_0800,
+            0xF800_0941, // exp prim v15, off, off, off done
+            0x0000_000F,
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        ],
+        Primitive::AfterLoop => &[
+            0xBE8C_0383, // s_mov_b32 s12, 3
+            0xBF07_800C, // loop: s_cmp_lg_u32 s12, 0
+            0xBF84_0002, // s_cbranch_scc0 out
+            0x800C_C10C, // s_add_u32 s12, s12, -1
+            0xBF82_FFFC, // s_branch loop
+            PRIM[0],     // out:
+            PRIM[1],
+        ],
+        Primitive::InLoop => &[
+            0xBE8C_0383, // s_mov_b32 s12, 3
+            PRIM[0],     // loop:
+            PRIM[1],
+            0x800C_C10C, // s_add_u32 s12, s12, -1
+            0xBF07_800C, // s_cmp_lg_u32 s12, 0
+            0xBF85_FFFB, // s_cbranch_scc1 loop
+        ],
+    };
+    let end = [
+        0xF800_08CFu32, // exp pos0 v4, v8, v6, v7 done
         0x0706_0804,
         0xBF81_0000, // s_endpgm
     ];
-    let words: Vec<u32> = head.iter().chain(y).chain(&tail).copied().collect();
+    let words: Vec<u32> = head.iter().chain(y).chain(&tail).chain(prim).chain(&end).copied().collect();
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: false,
