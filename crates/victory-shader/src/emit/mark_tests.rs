@@ -295,6 +295,16 @@ fn heap_resources_are_listed_with_their_index_and_writes() {
     let by_table = heap_read_by_table(light);
     let texture: Vec<_> = by_table.heap_uses.iter().filter(|u| u.texture).collect();
     assert!(!texture.is_empty() && texture.iter().all(|u| u.programs.iter().all(|p| super::host_slot::loads(p))), "{:?}", by_table.heap_uses);
+    // Why there are no programs is said where there are none, and only there.
+    for u in reads.heap_uses.iter().chain(stores.heap_uses.iter()).chain(by_table.heap_uses.iter()) {
+        assert_eq!(u.stop.is_empty(), !u.programs.is_empty(), "{u:?}");
+    }
+    // The views of title memory's pages, read at an address the program works out, are said to be that.
+    let by_address = lower::tests::two_title_memory_reads(0x10, light);
+    // (The program stores what it read through a heap view, whose index has its program.)
+    let (stores, pages): (Vec<_>, Vec<_>) = by_address.heap_uses.iter().partition(|u| u.written);
+    assert!(!stores.is_empty() && stores.iter().all(|u| !u.programs.is_empty() && u.stop.is_empty()), "{stores:?}");
+    assert!(!pages.is_empty() && pages.iter().all(|u| u.programs.is_empty() && u.stop == super::shader::PAGE_VIEW), "{pages:?}");
     // And the translation itself is the same with it.
     assert_eq!(two_heap_reads(light).dxil, two_heap_reads(Default::default()).dxil);
 }

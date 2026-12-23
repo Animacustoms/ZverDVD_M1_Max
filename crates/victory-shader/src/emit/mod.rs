@@ -723,6 +723,10 @@ pub struct HeapUse {
     pub written: bool,
     /// A texture (else a buffer).
     pub texture: bool,
+    /// For the log: why there are no `programs` (empty where there are):
+    /// `shader::PAGE_VIEW`, or where the walk of the index ended
+    /// (`Module::slot_stop`), after "lanes: " for an index of each lane's own.
+    pub stop: String,
 }
 
 impl HostShader {

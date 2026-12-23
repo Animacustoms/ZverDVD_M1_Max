@@ -890,6 +890,87 @@ impl Module {
         self.slot_programs_in(v, (user, roots), &mut on_path, &mut known)
     }
 
+    /// Mac (`light_sets`, for the log): where the walk of
+    /// [`Module::slot_programs`] ends for a value that has none: the
+    /// innermost value on the way that has none though all it is made of
+    /// does, in words. "waveReadLaneFirst < " before it: met inside one.
+    pub fn slot_stop(&self, v: V, user: Option<V>, roots: &[(u8, V)]) -> String {
+        let (mut v, mut seen, mut inside) = (v, Vec::new(), "");
+        loop {
+            if seen.contains(&v) {
+                return format!("{inside}a loop's value");
+            }
+            seen.push(v);
+            let V::Inst(i) = v else { return format!("{inside}no instruction") };
+            // What the walk asks for in its turn, and what to say if all of it has programs.
+            let (parts, own): (Vec<V>, String) = match &self.insts[i as usize].op {
+                Op::Bin(b @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), x, y) => (vec![*x, *y], format!("too long at {b:?}")),
+                Op::Bin(b @ (Bin::Shl | Bin::LShr | Bin::AShr), x, y) => (vec![*x, *y], format!("{b:?} by an amount not constant")),
+                Op::Bin(b, ..) => (Vec::new(), format!("{b:?}")),
+                Op::Cast(Cast::Bitcast, x) => (vec![*x], "a bitcast".to_owned()),
+                Op::Cast(c, _) => (Vec::new(), format!("{c:?}")),
+                Op::Select(c, t, f) => {
+                    let mut parts = vec![*t, *f];
+                    if let V::Inst(k) = *c
+                        && let Op::Cmp(32..=41, a, b) = &self.insts[k as usize].op
+                    {
+                        parts.extend([*a, *b]);
+                    }
+                    (parts, "too many choices at a select".to_owned())
+                }
+                Op::Phi(ins) => (ins.iter().map(|x| x.0).collect(), "too many choices at a phi".to_owned()),
+                Op::Extract(V::Inst(j), _) => match &self.insts[*j as usize].op {
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.trim_start_matches("dx.op.");
+                        let from = args.get(1).copied();
+                        let place = match from.and_then(|h| self.bound(h)) {
+                            Some([low, _, space, class]) => format!(" of binding {low} space {space} class {class}"),
+                            None if from.is_some_and(|h| self.heap_handle_index(h).is_some()) => " of the heap".to_owned(),
+                            None => String::new(),
+                        };
+                        let parts = if name.starts_with("rawBufferLoad") {
+                            let index = from.and_then(|h| self.heap_handle_index(h));
+                            index.into_iter().chain(args.get(2).copied()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (parts, format!("{name}{place}"))
+                    }
+                    _ => (Vec::new(), "a part of no call".to_owned()),
+                },
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.trim_start_matches("dx.op.");
+                    if name.starts_with("waveReadLaneFirst") && args.len() == 2 {
+                        if self.slot_programs(args[1], user, roots).is_none() {
+                            inside = "waveReadLaneFirst < ";
+                            v = args[1];
+                            continue;
+                        }
+                        return format!("{inside}waveReadLaneFirst of a value worked out");
+                    }
+                    (Vec::new(), name.to_owned())
+                }
+                Op::Load(_) => (Vec::new(), "a variable".to_owned()),
+                _ => (Vec::new(), "another instruction".to_owned()),
+            };
+            match parts.into_iter().find(|&x| self.slot_programs(x, user, roots).is_none()) {
+                Some(x) => v = x,
+                None => return format!("{inside}{own}"),
+            }
+        }
+    }
+
+    /// The binding of a handle made from one (through its annotation).
+    fn bound(&self, h: V) -> Option<[u64; 4]> {
+        let V::Inst(i) = h else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        let name = self.funcs[*f as usize].name.as_str();
+        if name.starts_with("dx.op.annotateHandle") {
+            return self.bound(*args.get(1)?);
+        }
+        name.starts_with("dx.op.createHandleFromBinding").then(|| self.binding(*args.get(1)?)).flatten()
+    }
+
     fn slot_programs_in(
         &self,
         v: V,

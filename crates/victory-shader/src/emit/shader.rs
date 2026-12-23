@@ -179,6 +179,10 @@ pub const MEMORY_SPACE: u32 = 2;
 /// indices").
 pub const HEAP_VIEWS: u32 = 1 << 21;
 pub const HEAP_SAMPLERS: u32 = 2048;
+/// Mac (`light_sets`): what [`HeapUse::stop`](super::HeapUse::stop) says of
+/// the view of a page of title memory, which the page table gives for an
+/// address the program works out.
+pub const PAGE_VIEW: &str = "page table";
 /// The heap index of the host's null raw buffer view (the null raw
 /// unordered access view at the index below), read instead of a slot that
 /// holds no buffer view where a shader reads one at an index it computes
@@ -348,10 +352,11 @@ pub(crate) struct Shader {
     pub host_reads: Vec<Vec<u32>>,
     /// Mac (`light_sets`, `HostShader::heap_uses`): with it, every resource
     /// heap handle made (the handle, its index before the clamp to the
-    /// heap, its properties' first word), and the handles the stores and
-    /// atomics go through.
+    /// heap, its properties' first word, and for the log what is known of
+    /// the index where it was made: "lanes: " for one of each lane's own,
+    /// [`PAGE_VIEW`]), and the handles the stores and atomics go through.
     pub light_sets: bool,
-    pub heap_handles_made: Vec<(V, V, u32)>,
+    pub heap_handles_made: Vec<(V, V, u32, &'static str)>,
     pub handles_written: Vec<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
@@ -770,6 +775,16 @@ impl Shader {
         )
     }
 
+    /// Mac (`light_sets`): `handle`, just made, is the view of a page of
+    /// title memory ([`PAGE_VIEW`]).
+    pub fn page_view_made(&mut self, handle: V) {
+        if let Some(last) = self.heap_handles_made.last_mut()
+            && last.0 == handle
+        {
+            last.3 = PAGE_VIEW;
+        }
+    }
+
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
@@ -804,7 +819,7 @@ impl Shader {
         let h = self.annotate(block, h, props.0, props.1);
         // mac (`light_sets`): listed with its index for `HostShader::heap_uses`.
         if self.light_sets && !sampler {
-            self.heap_handles_made.push((h, index_asked, props.0));
+            self.heap_handles_made.push((h, index_asked, props.0, if nonuniform { "lanes: " } else { "" }));
         }
         // Unordered typed, raw and structured buffers (kinds 10-12), and
         // typed buffers read (their format kind, `Lower::view_word`).

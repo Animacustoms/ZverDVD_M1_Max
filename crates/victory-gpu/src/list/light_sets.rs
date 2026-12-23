@@ -125,6 +125,10 @@ pub(super) struct Dispatch {
     memory_unread: u64,
     choices: u64,
     unknown_slots: u64,
+    /// Everything counted in `not_of_form` and `unknown_slots`, by why, and
+    /// the heap resources and slots looked at in all.
+    stops: std::collections::BTreeMap<String, u64>,
+    looked: u64,
     /// A draw's stage of W (counted apart); and, for a dispatch that keeps
     /// only what it may write (none now: N-560 takes draws' reads too), the
     /// reads not taken.
@@ -144,9 +148,18 @@ impl Dispatch {
         }
     }
 
+    /// One more not worked out, for `why`.
+    fn stop(&mut self, why: String) {
+        *self.stops.entry(why).or_default() += 1;
+    }
+
     /// What a slot holds now (`MetalHeap::slot_resource`), touched so.
     pub(super) fn slot(&mut self, held: crate::descriptor::metal::SlotResource, access: Access) {
         use crate::descriptor::metal::SlotResource;
+        self.looked += 1;
+        if held == SlotResource::Unknown {
+            self.stop(format!("slot's content not known, {access:?}"));
+        }
         match held {
             SlotResource::Buffer(gpu, bytes) => self.touch(Domain::Buffer, access, gpu, bytes),
             SlotResource::Texture(root) => self.touch(Domain::Texture, access, root, 1),
@@ -167,13 +180,6 @@ impl Dispatch {
     ) {
         use victory_shader::emit::host_slot::{Load, loads, run_with};
         for u in uses {
-            if u.programs.is_empty() {
-                self.not_of_form += 1;
-                continue;
-            }
-            if u.programs.len() > 1 {
-                self.choices += 1;
-            }
             let access = if u.written {
                 Access::Written
             } else if u.unordered {
@@ -181,15 +187,40 @@ impl Dispatch {
             } else {
                 Access::Read
             };
+            let what = if u.texture { "texture" } else { "buffer" };
+            if u.programs.is_empty() {
+                self.not_of_form += 1;
+                self.looked += 1;
+                self.stop(format!("{}, {what} {access:?}", u.stop));
+                continue;
+            }
+            if u.programs.len() > 1 {
+                self.choices += 1;
+            }
             let user = std::mem::take(&mut self.user);
             for program in &u.programs {
                 let memory = loads(program);
                 self.from_memory += u64::from(memory);
+                let mut unread = "no load";
                 let index = run_with(program, &user, &mut |load| match load {
-                    Load::Root { param, offset } => root(param, offset),
+                    Load::Root { param, offset } => {
+                        unread = "a root view's dword not read";
+                        root(param, offset)
+                    }
                     // (The dword of a heap buffer view, or of the stride table: not read here.)
-                    Load::Heap { .. } | Load::Stride { .. } => None,
+                    Load::Heap { .. } => {
+                        unread = "the dword of a heap buffer view";
+                        None
+                    }
+                    Load::Stride { .. } => {
+                        unread = "the stride table's dword";
+                        None
+                    }
                 });
+                if index.is_none() {
+                    self.looked += 1;
+                    self.stop(format!("run: {unread}, {what} {access:?}"));
+                }
                 match index {
                     // As the shader clamps it: past the heap, the last slot (a review's note).
                     Some(index) => self.slot(slot(index.min(victory_shader::emit::HEAP_VIEWS - 1)), access),
@@ -589,7 +620,11 @@ impl Chain {
         for &(va, len, access) in memory {
             match crate::metal::memory::peek(va) {
                 Some((gpu, left)) => d.touch(Domain::Buffer, access, gpu, len.min(left)),
-                None => d.unknown_slots += 1,
+                None => {
+                    d.unknown_slots += 1;
+                    d.looked += 1;
+                    d.stop(format!("title memory with no wrap, {access:?}"));
+                }
             }
         }
         self.piece(Piece::Other(d));
@@ -727,12 +762,25 @@ struct Window {
     w_again: u64,
     /// W's pages by address as GPU ranges, and those with no wrap now.
     w_pages: (Vec<(Domain, u64, u64)>, u64),
+    /// Of the chains, then of W: what was not worked out, by program and
+    /// why, and the heap resources and slots looked at in all.
+    stops: [(std::collections::BTreeMap<(String, String), u64>, u64); 2],
 }
 
 impl Window {
+    /// The dispatch's `stops`, to the chains' (0) or W's (1).
+    fn add_stops(&mut self, of: usize, d: &mut Dispatch) {
+        let (stops, looked) = &mut self.stops[of];
+        *looked += std::mem::take(&mut d.looked);
+        for (why, n) in std::mem::take(&mut d.stops) {
+            *stops.entry((d.hash.clone(), why)).or_default() += n;
+        }
+    }
+
     fn add(&mut self, k: usize, read: Vec<(u32, Dispatch)>) {
         self.runs[k] += 1;
-        for (place, d) in read {
+        for (place, mut d) in read {
+            self.add_stops(0, &mut d);
             let places = &mut self.places[k];
             if places.len() <= place as usize {
                 places.resize_with(place as usize + 1, Place::default);
@@ -757,7 +805,8 @@ impl Window {
     /// A run of W: its pieces, by what they are.
     fn add_w(&mut self, pieces: Vec<Dispatch>) {
         self.w_runs += 1;
-        for d in pieces {
+        for mut d in pieces {
+            self.add_stops(1, &mut d);
             let kind = if d.draw {
                 1
             } else if matches!(d.hash.as_str(), "pass" | "copy" | "clear") {
@@ -811,6 +860,7 @@ impl Window {
             w_other_queue: 0,
             w_again: 0,
             w_pages: (Vec::new(), 0),
+            stops: [const { (std::collections::BTreeMap::new(), 0) }; 2],
         }
     }
 }
@@ -957,6 +1007,40 @@ fn words(w: &Window, dispatches: [u64; 4]) -> String {
         "; heap resources of no form worked out {not_of_form}, indices read from title memory {from_memory} (not read {memory_unread}), \
          with more than one choice {choices}; slots not known {unknown}; not seen: reads and writes at computed addresses, slots changed after the recording"
     );
+    line += &stop_words(w);
+    line
+}
+
+/// What was not worked out, for the line: of the chains and of W, how many
+/// of the heap resources and slots looked at, by why (the 16 most
+/// frequent), and the 8 programs with the most, each with its own first why.
+fn stop_words(w: &Window) -> String {
+    let mut line = String::new();
+    for (whose, (stops, looked)) in ["the chains", "W"].into_iter().zip(&w.stops) {
+        let all: u64 = stops.values().sum();
+        if all == 0 {
+            continue;
+        }
+        let (mut by_why, mut by_program) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for ((program, why), &n) in stops {
+            *by_why.entry(why.as_str()).or_insert(0u64) += n;
+            let (sum, most) = by_program.entry(program.as_str()).or_insert((0u64, (0u64, why.as_str())));
+            *sum += n;
+            *most = (*most).max((n, why.as_str()));
+        }
+        let (whys, programs) = (by_why.len(), by_program.len());
+        let mut by_why: Vec<_> = by_why.into_iter().collect();
+        by_why.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let mut by_program: Vec<_> = by_program.into_iter().collect();
+        by_program.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+        let why: Vec<String> = by_why.iter().take(16).map(|(why, n)| format!("{n} {why}")).collect();
+        let program: Vec<String> = by_program.iter().take(8).map(|(p, (sum, (n, why)))| format!("{p} {sum} (of them {n} {why})")).collect();
+        line += &format!(
+            "; not worked out in {whose}: {all} of {looked} looked at, by why ({whys}): {}; by program ({programs}): {}",
+            why.join(" | "),
+            program.join(" | ")
+        );
+    }
     line
 }
 
@@ -1254,11 +1338,11 @@ mod tests {
         let mut d = Dispatch { user: vec![64, 128], ..Dispatch::default() };
         let index = |word: u32| vec![USER, word, CONST, 5, LSHR];
         let uses = [
-            HeapUse { programs: vec![index(0)], unordered: false, written: false, texture: false },
-            HeapUse { programs: vec![index(1), index(0)], unordered: true, written: true, texture: true },
-            HeapUse { programs: vec![index(1)], unordered: true, written: false, texture: false },
-            HeapUse { programs: Vec::new(), unordered: false, written: false, texture: false },
-            HeapUse { programs: vec![vec![CONST, 0, LOAD_ROOT, 3]], unordered: false, written: false, texture: false },
+            HeapUse { programs: vec![index(0)], ..HeapUse::default() },
+            HeapUse { programs: vec![index(1), index(0)], unordered: true, written: true, texture: true, ..HeapUse::default() },
+            HeapUse { programs: vec![index(1)], unordered: true, ..HeapUse::default() },
+            HeapUse { stop: "page table".to_owned(), ..HeapUse::default() },
+            HeapUse { programs: vec![vec![CONST, 0, LOAD_ROOT, 3]], ..HeapUse::default() },
         ];
         let mut slot = |index: u32| match index {
             2 => SlotResource::Buffer(0x1000, 0x100),
@@ -1277,6 +1361,19 @@ mod tests {
         );
         assert_eq!((d.not_of_form, d.from_memory, d.memory_unread, d.choices, d.unknown_slots), (2, 1, 1, 1, 0));
         assert_eq!(d.user, [64, 128], "the user data stays");
+        // Every one not worked out has its why, and all looked at are counted (one use has two choices).
+        assert_eq!(d.stops.values().sum::<u64>(), d.not_of_form + d.unknown_slots);
+        assert_eq!(d.looked, 6);
+        // In the line: by why and by program, W's apart.
+        let mut w = Window::new();
+        d.hash = "aaaa".to_owned();
+        w.add_w(vec![d]);
+        let line = stop_words(&w);
+        assert_eq!(
+            line,
+            "; not worked out in W: 2 of 6 looked at, by why (2): 1 page table, buffer Read | 1 run: a root view's dword not read, buffer Read; \
+             by program (1): aaaa 2 (of them 1 run: a root view's dword not read, buffer Read)"
+        );
     }
 
     /// Meetings over merged ranges, by domain; and the line says them, with
