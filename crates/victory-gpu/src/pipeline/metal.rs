@@ -257,6 +257,55 @@ fn write_mask(m: u8) -> u64 {
     u64::from(m & 1) << 3 | u64::from(m & 2) << 1 | u64::from(m & 4) >> 1 | u64::from(m & 8) >> 3
 }
 
+/// Whether `VICTORY_D16S8_BIAS=1` (off by default).
+fn d16s8_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_D16S8_BIAS");
+        if on {
+            tracing::info!("VICTORY_D16S8_BIAS=1: the depth bias of pipelines for the console's 16-bit depth with stencil is scaled by 256; each is counted in a line, and with no such line after this one there is none and the switch changes nothing");
+        }
+        on
+    })
+}
+
+/// Whether the switch makes the constant depth bias of `g` another one.
+pub(super) fn bias_scaled(g: &GraphicsState) -> bool {
+    g.title_d16_s8 && g.rasterizer.DepthBias != 0 && d16s8_bias_on()
+}
+
+/// The constant depth bias of `g` for Metal. With `scale`
+/// (`VICTORY_D16S8_BIAS=1`) that of a pipeline for the console's 16-bit depth
+/// with stencil is taken 256 times: the title counts it in steps of that
+/// format, 1/65535, and on the 32-bit float depth that stands in for it
+/// (`crate::resource::pc_format`) it counts in steps of the float, 2^-24
+/// where a triangle's farthest depth is from 0.5 to 1, which is 256 times
+/// less. Nearer 0 the float's steps are finer still (2^-25 from 0.25 to 0.5,
+/// and so on), so there the bias stays smaller than the console's: this is
+/// exact only for depths from 0.5 to 1. The slope's part and the clamp are
+/// not in steps and stay.
+///
+/// From larp-macos 5866f17d (GPL-3.0-or-later, its 93c1b0f8,
+/// `apply_d16_s8_depth_bias`), where 24-bit depth stands in and the factor is
+/// right at every depth.
+fn depth_bias(g: &GraphicsState, scale: bool) -> f32 {
+    let bias = g.rasterizer.DepthBias as f32;
+    if scale && g.title_d16_s8 { bias * 256.0 } else { bias }
+}
+
+/// Says how many pipelines had their bias scaled: at the first, and as
+/// their number doubles.
+fn note_bias_scaled(g: &GraphicsState) {
+    static SCALED: AtomicU64 = AtomicU64::new(0);
+    if !bias_scaled(g) {
+        return;
+    }
+    let pipelines = SCALED.fetch_add(1, Ordering::Relaxed) + 1;
+    if pipelines.is_power_of_two() {
+        tracing::info!(pipelines, bias = g.rasterizer.DepthBias, slope = g.rasterizer.SlopeScaledDepthBias, "VICTORY_D16S8_BIAS: the fix is applied: pipelines for 16-bit depth with stencil and a constant bias so far (this one's bias is the title's)");
+    }
+}
+
 /// The targets, blending, depth state and raster state of `g`.
 fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster), &'static str> {
     let mut t = RenderTargets { samples: u64::from(g.samples.Count.max(1)), ..Default::default() };
@@ -307,6 +356,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         ..Default::default()
     };
     let r = &g.rasterizer;
+    note_bias_scaled(g);
     let raster = Raster {
         cull: match r.CullMode.0 {
             2 => 1,
@@ -315,7 +365,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         },
         winding: u64::from(r.FrontCounterClockwise.as_bool()),
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
-        bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
+        bias: [depth_bias(g, d16s8_bias_on()), r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
         scene_wire: scene_wire(g, &blend, stencil_on),
     };
@@ -1583,6 +1633,34 @@ mod tests {
         assert_eq!(write_mask(0xf), 0xf);
         assert_eq!(write_mask(1), 8, "red");
         assert_eq!(write_mask(8), 1, "alpha");
+    }
+
+    /// `VICTORY_D16S8_BIAS`: the bias of a pipeline for the console's 16-bit
+    /// depth with stencil is 256 times the title's, whichever of the two
+    /// subobjects comes first, and of no other; without it none is.
+    #[test]
+    fn the_bias_of_16_bit_depth_with_stencil_is_scaled() {
+        #[repr(C)]
+        struct RasterSub(u32, D3D12_RASTERIZER_DESC);
+        let raster = RasterSub(10, D3D12_RASTERIZER_DESC { DepthBias: -12, DepthBiasClamp: 0.25, SlopeScaledDepthBias: -1.5, ..Default::default() });
+        for (format, raster_first, want) in [(118u32, true, -3072.0), (118, false, -3072.0), (20, true, -12.0), (40, false, -12.0)] {
+            let mut g = GraphicsState::default();
+            let depth = [16u32, format];
+            // SAFETY: whole subobjects of types 10 and 16.
+            unsafe {
+                if raster_first {
+                    g.read(10, (&raw const raster).cast());
+                }
+                g.read(16, depth.as_ptr().cast());
+                if !raster_first {
+                    g.read(10, (&raw const raster).cast());
+                }
+            }
+            assert_eq!(depth_bias(&g, true), want, "format {format}");
+            assert_eq!(depth_bias(&g, false), -12.0, "format {format}, without the switch");
+            assert_eq!((g.rasterizer.DepthBias, g.rasterizer.DepthBiasClamp, g.rasterizer.SlopeScaledDepthBias), (-12, 0.25, -1.5));
+            assert_eq!(g.depth_format.0, if format == 40 { 40 } else { 20 });
+        }
     }
 
     #[test]
