@@ -27,11 +27,17 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 > **Source code only.** This repository contains no game files. You need your own copy of the console build.
 
-**Where it is on 23 December, version 0.4.0** (`zverdvd`, called **Max** in the app; 1920x1080 output, real frames, no frame generation, no diagnostic switches):
+**Where it is on 23 December, version 0.4.0** (real frames, no frame generation, no diagnostic switches):
 
 > **Acknowledgement.** All current frame rates in this README were measured with Rush Hour, the benchmark of the VODKA project, which adapted it from PengVIn. It gives us repeatable results that can be compared fairly between versions and between machines, and we have adopted it as our standard. We are sincerely grateful to the VODKA developers for building it and making it open, and to the PengVIn contributors for the original scene. ([vodka-macos](https://github.com/mathiash98/vodka-macos))
 
-@@TABLE@@
+| | Average fps | Median frame | 1% low | Best 5 s | Best 10 % of 5 s windows | Worst 10 % of 5 s windows | GPU a frame | Frames of 100 ms or more |
+|---|---|---|---|---|---|---|---|---|
+| **Max, 1080p** | **19.4** | 50.9 ms | 12.9 fps | 21.6 fps | 21.3 fps | 17.3 fps | 48.0 ms | 0.14 % |
+| **Max, 720p** | **20.2** | 48.7 ms | 13.5 fps | 23.1 fps | 22.5 fps | 17.6 fps | 40.2 ms | 0.16 % |
+| **Pro, 720p** | **21.1** | 46.4 ms | 12.7 fps | 24.0 fps | 23.7 fps | 18.4 fps | 36.5 ms | 0.25 % |
+
+No crash and no GPU error in any of them.
 
 **How it plays now** (M1 Max, Max profile):
 
@@ -40,7 +46,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 - **The world keeps up with you at high speed.** Race through the city or down the motorway: buildings, roads and textures are there in full before you reach them.
 
 - Earlier runs (free play, drives, a standing scene, cutscenes) are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
-- **Pro** (`zverdvd_eco`) and the 1280x720 output have no figures yet.
+- **Max** is the `zverdvd` profile and **Pro** is `zverdvd_eco`. Pro has half of the game's crowd and traffic and a lighter picture, so its scene is not the same as that of Max.
 
 ---
 
@@ -55,7 +61,7 @@ VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z
 The figures at the top are of this profile. There has been no long session with it yet: please report what you see.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
-- **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). Not run in the game yet, on any Mac: no figure of speed or memory is claimed for it. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
+- **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). So far it has run on the M1 Max only, not on a Mac with 16 GB. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
 - The set is sized for an M1 Max (8 performance cores, 32 GB or more): `VICTORY_RECORD_THREADS=6` and `VICTORY_KEPT_MIPS_MB=1024` among it. On a Mac with fewer performance cores or less memory set them lower yourself (`VICTORY_RECORD_THREADS` to the performance cores less two; `VICTORY_KEPT_MIPS_MB=512`); neither was measured on another Mac. Two rules of the launch script go by the Mac's memory: 24 GB or less, `VICTORY_METAL_TEX_MIP_DROP=2` (not in `zverdvd_eco`); 32 GB or less, `VICTORY_METAL_BUDGET_GB` at 45% of the memory.
 - **The first run after updating translates every shader again** (the translator changed): several minutes of stutter and a low frame rate, once. Judge the second run.
 - The profile has no diagnostic switch in it (a test of the launcher looks for any): the lines the measurements are read from are turned on apart (see Diagnostics below).
@@ -64,14 +70,13 @@ The figures at the top are of this profile. There has been no long session with 
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
 - For frame generation add `VICTORY_FRAMEGEN=mvfg` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)).
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
-- For HDR10 on an HDR display add `VICTORY_HDR=1` (in the launcher: the HDR switch). New, and not seen in the game yet: tell us how it looks.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
 - The profile is made for a pad: the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`). For the keyboard with the mouse set `VICTORY_MOUSE=1`.
 - `FORJAVI_DRY_RUN=1` prints what would run and starts nothing.
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
-> **ZverDVD 0.4.0, the macOS launcher app:** the profiles **Max** and **Pro**, 1080p or 720p, a DualSense switch, an HDR switch on displays that have HDR, and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
+> **ZverDVD 0.4.0, the macOS launcher app:** the profiles **Max** and **Pro**, 1080p or 720p, a DualSense switch and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
 >
 > **The launcher is experimental.** It was not tested in the game when 0.4.0 was published. It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
 
@@ -158,7 +163,7 @@ The figures at the top are of this profile. There has been no long session with 
 | `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 3.64 ms of GPU time a generated frame (20 Dec); trails behind moving things (the owner's eye) |
 | `VICTORY_FRAMEGEN_PACE=1` | With frame generation, holds a generated picture for whole refreshes so that the title's frame sits nearer the middle of its pair | optional | the title's frame off the middle of its pair by 6 ms against 16 ms, the pair no longer than the frame; 3–7 % of the title's frames go without a generated one shown (20 Dec) |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the profile | — |
-| `VICTORY_HDR=1` | HDR10 output on an HDR display (an XDR panel, an external HDR10 display); on any other the picture stays SDR and a line of the log says why. Not with frame generation | optional | not seen in the game yet |
+| `VICTORY_HDR=1` | HDR10 output on an HDR display | leave it off | in progress: the scene is black and the interface's colours are wrong |
 | **Pad** | | | |
 | `VICTORY_DUALSENSE=1` | PlayStation pads (DualSense, DualSense Edge, DualShock 4) read over HID, USB or Bluetooth | optional | about 2 % of one core over USB |
 | `VICTORY_DS_TRIGGERS=1` | Adaptive triggers, including the throttle notch in vehicles | optional | — |
@@ -178,7 +183,7 @@ The figures at the top are of this profile. There has been no long session with 
 | `VICTORY_HAIR_TABLES=1` | Hair that flashes in another colour when characters come and go (from vodka-macos) | optional | not measured |
 | `VICTORY_D16S8_BIAS=1` | Stripes or specks on surfaces drawn into the console's 16-bit depth with stencil, where a depth bias counts for too little here (from larp-macos) | optional | not measured |
 | `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150` | Near black shadows and figures against the light out of doors by day: the sky's light is added while the picture looks out into the open (from larp-macos) | optional | not measured |
-| **Fewer people and vehicles** (not in the main profile, not seen in the game yet) | | | |
+| **Fewer people and vehicles** (not in the main profile) | | | |
 | `VICTORY_CROWD_DENSITY=0.5`, `VICTORY_TRAFFIC_DENSITY=0.5` | A part of the game's own crowd, and of its traffic with the parked vehicles, 0 to 1 (from WinMac) | in `zverdvd_eco` only | not measured |
 | **Diagnostics** | | | |
 | `VICTORY_METAL_MEMLOG=1` | Every 5 s: device memory allocated and memory by kind | optional (the peak in the 20 December table was read from it) | — |
