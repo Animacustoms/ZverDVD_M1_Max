@@ -1019,19 +1019,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "%d, no draw left out"
+            "value": "%d, no draw left out while measuring"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "%d, nenhum desenho omitido"
+            "value": "%d, nenhum desenho omitido durante a medição"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "%d, отрисовки не пропускались"
+            "value": "%d, во время замера отрисовки не пропускались"
           }
         }
       }
