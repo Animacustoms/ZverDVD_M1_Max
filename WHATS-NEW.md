@@ -4,6 +4,13 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## ZverDVD 0.4.0 (23 December 2026)
+
+- **The launcher has two profiles, Max and Pro**, an HDR switch on displays that have HDR, and a performance test. Pro and HDR have not been run in the game yet; the sections below say what each does.
+- **The speed set of 22 and 23 December is in the profile.** The largest part is `VICTORY_THREAD_PRIORITY=record_high`, the title's recording threads one step above our own pools: frame 59.0 → 53.2 ms in one Rush Hour run, by halves. With it `VICTORY_HEAP_SYNC_TYPED=1` (frame −1.1 ms, 95 % between −2.3 and 0) and `VICTORY_SLEEP_ZERO_SKIP=2` (recording −0.6 ms, the frame within noise).
+- **Known:** on the motorway texture reads take longer with the new thread priority. Two runs with diagnostics on had pauses of the world of 0.3 to 0.7 s there; two clean runs had no frame over 0.18 s. `VICTORY_THREAD_PRIORITY=record_all_pool` is the value of before.
+- **Rush Hour, VODKA's benchmark, is our standard from now on.** The README's frame rates come from it alone; what was measured before is kept there under *Earlier measurements*.
+
 ## Picture fixes to try (22 December 2026)
 
 All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.

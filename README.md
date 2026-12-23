@@ -10,32 +10,20 @@
 >
 > Thank you to everyone who has tested the port so far. If you have not tested it yet, please do, and write what you see.
 
-Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 22 December 2026 · License: GPL-3.0-or-later
+Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 23 December 2026 · License: GPL-3.0-or-later
 
 ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The title runs as a Windows program under Wine and Rosetta 2, and its GPU work goes through a native Metal bridge. It is tuned on one machine, the **MacBook Pro 16" with M1 Max (32-core GPU, 32 GB)**; every number below was measured there.
 
 > **Source code only.** This repository contains no game files. You need your own copy of the console build.
 
-**Where it is on 20 December** (1920x1080 output in a 1720x938 window, 26 minutes of the owner's ordinary play, real frames, no frame generation, no diagnostic switches):
+**Where it is on 23 December, version 0.4.0** (`zverdvd`, called **Max** in the app; 1920x1080 output, real frames, no frame generation, no diagnostic switches):
 
-| | Average fps | Median frame | 1% low | Best 5 s | Best 10 % of 5 s windows | Worst 10 % of 5 s windows | GPU a frame | Frames of 100 ms or more | Peak GPU memory | Crashes |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **20 December**, 24.8 minutes after loading | **23.6** | 40.7 ms | 13.4 fps | 28.9 fps | 27.1 fps | 18.2 fps | 38.5 ms | 0.09 % | 16.1 GiB | none |
-| 17 December, 26.8 minutes after loading | 19.3 | 50.6 ms | 10.5 fps | 25.8 fps | 23.3 fps | 16.0 fps | 49.7 ms | 0.65 % | 15.3 GiB | none |
+> **Acknowledgement.** All current frame rates in this README were measured with Rush Hour, the benchmark of the VODKA project, which adapted it from PengVIn. It gives us repeatable results that can be compared fairly between versions and between machines, and we have adopted it as our standard. We are sincerely grateful to the VODKA developers for building it and making it open, and to the PengVIn contributors for the original scene. ([vodka-macos](https://github.com/mathiash98/vodka-macos))
 
-- Average, median, 1% low, GPU time and long frames are over the whole play after loading; the three 5 s window columns are over the game world alone (menus and the map run at the title's cap of 30 fps). The 17 December row is counted the same way.
-- The game world alone, without menus, the map and pauses (20.2 minutes): 22.6 fps on average, 1% low 13.0 fps, GPU 43.1 ms a frame. 47 of its 241 five-second windows ran at 25 fps or more, 12 at 27 or more; the best minute in a row ran at 25.8 fps.
-- **By five-minute stretch:** 24.2 / 24.8 / 22.6 / 25.1 / 21.3 fps.
-- **No crash, no GPU error, no out-of-memory error.** The swap file did not grow (2,064 → 1,943 MB in use).
-- What moved since 17 December:
-  - **The ray chain's empty dispatches are left out** (`VICTORY_METAL_SKIP_DISPATCH`, 61 compute programs): GPU −1.7 to −2.2 ms a frame, frame −1.9 ± 0.8 ms, half the hitches (A/B within one run, 18 Dec).
-  - **Rectangle lists completed by their vertex programs** (`VICTORY_METAL_RECT_VERTEX=1`): GPU −1.7 ± 0.3 ms a frame.
-  - **Every compute program without bounds checks** (`VICTORY_METAL_NOBOUNDS_ALL=1`): GPU −0.8 to −1.0 ± 0.2 ms a frame; 71 pixel programs as well (`VICTORY_METAL_NOBOUNDS_PS`): −0.15 ± 0.08 ms.
-  - **Smaller GPU steps, each measured within one run:** reads through read-only views before a program writes (`VICTORY_NOFENCE=1`, −0.75 ± 0.08 ms in its program), copies inside compute encoders (`VICTORY_METAL_COPIES_IN_COMPUTE=1`, gaps −0.46 ± 0.07 ms), one encoder for a pass's pulled meshes (`VICTORY_METAL_PULL_ONE_ENC=1`, gaps −0.29 ± 0.08 ms).
-  - **A store of kept texture levels** (`VICTORY_KEPT_MIPS_MB=1024`): half the reading for a delivered texture (70.9 → 34.5 KiB); the frame did not change, and GPU memory rose by 1.4 GiB.
-  - **Lazy memory** (`VICTORY_METAL_PHYS_LAZY=map`, `VICTORY_METAL_LAZY_WRAPS=cpu,large`, `VICTORY_METAL_ALIAS_LAZY=1`): the Mac's wired memory while driving 18.9 GiB against 20.7 GiB (four runs against four); with the render targets sharing one heap as well (`VICTORY_METAL_ALIAS_SHARE=1`, from WinMac) its peak was 18.2 GiB (three runs). The frame stayed within run-to-run noise. This is wired memory of the whole Mac, not the GPU memory of the table above, whose peak did not fall.
-  - **Six recording threads instead of the title's five** (`VICTORY_RECORD_THREADS=6`): each thread's recording is shorter, the frame is the same (52.9 ms against 53.0 ms, three runs against three).
-- Frame generation, measured on 20 December in four-minute drives: with `VICTORY_FRAMEGEN=mvfg` the real frame rate was 19.0–19.2 fps and a generated frame cost 1.0 ms of GPU time; with `VICTORY_FRAMEGEN=metalfx` 18.3 fps and 3.64 ms, and the owner saw trails behind moving things. The same drives without generation ran at 19.3 fps. The frame rate on screen was last measured on 13 December (`mvfg`: about 29–30 fps).
+@@TABLE@@
+
+- Earlier runs, all of them free play and drives, are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
+- **Pro** (`zverdvd_eco`) and the 1280x720 output have no figures yet.
 
 ---
 
@@ -61,7 +49,7 @@ Build once (see [Build](#build)), then start the game from the repository root:
 VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z:\path\to\the\game.exe'
 ```
 
-The numbers of the table above were taken on 20 December with a set of 79 switches written out in the command (it is in the history of git); the `zverdvd` profile differs from that set, and there has been no long play with it yet.
+The figures at the top are of this profile. There has been no long session with it yet: please report what you see.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
 - **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). Not run on a Mac with 16 GB: no figure of speed or memory is claimed for one. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
@@ -71,18 +59,16 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 - **`VICTORY_METAL_TEX_MIP_DROP=0` only together with `VICTORY_MIPS_ON_CARD=1`.** Without it, keeping every level runs out of memory (21.8 GiB on the device); leave `MIPS_ON_CARD` out only with `VICTORY_METAL_TEX_MIP_DROP=2`. If `MIPS_ON_CARD=1` is set but its patches do not apply to the build, `MIP_DROP` is raised to 2 by itself and the log says so. On a Mac with more than 24 GB the profile keeps every level (0); on 24 GB or less the launch script sets 2.
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
-- For frame generation add `VICTORY_FRAMEGEN=mvfg` (on 20 December: 19.0–19.2 real fps against 19.3 without; on screen about 29–30 fps from about 15 real on 13 December, not measured since).
+- For frame generation add `VICTORY_FRAMEGEN=mvfg` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)).
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
-- For HDR10 on an HDR display add `VICTORY_HDR=1` (in the launcher: the HDR switch). New, and not seen in the game yet.
+- For HDR10 on an HDR display add `VICTORY_HDR=1` (in the launcher: the HDR switch). New, and not seen in the game yet: tell us how it looks.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
 - The profile is made for a pad: the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`). For the keyboard with the mouse set `VICTORY_MOUSE=1`.
 - `FORJAVI_DRY_RUN=1` prints what would run and starts nothing.
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
-> **ZverDVD 0.3.3, the macOS launcher app:** 1080p or 720p, a DualSense switch, the same `zverdvd` profile ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
->
-> **Performance test** in the app: the game plays one scene by itself and the window shows the frame rates. You need a save from the open world. A new game starts with the prologue and cutscenes, and the benchmark cannot run there. Play until you can walk around freely, save on foot, then come back. The scene is from vodka-macos (GPL-3.0-or-later).
+> **ZverDVD 0.4.0, the macOS launcher app:** the profiles **Max** and **Pro**, 1080p or 720p, a DualSense switch, an HDR switch on displays that have HDR, and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
 
 ---
 
@@ -111,7 +97,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 | `VICTORY_MED3_NAN=1` | A median of a NaN is the least of the others, and a zero keeps its sign before a reciprocal (with `VICTORY_FAST_MINMAX=1`) | in the profile | correctness |
 | `VICTORY_MSC_COMPUTE_UNORM=1` | Compute programs keep the shader converter's float-to-unorm patch | in the profile | correctness |
 | `VICTORY_METAL_UNORM_CLEARS=1` | Whole numbers cleared into a normalized texture are its channels' bits, as in D3D12 (255 into R8 is 1.0) | in the profile | correctness |
-| `VICTORY_RECORD_THREADS=6` (also `7`, `8`, `check`) | The title records its render phases on six threads instead of the five compiled into it; the title's own async compute is switched off with it | in the profile | frame 52.9 ms against 53.0 ms (three runs against three, 20 Dec); with `8`: 19.5 fps against 19.3 (two against two), within noise |
+| `VICTORY_RECORD_THREADS=6` (also `7`, `8`, `check`) | The title records its render phases on six threads instead of the five compiled into it; the title's own async compute is switched off with it | in the profile | frame 52.9 ms against 53.0 ms (three runs against three, 20 Dec); with `8` within noise |
 | `VICTORY_TITLE_ASYNC_COMPUTE=0` | The title's own async compute switched off | set by the launch script when `VICTORY_RECORD_THREADS` is not set | part of the 20 Dec base |
 | `VICTORY_RECORDING_CHEAP=used,counts,shapes` | The recording threads write less to what they share | in the profile | not measured alone |
 | `VICTORY_PUT_OFF_CLOSE_LEAVES=1` | A command list's Close makes none of the heap slots put off; the heap sync before the submission makes them | in the profile | not measured alone |
@@ -157,10 +143,13 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 | `VICTORY_XMEM_BATCH=1`, `VICTORY_XMEM_LEAN=1`, `VICTORY_XMEM_WRAPS=1`, `VICTORY_UNWRAP_BATCH=1`, `VICTORY_MIRROR_VIEW_NOLOCK=1` | The title's page mappings go in portions with fewer waits for locks; they work as one set | in the profile | the pauses of the world met while driving were gone with the first runs of the set |
 | `VICTORY_HEAP_SYNC_CALLER=1`, `RAYON_NUM_THREADS=4` | The thread that asks for a heap sync does its share itself; four helper threads instead of one a core | in the profile | with four threads 62 to 73 ms a frame less waiting for a core, summed over the threads; the frame within noise |
 | `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | in the profile | the frame within noise |
+| `VICTORY_THREAD_PRIORITY=record_high` | The title's recording threads run one step above our own pools (40 on macOS, 36 before) | in the profile | frame 59.0 → 53.2 ms (Rush Hour, A/B within one run, 22 Dec). Texture reads on the motorway take longer with it; two runs with diagnostics on had pauses of the world of 0.3 to 0.7 s there, two clean runs of 23 Dec had no frame over 0.18 s |
+| `VICTORY_HEAP_SYNC_TYPED=1` | Typed buffer views are kept between frames instead of being made again | in the profile | frame −1.1 ms, 95 % between −2.3 and 0 (Rush Hour, A/B within one run, 23 Dec); no difference from the usual way in a checked run |
+| `VICTORY_SLEEP_ZERO_SKIP=2` | Two `Sleep(0)` calls inside the title's recording tasks return at once | in the profile | recording −0.6 ms, the frame within noise (Rush Hour, 22 Dec) |
 | **Upscaler and frame generation** | | | |
 | `VICTORY_METAL_UPSCALER=metalfx` | MetalFX temporal upscaler, then sharpening (`VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`) | in the profile | GPU 52.9 and 53.3 ms a frame against 55.5 ms with the title's own (single runs) |
-| `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | optional | 20 Dec, four-minute drives: 19.0–19.2 real fps (19.3 without), 1.0 ms of GPU time a generated frame. 13 Dec: about 29–30 fps on screen from about 15 real |
-| `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 20 Dec, four-minute drives: 18.3 real fps, 3.64 ms of GPU time a generated frame; trails behind moving things (the owner's eye) |
+| `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | optional | 1.0 ms of GPU time a generated frame (20 Dec); frame rates in [Earlier measurements](#earlier-measurements) |
+| `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 3.64 ms of GPU time a generated frame (20 Dec); trails behind moving things (the owner's eye) |
 | `VICTORY_FRAMEGEN_PACE=1` | With frame generation, holds a generated picture for whole refreshes so that the title's frame sits nearer the middle of its pair | optional | the title's frame off the middle of its pair by 6 ms against 16 ms, the pair no longer than the frame; 3–7 % of the title's frames go without a generated one shown (20 Dec) |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the profile | — |
 | `VICTORY_HDR=1` | HDR10 output on an HDR display (an XDR panel, an external HDR10 display); on any other the picture stays SDR and a line of the log says why. Not with frame generation | optional | not seen in the game yet |
@@ -198,7 +187,34 @@ Tried on 17 Dec and left off (the code stays, off by default): `VICTORY_LOOP_CON
 
 ---
 
-## Milestones
+## Earlier measurements
+
+Everything measured before Rush Hour became the standard: free play, drives and standing scenes, each run different from the next. The figures are kept as they were written then; the words "this build" and "the table above" are of their day.
+
+**Free play, 20 and 17 December** (20 December: 1920x1080 output in a 1720x938 window, 26 minutes of the owner's ordinary play, real frames, no frame generation, no diagnostic switches):
+
+| | Average fps | Median frame | 1% low | Best 5 s | Best 10 % of 5 s windows | Worst 10 % of 5 s windows | GPU a frame | Frames of 100 ms or more | Peak GPU memory | Crashes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **20 December**, 24.8 minutes after loading | **23.6** | 40.7 ms | 13.4 fps | 28.9 fps | 27.1 fps | 18.2 fps | 38.5 ms | 0.09 % | 16.1 GiB | none |
+| 17 December, 26.8 minutes after loading | 19.3 | 50.6 ms | 10.5 fps | 25.8 fps | 23.3 fps | 16.0 fps | 49.7 ms | 0.65 % | 15.3 GiB | none |
+
+- Average, median, 1% low, GPU time and long frames are over the whole play after loading; the three 5 s window columns are over the game world alone (menus and the map run at the title's cap of 30 fps). The 17 December row is counted the same way.
+- The game world alone, without menus, the map and pauses (20.2 minutes): 22.6 fps on average, 1% low 13.0 fps, GPU 43.1 ms a frame. 47 of its 241 five-second windows ran at 25 fps or more, 12 at 27 or more; the best minute in a row ran at 25.8 fps.
+- **By five-minute stretch:** 24.2 / 24.8 / 22.6 / 25.1 / 21.3 fps.
+- **No crash, no GPU error, no out-of-memory error.** The swap file did not grow (2,064 → 1,943 MB in use).
+- What moved since 17 December:
+  - **The ray chain's empty dispatches are left out** (`VICTORY_METAL_SKIP_DISPATCH`, 61 compute programs): GPU −1.7 to −2.2 ms a frame, frame −1.9 ± 0.8 ms, half the hitches (A/B within one run, 18 Dec).
+  - **Rectangle lists completed by their vertex programs** (`VICTORY_METAL_RECT_VERTEX=1`): GPU −1.7 ± 0.3 ms a frame.
+  - **Every compute program without bounds checks** (`VICTORY_METAL_NOBOUNDS_ALL=1`): GPU −0.8 to −1.0 ± 0.2 ms a frame; 71 pixel programs as well (`VICTORY_METAL_NOBOUNDS_PS`): −0.15 ± 0.08 ms.
+  - **Smaller GPU steps, each measured within one run:** reads through read-only views before a program writes (`VICTORY_NOFENCE=1`, −0.75 ± 0.08 ms in its program), copies inside compute encoders (`VICTORY_METAL_COPIES_IN_COMPUTE=1`, gaps −0.46 ± 0.07 ms), one encoder for a pass's pulled meshes (`VICTORY_METAL_PULL_ONE_ENC=1`, gaps −0.29 ± 0.08 ms).
+  - **A store of kept texture levels** (`VICTORY_KEPT_MIPS_MB=1024`): half the reading for a delivered texture (70.9 → 34.5 KiB); the frame did not change, and GPU memory rose by 1.4 GiB.
+  - **Lazy memory** (`VICTORY_METAL_PHYS_LAZY=map`, `VICTORY_METAL_LAZY_WRAPS=cpu,large`, `VICTORY_METAL_ALIAS_LAZY=1`): the Mac's wired memory while driving 18.9 GiB against 20.7 GiB (four runs against four); with the render targets sharing one heap as well (`VICTORY_METAL_ALIAS_SHARE=1`, from WinMac) its peak was 18.2 GiB (three runs). The frame stayed within run-to-run noise. This is wired memory of the whole Mac, not the GPU memory of the table above, whose peak did not fall.
+  - **Six recording threads instead of the title's five** (`VICTORY_RECORD_THREADS=6`): each thread's recording is shorter, the frame is the same (52.9 ms against 53.0 ms, three runs against three).
+- Frame generation, measured on 20 December in four-minute drives: with `VICTORY_FRAMEGEN=mvfg` the real frame rate was 19.0–19.2 fps and a generated frame cost 1.0 ms of GPU time; with `VICTORY_FRAMEGEN=metalfx` 18.3 fps and 3.64 ms, and the owner saw trails behind moving things. The same drives without generation ran at 19.3 fps. The frame rate on screen was last measured on 13 December (`mvfg`: about 29–30 fps).
+- Other pairs of 20 December: `VICTORY_RECORD_THREADS=8` 19.5 fps against 19.3 (two runs against two), within noise.
+- Before Rush Hour was the standard, frame rates were also given beside single switches; the effects in milliseconds in the [Switches](#switches) table are from those runs too, unless they say Rush Hour.
+
+### Milestones
 
 Different scenes and outputs from row to row: the table shows the direction of travel.
 
@@ -213,9 +229,7 @@ Different scenes and outputs from row to row: the table shows the direction of t
 | 17 Dec | 1920x1080 | Classic title gameplay, 28 minutes, real frames | 19.5 | 47.8 |
 | 20 Dec | 1920x1080 | Ordinary play, 26 minutes, real frames, no diagnostic switches | 23.6 | 38.5 |
 
----
-
-## Stability
+### Long sessions
 
 - **20 Dec: 26 minutes of ordinary play with no crash**, no GPU error and no out-of-memory error; peak GPU memory 16.1 GiB, no swap growth.
 - **17 Dec: 28 minutes of classic title gameplay with no crash** and no out-of-memory error; peak GPU memory 15.3 GiB, no swap growth. One GPU command buffer error (Invalid Resource) in the third minute did not interrupt play.
@@ -236,11 +250,11 @@ The port is tuned on an M1 Max, but owners of any Mac with Apple Silicon are wel
 
 ## How we measure
 
-- **Ordinary play.** Runs are the owner's own driving and free play, and automatic runs of the prologue cutscenes; there is no fixed bench scene. A scenario run without hands (`VICTORY_RUSH`, off by default) is in the code; no number here comes from it yet.
+- **One standard.** Since 23 December frame rates are measured with VODKA's Rush Hour alone, with the profile as a player gets it and no diagnostic switch. What came before is in [Earlier measurements](#earlier-measurements).
 - **Warm cache.** The first run after a rebuild of the shaders or the bridge only warms the cache and is not counted.
 - **Everything logged.** Each log starts with the commit, the build times and every `VICTORY_*` switch; a run is checked against the intended set before its numbers are used.
 - **Quiet Mac.** No builds or tests run during a measured run; the background load is logged once a minute.
-- **A/B in pairs.** A switch's effect is taken from two runs with it against two without, since one run against one can only show effects of about 5 ms or more.
+- **A/B within one run.** A switch's effect is taken from one Rush Hour run in which it goes on and off every 64 frames. Before that it was two runs with it against two without.
 
 What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 
@@ -248,7 +262,7 @@ What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 
 ## Known limitations
 
-- **Most frames are bound by the GPU, the slowest by the CPU.** In ordinary frames the GPU works about 41 ms of the frame; in the slowest tenth it waits for the next frame's work, which the title's own code under Rosetta prepares too slowly.
+- **Most frames are bound by the GPU, the slowest by the CPU.** In Rush Hour the GPU works about 48 ms of a 52 ms frame; in the slowest frames it waits for the next frame's work, which the title's own code under Rosetta prepares too slowly.
 - `VICTORY_METAL_TEX_MIP_DROP=0` needs `VICTORY_MIPS_ON_CARD=1`: without it memory runs out (21.8 GiB on the device), and `MIP_DROP=2` is the fallback, with part of the loading screen's 2D art softer.
 - **The picture is about 3 % too wide.** The 1920x1080 output is fitted into the 1720x938 window without keeping its proportions (16:9 into 1.83:1); a fix is in progress.
 - The first start with an empty shader cache translates shaders for several minutes.
