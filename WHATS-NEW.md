@@ -4,6 +4,12 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## HDR10 (22 December 2026)
+
+- **New, off by default, not seen in the game yet:** `VICTORY_HDR=1`, in the ZverDVD app the **HDR** switch beside the picture's size. On an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
+- **The display decides, not the Mac:** the one the game opens on. On a display without HDR the switch is inactive and says so, and the game itself stays in SDR if the switch reaches it all the same. The choice is kept.
+- Not together with frame generation. Without the switch the picture is the same byte for byte.
+
 ## A performance test in the ZverDVD app (22 December 2026)
 
 - **New:** **Performance test…** in the launcher. The game plays one scene by itself (on foot, the city, a fight, the highway), closes, and the window shows the average frame rate, the best and the worst 5 seconds, the 1% low (about) and the rate of each part, with a button to copy them (no names or paths in the text).

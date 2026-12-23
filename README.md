@@ -73,6 +73,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
 - For frame generation add `VICTORY_FRAMEGEN=mvfg` (on 20 December: 19.0–19.2 real fps against 19.3 without; on screen about 29–30 fps from about 15 real on 13 December, not measured since).
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
+- For HDR10 on an HDR display add `VICTORY_HDR=1` (in the launcher: the HDR switch). New, and not seen in the game yet.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
 - The profile is made for a pad: the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`). For the keyboard with the mouse set `VICTORY_MOUSE=1`.
@@ -158,6 +159,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 | `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 20 Dec, four-minute drives: 18.3 real fps, 3.64 ms of GPU time a generated frame; trails behind moving things (the owner's eye) |
 | `VICTORY_FRAMEGEN_PACE=1` | With frame generation, holds a generated picture for whole refreshes so that the title's frame sits nearer the middle of its pair | optional | the title's frame off the middle of its pair by 6 ms against 16 ms, the pair no longer than the frame; 3–7 % of the title's frames go without a generated one shown (20 Dec) |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the profile | — |
+| `VICTORY_HDR=1` | HDR10 output on an HDR display (an XDR panel, an external HDR10 display); on any other the picture stays SDR and a line of the log says why. Not with frame generation | optional | not seen in the game yet |
 | **Pad** | | | |
 | `VICTORY_DUALSENSE=1` | PlayStation pads (DualSense, DualSense Edge, DualShock 4) read over HID, USB or Bluetooth | optional | about 2 % of one core over USB |
 | `VICTORY_DS_TRIGGERS=1` | Adaptive triggers, including the throttle notch in vehicles | optional | — |
