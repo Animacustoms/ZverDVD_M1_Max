@@ -11,6 +11,7 @@ All off by default and not seen in the game yet; without a switch the picture's 
 - **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
 - **New:** `VICTORY_HAIR_TABLES=1`: hair that flashes in another colour when characters come and go. The colour rows are read when their copy is recorded, not when the GPU makes it. From vodka-macos 31c12b6, 2d2073b and 67ab19f (GPL-3.0).
 - **New:** `VICTORY_D16S8_BIAS=1`: the depth bias of surfaces drawn into the console's 16-bit depth with stencil counts in that format's steps. From larp-macos 5866f17d (GPL-3.0-or-later). Whether the game has such draws is what the log will say.
+- **New:** `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150`: out of doors by day, what the sun does not reach gets the sky's light and is no longer near black. A room with a large window in view gets it too. From larp-macos 53ccf413 (GPL-3.0-or-later).
 
 ## HDR10 (22 December 2026)
 

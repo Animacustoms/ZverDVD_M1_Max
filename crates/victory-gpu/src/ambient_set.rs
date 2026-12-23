@@ -77,6 +77,53 @@ pub(crate) fn follow(value: Option<&str>) -> Option<[f32; 3]> {
     Some(follow)
 }
 
+/// `VICTORY_AMBIENT_OPEN=gain,least,full,far,fall` (mac: off unless set): the
+/// light of the open sky, which the light above lacks: `gain` times the
+/// sky's mean, in the measure the picture looks out into the open: none
+/// while `least` of the picture or less is sky or lies further off than
+/// `far` metres, all of it from `full` on, and gone `fall` seconds after the
+/// open was last seen. Values left out keep [`OPEN`]'s; nothing, `off` or a
+/// gain of 0 is none.
+///
+/// Why: the levels of [`follow`] were chosen in rooms. Under the open sky by
+/// day they leave what the sun does not reach near black.
+///
+/// From larp-macos 53ccf413 (`crates/larp-gpu/src/ambient_set.rs`,
+/// GPL-3.0-or-later), where it is on unless `off`.
+pub(crate) fn open(value: Option<&str>) -> Option<[f32; 5]> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("off"))?;
+    let mut open = OPEN;
+    overlay(&mut open, Some(value));
+    open_sane(open)
+}
+
+/// What [`open`] is where a value is left out: gain; the shares of the
+/// picture that look out into the open between which the light comes in; how
+/// far off counts as the open, in metres; and the seconds after which it is
+/// gone.
+pub(crate) const OPEN: [f32; 5] = [3.0, 0.02, 0.08, 40.0, 150.0];
+
+/// `open` as the pass can take it: a gain above 0, shares in order, a
+/// distance and a time above nothing.
+fn open_sane(open: [f32; 5]) -> Option<[f32; 5]> {
+    let [gain, least, full, far, fall] = open;
+    if !(gain > 0.0 && open.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let least = least.clamp(0.0, 0.99);
+    Some([gain, least, full.clamp(least + 0.01, 1.0), far.max(1.0), fall.max(1.0)])
+}
+
+/// How the measure of the open moves at a pass that counts for `seconds`:
+/// the share of the way up it goes (a second to settle: walking out of a
+/// door) and the most it comes down (from all to none in `fall` seconds: a
+/// look at a wall or at the ground, or an arcade walked along, do not take
+/// the sky's light away).
+pub(crate) fn open_steps(seconds: f32, fall: f32) -> [f32; 2] {
+    let seconds = seconds.clamp(0.001, 1.0);
+    [1.0 - (-seconds).exp(), seconds / fall.max(1.0)]
+}
+
 /// Replaces the first values of `to` by those of the comma list `value`
 /// that read as numbers, each in its place.
 fn overlay(to: &mut [f32], value: Option<&str>) {
@@ -412,6 +459,26 @@ mod tests {
         assert_eq!(follow(Some(" off ")), None);
         assert_eq!(follow(Some("0.5")), Some([0.5, 0.05, 0.4]));
         assert_eq!(follow(Some("0.5,0.1,0.3")), Some([0.5, 0.1, 0.3]));
+    }
+
+    /// The open sky's light is none unless asked for; values left out keep
+    /// their defaults, and what the pass cannot take is put right or is none.
+    #[test]
+    fn the_open_skys_light_is_asked_for_and_moves_by_the_clock() {
+        for none in [None, Some(""), Some(" "), Some("off"), Some(" Off "), Some("0"), Some("-1"), Some("nan"), Some("3,inf")] {
+            assert_eq!(open(none), None, "{none:?}");
+        }
+        assert_eq!(open(Some("3,0.02,0.08,40,150")), Some(OPEN));
+        assert_eq!(open(Some("2")), Some([2.0, OPEN[1], OPEN[2], OPEN[3], OPEN[4]]));
+        assert_eq!(open(Some("2,0.1,0.4,30,20")), Some([2.0, 0.1, 0.4, 30.0, 20.0]));
+        assert_eq!(open(Some("2,0.5,0.2")), Some([2.0, 0.5, 0.51, OPEN[3], OPEN[4]]));
+        assert_eq!(open(Some("1,-1,7,0,-3")), Some([1.0, 0.0, 1.0, 1.0, 1.0]));
+        // Two passes of 50 ms go as far up, and down, as one of 100.
+        let ([up, down], [up2, down2]) = (open_steps(0.05, 20.0), open_steps(0.1, 20.0));
+        assert!((1.0 - (1.0 - up).powi(2) - up2).abs() < 1e-6 && (2.0 * down - down2).abs() < 1e-6);
+        assert!((open_steps(1.0, 150.0)[1] * 150.0 - 1.0).abs() < 1e-6, "all of it is gone after `fall` seconds");
+        assert_eq!(open_steps(30.0, 90.0), open_steps(1.0, 90.0));
+        assert_eq!(open_steps(0.0, 90.0), open_steps(0.001, 90.0));
     }
 
     /// Programs are known by the start of their name, anywhere in the

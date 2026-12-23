@@ -763,6 +763,105 @@ fn the_light_estimate_is_the_arithmetics() {
     }
 }
 
+/// mac (`VICTORY_AMBIENT_OPEN`): the open sky's light is added to the floor's
+/// in the measure the scene's depth looks out into the open, once for each
+/// floor the mean's pass wrote; the measure goes up by a share and down by a
+/// step; and without its pass the floor is what it was. Read back through
+/// the shading pass, which writes the floor alone where the estimate's share
+/// is 0 and there is no depth to shade by.
+#[test]
+fn the_open_skys_light_is_added_to_the_floor() {
+    use crate::ambient_estimate_set::{MIX, OPEN_PASS, Pass, constants, open_constants, reference};
+    let name = "the_open_skys_light_is_added_to_the_floor";
+    let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+    const SIZE: [u32; 2] = [128, 72];
+    const DOME: [f32; 3] = [2.0, 3.0, 7.0];
+    const OPEN: [f32; 5] = [3.0, 0.02, 0.08, 40.0, 150.0];
+    const NEAR: f32 = 0.1;
+    let texture = |format| crate::metal::texture::texture(crate::resource::test_texture_written(SIZE[0].into(), SIZE[1], format)).expect("a texture");
+    let (dome, depth, light) = (texture(2), texture(41), texture(42));
+    let colours = m.new_buffer((SIZE[0] * SIZE[1] * 16) as usize).expect("a buffer");
+    let (depths, out) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    for i in 0..(SIZE[0] * SIZE[1]) as usize {
+        // SAFETY: the GPU is idle; inside the buffer.
+        unsafe { (colours.cpu as *mut [f32; 4]).add(i).write([DOME[0], DOME[1], DOME[2], 1.0]) };
+    }
+    let given = Pass {
+        level: 0.0,
+        shade: [0.0, 0.6, NEAR, 0.45],
+        follow: 1.0,
+        most: 0.0,
+        size: SIZE,
+        flat: true,
+        air: 0.0,
+        slices: 0,
+        jump: 0.0,
+        fresh: 0.0,
+        dt: 0.0,
+        held: 0.0,
+        mix: MIX,
+        sky: [0.36 * 0.3, 0.05, 0.4],
+        floor: [0.0; 3],
+        sky_size: SIZE,
+        reflect_least: 0.0,
+    };
+    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let floor = reference::floor_light(&given, DOME);
+    // The rows of the picture with nothing drawn at them, the depth of the
+    // rest, the steps, and how often the pass runs behind one mean.
+    let frames: [(u32, f32, [f32; 2], usize); 8] = [
+        (36, 0.05, [1.0, 1.0], 1),   // out of doors: all of it
+        (0, 0.05, [1.0, 0.25], 1),   // 2 m off everywhere: a step down
+        (0, 0.0026, [1.0, 0.25], 1), // 38 m: another
+        (0, 0.0024, [0.5, 0.25], 1), // 42 m counts as the open: half of the way up
+        (0, 0.05, [1.0, 1.0], 1),    // a room: none
+        (4, 0.05, [1.0, 1.0], 1),    // one of twelve rows looked at (row 3): 8.3 %, all of it
+        (0, 0.05, [1.0, 0.25], 3),   // three times behind one floor: added once, by the first
+        (36, 0.05, [1.0, 1.0], 0),   // the pass left out: the floor as it was
+    ];
+    let mut measure = 0.0f32;
+    for (k, &(sky_rows, drawn, steps, times)) in frames.iter().enumerate() {
+        let depth_at = |_: u32, y: u32| if y < sky_rows { 0.0 } else { drawn };
+        for i in 0..SIZE[0] * SIZE[1] {
+            // SAFETY: as above.
+            unsafe { (depths.cpu as *mut f32).add(i as usize).write(depth_at(i % SIZE[0], i / SIZE[0])) };
+        }
+        let mut s = Stream::default();
+        s.upload(colours.handle, 0, 2048, 2048 * 72, dome.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.upload(depths.handle, 0, 512, 512 * 72, depth.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.barrier();
+        s.ambient(1, 0, 0, dome.handle, [1, 1, 1], &bytes(&constants(&given)));
+        let mut want = floor;
+        for time in 0..times {
+            // (What an earlier run of the suite in this process left is not known: the first frame goes the whole way.)
+            s.ambient(OPEN_PASS, 0, depth.handle, 0, [1, 1, 1], &bytes(&open_constants(SIZE, NEAR, OPEN, steps)));
+            measure = reference::open_measure(&depth_at, SIZE, NEAR, OPEN, steps, measure);
+            if time == 0 {
+                let light = reference::open_light(OPEN[0], measure, DOME);
+                want = std::array::from_fn(|c| floor[c] + light[c]);
+            }
+        }
+        s.ambient(4, light.handle, 0, 0, [16, 9, 1], &bytes(&constants(&given)));
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1], out.handle, 0, 512, 512 * 72);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the GPU is done; 72 rows of 128 texels.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (SIZE[0] * SIZE[1]) as usize) };
+        assert!(got.iter().all(|t| *t == got[0]), "frame {k}: one light everywhere");
+        let got = reference::unpack(got[0]);
+        println!("{name}: frame {k}: measure {measure:.3}, light {got:?}, by the arithmetic {want:?}");
+        let top = want.iter().fold(0.0f32, |m, &v| m.max(v));
+        assert!((0..3).all(|c| (got[c] - want[c]).abs() <= top / 200.0), "frame {k}: {got:?}, not {want:?}");
+    }
+    assert!((measure - 0.25).abs() < 1e-6, "three steps down from 1: {measure}");
+    for b in [colours, depths, out] {
+        m.release(b.handle);
+    }
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile

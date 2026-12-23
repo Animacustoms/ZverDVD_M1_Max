@@ -6243,7 +6243,7 @@ enum {
                      // resource heap, sampler heap, tlab address, tlab bytes, threads x y z, a mesh
                      // dispatch's threads x y z (16 operands in all)
     K_SYNC_DEPTH = 23, // mode (0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8), src tex, dst tex, w, h
-    K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
+    K_AMBIENT = 24, // pass (0 keep..6 hold, 7 the open sky), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_MARGS = 27,    // a draw merge's arguments for the next indirect mesh draw (VICTORY_MERGE_DRAWS): stage, address,
@@ -6308,26 +6308,30 @@ static int merge_passes_level(void)
 // 0.0722): the slow mean of the light visible surfaces send out (`cells[CELLS]`, with its age in seconds); the
 // sky dome's mean, 64 texels of it clamped to 8 (`cells[SKY_AT]`, written for this line; "none" until the title
 // has drawn the dome with the floor following it, VICTORY_AMBIENT_SKY); the least light made of it
-// (`cells[FLOOR_AT]`). Nothing of the title's is read and nothing changes what is drawn.
+// (`cells[FLOOR_AT]`). With VICTORY_AMBIENT_OPEN also the measure of the open and the share of the picture that looks out
+// into it now (`cells[OPEN_AT]`); the least light may be read before or after the open's light is added to it. Nothing
+// of the title's is read and nothing changes what is drawn.
 static _Atomic u64 light_said_ns;
 static void light_say(void)
 {
     if (!ambient_cells) return;
     u64 now = now_ns(), last = atomic_load(&light_said_ns);
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&light_said_ns, &last, now)) return;
-    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2 };
-    float mean[4], sky[4], least[4];
+    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2, OPEN_AT = 2 * CELLS + 3 };
+    float mean[4], sky[4], least[4], open[4];
     const float *cells = ambient_cells.contents;
     memcpy(mean, cells + 4 * CELLS, sizeof mean);
     memcpy(least, cells + 4 * FLOOR_AT, sizeof least);
     memcpy(sky, cells + 4 * SKY_AT, sizeof sky);
+    memcpy(open, cells + 4 * OPEN_AT, sizeof open);
     #define LUMA(c_) (0.2126 * (double)(c_)[0] + 0.7152 * (double)(c_)[1] + 0.0722 * (double)(c_)[2])
-    char dome[96];
+    char dome[96], out[96] = "";
+    if (open[3] > 0) snprintf(out, sizeof out, "; the open's measure %.2f (%.0f%% of the picture looks out now)", open[0], 100.0 * open[1]);
     if (sky[3] > 0) snprintf(dome, sizeof dome, "%.4f %.4f %.4f (luma %.4f)", sky[0], sky[1], sky[2], LUMA(sky));
     else snprintf(dome, sizeof dome, "none");
     fprintf(stderr, "victory_metal: light (5 s): the scene's slow mean %.4f %.4f %.4f (luma %.4f, %.1f s old); the sky dome's mean %s; "
-            "the least light %.4f %.4f %.4f (luma %.4f)\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
-            least[2], LUMA(least));
+            "the least light %.4f %.4f %.4f (luma %.4f)%s\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
+            least[2], LUMA(least), out);
     #undef LUMA
 }
 // VICTORY_METAL_BARRIER_FREE: the group of the title's dispatch at word `i` of the stream (a K_DISPATCH, or a K_INDIRECT
@@ -7019,7 +7023,7 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
-    // (For the light line alone, `light_say`: nothing reads it here.)
+    // (For the light line, `light_say`, and VICTORY_AMBIENT_OPEN's pass.)
     "        cells[SKY_AT] = float4(dome, 1.0f);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
@@ -7212,6 +7216,56 @@ static const char *AMBIENT_SOURCE =
     "    }\n"
     "}\n";
 
+// VICTORY_AMBIENT_OPEN (off by default; `ambient_estimate.rs` puts pass 7 into the stream only with it): the open sky's
+// light. The floor follows the sky by levels chosen in rooms, and by day out of doors it leaves what the sun does not
+// reach near black. One thread looks at 24 x 12 points of the scene's depth (reversed), counts those nothing was drawn
+// at or that lie further off than `far` metres, and moves a measure between 0 (a room) and 1 (out of doors): up by a
+// share of the way, down by a step at most. gain * measure * the dome's mean is then added to the floor's light
+// (`cells[FLOOR_AT]`), once for each floor the mean's pass wrote (it writes 1 behind it, this one 2), so that the
+// shading, the air's bound and the reflections' hold have it with no change of their own. A source of its own: the
+// other passes' is as without the switch. From larp-macos 53ccf413 (crates/larp-gpu/src/ambient_set.rs `open_source`,
+// GPL-3.0-or-later; there it is a term beside the estimate and the floor, here a part of the floor).
+static const char *AMBIENT_OPEN_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "constant uint CELLS = 2304u, FLOOR_AT = 2u * CELLS + 1u, SKY_AT = 2u * CELLS + 2u, OPEN_AT = 2u * CELLS + 3u;\n"
+    "struct OpenSet { uint width; uint height; float near_z; float least; float full; float far; float up; float down; float gain; };\n"
+    // (By comparisons: what is no number counts as 0.)
+    "static inline float above(float v) { return v > 0.0f ? v : 0.0f; }\n"
+    "kernel void ambient_open(device float4 *cells [[buffer(0)]], constant OpenSet &s [[buffer(2)]],\n"
+    "                         texture2d<float, access::read> depth [[texture(1)]]) {\n"
+    "    const uint NX = 24u, NY = 12u;\n"
+    "    uint out = 0u;\n"
+    "    for (uint y = 0; y < NY; y++)\n"
+    "        for (uint x = 0; x < NX; x++) {\n"
+    "            float d = depth.read(uint2((x * 2u + 1u) * s.width / (NX * 2u), (y * 2u + 1u) * s.height / (NY * 2u))).x;\n"
+    "            if (s.near_z / max(d, 1e-7f) > s.far) out++;\n"
+    "        }\n"
+    "    float want = saturate((float(out) / float(NX * NY) - s.least) / max(s.full - s.least, 1e-3f));\n"
+    "    float was = min(above(cells[OPEN_AT].x), 1.0f);\n"
+    "    float now = want > was ? was + (want - was) * s.up : max(want, was - s.down);\n"
+    "    cells[OPEN_AT] = float4(now, float(out) / float(NX * NY), 0.0f, 1.0f);\n"
+    "    float4 least_light = cells[FLOOR_AT], sky = cells[SKY_AT];\n"
+    "    if (least_light.w != 1.0f || !(sky.w > 0.0f)) return;\n"
+    "    float3 dome = float3(above(sky.x), above(sky.y), above(sky.z));\n"
+    "    float m = dot(dome, float3(0.2126f, 0.7152f, 0.0722f));\n"
+    "    float3 hue = mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f);\n"
+    "    cells[FLOOR_AT] = float4(least_light.xyz + hue * (s.gain * now * m), 2.0f);\n"
+    "}\n";
+static id<MTLComputePipelineState> ambient_open_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_OPEN_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"ambient_open"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_OPEN: NOT applied, its pass did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+
 // VICTORY_METAL_AMBIENT_OPT=<recip,shade,unroll,large,depth,g84 or all> (off by default; VICTORY_AMBIENT=estimate's
 // kernels): recip, shade, unroll, depth: the macros of AMBIENT_SOURCE (depth: the gather keeps its points' depth in
 // `ambient_depth` and the shading pass right after it reads them there); large: the shading pass in 32x32 groups
@@ -7247,7 +7301,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = lg_buffer(LG_HELPERS, (2 * 2304 + 3) * 16, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        ambient_cells = lg_buffer(LG_HELPERS, (2 * 2304 + 4) * 16, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         ambient_points = lg_buffer(LG_HELPERS, 160 * 90 * 48, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -7292,7 +7346,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     ambient_large_groups ? " large (shading 32x32)" : (opt & AO_LARGE) ? " large refused (8x8)" : "",
                     ambient_depth ? " depth (cache)" : "", (opt & AO_G84) ? " g84 (gather 8x4)" : "");
     });
-    return pass < 7 ? made[pass] : nil;
+    return pass < 7 ? made[pass] : pass == 7 ? ambient_open_pipeline() : nil;
 }
 
 // VICTORY_METAL_UPSCALER=metalfx (K_UPSCALE): MetalFX's temporal upscaler in place of the title's FidelityFX one, then
@@ -11782,8 +11836,8 @@ static NTSTATUS submit(void *p)
                 if (len != 10) { ok = 0; break; }
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
-                static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                static const MTLSize tgs[8] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {1, 1, 1}
                 };
                 // VICTORY_METAL_AMBIENT_OPT (`ambient_opt`; as before without it). depth: a gather of the whole
                 // 160 x 90 (20 x 45 groups of 8x2) keeps its depth, and the shading pass right after it in the stream,
