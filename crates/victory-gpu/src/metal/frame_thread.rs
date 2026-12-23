@@ -135,6 +135,8 @@ struct Open {
     /// an ask) a lift shows as the clock less the processor, the waits
     /// for a core.
     recording_by_half: [u64; 2],
+    /// And its processor time inside them ([`Part::RecordingCpu`], ns), so.
+    recording_cpu_by_half: [u64; 2],
     /// The cores it was seen on at its calls (`VICTORY_METAL_CORE_WAIT=1`):
     /// fast, slow, not known.
     cores: [u64; 3],
@@ -199,6 +201,7 @@ impl Open {
             half_frame: frame,
             by_half: [(0, 0); 2],
             recording_by_half: [0; 2],
+            recording_cpu_by_half: [0; 2],
             cores: [0; 3],
         }
     }
@@ -238,6 +241,7 @@ impl Open {
             processor: next.processor.saturating_sub(self.processor) as f64 / 1e4,
             parts: self.ns.map(|ns| ns as f64 / 1e6),
             recording_by_half: self.recording_by_half.map(|ns| ns as f64 / 1e6),
+            recording_cpu_by_half: self.recording_cpu_by_half.map(|ns| ns as f64 / 1e6),
             cores: self.cores,
             calls: self.calls,
             waits: next.waits.saturating_sub(self.waits) as f64 / 1e6,
@@ -364,7 +368,10 @@ pub(crate) fn recording_processor() -> Option<u64> {
 pub(crate) fn recorded_processor(at_reset: u64) {
     if let Some(now) = super::thread_cpu_ns() {
         let ns = now.saturating_sub(at_reset);
-        mine(false, |w| w.ns[Part::RecordingCpu as usize] += ns);
+        mine(false, |w| {
+            w.ns[Part::RecordingCpu as usize] += ns;
+            w.recording_cpu_by_half[usize::from(half_b(crate::frame::current()))] += ns;
+        });
     }
 }
 
@@ -426,6 +433,8 @@ struct Window {
     by_half: [(f64, u64); 2],
     /// Its lists by the clock (ms) in half A and in half B.
     recording_by_half: [f64; 2],
+    /// And its processor time inside them.
+    recording_cpu_by_half: [f64; 2],
     /// The cores it was seen on: fast, slow, not known.
     cores: [u64; 3],
 }
@@ -460,10 +469,18 @@ impl Window {
         let per = |ms: f64| ms / self.frames as f64;
         let clock = self.parts[Part::Recording as usize];
         let [fast, slow, unknown] = self.cores;
+        // (By half too, for `VICTORY_METAL_AB=title` and `=record`: a lift shows in the rest.)
+        let rest = |h: usize| match self.by_half[h].1 {
+            0 => "-".to_string(),
+            frames => format!("{:.2}", (self.recording_by_half[h] - self.recording_cpu_by_half[h]).max(0.0) / frames as f64),
+        };
         format!(
-            ", processor inside the lists {:.2} ms (the clock's rest {:.2} ms: waits inside the recording), seen on fast cores {fast}, slow {slow}, not known {unknown}",
+            ", processor inside the lists {:.2} ms (the clock's rest {:.2} ms: waits inside the recording), seen on fast cores {fast}, slow {slow}, not known {unknown}, \
+             the clock's rest by half (A {}, B {})",
             per(cpu),
             per((clock - cpu).max(0.0)),
+            rest(0),
+            rest(1),
         )
     }
 }
@@ -792,6 +809,7 @@ mod tests {
             by_half: [(processor - b.0, 100 - b.1), b],
             // The lists' clock: 2/3 of it in half A.
             recording_by_half: [parts[Part::Recording as usize] * 2.0 / 3.0, parts[Part::Recording as usize] / 3.0],
+            recording_cpu_by_half: [0.0; 2],
             cores: [0; 3],
         };
         let out = lines(vec![
@@ -829,13 +847,15 @@ mod tests {
             calls: [0, 0, 100],
             waits: 0.0,
             commands: 0,
-            by_half: [(2000.0, 100), (0.0, 0)],
-            recording_by_half: [3000.0, 0.0],
+            by_half: [(1200.0, 60), (800.0, 40)],
+            recording_by_half: [2000.0, 1000.0],
+            recording_cpu_by_half: [1100.0, 700.0],
             cores: [90, 10, 0],
         };
         assert!(
             w.recording().ends_with(
-                ", processor inside the lists 18.00 ms (the clock's rest 12.00 ms: waits inside the recording), seen on fast cores 90, slow 10, not known 0"
+                ", processor inside the lists 18.00 ms (the clock's rest 12.00 ms: waits inside the recording), seen on fast cores 90, slow 10, not known 0, \
+                 the clock's rest by half (A 15.00, B 7.50)"
             ),
             "{}",
             w.recording()
