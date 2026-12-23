@@ -7,7 +7,7 @@ private let launcher = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
 /// The compiled Localizable.xcstrings in a temporary folder (as build.sh puts it into the app), or nil.
-private let compiledStrings: URL? = {
+let compiledStrings: URL? = {
     let out = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-tests-\(getpid())")
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     let p = Process()
@@ -156,9 +156,9 @@ final class LanguageTests: XCTestCase {
                 XCTAssertFalse(value.isEmpty, "\(key) has no \(lang.rawValue)")
             }
         }
-        let sources = launcher.appendingPathComponent("Sources/ZverDVD")
+        let sources = launcher.appendingPathComponent("Sources")
         var used = Set<String>()
-        for file in try FileManager.default.contentsOfDirectory(atPath: sources.path) where file.hasSuffix(".swift") {
+        for file in try FileManager.default.subpathsOfDirectory(atPath: sources.path) where file.hasSuffix(".swift") {
             let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
             for m in text.matches(of: #/\bt\("([a-z0-9_.]+)"/#) { used.insert(String(m.1)) }
         }
