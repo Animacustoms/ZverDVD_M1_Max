@@ -10,5 +10,6 @@ let package = Package(
         .target(name: "ZverCore", path: "Sources/ZverCore"),
         .executableTarget(name: "ZverDVD", dependencies: ["ZverCore"], path: "Sources/ZverDVD"),
         .testTarget(name: "ZverCoreTests", dependencies: ["ZverCore"], path: "Tests/ZverCoreTests"),
+        .testTarget(name: "ZverDVDTests", dependencies: ["ZverDVD", "ZverCore"], path: "Tests/ZverDVDTests"),
     ]
 )

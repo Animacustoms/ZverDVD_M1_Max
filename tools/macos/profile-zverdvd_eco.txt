@@ -1,0 +1,36 @@
+# zverdvd_eco: for Macs with 16 GB and for chips that are not a Max. Only what differs from profile-zverdvd.txt is
+# here; every other switch is that list's. A line here wins over that list and over the launch script's rules by the
+# Mac's memory; a switch set from outside wins over both. The picture is lowered on purpose: this list is the only
+# place for that, the main profile keeps its own.
+# The choice of switches follows WinMac's settings for 16 GB (github.com/sahib453/WinMac 54821e1, GPL-3.0:
+# tools/macos/sets/16gb.txt and tools/macos/play-main-mac.sh); the code behind them is this repository's.
+# Nothing here has been run on a Mac with 16 GB.
+
+# Detailed models of the world reach 0.7 of the title's distance (its own scale is 1).
+VICTORY_LOD_SCALE=0.7
+# Half of the title's own crowd, and of its traffic with the parked vehicles: less for the processor. Not measured, and
+# what missions make of it is not known; 1 is the title's own.
+VICTORY_CROWD_DENSITY=0.5
+VICTORY_TRAFFIC_DENSITY=0.5
+# A share of the output: 1024x576 for 1920x1080, not 1280x720. Not 0.58, WinMac's share: here it makes 1113x626, and
+# one chain of compute passes took 5 ms more at that size (14 December). For the 1280x720 output the launch script
+# sets 0.5 (640x360): this share would make 682x384, a width that is no multiple of 8 either.
+VICTORY_FFX_SCALE=0.533334
+# Every texture level is kept, as in the main list: this line is here to win over the script's rule for 24 GB or less.
+VICTORY_METAL_TEX_MIP_DROP=0
+# Texture levels kept for the next time: 320 MiB, not 1024.
+VICTORY_KEPT_MIPS_MB=320
+# The title's streaming pool (3,977 MiB) is not made; an arena of 32 MiB steps stands in its place. It needs
+# VICTORY_MIPS_ON_CARD=1 (the main list has it) and the residency set asked for again every 250 ms.
+VICTORY_PAGER_ARENA=1
+VICTORY_METAL_RESIDENCY_KEEP=250
+# A step of the arena left empty goes back to the system after 5 s, not 30.
+VICTORY_PAGER_ARENA_IDLE=5
+# Textures no slot shows go once they pass 64 MiB, down to 32 (256 and 64 without this line).
+VICTORY_TEX_EVICT_UNUSED_MB=64,32
+# Shared buffers are made in heaps of 64 MiB, not 256: they empty, and go back to the system, sooner.
+VICTORY_METAL_BUF_HEAP_MB=64
+# Shader containers wait on disk until they are translated.
+VICTORY_SPILL_SHADERS=1
+# The title's hang watchdog is off: on a slow Mac the world may load for longer than it allows.
+VICTORY_NO_HANG_WATCHDOG=1

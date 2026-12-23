@@ -4,6 +4,7 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: LauncherModel
     var openFlags: () -> Void
+    @State private var benchmarkOpen = false
 
     var body: some View {
         let t = model.t
@@ -35,6 +36,7 @@ struct MainView: View {
         .padding(16)
         .frame(minWidth: 1000)
         .environment(\.locale, model.lang.locale)
+        .sheet(isPresented: $benchmarkOpen) { BenchmarkView(run: model.benchmark) }
     }
 
     // MARK: The simple screen
@@ -65,6 +67,7 @@ struct MainView: View {
                     Text(t("main.data.none", model.dataFolder))
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
+                if model.hasEco { profileChoice(t) }
                 HStack(spacing: 16) {
                     Picker(t("main.resolution"), selection: Binding(get: { model.resolution }, set: { model.resolution = $0 })) {
                         Text("1080p").tag("1080p")
@@ -75,21 +78,48 @@ struct MainView: View {
                     .frame(width: 300)
                     Toggle("DualSense", isOn: $model.settings.dualSense)
                         .help(t("main.dualsense.help"))
+                    if model.hasHDR {
+                        Toggle("HDR", isOn: Binding(get: { model.hdr }, set: { model.hdr = $0 }))
+                            .disabled(!model.hdrScreen)
+                            .help(t("main.hdr.help"))
+                        if !model.hdrScreen {
+                            Text(t("main.hdr.none")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                 }
-                Text(t(model.resolution == "720p" ? "main.resolution.note.720" : "main.resolution.note.1080"))
+                Text(model.isEco ? t("main.resolution.note.eco", model.effectiveOutput, model.ecoRender ?? "?")
+                    : t(model.resolution == "720p" ? "main.resolution.note.720" : "main.resolution.note.1080"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(t("main.profile.note", ScriptProfile.name, model.scriptValues.count))
+                Text(t("main.profile.note", ScriptProfile.title(model.profile), model.scriptValues.count))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
+    /// Max (zverdvd) or Pro (zverdvd_eco), with the description of the one chosen under it: Max until the other is
+    /// chosen, on every Mac. One with 16 GB or less is told of Pro; nothing is switched for it.
+    @ViewBuilder
+    private func profileChoice(_ t: Loc) -> some View {
+        Picker(t("main.profile"), selection: Binding(get: { model.profile }, set: { model.settings.profile = $0 })) {
+            ForEach(ScriptProfile.names, id: \.self) { Text(ScriptProfile.title($0)).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 300)
+        .help(t("main.profile.help"))
+        Text(t(ScriptProfile.aboutKey(model.profile)))
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if !model.isEco, ScriptProfile.suggestsEco(memory: model.mac.memoryBytes) {
+            Text(t("main.profile.suggest", Int(model.mac.memoryBytes / 1_073_741_824)))
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     /// What the script sets by itself on this Mac: the profile's list (the file the script reads) and the
     /// script's rules, every switch with its value, to be seen. A test compares it with a dry run of the script.
     private func profileBox(_ t: Loc) -> some View {
-        GroupBox(t("main.profile.title", ScriptProfile.name, model.scriptValues.count)) {
+        GroupBox(t("main.profile.title", ScriptProfile.title(model.profile), model.scriptValues.count)) {
             ScrollView {
                 Text(model.scriptValues.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n"))
                     .font(.system(.caption2, design: .monospaced))
@@ -147,7 +177,7 @@ struct MainView: View {
                 GridRow {
                     Text(t("graphics.render"))
                     Picker("", selection: $model.settings.renderSize) {
-                        Text(t("graphics.render.title_default")).tag("")
+                        Text(model.ecoRender.map { t("graphics.output.script", $0) } ?? t("graphics.render.title_default")).tag("")
                         ForEach(model.renderOptions, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
@@ -272,6 +302,7 @@ struct MainView: View {
                                 .disabled(!model.canPlay)
                             Button(t("run.stop")) { model.stop() }.disabled(!model.running)
                         }
+                        Button(t("bench.button")) { benchmarkOpen = true }.disabled(model.running)
                         HStack {
                             Button(t("run.open_logs")) { model.openLogs() }
                             Button(t("run.copy_command")) { model.copyCommand() }

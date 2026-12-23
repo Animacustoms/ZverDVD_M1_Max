@@ -770,6 +770,38 @@ fn log_plane_layout(planes: u32, plane: *const Plane) {
     }
 }
 
+/// mac (`VICTORY_HDR=1`): which of the `found` planes is the title's HDR10
+/// scene, by the colour space of each ([`plane_layout`]). `None` without a
+/// question to the title's memory while HDR is off. Said once when it is
+/// found, and once if the title was told HDR is on and `LATE` frames went by
+/// with no such plane (the picture is then shown converted, as an SDR one).
+/// From Florida Driving Sim ab50149 (`crates/fds-gpu/src/queue.rs`); the
+/// second line from WinMac 54821e1 (`crates/winmac-gpu/src/queue.rs`); both
+/// GPL-3.0-or-later.
+#[cfg(windows)]
+fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -> Option<usize> {
+    use std::sync::atomic::AtomicBool;
+    const LATE: u64 = 600;
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    static MISSED: AtomicBool = AtomicBool::new(false);
+    crate::hdr::display_info()?;
+    let read = |at: usize| {
+        let mut b = [0u8; 8];
+        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
+    };
+    let (step, words) = plane_layout(planes, plane as usize, read);
+    let spaces: Vec<u32> = words.iter().map(|w| w.unwrap_or(0)).collect();
+    let scene = crate::hdr::scene_plane(&spaces).filter(|&k| k < found);
+    if let Some(k) = scene {
+        if !SEEN.swap(true, Ordering::Relaxed) {
+            tracing::info!(frame, plane = k, planes, ?step, "VICTORY_HDR: the title's HDR10 plane (colour space 12) is there; it is shown as it is");
+        }
+    } else if frame >= LATE && !SEEN.load(Ordering::Relaxed) && !MISSED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(frame, planes, ?step, ?spaces, "VICTORY_HDR: the title was told HDR is on, but no plane it presents is HDR10; its picture is shown as SDR on the HDR layer");
+    }
+    scene
+}
+
 /// Logs what the title presents whenever it changes: each plane's
 /// resources as (width, height, host format) (#15: the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
@@ -955,7 +987,10 @@ extern "system" fn present(
     #[cfg(windows)]
     log_plane_layout(planes, plane_parameters);
     #[cfg(windows)]
-    let shown = shown_plane(&found);
+    // mac (`VICTORY_HDR=1`): with HDR on, the title's HDR10 plane, wherever it is.
+    let hdr_scene = hdr_scene_plane(frame, planes, plane_parameters, found.len());
+    #[cfg(windows)]
+    let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
     #[cfg(windows)]
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
@@ -971,7 +1006,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        crate::metal::queue::present(frame, size, texture, hdr_scene.is_some(), overlay);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {

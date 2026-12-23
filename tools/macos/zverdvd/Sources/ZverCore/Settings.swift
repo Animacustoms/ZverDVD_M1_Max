@@ -10,8 +10,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var language: String = Lang.enGB.rawValue
     /// series-s (the scripts' default, not passed) or series-x (VICTORY_CONSOLE=series-x).
     public var console: String = "series-s"
-    /// forjavi-play.sh's profile. There is one, zverdvd (since 0.3, 22 December 2026: before it one of four
-    /// could be chosen); the field stays so that older settings still load, and what they chose is not kept.
+    /// forjavi-play.sh's profile: zverdvd unless zverdvd_eco is chosen. (Before 0.3, 22 December 2026, it was one
+    /// of four others: settings with one of those load, and get zverdvd.)
     public var profile: String = ScriptProfile.name
     /// VICTORY_OUTPUT; empty: the script's profile's.
     public var output: String = ""
@@ -49,6 +49,9 @@ public struct Settings: Codable, Equatable, Sendable {
     /// The DualSense switch: the pad's and the controls' switches the script's profiles leave to the user
     /// (`EnvBuilder.dualSense`).
     public var dualSense: Bool = false
+    /// The HDR switch, as chosen: kept while the screen there is now is no HDR one, and not passed then
+    /// (`EnvBuilder.build`).
+    public var hdr: Bool = false
     /// Whether "Advanced" is open on the main screen.
     public var advancedOpen: Bool = false
     /// 3 since the launcher sets no switch of its own by default (0.2.0, 21 December 2026: the script's
@@ -66,8 +69,9 @@ public struct Settings: Codable, Equatable, Sendable {
         repoRoot = try c.decodeIfPresent(String.self, forKey: .repoRoot) ?? d.repoRoot
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? d.language
         console = try c.decodeIfPresent(String.self, forKey: .console) ?? d.console
-        // (One profile: whichever of the four an older launcher saved, it is zverdvd now.)
-        profile = d.profile
+        // (Whichever of the four of before 0.3 an older launcher saved, it is zverdvd now.)
+        let saved = try c.decodeIfPresent(String.self, forKey: .profile) ?? d.profile
+        profile = ScriptProfile.names.contains(saved) ? saved : d.profile
         output = try c.decodeIfPresent(String.self, forKey: .output) ?? d.output
         uiSize = try c.decodeIfPresent(String.self, forKey: .uiSize) ?? d.uiSize
         renderSize = try c.decodeIfPresent(String.self, forKey: .renderSize) ?? d.renderSize
@@ -92,6 +96,7 @@ public struct Settings: Codable, Equatable, Sendable {
         // The slider owns the time step now; an older launcher kept it among the flags.
         flags.removeValue(forKey: "VICTORY_TIME_STEP_MAX")
         dualSense = try c.decodeIfPresent(Bool.self, forKey: .dualSense) ?? d.dualSense
+        hdr = try c.decodeIfPresent(Bool.self, forKey: .hdr) ?? d.hdr
         advancedOpen = try c.decodeIfPresent(Bool.self, forKey: .advancedOpen) ?? d.advancedOpen
         // Before version 3 the launcher carried the set itself (the preset's switches, the output, the mip
         // drop): those values would now override the script's profile with an older set. They go; the paths,
@@ -195,7 +200,8 @@ public enum EnvBuilder {
     }
 
     /// - prefix: the Wine prefix the run uses (`prefix(of:repo:)`), to name paths inside it by drive C.
-    public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool) -> [(String, String)] {
+    /// - hdrScreen: whether the screen the game opens on is an HDR one (`HDRScreen`); without it HDR is not passed.
+    public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool, hdrScreen: Bool = false) -> [(String, String)] {
         var env: [String: String] = [:]
         for (k, v) in s.flags where k != "VICTORY_TIME_STEP_MAX" {
             env[k] = numeric.contains(k) ? EnvNumber.normalize(v) : v
@@ -204,6 +210,7 @@ public enum EnvBuilder {
         if s.dualSense {
             for (k, v) in dualSense where env[k] == nil { env[k] = v }
         }
+        if s.hdr, hdrScreen, env["VICTORY_HDR"] == nil { env["VICTORY_HDR"] = "1" }
         // The size of the output and of the interface's layout: both always named, never left to a default
         // of the scripts (1920x1080 where nothing is chosen, the profile's own; a size set by hand in Advanced
         // through the flags wins).

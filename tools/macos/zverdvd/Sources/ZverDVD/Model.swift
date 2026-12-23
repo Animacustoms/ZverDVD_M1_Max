@@ -26,10 +26,25 @@ final class LauncherModel {
     var catalog: Catalog?
     var catalogURL: URL?
     var catalogError: String?
-    /// The profile's list (tools/macos/profile-zverdvd.txt), which the launch script reads too.
-    var script: ScriptProfile?
+    /// The profiles of the checkout by name, from the lists the launch script reads too
+    /// (tools/macos/profile-zverdvd.txt and profile-zverdvd_eco.txt).
+    var scripts: [String: ScriptProfile] = [:]
+    /// The profile a run gets: the one chosen, or zverdvd where the checkout has no zverdvd_eco (the window shows
+    /// this one, so what is shown is what runs).
+    var profile: String { settings.profile == ScriptProfile.ecoName && hasEco ? ScriptProfile.ecoName : ScriptProfile.name }
+    var hasEco: Bool { scripts[ScriptProfile.ecoName] != nil }
+    var isEco: Bool { profile == ScriptProfile.ecoName }
+    var script: ScriptProfile? { scripts[profile] }
+    /// The Mac's screens as they are now: looked at again whenever one is connected, taken away or changed, and before
+    /// a run.
+    var screens: [HDRScreen] = []
+    @ObservationIgnored var lookAtScreens: () -> [HDRScreen] = {
+        NSScreen.screens.map { HDRScreen(frame: $0.frame, potential: $0.maximumPotentialExtendedDynamicRangeColorComponentValue) }
+    }
+    @ObservationIgnored private var screensChanged: NSObjectProtocol?
     var running = false
     var output: [String] = []
+    @ObservationIgnored private(set) lazy var benchmark = BenchmarkRun(model: self)
     var lastExit: String?
     var snapshotMode = false
 
@@ -50,6 +65,11 @@ final class LauncherModel {
         if !snapshot, !settings.repoRoot.isEmpty, !ScriptProfile.isCheckout(settings.repoRoot) { settings.repoRoot = "" }
         if settings.repoRoot.isEmpty, let found = LauncherModel.findRepo() { settings.repoRoot = found }
         reloadCatalog()
+        screens = lookAtScreens()
+        screensChanged = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.screens = self.lookAtScreens()
+        }
         if Settings.load() == nil || snapshot, let catalog, settings.flags.isEmpty {
             apply(preset: "recommended", catalog: catalog)
         }
@@ -127,7 +147,10 @@ final class LauncherModel {
     var saves: Int? { DataFolder.saves(in: dataFolder) }
 
     func reloadCatalog() {
-        script = repo.isEmpty ? nil : ScriptProfile.load(from: URL(fileURLWithPath: inRepo(ScriptProfile.listPath)))
+        scripts = [:]
+        if !repo.isEmpty {
+            for name in ScriptProfile.names { scripts[name] = ScriptProfile.load(name, root: repo) }
+        }
         let candidates = [repo.isEmpty ? nil : inRepo("tools/macos/zverdvd/flags.json"),
                           Bundle.main.url(forResource: "flags", withExtension: "json")?.path].compactMap { $0 }
         for path in candidates where FileManager.default.fileExists(atPath: path) {
@@ -149,7 +172,8 @@ final class LauncherModel {
     /// and the script's rules (empty without a repository). What Advanced shows; a test compares it with a dry
     /// run of the script.
     var scriptValues: [String: String] {
-        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console) ?? [:]
+        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console,
+                            output: settings.output.isEmpty ? nil : settings.output) ?? [:]
     }
 
     func profileSetsIt(_ f: Catalog.Flag) -> Bool {
@@ -283,6 +307,13 @@ final class LauncherModel {
         }
     }
 
+    /// The render size zverdvd_eco gives for the output chosen (its VICTORY_FFX_SCALE of each side), to be seen.
+    var ecoRender: String? {
+        guard isEco, let share = scriptValues["VICTORY_FFX_SCALE"], let output = Self.size(effectiveOutput),
+              let (w, h) = ScriptProfile.render(output: output, share: share) else { return nil }
+        return "\(w)x\(h)"
+    }
+
     static func size(_ s: String) -> (Int, Int)? {
         let parts = s.lowercased().split(separator: "x")
         guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
@@ -315,14 +346,29 @@ final class LauncherModel {
     /// The variables the launcher gives the script, sorted, as the terminal runs set them.
     var environment: [(String, String)] {
         EnvBuilder.build(settings, prefix: prefix, numeric: catalog?.numericNames ?? [],
-                         renderSizeOK: renderOptions.contains(settings.renderSize))
+                         renderSizeOK: renderOptions.contains(settings.renderSize), hdrScreen: hasHDR && hdrScreen)
+    }
+
+    /// Whether the checkout's game knows HDR at all (an older one would take no notice of the switch).
+    var hasHDR: Bool { !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
+
+    /// Whether the screen the game opens on is an HDR one.
+    var hdrScreen: Bool {
+        // (Only what the launcher passes: a VICTORY_ variable of its own environment does not reach the game.)
+        HDRScreen.ofTheGame(screens, secondary: settings.flags["VICTORY_WINDOW_SECONDARY"])?.isHDR ?? false
+    }
+
+    /// The switch as shown: off where the screen is no HDR one, whatever was chosen; the choice stays.
+    var hdr: Bool {
+        get { hdrScreen && settings.hdr }
+        set { if hdrScreen { settings.hdr = newValue } }
     }
 
     var exeWine: String { settings.exePath.isEmpty ? "" : Wine.path(settings.exePath, prefix: prefix) }
 
     /// The command for a terminal in the repository root, in the form the A/B runs are started with.
     var command: String {
-        EnvBuilder.command(environment, profile: ScriptProfile.name, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
+        EnvBuilder.command(environment, profile: profile, exe: exeWine.isEmpty ? t("command.exe_placeholder") : exeWine)
     }
 
     // MARK: - Checks
@@ -378,7 +424,7 @@ final class LauncherModel {
     func otherRun() -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "victory\\.exe run |wine-cx/.*bin/wineserver"]
+        p.arguments = ["-f", #"victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|/target/[^/]*\.app/.*bin/wineserver"#]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
@@ -428,13 +474,19 @@ final class LauncherModel {
 
     func play() {
         guard canPlay else { return }
+        screens = lookAtScreens()
+        start(environment, shown: command)
+    }
+
+    /// Starts the launch script with these variables. `done`: its exit code, when it has ended.
+    func start(_ variables: [(String, String)], shown: String, done: ((Int) -> Void)? = nil) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptPath, ScriptProfile.name, exeWine]
+        p.arguments = [scriptPath, profile, exeWine]
         p.currentDirectoryURL = URL(fileURLWithPath: repo)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-        for (k, v) in environment { env[k] = v }
+        for (k, v) in variables { env[k] = v }
         // Always the prefix the window shows: a WINEPREFIX of the launcher's own environment (the app started
         // from a terminal) would else reach the scripts while the window showed another prefix's saves.
         env["WINEPREFIX"] = prefix
@@ -442,7 +494,7 @@ final class LauncherModel {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        output = ["$ " + command]
+        output = ["$ " + shown]
         lastExit = nil
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
@@ -458,6 +510,7 @@ final class LauncherModel {
                 self.process = nil
                 self.lastExit = self.t("run.exit", Int(proc.terminationStatus))
                 self.append("\n[exit \(proc.terminationStatus)]\n")
+                done?(Int(proc.terminationStatus))
             }
         }
         do {
@@ -466,6 +519,7 @@ final class LauncherModel {
             running = true
         } catch {
             output.append(t("run.failed", "\(error)"))
+            done?(-1)
         }
     }
 
@@ -478,7 +532,9 @@ final class LauncherModel {
     }
 
     /// Stops the run: tells the prefix's Wine server to end (that ends victory.exe and the game), then the script.
+    /// Only a run of this window's own: with none going on there is nothing here to stop.
     func stop() {
+        guard let process, process.isRunning else { return }
         let server = inRepo("target/wine-cx/bin/wineserver")
         if FileManager.default.isExecutableFile(atPath: server) {
             let k = Process()
@@ -489,7 +545,7 @@ final class LauncherModel {
             k.environment = env
             try? k.run()
         }
-        process?.terminate()
+        process.terminate()
         append("\n[wineserver -k: \(prefix)]\n")
     }
 

@@ -96,11 +96,17 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+/// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
+#[cfg(windows)]
+mod hairtables;
 mod hold;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
+/// mac (`VICTORY_HDR=1`, off by default): HDR10 output, its first part
+/// (from Florida Driving Sim ab50149).
+pub mod hdr;
 pub mod list;
 /// mac (`VICTORY_XMEM_STATS=1`, off by default; log only): where the time
 /// of the title's page mappings goes.

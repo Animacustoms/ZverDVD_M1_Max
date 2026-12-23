@@ -4,6 +4,39 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Picture fixes to try (22 December 2026)
+
+All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.
+
+- **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
+- **New:** `VICTORY_HAIR_TABLES=1`: hair that flashes in another colour when characters come and go. The colour rows are read when their copy is recorded, not when the GPU makes it. From vodka-macos 31c12b6, 2d2073b and 67ab19f (GPL-3.0).
+- **New:** `VICTORY_D16S8_BIAS=1`: the depth bias of surfaces drawn into the console's 16-bit depth with stencil counts in that format's steps. From larp-macos 5866f17d (GPL-3.0-or-later). Whether the game has such draws is what the log will say.
+- **New:** `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150`: out of doors by day, what the sun does not reach gets the sky's light and is no longer near black. A room with a large window in view gets it too. From larp-macos 53ccf413 (GPL-3.0-or-later).
+
+## Fewer people and vehicles (22 December 2026)
+
+- **New, off by default, not seen in the game yet and not measured:** `VICTORY_CROWD_DENSITY=0.5` and `VICTORY_TRAFFIC_DENSITY=0.5` leave half of the game's own crowd and traffic, for Macs whose processor is what holds the frame. Each works alone, from 0 to 1. `zverdvd_eco` (**Pro** in the app) sets both; `zverdvd` (**Max**) keeps the game's own, so the performance test's scene is fuller there and the two profiles' figures are not of one scene. From WinMac 769f306 (GPL-3.0-or-later).
+
+## HDR10 (22 December 2026)
+
+- **New, off by default, not seen in the game yet:** `VICTORY_HDR=1`, in the ZverDVD app the **HDR** switch beside the picture's size. On an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
+- **The display decides, not the Mac:** the one the game opens on. On a display without HDR the switch is inactive and says so, and the game itself stays in SDR if the switch reaches it all the same. The choice is kept.
+- Not together with frame generation. Without the switch the picture is the same byte for byte.
+
+## A performance test in the ZverDVD app (22 December 2026)
+
+- **New:** **Performance test…** in the launcher. The game plays one scene by itself (on foot, the city, a fight, the highway), closes, and the window shows the average frame rate, the best and the worst 5 seconds, the 1% low (about) and the rate of each part, with a button to copy them (no names or paths in the text).
+- **It needs a save from the open world**, the latest one, on foot. It runs on a copy of your data folder, which is removed afterwards; your saves are not changed.
+- **The first run builds the shaders** (a black screen, stutter, drawing errors): run it a second time. The window marks a first run's numbers as such.
+- The scene is the scenario of `VICTORY_RUSH=1`, from vodka-macos (GPL-3.0-or-later). Not yet run from the button in the game.
+
+## A second profile, `zverdvd_eco` (22 December 2026)
+
+- **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output and 640x360 for 720p, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
+- **`zverdvd` is not changed:** a dry run gives the same environment as before.
+- **`VICTORY_METAL_BUF_HEAP_MB=<32-256>`** (from WinMac, GPL-3.0): the size of the Metal heaps shared buffers are made in, 256 MiB without it, as before. `zverdvd_eco` sets 64; not measured.
+- **In the ZverDVD app** the profile is chosen on the main screen, by Apple's chips: **Max** (`zverdvd`) or **Pro** (`zverdvd_eco`), each with its description. Max is the default on every Mac; one with 16 GB or less is told that Pro is there, and nothing is switched for you.
+
 ## One profile, `zverdvd`, and a cleaner tree (22 December 2026)
 
 - **One profile.** `tools/macos/forjavi-play.sh zverdvd '<the game>'` is the way to run. Its switches are one flat list, `tools/macos/profile-zverdvd.txt` (143 lines, a switch a line with its value), which the launch script, the launcher and their tests all read. The four profiles of before (`recomendado`, `balanceado`, `baja`, `ultra-calidad`) and `tools/macos/play-main-mac.sh` are gone; the old names are refused with a line that says so. A switch you set yourself still wins over the list's line.

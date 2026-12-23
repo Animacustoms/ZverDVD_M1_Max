@@ -85,6 +85,12 @@ struct MainWithFlags: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Drawing pictures (--snapshot) must not take the keyboard from whoever is at the Mac: what they typed
+        // went into the window's first field.
+        guard Snapshot.folder == nil else {
+            NSApp.setActivationPolicy(.prohibited)
+            return
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -134,8 +140,75 @@ enum Snapshot {
         model.set("VICTORY_METAL_BUDGET_GB", "14,4")
         render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_step-0.1_series-x.png")
         written.append("main_ru_step-0.1_series-x")
+        // The second profile chosen, with what Copy the command gives for it.
+        var plain = ZverCore.Settings()
+        plain.repoRoot = model.settings.repoRoot
+        model.settings = plain
+        model.settings.profile = ScriptProfile.ecoName
+        for lang in Lang.allCases {
+            model.settings.language = lang.rawValue
+            render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_pro.png")
+            written.append("main_\(lang.rawValue)_pro")
+        }
+        model.settings.language = Lang.ru.rawValue
+        model.resolution = "720p"
+        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_pro_720p.png")
+        written.append("main_ru_pro_720p")
+        model.resolution = "1080p"
+        try? (model.command + "\n").write(toFile: dir + "/command-pro.txt", atomically: true, encoding: .utf8)
+        // The HDR switch on, and as it stands on a screen without HDR.
+        model.settings.profile = ScriptProfile.name
+        model.settings.hdr = true
+        for (name, potential) in [("hdr", 16.0), ("no-hdr", 2.0)] {
+            model.screens = [HDRScreen(frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), potential: potential)]
+            for lang in Lang.allCases {
+                model.settings.language = lang.rawValue
+                render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_\(name).png")
+                written.append("main_\(lang.rawValue)_\(name)")
+            }
+        }
+        model.settings.hdr = false
+        written += benchmark(model: model, into: dir)
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)
+    }
+
+    /// The performance test's screens. `--snapshot-bench <log>`: the numbers are those of this finished run's log;
+    /// without it the two screens with numbers are not drawn.
+    @MainActor
+    static func benchmark(model: LauncherModel, into dir: String) -> [String] {
+        let run = model.benchmark
+        model.settings.profile = ScriptProfile.name
+        let ready = BenchmarkRun.Ready(plan: .init(bytes: 3_400_000, clones: true, free: 100 << 30), save: Date(timeIntervalSince1970: 1_797_908_279))
+        var log = BenchmarkLog()
+        if let file = argument("--snapshot-bench"), let data = FileManager.default.contents(atPath: file) {
+            for line in data.split(separator: 0x0a) { log.read(String(decoding: line, as: UTF8.self)) }
+        }
+        var written: [String] = []
+        for lang in Lang.allCases {
+            model.settings.language = lang.rawValue
+            func draw(_ name: String) {
+                render(BenchmarkView(run: run), to: dir + "/bench-\(name)_\(lang.rawValue).png")
+                written.append("bench-\(name)_\(lang.rawValue)")
+            }
+            run.pretend(.before, ready: ready)
+            draw("before")
+            run.pretend(.before, ready: .init(blocked: model.t("bench.blocked.no_save")))
+            draw("no-save")
+            run.pretend(.running(model.t("bench.now.running", 64, 150)), ready: ready)
+            draw("running")
+            run.show(.failure(.notStarted))
+            draw("not-started")
+            guard var r = log.result else { continue }
+            run.show(.success(r))
+            draw("after")
+            r.firstRun = true
+            run.show(.success(r))
+            draw("first-run")
+            try? BenchmarkReport.text(r, mac: run.macInfo, profile: "Max", version: run.version, own: 0, model.t)
+                .write(toFile: dir + "/bench-text_\(lang.rawValue).txt", atomically: true, encoding: .utf8)
+        }
+        return written
     }
 
     @MainActor

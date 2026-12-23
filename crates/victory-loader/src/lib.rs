@@ -34,6 +34,9 @@ pub mod pool_watch;
 /// mac (`VICTORY_PAUSE_WATCH=1`, off by default; log only): the title's
 /// pauses of the world, one line each.
 pub mod pause_watch;
+/// mac (`VICTORY_CROWD_DENSITY`, `VICTORY_TRAFFIC_DENSITY`, off by default):
+/// the title's crowd and traffic thinned out (from WinMac).
+pub mod population;
 pub mod probe_guard;
 pub mod ps5_rumble;
 pub mod srl_slice;

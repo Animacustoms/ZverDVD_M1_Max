@@ -44,6 +44,7 @@ pub(crate) mod mesh;
 mod quad_swap;
 mod thread_counts;
 mod together;
+mod water;
 pub(crate) mod uav_order;
 mod wide;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
@@ -10264,6 +10265,7 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let mut ray_kept = None; // mac (`water`)
         let r = if sample {
             let ss = self
                 .descriptors
@@ -10602,6 +10604,9 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if kind == 2 && !uav && !*d16 {
+                ray_kept = self.water_ray_kept(inst.machine.offset, src, &args);
+            }
             self.s.op(
                 c,
                 "textureLoad.f32",
@@ -10622,6 +10627,7 @@ impl<'a> Lower<'a> {
         let mut xs = Vec::new();
         for ch in channels {
             let x = self.s.m.extract(c, r, ch);
+            let x = self.kept_or_black(ray_kept, x);
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.

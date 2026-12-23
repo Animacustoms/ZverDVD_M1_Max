@@ -41,7 +41,9 @@ tools/macos/forjavi-play.sh zverdvd 'Z:\Users\<your user>\Games\<title>\<executa
 
 The path is the executable as Wine sees it: `Z:` followed by your Mac path, with backslashes.
 
-There is one profile, `zverdvd`: its switches are the lines of `tools/macos/profile-zverdvd.txt`, and a switch you set yourself before the command wins over its line. It is made for a pad; for the keyboard with the mouse set `VICTORY_MOUSE=1`. The output is 1080p; for 720p set `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`.
+The main profile is `zverdvd`: its switches are the lines of `tools/macos/profile-zverdvd.txt`, and a switch you set yourself before the command wins over its line. It is made for a pad; for the keyboard with the mouse set `VICTORY_MOUSE=1`. The output is 1080p; for 720p set `VICTORY_OUTPUT=1280x720 VICTORY_UI_SIZE=1280x720`.
+
+`zverdvd_eco` in its place is for Macs with 16 GB and for chips that are not a Max: the same switches with the few lines of `tools/macos/profile-zverdvd_eco.txt` over them. It draws less (detailed models of the world to 0.7 of the distance, a render of 1024x576 for the 1080p output and 640x360 for 720p) and holds less memory. It has not been run on a Mac with 16 GB: whether the title fits there, and how fast it is, is not known.
 
 **The first launch** sits on a black or very slow screen for several minutes while shaders are translated. Later launches use the cache.
 

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 40;
+pub(crate) const ABI: u64 = 43;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -78,6 +78,10 @@ pub(crate) enum Call {
     /// `VICTORY_METAL_PULL_REPEATS`'s counts ([`PullRepeats`]; ABI 40).
     #[cfg(test)]
     PullRepeats = 36,
+    /// mac (`VICTORY_HDR=1`; ABI 42): what the display can show above SDR white.
+    HdrDisplay = 37,
+    #[cfg(test)]
+    HdrTest = 38,
 }
 
 /// `pr_test`: what `VICTORY_METAL_PULL_REPEATS` counted since the start.
@@ -102,6 +106,44 @@ pub(crate) struct PullRepeats {
     pub(crate) idle_passes: u64,
     pub(crate) unplaced: u64,
     pub(crate) check: [[u64; 4]; 8],
+}
+
+/// `hdr_display` (`VICTORY_HDR=1`; from Florida Driving Sim ab50149,
+/// GPL-3.0-or-later): whether a screen has room above SDR white, the most
+/// it can show in nits, and the nits SDR white is to be shown at.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdrDisplay {
+    pub(crate) on: u32,
+    pub(crate) max_nits: f32,
+    pub(crate) paper_white: f32,
+}
+
+/// `hdr_test` (tests; `VICTORY_HDR`). `op` 0: the passes of a PQ layer
+/// against the same sums done on the CPU, as the largest difference of a
+/// channel of 1,023: `scene`, the title's HDR10 plane; `sdr`, an SDR
+/// picture; `ui`, the interface over the HDR10 plane; `one`, one pass
+/// against two; `white`, the code of SDR white. `op` 1: which of `n` screens
+/// `frames` (x, y, width, height each) the window opens on by `secondary`
+/// (`at`, -1: none). `op` 2: the nits said for a screen's room.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HdrTestArgs {
+    pub(crate) op: u64,
+    pub(crate) ok: u64,
+    pub(crate) scene: u64,
+    pub(crate) sdr: u64,
+    pub(crate) ui: u64,
+    pub(crate) one: u64,
+    pub(crate) white: u64,
+    pub(crate) n: u64,
+    pub(crate) at: i64,
+    pub(crate) frames: [f64; 16],
+    pub(crate) most: f64,
+    pub(crate) now: f64,
+    pub(crate) nits: f64,
+    pub(crate) secondary: [u8; 32],
 }
 
 /// `present_test` (tests; `VICTORY_METAL_PRESENT_ONE_PASS`,
@@ -547,6 +589,8 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
+    /// 1: a layer in PQ (`crate::hdr`: the title was told HDR is on).
+    pub(crate) hdr: u64,
     pub(crate) err: [u8; 128],
 }
 
@@ -564,6 +608,8 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// 1: `texture` is the title's HDR10 plane (`crate::hdr`).
+    pub(crate) pq: u64,
 }
 
 #[repr(C)]
@@ -935,6 +981,16 @@ impl Bridge {
         // SAFETY: the entry's struct, which it writes.
         unsafe { self.call(Call::PullRepeats, &mut count) };
         count
+    }
+
+    /// mac (`VICTORY_HDR=1`): what the display can show above SDR white
+    /// (asked of the screens once, on the main thread; nothing asked and
+    /// `on` 0 without the switch).
+    pub(crate) fn hdr_display(&self) -> HdrDisplay {
+        let mut display = HdrDisplay::default();
+        // SAFETY: the entry's struct, which it writes.
+        unsafe { self.call(Call::HdrDisplay, &mut display) };
+        display
     }
 
     /// [`BarrierFreeCount`] as it stands.

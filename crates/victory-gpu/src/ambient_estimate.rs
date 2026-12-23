@@ -214,6 +214,25 @@ fn floor_share() -> f32 {
     *SET.get_or_init(|| set::floor(var("VICTORY_AMBIENT_FLOOR").as_deref()))
 }
 
+/// The open sky's light (`VICTORY_AMBIENT_OPEN`, `crate::ambient_set::open`;
+/// mac: only the Metal backend's passes have it). `None` unless asked for:
+/// then the passes are as without it. Read once.
+fn open_sky() -> Option<[f32; 5]> {
+    static SET: OnceLock<Option<[f32; 5]>> = OnceLock::new();
+    *SET.get_or_init(|| crate::ambient_set::open(var("VICTORY_AMBIENT_OPEN").as_deref()))
+}
+
+/// What the measure of the open is given now, for a depth image of `size`.
+fn open_bytes(open: [f32; 5], size: [u32; 2]) -> Vec<u8> {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let since = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map(|last| now.duration_since(last).as_secs_f32());
+    // (A first pass, or one after a pause, counts as a frame of 33 ms.)
+    let seconds = since.filter(|s| *s <= 1.0).unwrap_or(0.033);
+    let steps = crate::ambient_set::open_steps(seconds, open[4]);
+    set::open_constants(size, shade()[2], open, steps).into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
 /// The probe: how many frame lines each of its steps lasts
 /// (`VICTORY_AMBIENT_PROBE`, `set::probe`; `None`: no probe).
 fn probe() -> Option<u32> {
@@ -254,6 +273,25 @@ pub(crate) fn announce() {
                 "VICTORY_AMBIENT_REFLECT_FLOOR: no reflection holds less than this part of the light around \
                  the point seen there (the light the hold's cap is a part of); a darker one is replaced by it \
                  (nothing while the hold is off, VICTORY_AMBIENT_REFLECT=0)"
+            );
+        }
+    }
+    if let Some([gain, least, full, far, fall]) = open_sky() {
+        let follows = floor_share() > 0.0 && crate::ambient::light_settings().2.is_some();
+        if on() && crate::metal::on() && follows {
+            tracing::info!(
+                gain,
+                least,
+                full,
+                far,
+                fall,
+                "VICTORY_AMBIENT_OPEN: the open sky's light is added to the floor in the measure the picture \
+                 looks out into the open; the light line (every 5 s) says the measure"
+            );
+        } else {
+            tracing::warn!(
+                "VICTORY_AMBIENT_OPEN: NOT applied: it needs VICTORY_AMBIENT=estimate, VICTORY_GPU=metal, a \
+                 floor (VICTORY_AMBIENT_FLOOR above 0) and the sky followed (VICTORY_AMBIENT_SKY not off)"
             );
         }
     }
@@ -1051,6 +1089,10 @@ pub(crate) fn metal_raise(
     };
     let bytes = constants_bytes(&given);
     let dh = depth_view.map_or(0, |v| v.handle);
+    // (Ahead of the light's own passes: they and the reflections' hold read the floor it adds to.)
+    if let Some(open) = open_sky().filter(|_| dh != 0) {
+        stream.ambient(set::OPEN_PASS, 0, dh, 0, [1, 1, 1], &open_bytes(open, [lt.width, lt.height]));
+    }
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
         stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
         stream.ambient(3, 0, dh, 0, [set::PX / 8, set::PY / 2, 1], &bytes);

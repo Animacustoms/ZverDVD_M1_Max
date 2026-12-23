@@ -2,9 +2,9 @@
  "version": 3,
  "updated": "2026-12-22",
  "provisional_note": {
-  "ru": "Каталог для v0.3.3. Набор ключей задаёт профиль zverdvd — один плоский список tools/macos/profile-zverdvd.txt, который читают и скрипт запуска, и лаунчер (набор 22 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
-  "pt-BR": "Catálogo da v0.3.3. O conjunto de opções é o perfil zverdvd — uma lista única, tools/macos/profile-zverdvd.txt, lida pelo script de execução e pelo launcher (conjunto de 22 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
-  "en-GB": "Catalogue for v0.3.3. The set of switches is the zverdvd profile: one flat list, tools/macos/profile-zverdvd.txt, which the launch script and the launcher both read (the set of 22 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
+  "ru": "Каталог для v0.3.3. Набор ключей задаёт выбранный профиль, Max или Pro, — плоский список, который читают и скрипт запуска, и лаунчер (набор 22 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.3.3. O conjunto de opções é o perfil escolhido, Max ou Pro — uma lista lida pelo script de execução e pelo launcher (conjunto de 22 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.3.3. The set of switches is the profile chosen, Max or Pro: a flat list which the launch script and the launcher both read (the set of 22 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {
@@ -572,9 +572,9 @@
      "flag": "VICTORY_HALVES_WALK",
      "is": "1",
      "why": {
-      "ru": "без HALVES_WALK ничего не делает (он стоит в профиле zverdvd)",
-      "pt-BR": "sem HALVES_WALK não faz nada (está no perfil zverdvd)",
-      "en-GB": "does nothing without HALVES_WALK (the zverdvd profile sets it)"
+      "ru": "без HALVES_WALK ничего не делает (он стоит в профиле Max)",
+      "pt-BR": "sem HALVES_WALK não faz nada (está no perfil Max)",
+      "en-GB": "does nothing without HALVES_WALK (the Max profile sets it)"
      }
     }
    ],
@@ -615,7 +615,7 @@
    "status": "unproven",
    "ru": {
     "title": "Обход половин",
-    "what": "Обход половин (wave64 в две половины). Стоит в профиле zverdvd.",
+    "what": "Обход половин (wave64 в две половины). Стоит в профиле Max.",
     "gives": "Нужен для HALVES_GROUP_SKIP.",
     "not_gives": "Отдельно не измерялся.",
     "risks": "Смена — холодный кэш.",
@@ -623,7 +623,7 @@
    },
    "pt-BR": {
     "title": "Travessia das metades",
-    "what": "A travessia das metades (wave64 em duas metades). Está no perfil zverdvd.",
+    "what": "A travessia das metades (wave64 em duas metades). Está no perfil Max.",
     "gives": "Necessária para HALVES_GROUP_SKIP.",
     "not_gives": "Não medida sozinha.",
     "risks": "Mudar significa cache frio.",
@@ -631,7 +631,7 @@
    },
    "en-GB": {
     "title": "Halves walk",
-    "what": "The halves walk (wave64 in two halves). In the zverdvd profile.",
+    "what": "The halves walk (wave64 in two halves). In the Max profile.",
     "gives": "Needed by HALVES_GROUP_SKIP.",
     "not_gives": "Not measured on its own.",
     "risks": "Changing it means a cold cache.",
@@ -649,7 +649,7 @@
    "status": "proven",
    "ru": {
     "title": "Обход всей волной",
-    "what": "Обход всей волной; исправляет блоки в дальних отражениях и воде. Стоит в профиле zverdvd.",
+    "what": "Обход всей волной; исправляет блоки в дальних отражениях и воде. Стоит в профиле Max.",
     "gives": "Корректная картинка.",
     "not_gives": "Легенда: =0 быстрее (62,60 против 75,60), но с артефактами — не годится.",
     "risks": "=0 даёт блоки в отражениях.",
@@ -657,7 +657,7 @@
    },
    "pt-BR": {
     "title": "Travessia com a wave inteira",
-    "what": "A travessia com a wave inteira; corrige blocos em reflexos distantes e na água. Está no perfil zverdvd.",
+    "what": "A travessia com a wave inteira; corrige blocos em reflexos distantes e na água. Está no perfil Max.",
     "gives": "Imagem correta.",
     "not_gives": "Legenda: =0 é mais rápido (62,60 contra 75,60), mas com artefatos — não serve.",
     "risks": "=0 dá blocos nos reflexos.",
@@ -665,7 +665,7 @@
    },
    "en-GB": {
     "title": "Whole-wave walk",
-    "what": "The walk with the whole wave; fixes blocks in far reflections and water. In the zverdvd profile.",
+    "what": "The walk with the whole wave; fixes blocks in far reflections and water. In the Max profile.",
     "gives": "A correct picture.",
     "not_gives": "Legend: =0 is faster (62.60 against 75.60) but with artefacts — not usable.",
     "risks": "=0 gives blocks in reflections.",
@@ -1142,7 +1142,7 @@
    "status": "unproven",
    "ru": {
     "title": "Приоритет ожидаемых пайплайнов",
-    "what": "Пайплайны, которых ждёт отрисовка, делаются с THREAD_PRIORITY_HIGHEST. Стоит в профиле zverdvd.",
+    "what": "Пайплайны, которых ждёт отрисовка, делаются с THREAD_PRIORITY_HIGHEST. Стоит в профиле Max.",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Нет.",
@@ -1150,7 +1150,7 @@
    },
    "pt-BR": {
     "title": "Prioridade dos pipelines esperados",
-    "what": "Pipelines que um draw espera são feitos com THREAD_PRIORITY_HIGHEST. Está no perfil zverdvd.",
+    "what": "Pipelines que um draw espera são feitos com THREAD_PRIORITY_HIGHEST. Está no perfil Max.",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Nenhum.",
@@ -1158,7 +1158,7 @@
    },
    "en-GB": {
     "title": "Waited pipelines first",
-    "what": "Pipelines a draw waits for are made at THREAD_PRIORITY_HIGHEST. In the zverdvd profile.",
+    "what": "Pipelines a draw waits for are made at THREAD_PRIORITY_HIGHEST. In the Max profile.",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "None.",
@@ -1568,7 +1568,7 @@
    "group": "heap_sync",
    "ru": {
     "title": "Замки слотов кучи",
-    "what": "Слоты кучи дескрипторов под своими замками. В профиле zverdvd его нет (раньше ставили скрипты запуска).",
+    "what": "Слоты кучи дескрипторов под своими замками. В профиле Max его нет (раньше ставили скрипты запуска).",
     "gives": "Не измерено. heap_sync — 8–10 мс за кадр, крупнейшая статья CPU (A/B 11.12).",
     "not_gives": "—",
     "risks": "Гонки в куче: средний.",
@@ -1576,7 +1576,7 @@
    },
    "pt-BR": {
     "title": "Travas dos slots do heap",
-    "what": "Slots do heap de descritores com travas próprias. Fora do perfil zverdvd (antes os scripts de execução o definiam).",
+    "what": "Slots do heap de descritores com travas próprias. Fora do perfil Max (antes os scripts de execução o definiam).",
     "gives": "Não medido. heap_sync leva 8–10 ms por quadro, o maior item de CPU (A/B 11/12).",
     "not_gives": "—",
     "risks": "Corridas no heap: médio.",
@@ -1584,7 +1584,7 @@
    },
    "en-GB": {
     "title": "Heap slot locks",
-    "what": "Descriptor heap slots under their own locks. Not in the zverdvd profile (the launch scripts set it before).",
+    "what": "Descriptor heap slots under their own locks. Not in the Max profile (the launch scripts set it before).",
     "gives": "Not measured. heap_sync is 8–10 ms a frame, the largest CPU item (A/B 11 Dec).",
     "not_gives": "—",
     "risks": "Heap races: medium.",
@@ -1613,7 +1613,7 @@
    ],
    "ru": {
     "title": "Потоки синхронизации кучи",
-    "what": "Изменённые слоты прохода делаются на нескольких потоках. В профиле zverdvd его нет (раньше ставили скрипты запуска).",
+    "what": "Изменённые слоты прохода делаются на нескольких потоках. В профиле Max его нет (раньше ставили скрипты запуска).",
     "gives": "Не измерено; судить по heap_sync_ms.",
     "not_gives": "—",
     "risks": "Средний.",
@@ -1621,7 +1621,7 @@
    },
    "pt-BR": {
     "title": "Threads de sincronização do heap",
-    "what": "Os slots alterados de um pass são feitos em várias threads. Fora do perfil zverdvd (antes os scripts de execução o definiam).",
+    "what": "Os slots alterados de um pass são feitos em várias threads. Fora do perfil Max (antes os scripts de execução o definiam).",
     "gives": "Não medido; avalie por heap_sync_ms.",
     "not_gives": "—",
     "risks": "Médio.",
@@ -1629,7 +1629,7 @@
    },
    "en-GB": {
     "title": "Heap sync threads",
-    "what": "A pass's changed slots are done on several threads. Not in the zverdvd profile (the launch scripts set it before).",
+    "what": "A pass's changed slots are done on several threads. Not in the Max profile (the launch scripts set it before).",
     "gives": "Not measured; judge by heap_sync_ms.",
     "not_gives": "—",
     "risks": "Medium.",
@@ -1647,7 +1647,7 @@
    "group": "heap_sync",
    "ru": {
     "title": "Быстрая синхронизация кучи",
-    "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. В профиле zverdvd его нет (раньше ставили скрипты запуска).",
+    "what": "Heap sync пачками грязных страниц, CopyDescriptorsSimple через буфер, обновление слотов на месте. В профиле Max его нет (раньше ставили скрипты запуска).",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Средний.",
@@ -1655,7 +1655,7 @@
    },
    "pt-BR": {
     "title": "Sincronização rápida do heap",
-    "what": "Heap sync em lotes de páginas sujas, CopyDescriptorsSimple por um buffer, slots atualizados no lugar. Fora do perfil zverdvd (antes os scripts de execução o definiam).",
+    "what": "Heap sync em lotes de páginas sujas, CopyDescriptorsSimple por um buffer, slots atualizados no lugar. Fora do perfil Max (antes os scripts de execução o definiam).",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Médio.",
@@ -1663,7 +1663,7 @@
    },
    "en-GB": {
     "title": "Fast heap sync",
-    "what": "Heap sync in batches of dirty pages, CopyDescriptorsSimple through a buffer, slots updated in place. Not in the zverdvd profile (the launch scripts set it before).",
+    "what": "Heap sync in batches of dirty pages, CopyDescriptorsSimple through a buffer, slots updated in place. Not in the Max profile (the launch scripts set it before).",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "Medium.",
@@ -1705,27 +1705,27 @@
    ],
    "ru": {
     "title": "Представления в записи",
-    "what": "Представления записываются целиком в записи, без таблицы и её замка. Стоит в профиле zverdvd.",
+    "what": "Представления записываются целиком в записи, без таблицы и её замка. Стоит в профиле Max.",
     "gives": "Комментарий скрипта: M5 Pro 24 ГБ, тяжёлая сцена 91,6 → 45,9 мс (не наш Mac).",
     "not_gives": "На M1 Max не измерено.",
     "risks": "Низкий.",
-    "source": "profile-zverdvd.txt"
+    "source": "список профиля Max"
    },
    "pt-BR": {
     "title": "Views embutidas",
-    "what": "As views são gravadas inteiras nos registros, sem a tabela e a sua trava. Está no perfil zverdvd.",
+    "what": "As views são gravadas inteiras nos registros, sem a tabela e a sua trava. Está no perfil Max.",
     "gives": "Comentário do script: M5 Pro 24 GB, cena pesada 91,6 → 45,9 ms (não é o nosso Mac).",
     "not_gives": "Não medido no M1 Max.",
     "risks": "Baixo.",
-    "source": "profile-zverdvd.txt"
+    "source": "lista do perfil Max"
    },
    "en-GB": {
     "title": "Inline views",
-    "what": "Views are written whole into records, without the table and its lock. In the zverdvd profile.",
+    "what": "Views are written whole into records, without the table and its lock. In the Max profile.",
     "gives": "The script's comment: M5 Pro 24 GB, heavy scene 91.6 → 45.9 ms (not our Mac).",
     "not_gives": "Not measured on the M1 Max.",
     "risks": "Low.",
-    "source": "profile-zverdvd.txt"
+    "source": "the Max profile's list"
    }
   },
   {
@@ -1750,7 +1750,7 @@
    ],
    "ru": {
     "title": "Сон пропатченных ожиданий",
-    "what": "Пропатченные ожидания забора спят до записи вместо опроса. Стоит в профиле zverdvd.",
+    "what": "Пропатченные ожидания забора спят до записи вместо опроса. Стоит в профиле Max.",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Низкий.",
@@ -1758,7 +1758,7 @@
    },
    "pt-BR": {
     "title": "Esperas corrigidas dormem",
-    "what": "As esperas de fence corrigidas dormem até a escrita em vez de ficar consultando. Está no perfil zverdvd.",
+    "what": "As esperas de fence corrigidas dormem até a escrita em vez de ficar consultando. Está no perfil Max.",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Baixo.",
@@ -1766,7 +1766,7 @@
    },
    "en-GB": {
     "title": "Patched waits sleep",
-    "what": "Patched fence waits sleep until the write instead of polling. In the zverdvd profile.",
+    "what": "Patched fence waits sleep until the write instead of polling. In the Max profile.",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "Low.",
@@ -1879,7 +1879,7 @@
    "status": "unproven",
    "ru": {
     "title": "Высокий приоритет потоков моста",
-    "what": "Потоки отправки и завершения (и пул текстур) с THREAD_PRIORITY_HIGHEST. Стоит в профиле zverdvd.",
+    "what": "Потоки отправки и завершения (и пул текстур) с THREAD_PRIORITY_HIGHEST. Стоит в профиле Max.",
     "gives": "Не измерено; судить по submit.",
     "not_gives": "—",
     "risks": "Нет.",
@@ -1887,7 +1887,7 @@
    },
    "pt-BR": {
     "title": "Threads da ponte com prioridade alta",
-    "what": "As threads de submit e de conclusão (e o pool de texturas) com THREAD_PRIORITY_HIGHEST. Está no perfil zverdvd.",
+    "what": "As threads de submit e de conclusão (e o pool de texturas) com THREAD_PRIORITY_HIGHEST. Está no perfil Max.",
     "gives": "Não medido; avalie pelo submit.",
     "not_gives": "—",
     "risks": "Nenhum.",
@@ -1895,7 +1895,7 @@
    },
    "en-GB": {
     "title": "High-priority bridge threads",
-    "what": "Submit and completion threads (and the texture pool) at THREAD_PRIORITY_HIGHEST. In the zverdvd profile.",
+    "what": "Submit and completion threads (and the texture pool) at THREAD_PRIORITY_HIGHEST. In the Max profile.",
     "gives": "Not measured; judge by submit.",
     "not_gives": "—",
     "risks": "None.",
@@ -1924,7 +1924,7 @@
    ],
    "ru": {
     "title": "Фоновая резидентность",
-    "what": "Новые выделения вносятся в набор резидентности фоновым потоком через ~2 мс. Стоит в профиле zverdvd.",
+    "what": "Новые выделения вносятся в набор резидентности фоновым потоком через ~2 мс. Стоит в профиле Max.",
     "gives": "Ожидается меньше submit в смене сцены. На M1 Max не измерено.",
     "not_gives": "—",
     "risks": "Гонка резидентности даёт именно page fault (code 3): подозреваемый.",
@@ -1932,7 +1932,7 @@
    },
    "pt-BR": {
     "title": "Residência em segundo plano",
-    "what": "Novas alocações entram no conjunto de residência por uma thread de fundo após ~2 ms. Está no perfil zverdvd.",
+    "what": "Novas alocações entram no conjunto de residência por uma thread de fundo após ~2 ms. Está no perfil Max.",
     "gives": "Esperado: menos submit nas trocas de cena. Não medido no M1 Max.",
     "not_gives": "—",
     "risks": "Uma corrida de residência dá justamente page fault (code 3): suspeito.",
@@ -1940,7 +1940,7 @@
    },
    "en-GB": {
     "title": "Background residency",
-    "what": "New allocations join the residency set from a background thread after ~2 ms. In the zverdvd profile.",
+    "what": "New allocations join the residency set from a background thread after ~2 ms. In the Max profile.",
     "gives": "Expected: less submit time on scene changes. Not measured on the M1 Max.",
     "not_gives": "—",
     "risks": "A residency race gives exactly a page fault (code 3): a suspect.",
@@ -2101,7 +2101,7 @@
    ],
    "ru": {
     "title": "Свои энкодеры для пайплайнов",
-    "what": "Пайплайны (fnv) из списка получают свой параллельный энкодер в серийном режиме. Стоит в профиле zverdvd.",
+    "what": "Пайплайны (fnv) из списка получают свой параллельный энкодер в серийном режиме. Стоит в профиле Max.",
     "gives": "Только в серийном режиме. A/B 11.12 (serial): в параллельных энкодерах 11 барьеров за кадр.",
     "not_gives": "Сам серийный режим с ним на 19,5 мс gpu_ms хуже.",
     "risks": "Нет. Вердикт: убрать из профиля.",
@@ -2109,7 +2109,7 @@
    },
    "pt-BR": {
     "title": "Encoders próprios para pipelines",
-    "what": "Os pipelines (fnv) da lista ganham um encoder concorrente próprio no modo serial. Está no perfil zverdvd.",
+    "what": "Os pipelines (fnv) da lista ganham um encoder concorrente próprio no modo serial. Está no perfil Max.",
     "gives": "Só no modo serial. A/B 11/12 (serial): 11 barreiras por quadro nos encoders concorrentes.",
     "not_gives": "O próprio modo serial fica 19,5 ms de gpu_ms pior com ele.",
     "risks": "Nenhum. Veredito: tirar do perfil.",
@@ -2117,7 +2117,7 @@
    },
    "en-GB": {
     "title": "Own encoders for pipelines",
-    "what": "Pipelines (fnv) on the list get their own concurrent encoder in serial mode. In the zverdvd profile.",
+    "what": "Pipelines (fnv) on the list get their own concurrent encoder in serial mode. In the Max profile.",
     "gives": "Serial mode only. A/B 11 Dec (serial): 11 barriers a frame in concurrent encoders.",
     "not_gives": "Serial mode itself is 19.5 ms of gpu_ms worse with it.",
     "risks": "None. Verdict: remove from the profile.",
@@ -2148,27 +2148,27 @@
    ],
    "ru": {
     "title": "Серии dispatch в параллельный энкодер",
-    "what": "Серия из n и более dispatch уходит в параллельный энкодер (серийный режим). Стоит в профиле zverdvd.",
+    "what": "Серия из n и более dispatch уходит в параллельный энкодер (серийный режим). Стоит в профиле Max.",
     "gives": "Только в серийном режиме; отдельного счётчика нет.",
     "not_gives": "—",
     "risks": "Нет. Вердикт: убрать из профиля.",
-    "source": "A/B 11.12; profile-zverdvd.txt"
+    "source": "A/B 11.12; список профиля Max"
    },
    "pt-BR": {
     "title": "Sequências de dispatch para encoder concorrente",
-    "what": "Uma sequência de n ou mais dispatches vai para um encoder concorrente (modo serial). Está no perfil zverdvd.",
+    "what": "Uma sequência de n ou mais dispatches vai para um encoder concorrente (modo serial). Está no perfil Max.",
     "gives": "Só no modo serial; não tem contador próprio.",
     "not_gives": "—",
     "risks": "Nenhum. Veredito: tirar do perfil.",
-    "source": "A/B 11/12; profile-zverdvd.txt"
+    "source": "A/B 11/12; lista do perfil Max"
    },
    "en-GB": {
     "title": "Dispatch runs to a concurrent encoder",
-    "what": "A run of n or more dispatches goes to a concurrent encoder (serial mode). In the zverdvd profile.",
+    "what": "A run of n or more dispatches goes to a concurrent encoder (serial mode). In the Max profile.",
     "gives": "Serial mode only; it has no counter of its own.",
     "not_gives": "—",
     "risks": "None. Verdict: remove from the profile.",
-    "source": "A/B 11 Dec; profile-zverdvd.txt"
+    "source": "A/B 11 Dec; the Max profile's list"
    }
   },
   {
@@ -2413,7 +2413,7 @@
    ],
    "ru": {
     "title": "Экспозиция по реальному времени",
-    "what": "Адаптация экспозиции по реальному времени кадра. В профиле zverdvd его нет: действует умолчание кода, 0.",
+    "what": "Адаптация экспозиции по реальному времени кадра. В профиле Max его нет: действует умолчание кода, 0.",
     "gives": "Не измерено.",
     "not_gives": "—",
     "risks": "Картинка: скорость привыкания глаза при низком fps.",
@@ -2421,7 +2421,7 @@
    },
    "pt-BR": {
     "title": "Exposição em tempo real",
-    "what": "Adaptação de exposição pelo tempo real do quadro. Fora do perfil zverdvd: vale o padrão do código, 0.",
+    "what": "Adaptação de exposição pelo tempo real do quadro. Fora do perfil Max: vale o padrão do código, 0.",
     "gives": "Não medido.",
     "not_gives": "—",
     "risks": "Imagem: a velocidade de adaptação do olho com fps baixo.",
@@ -2429,7 +2429,7 @@
    },
    "en-GB": {
     "title": "Real-time exposure",
-    "what": "Exposure adaptation by the real frame time. Not in the zverdvd profile: the code's default, 0, stands.",
+    "what": "Exposure adaptation by the real frame time. Not in the Max profile: the code's default, 0, stands.",
     "gives": "Not measured.",
     "not_gives": "—",
     "risks": "Picture: how fast the eye adapts at low fps.",
@@ -2579,7 +2579,7 @@
    "status": "diag",
    "ru": {
     "title": "Лог памяти",
-    "what": "Память устройства в лог каждые 5 с. В профиле zverdvd его нет (раньше ставили скрипты запуска).",
+    "what": "Память устройства в лог каждые 5 с. В профиле Max его нет (раньше ставили скрипты запуска).",
     "gives": "Пиковая память и память при сбое.",
     "not_gives": "—",
     "risks": "Нет.",
@@ -2587,7 +2587,7 @@
    },
    "pt-BR": {
     "title": "Log de memória",
-    "what": "Memória do dispositivo no log a cada 5 s. Fora do perfil zverdvd (é um instrumento).",
+    "what": "Memória do dispositivo no log a cada 5 s. Fora do perfil Max (é um instrumento).",
     "gives": "Memória de pico e memória na falha.",
     "not_gives": "—",
     "risks": "Nenhum.",
@@ -2595,7 +2595,7 @@
    },
    "en-GB": {
     "title": "Memory log",
-    "what": "Device memory to the log every 5 s. Not in the zverdvd profile (an instrument).",
+    "what": "Device memory to the log every 5 s. Not in the Max profile (an instrument).",
     "gives": "Peak memory and memory at a failure.",
     "not_gives": "—",
     "risks": "None.",
@@ -2619,9 +2619,9 @@
     }
    ],
    "message": {
-    "ru": "SERIAL_COMPUTE=0 глушит CONCURRENT_PIPES, CONCURRENT_RUN и SERIAL_NO_BARRIER: они ничего не делают (мост пишет WARNING). Они стоят в профиле zverdvd.",
-    "pt-BR": "SERIAL_COMPUTE=0 anula CONCURRENT_PIPES, CONCURRENT_RUN e SERIAL_NO_BARRIER: não fazem nada (a ponte escreve WARNING). Estão no perfil zverdvd.",
-    "en-GB": "SERIAL_COMPUTE=0 silences CONCURRENT_PIPES, CONCURRENT_RUN and SERIAL_NO_BARRIER: they do nothing (the bridge writes a WARNING). The zverdvd profile sets them."
+    "ru": "SERIAL_COMPUTE=0 глушит CONCURRENT_PIPES, CONCURRENT_RUN и SERIAL_NO_BARRIER: они ничего не делают (мост пишет WARNING). Они стоят в профиле Max.",
+    "pt-BR": "SERIAL_COMPUTE=0 anula CONCURRENT_PIPES, CONCURRENT_RUN e SERIAL_NO_BARRIER: não fazem nada (a ponte escreve WARNING). Estão no perfil Max.",
+    "en-GB": "SERIAL_COMPUTE=0 silences CONCURRENT_PIPES, CONCURRENT_RUN and SERIAL_NO_BARRIER: they do nothing (the bridge writes a WARNING). The Max profile sets them."
    }
   },
   {
@@ -2682,9 +2682,9 @@
     "en-GB": "Recommended"
    },
    "description": {
-    "ru": "Профиль zverdvd как есть, измерен на M1 Max: лаунчер не ставит ни одного ключа, весь набор задают список tools/macos/profile-zverdvd.txt и правила tools/macos/forjavi-play.sh.",
-    "pt-BR": "O perfil zverdvd como está, medido em um M1 Max: o launcher não define nenhuma opção, todo o conjunto vem da lista tools/macos/profile-zverdvd.txt e das regras de tools/macos/forjavi-play.sh.",
-    "en-GB": "The zverdvd profile as it is, measured on an M1 Max: the launcher sets no switch, the whole set is that of the list tools/macos/profile-zverdvd.txt and the rules of tools/macos/forjavi-play.sh."
+    "ru": "Выбранный профиль как есть: лаунчер не ставит ни одного ключа, весь набор задают список профиля и правила скрипта запуска. Max измерен на M1 Max, Pro не измерялся.",
+    "pt-BR": "O perfil escolhido como está: o launcher não define nenhuma opção, todo o conjunto vem da lista do perfil e das regras do script de execução. O Max foi medido em um M1 Max; o Pro não foi medido.",
+    "en-GB": "The profile chosen as it is: the launcher sets no switch, the whole set is that of the profile's list and the launch script's rules. Max was measured on an M1 Max; Pro was not measured."
    },
    "provisional": false,
    "graphics": {

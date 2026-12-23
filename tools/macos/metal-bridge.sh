@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 40
+#define ABI 43
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1687,8 +1687,165 @@ static CGSize fit_layer(void)
     return size;
 }
 
-// 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+// VICTORY_HDR=1 (off by default): HDR10 output (`victory_gpu::hdr`). What the display can show above SDR white, for the
+// title's question about HDR mode, and what the layer and the present passes take. From Florida Driving Sim ab50149
+// (scripts/build/metal-bridge-hdr.sh and metal-bridge.sh; GPL-3.0-or-later; there FDS_HDR), and looked over against
+// WinMac 54821e1 (tools/metal/bridge/hdr.h, GPL-3.0-or-later).
+//
+// The screen is asked of NSScreen once, on the main thread. "Now" is 1.0 until a layer with extended range is on the
+// screen, so before that the possible room is taken, held to 1,000 nits (the system counts it over the dimmest SDR
+// white, 16x on an XDR panel, not over PQ's 203 nits), and the room in effect is held to 1,600. A room in effect under
+// HDR_LEAST_ROOM is not taken either (ours): another HDR picture on the screen, or a room still growing, has it at 1.1
+// to 1.5, and the title, which is told once a run, would keep to 220 to 300 nits. These nits are an estimate: the
+// system gives a ratio, not a luminance.
+//
+// Ours: the screen asked is the one the title's window opens on, not the best of all: the first (the one with the menu
+// bar: `fit_to_client` in victory-hle takes the primary monitor's area), or the one VICTORY_WINDOW_SECONDARY names. And
+// "more than 1.0" is not taken for HDR: by Apple (WWDC21, "Explore HDR rendering with EDR") an ordinary backlit screen
+// has up to 2x, an external HDR10 display about 5x, an XDR panel 16x. The 2x is brightness kept back under a dimmed
+// white, and a PQ picture on it loses its highlights. So 2.5 and more is HDR, here and in ZverDVD (`HDRScreen`).
+// NSScreen is reached by its name and by key: this library does not link AppKit; the process does, through Wine's
+// driver. Without the switch nothing is asked.
+#define HDR_REFERENCE_WHITE 203.0
+#define HDR_LEAST_ROOM 2.5
+static float hdr_paper_white(void)
+{
+    const char *e = getenv("VICTORY_HDR_PAPER_WHITE");
+    float nits = e ? strtof(e, NULL) : 0.0f;
+    return nits > 0.0f && isfinite(nits) ? fminf(fmaxf(nits, 80.0f), 500.0f) : (float)HDR_REFERENCE_WHITE;
+}
+// A screen's room above SDR white: at most, and now (main thread).
+static void hdr_room(id screen, double *most, double *now)
+{
+    *most = [[screen valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"] doubleValue];
+    *now = [[screen valueForKey:@"maximumExtendedDynamicRangeColorComponentValue"] doubleValue];
+}
+// Which of `n` screens (their frames, in the system's points: up from the first one's lower left corner) the title's
+// window opens on: 0, or the one `secondary` (VICTORY_WINDOW_SECONDARY) names: "1" the only other one, "x,y" the one
+// that holds this point of the Windows desktop (down from the first one's upper left corner). -1: none does.
+static int hdr_screen_of(const CGRect *frames, int n, const char *secondary)
+{
+    double x, y; char end;
+    if (n < 1) return -1;
+    if (secondary && !strcmp(secondary, "1")) return n == 2 ? 1 : -1;
+    if (!secondary || sscanf(secondary, " %lf , %lf %c", &x, &y, &end) != 2) return 0;
+    for (int i = 0; i < n; i++) {
+        const double top = frames[0].size.height - (frames[i].origin.y + frames[i].size.height);
+        if (x >= frames[i].origin.x && x < frames[i].origin.x + frames[i].size.width && y >= top && y < top + frames[i].size.height) return i;
+    }
+    return -1;
+}
+// The room the title is told of, over 203 nits, from a screen's room; 0: not an HDR screen.
+static double hdr_told(double most, double now)
+{
+    if (!(most >= HDR_LEAST_ROOM)) return 0.0;
+    return now >= HDR_LEAST_ROOM ? fmin(now, 1600.0 / HDR_REFERENCE_WHITE) : fmin(most, 1000.0 / HDR_REFERENCE_WHITE);
+}
+static double hdr_headroom(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static double found = -1.0;
+    pthread_mutex_lock(&lock);
+    if (found < 0.0) {
+        __block double most = 0.0, now = 0.0;
+        const char *e = getenv("VICTORY_HDR");
+        if (e && *e && strcmp(e, "0")) { // (as `crate::switch::on` reads it)
+            dispatch_block_t look = ^{
+                // (By key: a system that answers to none of these names throws, and the title then gets SDR.)
+                @try {
+                    Class kind = NSClassFromString(@"NSScreen");
+                    NSArray *screens = kind ? [kind valueForKey:@"screens"] : nil;
+                    if (!screens.count) fprintf(stderr, "victory_metal: HDR: no screen to ask (%s)\n", kind ? "the system names none" : "AppKit is not in the process yet");
+                    CGRect frames[16];
+                    const int n = (int)MIN(screens.count, (NSUInteger)16);
+                    for (int i = 0; i < n; i++) frames[i] = [[screens[i] valueForKey:@"frame"] rectValue];
+                    const int at = hdr_screen_of(frames, n, getenv("VICTORY_WINDOW_SECONDARY"));
+                    for (int i = 0; i < n; i++) {
+                        double h, r;
+                        hdr_room(screens[i], &h, &r);
+                        fprintf(stderr, "victory_metal: HDR: screen %d of %d%s: room above SDR white %.2fx now, %.2fx at most (HDR from %.1fx)\n",
+                                i + 1, n, i == at ? ", the title's" : "", r, h, HDR_LEAST_ROOM);
+                        if (i == at) { most = h; now = r; }
+                    }
+                } @catch (NSException *x) {
+                    fprintf(stderr, "victory_metal: HDR: the screens could not be asked: %s\n", x.reason.UTF8String ?: "?");
+                    most = now = 0.0;
+                }
+            };
+            if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
+            if (macdrv) macdrv->on_main_thread(look);
+            else look();
+        }
+        found = hdr_told(most, now);
+        if (found > 0.0)
+            fprintf(stderr, "victory_metal: HDR: the title is told of %.0f nits (an estimate: %.2fx of 203)\n", found * HDR_REFERENCE_WHITE, found);
+    }
+    double h = found;
+    pthread_mutex_unlock(&lock);
+    return h;
+}
+// 37: on (0 or 1), the most in nits, the nits SDR white is shown at.
+struct hdr_display_args { uint32_t on; float max_nits; float paper_white; };
+static NTSTATUS hdr_display(void *p)
+{
+    struct hdr_display_args *a = p;
+    @autoreleasepool {
+        const double room = hdr_headroom();
+        a->on = room > 0.0;
+        a->max_nits = (float)(room * HDR_REFERENCE_WHITE);
+        a->paper_white = hdr_paper_white();
+    }
+    return 0;
+}
+// The layer is in PQ: said with the layer (`make_layer`) by the layer of the title's own answer, so that the two agree.
+static int hdr_layer;
+// HDR10 on the layer (main thread): BT.2020 in PQ, ten bits, with extended range. No limits of the mastering display
+// are given, as in both references: the title maps its picture to the nits it was told.
+static void hdr_tag_layer(CAMetalLayer *l)
+{
+    l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+    CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+    l.colorspace = pq;
+    if (pq) CGColorSpaceRelease(pq);
+    l.wantsExtendedDynamicRangeContent = YES;
+    // (The screen the window is really on, for the log: elsewhere than on the one asked the system brings the picture
+    // down to what that one has.)
+    @try {
+        id screen = [[(__bridge id)metal_view valueForKey:@"window"] valueForKey:@"screen"];
+        double most = 0.0, now = 0.0;
+        if (screen) hdr_room(screen, &most, &now);
+        fprintf(stderr, "victory_metal: HDR: the layer is BT.2020 PQ, ten bits; its window's screen has %.2fx at most%s\n", most,
+                screen && most < HDR_LEAST_ROOM ? ": NOT an HDR screen, the system will darken the highlights" : "");
+    } @catch (NSException *x) {
+        fprintf(stderr, "victory_metal: HDR: the layer is BT.2020 PQ, ten bits (its window's screen is not known: %s)\n", x.reason.UTF8String ?: "?");
+    }
+}
+// Put before PRESENT_SOURCE for a PQ layer. `out_ui` makes an SDR colour (the title's interface, the counter) BT.2020 PQ
+// with white at PAPER_WHITE nits; `out_plane` does the same to an SDR picture (SCENE_PQ 0) and leaves the title's
+// HDR10 one as it is (1). For an SDR layer PRESENT_SOURCE makes both the colour itself, so its passes are as ever.
+static NSString *const HDR_SOURCE = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "#define HDR_OUT 1\n"
+    "static float3 hdr_pow(float3 v, float e) {\n"
+    "    return select(float3(0.0), pow(max(v, float3(1e-7)), e), v > float3(0.0));\n"
+    "}\n"
+    "static float3 out_ui(float3 c) {\n"
+    "    float3 l = hdr_pow(saturate(c), 2.2);\n"
+    "    float3 w = float3(dot(l, float3(0.6274039, 0.3292830, 0.0433131)),\n"
+    "                      dot(l, float3(0.0690973, 0.9195404, 0.0113623)),\n"
+    "                      dot(l, float3(0.0163914, 0.0880133, 0.8955953)));\n"
+    "    float3 p = hdr_pow(w * (PAPER_WHITE / 10000.0), 0.1593017578125);\n"
+    "    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);\n"
+    "}\n"
+    "#if SCENE_PQ\n"
+    "#define out_plane(c) (c)\n"
+    "#else\n"
+    "#define out_plane(c) out_ui(c)\n"
+    "#endif\n";
+
+// 2: a Metal layer on window `hwnd`'s client area, through winemac. `hdr`: in PQ (the title was told HDR is on).
+struct layer_args { u64 hwnd, ok, width, height, hdr; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
@@ -1716,8 +1873,24 @@ static NTSTATUS make_layer(void *p)
                 SAY(a->err, view ? "no Metal layer on the window's view" : "the window has no view yet");
                 return 0;
             }
+            hdr_layer = a->hdr != 0;
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (hdr_layer) hdr_tag_layer(layer);
+                // VICTORY_LAYER_SRGB=1 (off by default; from Florida Driving Sim ab50149, scripts/build/metal-bridge.sh,
+                // GPL-3.0-or-later): the SDR layer is said to be sRGB, which the title's picture is, so that a P3 screen
+                // does not stretch its colours. The line says what the layer had: a layer newly made has sRGB by the
+                // system already (macOS 27.3), Wine's was not looked at.
+                const char *srgb = getenv("VICTORY_LAYER_SRGB");
+                if (!hdr_layer && srgb && !strcmp(srgb, "1")) {
+                    CFStringRef had = layer.colorspace ? CGColorSpaceCopyName(layer.colorspace) : NULL;
+                    fprintf(stderr, "victory_metal: VICTORY_LAYER_SRGB=1: the layer is said to be sRGB (it had: %s)\n",
+                            had ? ((__bridge NSString *)had).UTF8String : layer.colorspace ? "a colour space without a name" : "none");
+                    if (had) CFRelease(had);
+                    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    layer.colorspace = space;
+                    if (space) CGColorSpaceRelease(space);
+                }
                 // VICTORY_METAL_SHOT reads the drawable back.
                 if (getenv("VICTORY_METAL_SHOT")) layer.framebufferOnly = NO;
                 // `VICTORY_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
@@ -1773,6 +1946,11 @@ struct fps_hud_uniform {
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    // (What a colour is on the layer: itself, unless HDR_SOURCE comes first.)
+    "#ifndef HDR_OUT\n"
+    "#define out_plane(c) (c)\n"
+    "#define out_ui(c) (c)\n"
+    "#endif\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
@@ -1781,7 +1959,7 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return float4(out_plane(plane.read(at).rgb), 1);\n"
     "}\n"
     // The picture scaled to the drawable with a filter (VICTORY_METAL_PRESENT_SHARP, on unless 0): bilinear,
     // then sharpened against its four neighbours and held within their range so edges do not ring.
@@ -1793,11 +1971,12 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 w = plane.sample(lin, v.uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, v.uv + float2(t.x, 0)).rgb;\n"
     "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
     "    float3 r = clamp(c + 0.4 * (4.0 * c - n - s - w - e) * 0.25, lo, hi);\n"
-    "    return float4(r, 1);\n"
+    "    return float4(out_plane(r), 1);\n"
     "}\n"
     "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
-    "    return plane.sample(lin, v.uv);\n"
+    "    float4 o = plane.sample(lin, v.uv);\n"
+    "    return float4(out_ui(o.rgb), o.a);\n"
     "}\n"
     // VICTORY_METAL_PRESENT_ONE_PASS=1 (off by default; a review's finding): present_sharp_fragment's picture and
     // the overlay over it in one pass, lerped by the overlay's alpha as the overlay's blending does (`one`); and
@@ -1823,17 +2002,17 @@ static NSString *const PRESENT_SOURCE = @
     "    return sharp5(c, n, s, w, e);\n"
     "}\n"
     "fragment float4 present_sharp_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
-    "    return float4(sharp_read(plane, v.position), 1);\n"
+    "    return float4(out_plane(sharp_read(plane, v.position)), 1);\n"
     "}\n"
     "fragment float4 present_one_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float4 o = over.sample(lin, v.uv);\n"
-    "    return float4(mix(sharp_sampled(plane, v.uv), o.rgb, o.a), 1);\n"
+    "    return float4(mix(out_plane(sharp_sampled(plane, v.uv)), out_ui(o.rgb), o.a), 1);\n"
     "}\n"
     "fragment float4 present_one_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float4 o = over.sample(lin, v.uv);\n"
-    "    return float4(mix(sharp_read(plane, v.position), o.rgb, o.a), 1);\n"
+    "    return float4(mix(out_plane(sharp_read(plane, v.position)), out_ui(o.rgb), o.a), 1);\n"
     "}\n"
     "fragment float4 blend_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
     "    uint2 size = uint2(a.get_width(), a.get_height());\n"
@@ -1843,7 +2022,8 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return plane.read(at);\n"
+    "    float4 o = plane.read(at);\n"
+    "    return float4(out_ui(o.rgb), o.a);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -1906,13 +2086,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint ci = 0;\n"
     "    if (hud_hit(gp, h, ci)) {\n"
     "        float3 fg = (ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94);\n"
-    "        return float4(fg, 0.98 * edge_a);\n"
+    "        return float4(out_ui(fg), 0.98 * edge_a);\n"
     "    }\n"
     "    uint sci = 0;\n"
     "    if (hud_hit(gp - int2(1, 1), h, sci)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
+    "        return float4(out_ui(float3(0.0)), 0.85 * edge_a);\n"
     "    }\n"
-    "    return bg;\n"
+    "    return float4(out_ui(bg.rgb), bg.a);\n"
     "}\n";
 
 static int fps_overlay_enabled(void)
@@ -2020,11 +2200,35 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
 // Tests (`present_test`): the one-pass pipelines are made whatever the switch says, and kept here.
 static int present_test_pipes;
 static id<MTLRenderPipelineState> test_one_pipeline, test_one_exact_pipeline, test_sharp_exact_pipeline;
-static id<MTLRenderPipelineState> make_present_pipeline(void)
+// The library of the present's passes for the layer there is: SDR, or PQ with the picture an SDR one (scene_pq 0) or
+// the title's HDR10 one (1).
+static id<MTLLibrary> present_library(int scene_pq, NSError **e)
 {
-    if (present_pipeline) return present_pipeline;
+    if (!hdr_layer) return [device newLibraryWithSource:PRESENT_SOURCE options:nil error:e];
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    o.preprocessorMacros = @{ @"SCENE_PQ" : @(scene_pq), @"PAPER_WHITE" : [NSString stringWithFormat:@"%.1ff", hdr_paper_white()] };
+    return [device newLibraryWithSource:[HDR_SOURCE stringByAppendingString:PRESENT_SOURCE] options:o error:e];
+}
+// On a PQ layer the passes that draw the picture are there twice, for an SDR one [0] and for the title's HDR10 one [1]:
+// the picture alone, and the three of VICTORY_METAL_PRESENT_ONE_PASS. `present_for` puts the four for this present's
+// picture where the present looks for them (presents run one at a time). The overlay's and the counter's are the same.
+// Where the pass for the HDR10 one did not build (said once, by `make_present_pipeline`), the SDR one's are taken: its
+// colours are wrong then, but there is a picture, and the shaders are not built anew at every present.
+static id<MTLRenderPipelineState> hdr_passes[2][4];
+static id<MTLRenderPipelineState> present_for(int pq)
+{
+    if (hdr_layer) {
+        id<MTLRenderPipelineState> __strong *of = hdr_passes[pq && hdr_passes[1][0]];
+        present_pipeline = of[0]; one_pipeline = of[1]; one_exact_pipeline = of[2]; sharp_exact_pipeline = of[3];
+    }
+    return present_pipeline;
+}
+// `pq`: the picture is the title's HDR10 plane.
+static id<MTLRenderPipelineState> make_present_pipeline(int pq)
+{
+    if (present_pipeline) return present_for(pq);
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> library = present_library(0, &e);
     if (!library) {
         fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -2034,7 +2238,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     const char *sharp_env = getenv("VICTORY_METAL_PRESENT_SHARP");
     int sharp = !(sharp_env && strcmp(sharp_env, "0") == 0);
     d.fragmentFunction = [library newFunctionWithName:sharp ? @"present_sharp_fragment" : @"present_fragment"];
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.colorAttachments[0].pixelFormat = hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:sharp ? @"overlay_linear_fragment" : @"overlay_fragment"];
@@ -2066,7 +2270,23 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    return present_pipeline;
+    if (hdr_layer) {
+        hdr_passes[0][0] = present_pipeline; hdr_passes[0][1] = one_pipeline; hdr_passes[0][2] = one_exact_pipeline; hdr_passes[0][3] = sharp_exact_pipeline;
+        id<MTLLibrary> scene = present_library(1, &e);
+        d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
+        d.colorAttachments[0].blendingEnabled = NO;
+        NSString *names[4] = { sharp ? @"present_sharp_fragment" : @"present_fragment", @"present_one_fragment", @"present_one_exact_fragment", @"present_sharp_exact_fragment" };
+        for (int i = 0; i < 4; i++) {
+            hdr_passes[1][i] = nil;
+            if (i && !test_one_pipeline) continue; // (the switch is off, or the SDR ones did not build)
+            d.fragmentFunction = [scene newFunctionWithName:names[i]];
+            hdr_passes[1][i] = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+            if (!hdr_passes[1][i]) fprintf(stderr, "victory_metal: HDR: the pass %s did not build: %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+        // (Any of the three missing: the overlay goes in its own pass, as without the switch.)
+        if (!hdr_passes[1][1] || !hdr_passes[1][2] || !hdr_passes[1][3]) hdr_passes[1][1] = hdr_passes[1][2] = hdr_passes[1][3] = nil;
+    }
+    return present_for(pq);
 }
 
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
@@ -2074,7 +2294,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+// `pq`: the texture is the title's HDR10 plane (BT.2020 PQ), on a layer in PQ.
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pq; };
 
 // Diagnostics, off unless VICTORY_METAL_SHOT=<macOS folder> is set: when the
 // file <folder>/go exists, the next frame's large render targets (in pass
@@ -3386,7 +3607,7 @@ static NTSTATUS present(void *p)
         }
         u64 start = now_ns();
         if (a->refit) fit_layer();
-        if (fg_on() && a->texture && make_present_pipeline() && blend_pipeline) {
+        if (fg_on() && a->texture && make_present_pipeline(0) && blend_pipeline) {
             fg_submit(a);
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
@@ -3403,8 +3624,8 @@ static NTSTATUS present(void *p)
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
-        if (!pipeline && fps_overlay_enabled()) make_present_pipeline();
+        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline(a->pq != 0) : nil;
+        if (!pipeline && fps_overlay_enabled()) make_present_pipeline(0);
         if (pipeline) {
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         } else {
@@ -4793,7 +5014,7 @@ static id<MTLTexture> pt_texture(NSUInteger w, NSUInteger h, MTLPixelFormat form
 static uint8_t *pt_draw(id<MTLRenderPipelineState> first, id<MTLRenderPipelineState> second, id<MTLTexture> plane, id<MTLTexture> over,
                         NSUInteger tw, NSUInteger th)
 {
-    id<MTLTexture> target = pt_texture(tw, th, MTLPixelFormatBGRA8Unorm, NULL, 1);
+    id<MTLTexture> target = pt_texture(tw, th, hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm, NULL, 1);
     if (!target || !first) return NULL;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
@@ -4828,14 +5049,23 @@ static void pt_unpack(uint32_t v, double out[3])
     const double scale = exp2((double)(v >> 27) - 24.0);
     out[0] = (v & 511) * scale; out[1] = ((v >> 9) & 511) * scale; out[2] = ((v >> 18) & 511) * scale;
 }
+// (Both tests of the present put passes of their own where the present keeps its: one at a time.)
+static pthread_mutex_t present_tests = PTHREAD_MUTEX_INITIALIZER;
+static NTSTATUS present_tested(struct present_test_args *a);
 static NTSTATUS present_test(void *p)
 {
-    struct present_test_args *a = p;
+    pthread_mutex_lock(&present_tests);
+    const NTSTATUS s = present_tested(p);
+    pthread_mutex_unlock(&present_tests);
+    return s;
+}
+static NTSTATUS present_tested(struct present_test_args *a)
+{
     a->ok = 0;
     @autoreleasepool {
         present_test_pipes = 1;
         present_pipeline = nil; // made again, with the one-pass ones
-        id<MTLRenderPipelineState> sharp = make_present_pipeline();
+        id<MTLRenderPipelineState> sharp = make_present_pipeline(0);
         const char *sharp_env = getenv("VICTORY_METAL_PRESENT_SHARP");
         if (!sharp || !overlay_pipeline || !test_one_pipeline || (sharp_env && strcmp(sharp_env, "0") == 0)) return 0;
         uint32_t noise = 0x9e3779b9u;
@@ -4909,6 +5139,111 @@ static NTSTATUS present_test(void *p)
         a->pack_ppm = (u64)(most * 1e6 + 0.5);
         a->ok = 1;
     }
+    return 0;
+}
+// Tests of VICTORY_HDR, with no window and no screen. `op` 0: the passes of a PQ layer against the same sums done here,
+// as the largest difference of a channel, of 1,023: `scene`, the title's HDR10 plane (shown as it is); `sdr`, an SDR
+// picture; `ui`, the interface over the HDR10 plane; `one`, the picture and the interface in one pass against two, and
+// read against sampled; `white`, the code of SDR white. `op` 1: which of `n` screens `frames` (x, y, width, height
+// each) the title's window opens on by `secondary` (`at`; -1: none). `op` 2: the nits said for a screen's room.
+struct hdr_test_args { u64 op, ok, scene, sdr, ui, one, white, n; int64_t at; double frames[16], most, now, nits; char secondary[32]; };
+static double ht_pq(double nits)
+{
+    const double p = pow(nits / 10000.0, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+static void ht_sdr(const double c[3], double out[3])
+{
+    static const double m[3][3] = {{0.6274039, 0.3292830, 0.0433131}, {0.0690973, 0.9195404, 0.0113623}, {0.0163914, 0.0880133, 0.8955953}};
+    double l[3];
+    for (int i = 0; i < 3; i++) l[i] = pow(c[i], 2.2);
+    for (int i = 0; i < 3; i++) out[i] = ht_pq((m[i][0] * l[0] + m[i][1] * l[1] + m[i][2] * l[2]) * hdr_paper_white());
+}
+static id<MTLTexture> ht_flat(MTLPixelFormat format, uint32_t word)
+{
+    id<MTLTexture> t = pt_texture(8, 8, format, NULL, 0);
+    uint32_t px[64];
+    for (int i = 0; i < 64; i++) px[i] = word;
+    [t replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:px bytesPerRow:32];
+    return t;
+}
+static void ht_most(u64 *most, double got, double want) { const u64 d = (u64)(fabs(got - want * 1023.0) + 0.5); if (d > *most) *most = d; }
+static u64 ht_differ(const uint8_t *a, const uint8_t *b, NSUInteger n)
+{
+    u64 most = 0;
+    if (!a || !b) return 1023;
+    for (NSUInteger i = 0; i < n; i++) {
+        const uint32_t x = ((const uint32_t *)a)[i], y = ((const uint32_t *)b)[i];
+        for (int k = 0; k < 30; k += 10) { const int d = abs((int)(x >> k & 1023) - (int)(y >> k & 1023)); if ((u64)d > most) most = (u64)d; }
+    }
+    return most;
+}
+static NTSTATUS hdr_test(void *p)
+{
+    struct hdr_test_args *a = p;
+    if (a->op == 1) {
+        CGRect f[4];
+        const int n = (int)MIN(a->n, 4ull);
+        for (int i = 0; i < n; i++) f[i] = CGRectMake(a->frames[4 * i], a->frames[4 * i + 1], a->frames[4 * i + 2], a->frames[4 * i + 3]);
+        a->at = hdr_screen_of(f, n, a->secondary[0] ? a->secondary : NULL);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->op == 2) { a->nits = hdr_told(a->most, a->now) * HDR_REFERENCE_WHITE; a->ok = 1; return 0; }
+    a->ok = 0;
+    pthread_mutex_lock(&present_tests);
+    @autoreleasepool {
+        id<MTLRenderPipelineState> kept[4] = { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, overlay_kept = overlay_pipeline, hud_kept = fps_hud_pipeline;
+        const int layer_kept = hdr_layer;
+        present_test_pipes = 1;
+        hdr_layer = 1;
+        present_pipeline = nil;
+        id<MTLRenderPipelineState> sdr = make_present_pipeline(0), scene = make_present_pipeline(1), over = overlay_pipeline;
+        if (sdr && scene && over && fps_hud_pipeline && sdr != scene) {
+            uint32_t noise = 0x9e3779b9u;
+            for (int i = 0; i < 48; i++) {
+                // (Black, white and the primaries first, then noise; the interface at every alpha.)
+                static const uint32_t firsts[6] = {0x000000, 0xffffff, 0x0000ff, 0x00ff00, 0xff0000, 0x808080};
+                const uint32_t c = i < 6 ? firsts[i] : pt_noise(&noise) & 0xffffff, alpha = i % 3 == 0 ? 255 : i % 3 == 1 ? 0 : pt_noise(&noise) & 255;
+                const uint32_t pq = i < 6 ? (i & 1 ? 0x3fffffff : 0) : pt_noise(&noise) & 0x3fffffff;
+                const double sc[3] = {(c & 255) / 255.0, (c >> 8 & 255) / 255.0, (c >> 16 & 255) / 255.0};
+                const double hc[3] = {(pq & 1023) / 1023.0, (pq >> 10 & 1023) / 1023.0, (pq >> 20 & 1023) / 1023.0};
+                double want[3];
+                ht_sdr(sc, want);
+                id<MTLTexture> ps = ht_flat(MTLPixelFormatRGBA8Unorm, c | 0xff000000u), ph = ht_flat(MTLPixelFormatRGB10A2Unorm, pq | 0xc0000000u), pu = ht_flat(MTLPixelFormatRGBA8Unorm, c | alpha << 24);
+                uint8_t *shown[3] = { pt_draw(scene, nil, ph, ph, 8, 8), pt_draw(sdr, nil, ps, ps, 8, 8), pt_draw(scene, over, ph, pu, 8, 8) };
+                for (int k = 0; k < 3; k++) {
+                    const uint32_t w = shown[k] ? ((uint32_t *)shown[k])[27] : 0; // (blue in the low bits)
+                    const double got[3] = {w >> 20 & 1023, w >> 10 & 1023, w & 1023};
+                    for (int j = 0; j < 3; j++)
+                        ht_most(k == 0 ? &a->scene : k == 1 ? &a->sdr : &a->ui, got[j], k == 0 ? hc[j] : k == 1 ? want[j] : hc[j] + (want[j] - hc[j]) * alpha / 255.0);
+                    if (k == 1 && i == 1) a->white = (u64)got[0];
+                    free(shown[k]);
+                }
+            }
+            // One pass against two, of the picture's size and scaled; the HDR10 plane is noise of ten bits.
+            for (int i = 0; i < 2; i++) {
+                const NSUInteger tw = i ? 416 : 320, th = i ? 234 : 180;
+                id<MTLTexture> ph = pt_texture(320, 180, MTLPixelFormatRGB10A2Unorm, &noise, 0), pu = pt_texture(tw, th, MTLPixelFormatRGBA8Unorm, &noise, 0);
+                uint8_t *two = pt_draw(scene, over, ph, pu, tw, th), *one = pt_draw(hdr_passes[1][1], nil, ph, pu, tw, th);
+                u64 d = ht_differ(two, one, tw * th);
+                if (d > a->one) a->one = d;
+                if (!i) {
+                    uint8_t *one_read = pt_draw(hdr_passes[1][2], nil, ph, pu, tw, th), *alone = pt_draw(scene, nil, ph, ph, tw, th), *read = pt_draw(hdr_passes[1][3], nil, ph, ph, tw, th);
+                    if ((d = ht_differ(one, one_read, tw * th)) > a->one) a->one = d;
+                    if ((d = ht_differ(alone, read, tw * th)) > a->one) a->one = d;
+                    free(one_read); free(alone); free(read);
+                }
+                free(two); free(one);
+            }
+            a->ok = 1;
+        }
+        hdr_layer = layer_kept;
+        for (int i = 0; i < 2; i++) for (int k = 0; k < 4; k++) hdr_passes[i][k] = nil;
+        present_pipeline = kept[0]; one_pipeline = kept[1]; one_exact_pipeline = kept[2]; sharp_exact_pipeline = kept[3];
+        overlay_pipeline = overlay_kept; fps_hud_pipeline = hud_kept;
+    }
+    pthread_mutex_unlock(&present_tests);
     return 0;
 }
 // VICTORY_TLS_DIRECT (victory-loader `tls`): a pthread key of the process's own for the title's thread-local reads.
@@ -5908,7 +6243,7 @@ enum {
                      // resource heap, sampler heap, tlab address, tlab bytes, threads x y z, a mesh
                      // dispatch's threads x y z (16 operands in all)
     K_SYNC_DEPTH = 23, // mode (0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8), src tex, dst tex, w, h
-    K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
+    K_AMBIENT = 24, // pass (0 keep..6 hold, 7 the open sky), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_MARGS = 27,    // a draw merge's arguments for the next indirect mesh draw (VICTORY_MERGE_DRAWS): stage, address,
@@ -5974,26 +6309,30 @@ static int merge_passes_level(void)
 // 0.0722): the slow mean of the light visible surfaces send out (`cells[CELLS]`, with its age in seconds); the
 // sky dome's mean, 64 texels of it clamped to 8 (`cells[SKY_AT]`, written for this line; "none" until the title
 // has drawn the dome with the floor following it, VICTORY_AMBIENT_SKY); the least light made of it
-// (`cells[FLOOR_AT]`). Nothing of the title's is read and nothing changes what is drawn.
+// (`cells[FLOOR_AT]`). With VICTORY_AMBIENT_OPEN also the measure of the open and the share of the picture that looks out
+// into it now (`cells[OPEN_AT]`); the least light may be read before or after the open's light is added to it. Nothing
+// of the title's is read and nothing changes what is drawn.
 static _Atomic u64 light_said_ns;
 static void light_say(void)
 {
     if (!ambient_cells) return;
     u64 now = now_ns(), last = atomic_load(&light_said_ns);
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&light_said_ns, &last, now)) return;
-    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2 };
-    float mean[4], sky[4], least[4];
+    enum { CELLS = 2304, FLOOR_AT = 2 * CELLS + 1, SKY_AT = 2 * CELLS + 2, OPEN_AT = 2 * CELLS + 3 };
+    float mean[4], sky[4], least[4], open[4];
     const float *cells = ambient_cells.contents;
     memcpy(mean, cells + 4 * CELLS, sizeof mean);
     memcpy(least, cells + 4 * FLOOR_AT, sizeof least);
     memcpy(sky, cells + 4 * SKY_AT, sizeof sky);
+    memcpy(open, cells + 4 * OPEN_AT, sizeof open);
     #define LUMA(c_) (0.2126 * (double)(c_)[0] + 0.7152 * (double)(c_)[1] + 0.0722 * (double)(c_)[2])
-    char dome[96];
+    char dome[96], out[96] = "";
+    if (open[3] > 0) snprintf(out, sizeof out, "; the open's measure %.2f (%.0f%% of the picture looks out now)", open[0], 100.0 * open[1]);
     if (sky[3] > 0) snprintf(dome, sizeof dome, "%.4f %.4f %.4f (luma %.4f)", sky[0], sky[1], sky[2], LUMA(sky));
     else snprintf(dome, sizeof dome, "none");
     fprintf(stderr, "victory_metal: light (5 s): the scene's slow mean %.4f %.4f %.4f (luma %.4f, %.1f s old); the sky dome's mean %s; "
-            "the least light %.4f %.4f %.4f (luma %.4f)\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
-            least[2], LUMA(least));
+            "the least light %.4f %.4f %.4f (luma %.4f)%s\n", mean[0], mean[1], mean[2], LUMA(mean), mean[3], dome, least[0], least[1],
+            least[2], LUMA(least), out);
     #undef LUMA
 }
 // VICTORY_METAL_BARRIER_FREE: the group of the title's dispatch at word `i` of the stream (a K_DISPATCH, or a K_INDIRECT
@@ -6685,7 +7024,7 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
-    // (For the light line alone, `light_say`: nothing reads it here.)
+    // (For the light line, `light_say`, and VICTORY_AMBIENT_OPEN's pass.)
     "        cells[SKY_AT] = float4(dome, 1.0f);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
@@ -6878,6 +7217,56 @@ static const char *AMBIENT_SOURCE =
     "    }\n"
     "}\n";
 
+// VICTORY_AMBIENT_OPEN (off by default; `ambient_estimate.rs` puts pass 7 into the stream only with it): the open sky's
+// light. The floor follows the sky by levels chosen in rooms, and by day out of doors it leaves what the sun does not
+// reach near black. One thread looks at 24 x 12 points of the scene's depth (reversed), counts those nothing was drawn
+// at or that lie further off than `far` metres, and moves a measure between 0 (a room) and 1 (out of doors): up by a
+// share of the way, down by a step at most. gain * measure * the dome's mean is then added to the floor's light
+// (`cells[FLOOR_AT]`), once for each floor the mean's pass wrote (it writes 1 behind it, this one 2), so that the
+// shading, the air's bound and the reflections' hold have it with no change of their own. A source of its own: the
+// other passes' is as without the switch. From larp-macos 53ccf413 (crates/larp-gpu/src/ambient_set.rs `open_source`,
+// GPL-3.0-or-later; there it is a term beside the estimate and the floor, here a part of the floor).
+static const char *AMBIENT_OPEN_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "constant uint CELLS = 2304u, FLOOR_AT = 2u * CELLS + 1u, SKY_AT = 2u * CELLS + 2u, OPEN_AT = 2u * CELLS + 3u;\n"
+    "struct OpenSet { uint width; uint height; float near_z; float least; float full; float far; float up; float down; float gain; };\n"
+    // (By comparisons: what is no number counts as 0.)
+    "static inline float above(float v) { return v > 0.0f ? v : 0.0f; }\n"
+    "kernel void ambient_open(device float4 *cells [[buffer(0)]], constant OpenSet &s [[buffer(2)]],\n"
+    "                         texture2d<float, access::read> depth [[texture(1)]]) {\n"
+    "    const uint NX = 24u, NY = 12u;\n"
+    "    uint out = 0u;\n"
+    "    for (uint y = 0; y < NY; y++)\n"
+    "        for (uint x = 0; x < NX; x++) {\n"
+    "            float d = depth.read(uint2((x * 2u + 1u) * s.width / (NX * 2u), (y * 2u + 1u) * s.height / (NY * 2u))).x;\n"
+    "            if (s.near_z / max(d, 1e-7f) > s.far) out++;\n"
+    "        }\n"
+    "    float want = saturate((float(out) / float(NX * NY) - s.least) / max(s.full - s.least, 1e-3f));\n"
+    "    float was = min(above(cells[OPEN_AT].x), 1.0f);\n"
+    "    float now = want > was ? was + (want - was) * s.up : max(want, was - s.down);\n"
+    "    cells[OPEN_AT] = float4(now, float(out) / float(NX * NY), 0.0f, 1.0f);\n"
+    "    float4 least_light = cells[FLOOR_AT], sky = cells[SKY_AT];\n"
+    "    if (least_light.w != 1.0f || !(sky.w > 0.0f)) return;\n"
+    "    float3 dome = float3(above(sky.x), above(sky.y), above(sky.z));\n"
+    "    float m = dot(dome, float3(0.2126f, 0.7152f, 0.0722f));\n"
+    "    float3 hue = mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f);\n"
+    "    cells[FLOOR_AT] = float4(least_light.xyz + hue * (s.gain * now * m), 2.0f);\n"
+    "}\n";
+static id<MTLComputePipelineState> ambient_open_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_OPEN_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"ambient_open"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_OPEN: NOT applied, its pass did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+
 // VICTORY_METAL_AMBIENT_OPT=<recip,shade,unroll,large,depth,g84 or all> (off by default; VICTORY_AMBIENT=estimate's
 // kernels): recip, shade, unroll, depth: the macros of AMBIENT_SOURCE (depth: the gather keeps its points' depth in
 // `ambient_depth` and the shading pass right after it reads them there); large: the shading pass in 32x32 groups
@@ -6913,7 +7302,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = lg_buffer(LG_HELPERS, (2 * 2304 + 3) * 16, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        ambient_cells = lg_buffer(LG_HELPERS, (2 * 2304 + 4) * 16, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         ambient_points = lg_buffer(LG_HELPERS, 160 * 90 * 48, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -6958,7 +7347,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     ambient_large_groups ? " large (shading 32x32)" : (opt & AO_LARGE) ? " large refused (8x8)" : "",
                     ambient_depth ? " depth (cache)" : "", (opt & AO_G84) ? " g84 (gather 8x4)" : "");
     });
-    return pass < 7 ? made[pass] : nil;
+    return pass < 7 ? made[pass] : pass == 7 ? ambient_open_pipeline() : nil;
 }
 
 // VICTORY_METAL_UPSCALER=metalfx (K_UPSCALE): MetalFX's temporal upscaler in place of the title's FidelityFX one, then
@@ -11818,8 +12207,8 @@ static NTSTATUS submit(void *p)
                 if (len != 10) { ok = 0; break; }
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
-                static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                static const MTLSize tgs[8] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {1, 1, 1}
                 };
                 // VICTORY_METAL_AMBIENT_OPT (`ambient_opt`; as before without it). depth: a gather of the whole
                 // 160 x 90 (20 x 45 groups of 8x2) keeps its depth, and the shading pass right after it in the stream,
@@ -12697,8 +13086,20 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// VICTORY_METAL_BUF_HEAP_MB=<32-256> (from WinMac's WINMAC_METAL_BUF_HEAP_MB, GPL-3.0): the heaps' size, 256
+// without it. Smaller ones empty sooner and so go back to the system sooner. Rounded down to a multiple of 32,
+// so that the largest section, a 32 MiB step of the streaming arena, always fits and leaves no rest behind.
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
+static NSUInteger buf_heap_bytes(void)
+{
+    static NSUInteger v;
+    if (!v) {
+        const char *e = getenv("VICTORY_METAL_BUF_HEAP_MB");
+        int mb = e ? atoi(e) : 0;
+        v = (NSUInteger)(mb <= 0 || mb > 256 ? 256 : mb < 32 ? 32 : mb / 32 * 32) << 20;
+    }
+    return v;
+}
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
@@ -12717,11 +13118,11 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from the shared
+        // heaps (256 MiB, or VICTORY_METAL_BUF_HEAP_MB); verify 16 KiB page alignment required by mach_vm_remap.
         if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= buf_heap_bytes()) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
@@ -12743,7 +13144,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = buf_heap_bytes();
                     lg_mark();
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     lg_mark();
@@ -13016,7 +13417,6 @@ static NTSTATUS process_exit(void *p)
     fflush(stderr);
     fflush(stdout);
     _exit(code);
-    return 0;
 }
 
 // An entry whose function is gone: its place in the table stays, so that no entry after it changes its number.
@@ -13059,6 +13459,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     present_test,
     process_exit,
     pr_test,
+    hdr_display,
+    hdr_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

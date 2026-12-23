@@ -72,6 +72,91 @@ impl Drop for Memory {
     }
 }
 
+/// mac (`VICTORY_HDR`): without the switch the bridge asks nothing of the
+/// screens and says the display has no room (`on` 0); the nits SDR white is
+/// shown at are the reference's 203 unless asked for otherwise.
+#[test]
+fn the_display_has_no_hdr_room_without_the_switch() {
+    let Some(m) = bridge("the_display_has_no_hdr_room_without_the_switch") else { return };
+    if std::env::var_os("VICTORY_HDR").is_some() || std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_some() {
+        return;
+    }
+    let display = m.bridge.hdr_display();
+    assert_eq!((display.on, display.max_nits, display.paper_white), (0, 0.0, 203.0));
+}
+
+/// mac (`VICTORY_HDR`): the passes of a PQ layer, drawn on the GPU against
+/// the same sums on the CPU, in steps of 1,023: the title's HDR10 plane is
+/// shown as it is, an SDR picture and the interface are brought to BT.2020
+/// PQ with white at 203 nits (code 594, 0.58 of the range), and the picture
+/// with the interface in one pass is what two passes give.
+#[test]
+fn a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it() {
+    let Some(m) = bridge("a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it") else { return };
+    let mut a = bridge::HdrTestArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+    println!("{a:?}");
+    if std::env::var("VICTORY_METAL_PRESENT_SHARP").is_ok_and(|v| v == "0") {
+        println!("SKIPPED a_pq_layer_shows_the_hdr10_plane_as_it_is_and_brings_sdr_to_it: VICTORY_METAL_PRESENT_SHARP=0");
+        return;
+    }
+    assert_eq!(a.ok, 1, "the passes did not build");
+    assert_eq!(a.scene, 0, "the HDR10 plane is changed on its way");
+    assert!(a.sdr <= 1, "an SDR picture is {} steps off", a.sdr);
+    assert!(a.ui <= 1, "the interface is {} steps off", a.ui);
+    assert!(a.one <= 1, "one pass is {} steps off two", a.one);
+    if std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_none() {
+        assert!((593..=595).contains(&a.white), "SDR white is code {}", a.white);
+    }
+}
+
+/// mac (`VICTORY_HDR`): the screen asked is the one the title's window opens
+/// on, and only one with 2.5 times SDR white and more is an HDR one.
+#[test]
+fn hdr_is_decided_by_the_screen_the_window_opens_on() {
+    let Some(m) = bridge("hdr_is_decided_by_the_screen_the_window_opens_on") else { return };
+    // The first screen, and one to its right whose lower edge is 100 points higher, in the system's coordinates.
+    let on = |n: u64, secondary: &str| {
+        let mut a = bridge::HdrTestArgs { op: 1, n, ..Default::default() };
+        a.frames[..12].copy_from_slice(&[0., 0., 1728., 1117., 1728., 100., 1920., 1080., -1000., 0., 1000., 800.]);
+        a.secondary[..secondary.len()].copy_from_slice(secondary.as_bytes());
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+        a.at
+    };
+    assert_eq!([on(1, ""), on(2, ""), on(3, "")], [0, 0, 0]);
+    assert_eq!([on(1, "1"), on(2, "1"), on(3, "1")], [-1, 1, -1], "\"1\" is the only other screen, or none");
+    // Points of the Windows desktop go down from the first screen's upper edge: the second spans -63 to 1017.
+    assert_eq!([on(3, "1800,-60"), on(3, "1800,1016"), on(3, "1800,1018"), on(3, "-5,400"), on(3, "10,10")], [1, 1, -1, 2, 0]);
+    assert_eq!(on(2, "left"), 0, "not a display by the title's window rule: the first screen");
+    assert_eq!(on(0, ""), -1);
+    let told = |most: f64, now: f64| {
+        let mut a = bridge::HdrTestArgs { op: 2, most, now, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::HdrTest, &mut a) };
+        a.nits.round()
+    };
+    assert_eq!([told(1.0, 1.0), told(2.0, 1.0), told(2.0, 2.0), told(0.0, 0.0), told(f64::NAN, 1.0)], [0.; 5], "no HDR screen");
+    assert_eq!([told(16.0, 1.0), told(16.0, 16.0), told(16.0, 3.2), told(5.0, 1.0), told(2.5, 1.0)], [1000., 1600., 650., 1000., 508.]);
+    assert_eq!([told(16.0, 1.2), told(16.0, 2.4)], [1000.; 2], "a room that is still growing, or another picture's, is not the screen's");
+}
+
+/// mac (`VICTORY_HDR=1` set for this test alone, by hand): what this Mac's
+/// screen says, through Wine's driver as in a run. Prints; asserts nothing
+/// of the screen.
+#[test]
+fn what_the_screen_says_with_the_switch() {
+    let Some(m) = bridge("what_the_screen_says_with_the_switch") else { return };
+    if !crate::switch::on("VICTORY_HDR") {
+        println!("SKIPPED what_the_screen_says_with_the_switch: VICTORY_HDR is not set");
+        return;
+    }
+    let told = crate::hdr::display_info();
+    println!("{told:?}, {:?}", m.bridge.hdr_display());
+    assert_eq!(told.is_some(), m.bridge.hdr_display().on != 0);
+}
+
 #[test]
 fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     let Some(m) = bridge("wrapped_memory_is_filled_then_copied_by_the_gpu_in_order") else { return };
@@ -673,6 +758,105 @@ fn the_light_estimate_is_the_arithmetics() {
         println!("{name}: whole cells {cell}, frame {frame}: {} of {} texels differ; the slow mean {slow:?}", odd.len(), got.len());
         assert!(odd.len() <= got.len() / 100, "frame {frame}: {} texels, the first {:?}", odd.len(), &odd[..4.min(odd.len())]);
     }
+    for b in [colours, depths, out] {
+        m.release(b.handle);
+    }
+}
+
+/// mac (`VICTORY_AMBIENT_OPEN`): the open sky's light is added to the floor's
+/// in the measure the scene's depth looks out into the open, once for each
+/// floor the mean's pass wrote; the measure goes up by a share and down by a
+/// step; and without its pass the floor is what it was. Read back through
+/// the shading pass, which writes the floor alone where the estimate's share
+/// is 0 and there is no depth to shade by.
+#[test]
+fn the_open_skys_light_is_added_to_the_floor() {
+    use crate::ambient_estimate_set::{MIX, OPEN_PASS, Pass, constants, open_constants, reference};
+    let name = "the_open_skys_light_is_added_to_the_floor";
+    let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+    const SIZE: [u32; 2] = [128, 72];
+    const DOME: [f32; 3] = [2.0, 3.0, 7.0];
+    const OPEN: [f32; 5] = [3.0, 0.02, 0.08, 40.0, 150.0];
+    const NEAR: f32 = 0.1;
+    let texture = |format| crate::metal::texture::texture(crate::resource::test_texture_written(SIZE[0].into(), SIZE[1], format)).expect("a texture");
+    let (dome, depth, light) = (texture(2), texture(41), texture(42));
+    let colours = m.new_buffer((SIZE[0] * SIZE[1] * 16) as usize).expect("a buffer");
+    let (depths, out) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    for i in 0..(SIZE[0] * SIZE[1]) as usize {
+        // SAFETY: the GPU is idle; inside the buffer.
+        unsafe { (colours.cpu as *mut [f32; 4]).add(i).write([DOME[0], DOME[1], DOME[2], 1.0]) };
+    }
+    let given = Pass {
+        level: 0.0,
+        shade: [0.0, 0.6, NEAR, 0.45],
+        follow: 1.0,
+        most: 0.0,
+        size: SIZE,
+        flat: true,
+        air: 0.0,
+        slices: 0,
+        jump: 0.0,
+        fresh: 0.0,
+        dt: 0.0,
+        held: 0.0,
+        mix: MIX,
+        sky: [0.36 * 0.3, 0.05, 0.4],
+        floor: [0.0; 3],
+        sky_size: SIZE,
+        reflect_least: 0.0,
+    };
+    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let floor = reference::floor_light(&given, DOME);
+    // The rows of the picture with nothing drawn at them, the depth of the
+    // rest, the steps, and how often the pass runs behind one mean.
+    let frames: [(u32, f32, [f32; 2], usize); 8] = [
+        (36, 0.05, [1.0, 1.0], 1),   // out of doors: all of it
+        (0, 0.05, [1.0, 0.25], 1),   // 2 m off everywhere: a step down
+        (0, 0.0026, [1.0, 0.25], 1), // 38 m: another
+        (0, 0.0024, [0.5, 0.25], 1), // 42 m counts as the open: half of the way up
+        (0, 0.05, [1.0, 1.0], 1),    // a room: none
+        (4, 0.05, [1.0, 1.0], 1),    // one of twelve rows looked at (row 3): 8.3 %, all of it
+        (0, 0.05, [1.0, 0.25], 3),   // three times behind one floor: added once, by the first
+        (36, 0.05, [1.0, 1.0], 0),   // the pass left out: the floor as it was
+    ];
+    let mut measure = 0.0f32;
+    for (k, &(sky_rows, drawn, steps, times)) in frames.iter().enumerate() {
+        let depth_at = |_: u32, y: u32| if y < sky_rows { 0.0 } else { drawn };
+        for i in 0..SIZE[0] * SIZE[1] {
+            // SAFETY: as above.
+            unsafe { (depths.cpu as *mut f32).add(i as usize).write(depth_at(i % SIZE[0], i / SIZE[0])) };
+        }
+        let mut s = Stream::default();
+        s.upload(colours.handle, 0, 2048, 2048 * 72, dome.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.upload(depths.handle, 0, 512, 512 * 72, depth.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.barrier();
+        s.ambient(1, 0, 0, dome.handle, [1, 1, 1], &bytes(&constants(&given)));
+        let mut want = floor;
+        for time in 0..times {
+            // (What an earlier run of the suite in this process left is not known: the first frame goes the whole way.)
+            s.ambient(OPEN_PASS, 0, depth.handle, 0, [1, 1, 1], &bytes(&open_constants(SIZE, NEAR, OPEN, steps)));
+            measure = reference::open_measure(&depth_at, SIZE, NEAR, OPEN, steps, measure);
+            if time == 0 {
+                let light = reference::open_light(OPEN[0], measure, DOME);
+                want = std::array::from_fn(|c| floor[c] + light[c]);
+            }
+        }
+        s.ambient(4, light.handle, 0, 0, [16, 9, 1], &bytes(&constants(&given)));
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1], out.handle, 0, 512, 512 * 72);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the GPU is done; 72 rows of 128 texels.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (SIZE[0] * SIZE[1]) as usize) };
+        assert!(got.iter().all(|t| *t == got[0]), "frame {k}: one light everywhere");
+        let got = reference::unpack(got[0]);
+        println!("{name}: frame {k}: measure {measure:.3}, light {got:?}, by the arithmetic {want:?}");
+        let top = want.iter().fold(0.0f32, |m, &v| m.max(v));
+        assert!((0..3).all(|c| (got[c] - want[c]).abs() <= top / 200.0), "frame {k}: {got:?}, not {want:?}");
+    }
+    assert!((measure - 0.25).abs() < 1e-6, "three steps down from 1: {measure}");
     for b in [colours, depths, out] {
         m.release(b.handle);
     }
@@ -2675,6 +2859,74 @@ fn a_buffer_made_without_residency_joins_the_set_when_asked() {
     assert_eq!(heap.lazy_calls(), Some(1), "one call for four threads");
     heap.resident_now();
     assert_eq!(heap.lazy_calls(), Some(1));
+}
+
+/// `VICTORY_METAL_BUF_HEAP_MB` (from WinMac's test of its own switch,
+/// GPL-3.0): every buffer heap is 256 MiB without the switch, and of its size
+/// with it; the streaming arena's 32 MiB steps fill the heaps to the last
+/// byte; a buffer too large for them has memory of its own, resident. In a
+/// process of its own, so that no other test's buffers are in the heaps. The
+/// bridge reads the switch from the Mac's environment, which a program under
+/// Wine cannot set for another: run this once without it and once with
+/// `VICTORY_METAL_BUF_HEAP_MB=64` set outside.
+#[test]
+fn buffer_heaps_are_of_the_size_asked_and_hold_whole_steps() {
+    use bridge::ledger_words as lw;
+    const NAME: &str = "buffer_heaps_are_of_the_size_asked_and_hold_whole_steps";
+    const CHILD: &str = "VICTORY_TEST_BUF_HEAPS_CHILD";
+    const STEP: usize = 32 << 20;
+    const STEPS: usize = 16;
+    let Some(m) = bridge(NAME) else { return };
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("this test run again");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        text.lines().filter(|l| l.starts_with("buffer heaps:")).for_each(|l| println!("{l}"));
+        return;
+    }
+    let size = match std::env::var("VICTORY_METAL_BUF_HEAP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => 256 << 20,
+        Some(mb) => (mb.clamp(32, 256) / 32 * 32) << 20,
+    };
+    let heaps = || {
+        let w = m.ledger(lw::FULL).w;
+        (w[lw::BUF_N] as usize, w[lw::BUF_HEAPS] as usize, w[lw::BUF_USED] as usize)
+    };
+    let before = heaps();
+    let steps: Vec<_> = (0..STEPS).map(|_| m.new_buffer(STEP).expect("a step")).collect();
+    let full = heaps();
+    println!("buffer heaps: {} MiB each; before {before:?}, with {STEPS} steps of 32 MiB {full:?} (heaps, bytes, used)", size >> 20);
+    assert_eq!(full.1, full.0 * size, "heaps of another size");
+    assert_eq!(full.2 - before.2, STEPS * STEP, "the steps take more than their bytes, or are not in the heaps");
+    assert!(full.0 - before.0 <= (STEPS * STEP).div_ceil(size), "a heap left with room for a step");
+    for (k, s) in steps.iter().enumerate() {
+        assert_eq!(m.resident_args(s.handle).in_heap, 1, "step {k}");
+        // SAFETY: the step's 32 MiB, ours until released.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(s.cpu as *mut u8, STEP) };
+        assert!(bytes.iter().step_by(4096).all(|&b| b == 0), "step {k} is not zero");
+        (bytes[0], bytes[STEP - 1]) = (k as u8 + 1, k as u8 + 1);
+    }
+    for (k, s) in steps.iter().enumerate() {
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(s.cpu as *const u8, STEP) };
+        assert_eq!((bytes[0], bytes[STEP - 1]), (k as u8 + 1, k as u8 + 1), "step {k} lies over another");
+    }
+    // Past the heaps' largest section, and past a whole heap of 64 MiB and of 256.
+    for len in [STEP + (64 << 10), 65 << 20, 96 << 20, 257 << 20] {
+        let b = m.new_buffer(len).unwrap_or_else(|| panic!("no memory for {} MiB", len >> 20));
+        let r = m.resident_args(b.handle);
+        assert_eq!((r.in_heap, r.was), (0, 1), "{len} bytes: memory of its own, resident");
+        // SAFETY: the buffer's own bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(b.cpu as *mut u8, len) };
+        (bytes[0], bytes[len - 1]) = (1, 1);
+        m.release(b.handle);
+    }
+    assert_eq!(heaps(), full, "a large buffer touched the heaps");
+    steps.iter().for_each(|s| m.release(s.handle));
 }
 
 /// `VICTORY_METAL_LAZY_WRAPS` (`lazy_sections`, lever A): a commit wrapped

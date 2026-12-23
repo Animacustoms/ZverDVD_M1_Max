@@ -7,7 +7,7 @@ private let launcher = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
 /// The compiled Localizable.xcstrings in a temporary folder (as build.sh puts it into the app), or nil.
-private let compiledStrings: URL? = {
+let compiledStrings: URL? = {
     let out = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-tests-\(getpid())")
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     let p = Process()
@@ -156,9 +156,9 @@ final class LanguageTests: XCTestCase {
                 XCTAssertFalse(value.isEmpty, "\(key) has no \(lang.rawValue)")
             }
         }
-        let sources = launcher.appendingPathComponent("Sources/ZverDVD")
+        let sources = launcher.appendingPathComponent("Sources")
         var used = Set<String>()
-        for file in try FileManager.default.contentsOfDirectory(atPath: sources.path) where file.hasSuffix(".swift") {
+        for file in try FileManager.default.subpathsOfDirectory(atPath: sources.path) where file.hasSuffix(".swift") {
             let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
             for m in text.matches(of: #/\bt\("([a-z0-9_.]+)"/#) { used.insert(String(m.1)) }
         }
@@ -177,6 +177,65 @@ final class LanguageTests: XCTestCase {
         XCTAssertEqual(ru("time.stop.console"), "Как на консоли (1/15 с, по умолчанию)")
         XCTAssertEqual(ru("time.stop.seconds", ru.number(0.25, fraction: 2)), "0,25 с")
         XCTAssertEqual(ru("mac.cpu", 10, 8, 2), "CPU 10 ядер (8 произв. + 2 энергоэфф.)")
+    }
+
+    /// The two profiles in the window: each has a name and a description of its own in every language, and the
+    /// text changes with the choice, both ways.
+    func testTheProfilesHaveNamesAndDescriptionsOfTheirOwn() throws {
+        let res = try XCTUnwrap(compiledStrings, "xcstringstool not available")
+        XCTAssertEqual(ScriptProfile.names.map(ScriptProfile.title), ["Max", "Pro"])
+        XCTAssertEqual(ScriptProfile.title(Settings().profile), "Max")
+        for lang in Lang.allCases {
+            let t = Loc(lang, resources: res)
+            var s = Settings()
+            let about = { (s: Settings) in t(ScriptProfile.aboutKey(s.profile)) }
+            let max = about(s)
+            s.profile = ScriptProfile.ecoName
+            let pro = about(s)
+            XCTAssertNotEqual(max, pro, lang.rawValue)
+            for text in [max, pro] { XCTAssertFalse(text.contains("main.profile"), "\(lang.rawValue): no text: \(text)") }
+            s.profile = ScriptProfile.name
+            XCTAssertEqual(about(s), max, lang.rawValue)
+        }
+        let en = Loc(.enGB, resources: res)
+        XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.name)), "For Max chips. Full picture.")
+        XCTAssertEqual(en(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
+                       "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution, fewer people and cars.")
+        let ru = Loc(.ru, resources: res)
+        XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.name)), "Для чипов Max. Полная картинка.")
+        XCTAssertEqual(ru(ScriptProfile.aboutKey(ScriptProfile.ecoName)),
+                       "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже, людей и машин меньше.")
+    }
+
+    /// Pro renders less than Max for either size of the picture.
+    func testProRendersLessThanMaxAt1080pAnd720p() throws {
+        let root = launcher.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+        let share = { (name: String, output: (Int, Int)) in
+            try XCTUnwrap(ScriptProfile.load(name, root: root))
+                .environment(memory: 17_179_869_184, output: "\(output.0)x\(output.1)")["VICTORY_FFX_SCALE"]
+        }
+        for (output, max, pro) in [((1920, 1080), (1280, 720), (1024, 576)), ((1280, 720), (853, 480), (640, 360))] {
+            XCTAssertNil(try share(ScriptProfile.name, output), "Max: the game's own 2/3")
+            let m = try XCTUnwrap(ScriptProfile.render(output: output, share: try share(ScriptProfile.name, output)))
+            let p = try XCTUnwrap(ScriptProfile.render(output: output, share: try share(ScriptProfile.ecoName, output)))
+            XCTAssertTrue(m == max && p == pro, "\(output): Max \(m), Pro \(p)")
+            XCTAssertLessThan(p.0 * p.1, m.0 * m.1)
+        }
+    }
+
+    /// The profiles' working names (the script's and the files') are in no text of the window or the catalogue.
+    func testNoWorkingNameIsShown() throws {
+        for file in ["Localizable.xcstrings", "flags.json"] {
+            var texts: [String] = []
+            func walk(_ o: Any) {
+                if let d = o as? [String: Any] { d.values.forEach(walk) }
+                if let a = o as? [Any] { a.forEach(walk) }
+                if let s = o as? String { texts.append(s) }
+            }
+            walk(try JSONSerialization.jsonObject(with: Data(contentsOf: launcher.appendingPathComponent(file))))
+            XCTAssertGreaterThan(texts.count, 100)
+            for s in texts { XCTAssertNil(s.firstMatch(of: #/zverdvd|\bEco\b/#), "\(file): \(s)") }
+        }
     }
 
     /// British spelling in en-GB.
@@ -234,8 +293,12 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(s.flags, [:])
         XCTAssertEqual([s.output, s.uiSize, s.mipDrop], ["", "", ""])
         XCTAssertEqual([s.repoRoot, s.exePath], ["/r", "/g/game.exe"])
-        // (One profile: whichever of the four an older launcher saved, it is zverdvd.)
+        // (Whichever of the four of before an older launcher saved, it is zverdvd; zverdvd_eco, once chosen, stays.)
         XCTAssertEqual(s.profile, "zverdvd")
+        XCTAssertEqual(Settings().profile, "zverdvd")
+        var eco = Settings()
+        eco.profile = "zverdvd_eco"
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(eco)).profile, "zverdvd_eco")
         XCTAssertFalse(s.dualSense)
         let pad = #"{"repoRoot":"/r","flags":{"VICTORY_DUALSENSE":"1","VICTORY_DS_HAPTICS":"1"}}"#
         let withPad = try JSONDecoder().decode(Settings.self, from: Data(pad.utf8))
@@ -377,6 +440,45 @@ final class ScriptProfileTests: XCTestCase {
         if v["VICTORY_METAL_NOBOUNDS_ALL"] == "1" { XCTAssertEqual(v["VICTORY_METAL_NULL_GUARD"], "1") }
     }
 
+    /// An ordinary screen (up to 2 times SDR white by Apple) is no HDR one; an external HDR10 display (about 5) and an
+    /// XDR panel (16) are. The numbers of the bridge's own test, so that both read a screen the same way.
+    func testWhichScreensAreHDR() {
+        let screen = { HDRScreen(frame: .zero, potential: $0) }
+        XCTAssertEqual([0, 1, 1.25, 2, 2.5, 5, 16].map { screen($0).isHDR }, [false, false, false, false, true, true, true])
+        XCTAssertFalse(screen(.nan).isHDR)
+    }
+
+    /// The screen the game opens on decides: the first, or the one VICTORY_WINDOW_SECONDARY names (`hdr_screen_of`).
+    func testTheScreenOfTheGame() {
+        let a = HDRScreen(frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), potential: 16)
+        let b = HDRScreen(frame: CGRect(x: 1728, y: 100, width: 1920, height: 1080), potential: 1)
+        let c = HDRScreen(frame: CGRect(x: -1000, y: 0, width: 1000, height: 800), potential: 5)
+        XCTAssertNil(HDRScreen.ofTheGame([]))
+        XCTAssertEqual([[a], [a, b], [b, a], [a, b, c]].map { HDRScreen.ofTheGame($0) }, [a, a, b, a])
+        XCTAssertEqual([[a], [a, b], [a, b, c]].map { HDRScreen.ofTheGame($0, secondary: "1") }, [nil, b, nil])
+        XCTAssertEqual(["1800,-60", "1800,1016", "1800,1018", "-5,400", "10,10", "left"].map { HDRScreen.ofTheGame([a, b, c], secondary: $0) }, [b, b, nil, c, a, a])
+    }
+
+    /// The HDR switch: off by default, one variable when on, none on a screen without HDR though the choice is kept.
+    func testTheHDRSwitch() throws {
+        let build = { (s: Settings, hdr: Bool) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true, hdrScreen: hdr).map { "\($0.0)=\($0.1)" } }
+        var s = Settings()
+        XCTAssertFalse(s.hdr)
+        let plain = build(s, false)
+        XCTAssertEqual(build(s, true), plain, "off: the command is as before")
+        s.hdr = true
+        XCTAssertEqual(build(s, false), plain, "no HDR screen: not passed")
+        XCTAssertEqual(build(s, true).filter { !plain.contains($0) }, ["VICTORY_HDR=1"])
+        XCTAssertEqual(build(s, true).count, plain.count + 1)
+        s.flags["VICTORY_HDR"] = "0"
+        XCTAssertTrue(build(s, true).contains("VICTORY_HDR=0"), "set by hand it wins")
+        // Kept in the file; settings of before it load as off.
+        s = Settings()
+        s.hdr = true
+        XCTAssertTrue(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s)).hdr)
+        XCTAssertFalse(try JSONDecoder().decode(Settings.self, from: Data(#"{"dualSense":true}"#.utf8)).hdr)
+    }
+
     /// With nothing chosen the launcher passes the two sizes and nothing else (both always, for 1080p and for
     /// 720p: the size is never left to a default of the scripts): the run is the script's profile. The DualSense
     /// switch adds its four; a switch set by hand wins over the profile.
@@ -432,6 +534,66 @@ final class ScriptProfileTests: XCTestCase {
                     for (k, v) in outside { shown[k] = v }
                     XCTAssertEqual(Self.ofTheProfile(ran), shown, "\(gib) GB, \(console), \(outside.count) from outside")
                     XCTAssertEqual(ran["VICTORY_CONSOLE"], console)
+                }
+            }
+        }
+    }
+
+    /// zverdvd_eco (Pro in the window) is spoken of on a Mac with 16 GB or less, and on no other; an older
+    /// checkout has none to choose.
+    func testEcoIsOfferedByMemory() throws {
+        for (gib, said) in [(0, false), (8, true), (16, true), (18, false), (24, false), (32, false)] as [(UInt64, Bool)] {
+            XCTAssertEqual(ScriptProfile.suggestsEco(memory: gib * 1_073_741_824), said, "\(gib) GB")
+        }
+        let old = FileManager.default.temporaryDirectory.appendingPathComponent("zverdvd-no-eco-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: old) }
+        try FileManager.default.createDirectory(at: old.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "VICTORY_GPU=metal\n".write(to: old.appendingPathComponent(ScriptProfile.listPath), atomically: true, encoding: .utf8)
+        XCTAssertNotNil(ScriptProfile.load("zverdvd", root: old.path))
+        XCTAssertNil(ScriptProfile.load("zverdvd_eco", root: old.path))
+        XCTAssertNil(ScriptProfile.load("baja", root: old.path))
+    }
+
+    /// The second profile, zverdvd_eco: what the game gets is
+    /// zverdvd's environment with the lines of profile-zverdvd_eco.txt over it, those and nothing else, on a Mac of
+    /// any memory and for either console; a switch set from outside wins over its line; its list repeats no line
+    /// of the main one and holds no instrument.
+    func testEcoIsTheProfileWithItsOwnLinesOverIt() throws {
+        let main = try XCTUnwrap(ScriptProfile.load(from: listURL)).values
+        let list = listURL.deletingLastPathComponent().appendingPathComponent("profile-zverdvd_eco.txt")
+        let eco = try XCTUnwrap(ScriptProfile.load(from: list))
+        XCTAssertFalse(eco.settings.isEmpty)
+        XCTAssertEqual(eco.values.count, eco.settings.count, "a name twice")
+        for s in eco.settings {
+            // (The mip drop is there to win over the script's rule for 24 GB or less, not over the main list. The
+            // title's hang watchdog off is in the inventory of instruments; here it is for slow loads.)
+            if s.name != "VICTORY_METAL_TEX_MIP_DROP" { XCTAssertNotEqual(main[s.name], s.value, "\(s.name): the main list has it") }
+            if s.name != "VICTORY_NO_HANG_WATCHDOG" { XCTAssertNil(Self.whyNotInTheProfile(s.name, s.value), "\(s.name)=\(s.value)") }
+        }
+        // The arena is refused by the runtime without these two.
+        XCTAssertEqual([eco.values["VICTORY_PAGER_ARENA"], main["VICTORY_MIPS_ON_CARD"]], ["1", "1"])
+        XCTAssertGreaterThan(Int(eco.values["VICTORY_METAL_RESIDENCY_KEEP"] ?? "") ?? 0, 0)
+        // What the launcher shows for it, compared below with what runs.
+        let root = listURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+        let shown = try XCTUnwrap(ScriptProfile.load("zverdvd_eco", root: root))
+        let bin = try fakeSysctl()
+        defer { try? FileManager.default.removeItem(at: bin) }
+        for gib in [16, 24, 32, 64] {
+            for console in ["series-s", "series-x"] {
+                for outside in [[:], ["VICTORY_KEPT_MIPS_MB": "512", "VICTORY_LOD_SCALE": ""], ["VICTORY_OUTPUT": "1280x720"],
+                                ["VICTORY_OUTPUT": "1280x720", "VICTORY_FFX_SCALE": "0.6"]] {
+                    var extra = outside
+                    extra["ZVERDVD_TEST_MEM"] = String(gib * 1_073_741_824)
+                    guard let base = dryRun(extra, pathFirst: bin.path, console: console),
+                          let ran = dryRun(extra, pathFirst: bin.path, console: console, profile: "zverdvd_eco")
+                    else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+                    var own = eco.values.filter { outside[$0.key] == nil }
+                    // (The script's rule for the 720p output: half of it.)
+                    if outside["VICTORY_OUTPUT"] != nil, outside["VICTORY_FFX_SCALE"] == nil { own["VICTORY_FFX_SCALE"] = "0.5" }
+                    XCTAssertEqual(ran, base.merging(own) { _, new in new }, "\(gib) GB, \(console), \(outside.count) from outside")
+                    let window = shown.environment(memory: UInt64(gib) * 1_073_741_824, outside: outside, console: console)
+                    XCTAssertEqual(Self.ofTheProfile(ran), window.merging(outside) { _, set in set },
+                                   "shown: \(gib) GB, \(console), \(outside.count) from outside")
                 }
             }
         }
@@ -537,7 +699,7 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertEqual(DataFolder.saves(in: base.path), 3)
     }
 
-    /// The four profiles of before are refused, with words that say there is one now.
+    /// The four profiles of before are refused, with words that name the two there are.
     func testTheOldProfilesAreRefused() throws {
         for old in ["recomendado", "balanceado", "baja", "ultra-calidad"] {
             let p = Process()
@@ -551,7 +713,7 @@ final class ScriptProfileTests: XCTestCase {
             let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
             XCTAssertEqual(p.terminationStatus, 2, old)
-            XCTAssertTrue(said.contains("there is one profile now, zverdvd"), said)
+            XCTAssertTrue(said.contains("the profiles are zverdvd and zverdvd_eco"), said)
         }
     }
 
@@ -670,10 +832,11 @@ final class ScriptProfileTests: XCTestCase {
 
     /// The variables the script's dry run prints for the game, given `extra` from outside (`pathFirst`: a
     /// folder put first in its PATH).
-    private func dryRun(_ extra: [String: String], pathFirst: String? = nil, console: String = "series-s") -> [String: String]? {
+    private func dryRun(_ extra: [String: String], pathFirst: String? = nil, console: String = "series-s",
+                        profile: String = ScriptProfile.name) -> [String: String]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptURL.path, ScriptProfile.name, "C:\\dry.exe", console]
+        p.arguments = [scriptURL.path, profile, "C:\\dry.exe", console]
         p.currentDirectoryURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let path = (pathFirst.map { $0 + ":" } ?? "") + "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
         var env = ["HOME": NSHomeDirectory(), "PATH": path, "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]

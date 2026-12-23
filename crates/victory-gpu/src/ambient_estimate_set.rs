@@ -172,6 +172,21 @@ pub(crate) fn floor_of(
     }
 }
 
+/// The Metal bridge's pass that measures how much of the picture looks out
+/// into the open and adds the open sky's light to the floor's
+/// (`tools/macos/metal-bridge.sh`, `ambient_open`; [`open_constants`]).
+pub(crate) const OPEN_PASS: u64 = 7;
+
+/// What [`OPEN_PASS`] is given for a depth image of `size` with the near
+/// plane at `near`: `open` is `crate::ambient_set::open`'s, `steps`
+/// `crate::ambient_set::open_steps`'s.
+pub(crate) fn open_constants(size: [u32; 2], near: f32, open: [f32; 5], steps: [f32; 2]) -> [u32; 9] {
+    let [gain, least, full, far, _] = open;
+    let [up, down] = steps;
+    let [a, b, c, d, e, f, g] = [near, least, full, far, up, down, gain].map(f32::to_bits);
+    [size[0], size[1], a, b, c, d, e, f, g]
+}
+
 /// The program that keeps the light visible surfaces send out, for the
 /// title's own screen traces, by the start of its name, and where it writes
 /// it (R11G11B10_FLOAT, half the picture's size): root parameter and place
@@ -1231,6 +1246,24 @@ pub(crate) mod reference {
     /// with a sky part the light that follows a dome of mean `dome`.
     pub(crate) fn floor_light(set: &super::Pass, dome: V3) -> V3 {
         if set.sky[0] > 0.0 { sky_light(dome, set.sky) } else { set.floor }
+    }
+
+    /// The measure of the open after `OPEN_PASS` over a picture of `depth`
+    /// (reversed) and `size`, from `was`.
+    pub(crate) fn open_measure(depth: &dyn Fn(u32, u32) -> f32, size: [u32; 2], near: f32, open: [f32; 5], steps: [f32; 2], was: f32) -> f32 {
+        let [_, least, full, far, _] = open;
+        const N: [u32; 2] = [24, 12];
+        let at = |i: u32, k: usize| (i * 2 + 1) * size[k] / (N[k] * 2);
+        let out = (0..N[0] * N[1]).filter(|i| near / depth(at(i % N[0], 0), at(i / N[0], 1)).max(1e-7) > far).count();
+        let want = ((out as f32 / (N[0] * N[1]) as f32 - least) / (full - least).max(1e-3)).clamp(0.0, 1.0);
+        if want > was { was + (want - was) * steps[0] } else { want.max(was - steps[1]) }
+    }
+
+    /// The light the open sky adds to the floor at `measure`, for a dome of
+    /// mean `dome`: in the sky's colour half washed out.
+    pub(crate) fn open_light(gain: f32, measure: f32, dome: V3) -> V3 {
+        let m = luma(dome);
+        dome.map(|c| (1.0 + (c / m.max(1e-6) - 1.0) * 0.5) * gain * measure * m)
     }
 
     /// R9G9B9E5 as the shader packs it.

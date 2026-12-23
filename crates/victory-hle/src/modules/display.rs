@@ -58,10 +58,27 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+///
+/// mac (`VICTORY_HDR=1`, off by default; from Florida Driving Sim ab50149,
+/// `crates/fds-hle/src/modules/display.rs`, GPL-3.0-or-later): 1, enabled,
+/// with the display's luminance in the title's three floats
+/// (`XDisplayHdrModeInfo`: least, most, most over the whole screen, in
+/// nits), where `victory_gpu::hdr::display_info` says HDR is on: the switch,
+/// an HDR display (by the Metal bridge), no frame generation. Elsewhere the
+/// answer is 2 as before.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if let Some(nits) = victory_gpu::hdr::display_info() {
+        if !info.is_null() {
+            // (What the struct held before: three floats by the console's
+            // header; the four bytes after them are not ours and are said.)
+            let before = victory_gpu::hdr::peek(info as usize);
+            // SAFETY: the title's out struct of three floats (`XDisplayHdrModeInfo`).
+            unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+            tracing::info!(?before, after = ?victory_gpu::hdr::peek(info as usize), "HDR mode: the title's luminance struct, 16 bytes before and after the three floats were written");
+        }
+        tracing::info!(preference, ?nits, "HDR mode: enabled (HDR10)");
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }

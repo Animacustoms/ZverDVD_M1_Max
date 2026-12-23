@@ -1,6 +1,1248 @@
 {
   "sourceLanguage": "en-GB",
   "strings": {
+    "bench.again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run again"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rodar de novo"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Запустить ещё раз"
+          }
+        }
+      }
+    },
+    "bench.average": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Average"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Média"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В среднем"
+          }
+        }
+      }
+    },
+    "bench.best": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Best 5 seconds"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Melhores 5 segundos"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Лучшие 5 секунд"
+          }
+        }
+      }
+    },
+    "bench.blocked.folder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The data folder cannot be copied. %@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não é possível copiar a pasta de dados. %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папку данных не скопировать. %@"
+          }
+        }
+      }
+    },
+    "bench.blocked.game": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A game or its Wine server is still running. Close it first; after a game ends it can take a minute."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Um jogo ou o servidor Wine dele ainda está aberto. Feche-o antes; depois do jogo pode levar um minuto."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ещё работает игра или её сервер Wine. Сначала закройте игру; после выхода это может занять минуту."
+          }
+        }
+      }
+    },
+    "bench.blocked.link": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The data folder has a link inside (%@), so no safe copy can be made."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A pasta de dados tem um link dentro (%@), então não dá para fazer uma cópia segura."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Внутри папки данных есть ссылка (%@), безопасную копию не сделать."
+          }
+        }
+      }
+    },
+    "bench.blocked.no_save": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No game save found, so the test cannot start."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nenhum save do jogo encontrado, por isso o teste não pode começar."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сохранений игры не найдено, поэтому тест не запустить."
+          }
+        }
+      }
+    },
+    "bench.blocked.space": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough disk space: %1$@ needed, %2$@ free."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaço em disco insuficiente: precisa de %1$@, há %2$@ livres."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не хватает места на диске: нужно %1$@, свободно %2$@."
+          }
+        }
+      }
+    },
+    "bench.button": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Performance test…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teste de desempenho…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест производительности…"
+          }
+        }
+      }
+    },
+    "bench.cancel": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop the test"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parar o teste"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прервать тест"
+          }
+        }
+      }
+    },
+    "bench.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fechar"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть"
+          }
+        }
+      }
+    },
+    "bench.copy.clone": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The copy takes no extra space (%@ of data)."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cópia não ocupa espaço extra (%@ de dados)."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Копия не займёт лишнего места (данных %@)."
+          }
+        }
+      }
+    },
+    "bench.copy.full": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The data folder is on another volume: %@ will be copied."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A pasta de dados está em outro volume: serão copiados %@."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папка данных на другом томе: будет скопировано %@."
+          }
+        }
+      }
+    },
+    "bench.copy_result": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy the result"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copiar o resultado"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скопировать результат"
+          }
+        }
+      }
+    },
+    "bench.did_not_start": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The test did not start"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O teste não começou"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест не начался"
+          }
+        }
+      }
+    },
+    "bench.disturbed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keys or a gamepad were touched during the test: the result may be off."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teclas ou o controle foram usados durante o teste: o resultado pode não ser exato."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Во время теста нажимали клавиши или трогали геймпад: результат может быть неточным."
+          }
+        }
+      }
+    },
+    "bench.fail.ended": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game closed before the end of the test (code %d). Try once more. The log says more."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo fechou antes do fim do teste (código %d). Tente mais uma vez. O log diz mais."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра закрылась раньше конца теста (код %d). Попробуйте ещё раз. Подробности в логе."
+          }
+        }
+      }
+    },
+    "bench.fail.launch": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game was not started. %@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo não foi iniciado. %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра не запустилась. %@"
+          }
+        }
+      }
+    },
+    "bench.fail.not_applied": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This version of the game or of ZverDVD’s runtime cannot run the test. The game’s message: %@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta versão do jogo ou do runtime do ZverDVD não consegue rodar o teste. Mensagem do jogo: %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "С этой версией игры или среды ZverDVD тест не работает. Сообщение игры: %@"
+          }
+        }
+      }
+    },
+    "bench.fail.not_started": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The scene did not begin in the time given to it, and the game was closed. Most often the reason is the save."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cena não começou no tempo previsto, e o jogo foi fechado. Na maioria das vezes o motivo é o save."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сцена не началась за отведённое время, игра закрыта. Чаще всего причина в сохранении."
+          }
+        }
+      }
+    },
+    "bench.fail.scenario": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The scene went off its course, so there are no numbers. This is not a crash of the game; try once more. The game’s message: %@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cena saiu do roteiro, por isso não há números. Não é uma falha do jogo; tente mais uma vez. Mensagem do jogo: %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сцена сбилась с хода, поэтому чисел нет. Это не вылет игры, попробуйте ещё раз. Сообщение игры: %@"
+          }
+        }
+      }
+    },
+    "bench.fail.stalled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The scene stopped moving for two minutes, and the game was closed. Try once more."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cena ficou parada por dois minutos, e o jogo foi fechado. Tente mais uma vez."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сцена две минуты стояла на месте, игра закрыта. Попробуйте ещё раз."
+          }
+        }
+      }
+    },
+    "bench.fail.stopped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You stopped the test."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Você parou o teste."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вы прервали тест."
+          }
+        }
+      }
+    },
+    "bench.fail.too_long": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The test took longer than 20 minutes, and the game was closed. After a first run, try once more."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O teste passou de 20 minutos, e o jogo foi fechado. Depois da primeira execução, tente mais uma vez."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест шёл дольше 20 минут, игра закрыта. После первого запуска попробуйте ещё раз."
+          }
+        }
+      }
+    },
+    "bench.first_note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The first run builds the shaders: a black screen, stutter and drawing errors are possible. Run the test a second time and trust that result."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A primeira execução compila os shaders: pode haver tela preta, travadas e erros na imagem. Rode o teste outra vez e confie nesse resultado."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В первый запуск собираются шейдеры: возможны чёрный экран, рывки и ошибки отрисовки. Запустите тест второй раз и смотрите на тот результат."
+          }
+        }
+      }
+    },
+    "bench.first_run": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "First run: shaders were being built, so these numbers do not count. Run the test again."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Primeira execução: os shaders estavam sendo compilados, então estes números não valem. Rode o teste de novo."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Первый запуск: собирались шейдеры, результат не показателен. Запустите тест ещё раз."
+          }
+        }
+      }
+    },
+    "bench.fps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ fps"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ fps"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ к/с"
+          }
+        }
+      }
+    },
+    "bench.how_long": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About 5 minutes, the first run longer. Leave the keyboard, the mouse and the gamepad alone, and the Mac unlocked."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cerca de 5 minutos, a primeira vez demora mais. Não toque no teclado, no mouse nem no controle, e deixe o Mac desbloqueado."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Около 5 минут, первый запуск дольше. Не трогайте клавиатуру, мышь и геймпад, не блокируйте Mac."
+          }
+        }
+      }
+    },
+    "bench.last_save": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The latest save is the one that counts: on foot, not in a vehicle. Yours is from %@."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O que vale é o último save: a pé, fora de veículos. O seu é de %@."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нужно именно последнее сохранение: стоя на ногах, не в машине. Ваше последнее: %@."
+          }
+        }
+      }
+    },
+    "bench.low1": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1% low"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1% mais baixos"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 % низких"
+          }
+        }
+      }
+    },
+    "bench.mac": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        }
+      }
+    },
+    "bench.need_save": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You need a save from the open world. A new game starts with the prologue and cutscenes, and the benchmark cannot run there. Play until you can walk around freely, save on foot, then come back."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "É preciso um save do mundo aberto. Um jogo novo começa com o prólogo e cenas, e o teste não roda ali. Jogue até poder andar livremente, salve a pé e volte aqui."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нужно сохранение из открытого мира. Новая игра начинается с пролога и катсцен, там тест не запустится. Дойдите до свободной игры, сохранитесь стоя на ногах и возвращайтесь."
+          }
+        }
+      }
+    },
+    "bench.no_result": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The test did not finish"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O teste não terminou"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест не завершён"
+          }
+        }
+      }
+    },
+    "bench.now.closing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game is closing."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo está fechando."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра закрывается."
+          }
+        }
+      }
+    },
+    "bench.now.loading": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game is loading. The first time it may take several minutes."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo está carregando. Na primeira vez pode levar vários minutos."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра загружается. В первый раз это может занять несколько минут."
+          }
+        }
+      }
+    },
+    "bench.now.preparing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The scene is being prepared."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cena está sendo preparada."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сцена готовится."
+          }
+        }
+      }
+    },
+    "bench.now.running": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The test is running: %1$d of %2$d s."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O teste está rodando: %1$d de %2$d s."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест идёт: %1$d из %2$d с."
+          }
+        }
+      }
+    },
+    "bench.now.starting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copying the data and starting the game…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copiando os dados e abrindo o jogo…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Копирую данные и запускаю игру…"
+          }
+        }
+      }
+    },
+    "bench.open_log": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the logs folder"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir a pasta de logs"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Открыть папку логов"
+          }
+        }
+      }
+    },
+    "bench.picture": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Picture"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imagem"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Картинка"
+          }
+        }
+      }
+    },
+    "bench.picture.value": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, drawn at %2$@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, desenhada em %2$@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, рисуется в %2$@"
+          }
+        }
+      }
+    },
+    "bench.profile": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль"
+          }
+        }
+      }
+    },
+    "bench.profile.own": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, set by hand: %2$d"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, definidos à mão: %2$d"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, задано вручную: %2$d"
+          }
+        }
+      }
+    },
+    "bench.result": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Result"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resultado"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Результат"
+          }
+        }
+      }
+    },
+    "bench.safe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your saves will not change: the test runs on a copy of the data folder, and the copy is removed afterwards."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seus saves não mudam: o teste roda em uma cópia da pasta de dados, removida depois."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ваши сохранения не изменятся: тест идёт на копии папки данных, потом копия удаляется."
+          }
+        }
+      }
+    },
+    "bench.section.city": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "City"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cidade"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Город"
+          }
+        }
+      }
+    },
+    "bench.section.fight": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fight"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Combate"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бой"
+          }
+        }
+      }
+    },
+    "bench.section.highway": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Highway"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rodovia"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Шоссе"
+          }
+        }
+      }
+    },
+    "bench.section.onFoot": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On foot"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A pé"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пешком"
+          }
+        }
+      }
+    },
+    "bench.start": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start the test"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Iniciar o teste"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Запустить тест"
+          }
+        }
+      }
+    },
+    "bench.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZverDVD performance test"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teste de desempenho do ZverDVD"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Тест производительности ZverDVD"
+          }
+        }
+      }
+    },
+    "bench.version": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versão"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Версия"
+          }
+        }
+      }
+    },
+    "bench.what": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game starts and plays one scene by itself, always the same: on foot, through the city, a fight, the highway. Then it closes, and the frame rates are shown here."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo abre e joga sozinho uma cena, sempre a mesma: a pé, pela cidade, um combate, a rodovia. Depois fecha, e as taxas de quadros aparecem aqui."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра запустится и сама сыграет одну и ту же сцену: пешком, по городу, бой, шоссе. Потом закроется, и здесь появятся кадры в секунду."
+          }
+        }
+      }
+    },
+    "bench.worst": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worst 5 seconds"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Piores 5 segundos"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Худшие 5 секунд"
+          }
+        }
+      }
+    },
     "check.bridge.missing": {
       "extractionState": "manual",
       "localizations": {
@@ -1631,6 +2873,144 @@
         }
       }
     },
+    "main.hdr.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game draws in HDR10: highlights such as the sun, lamps and reflections go brighter than white. It needs an HDR display, such as the one of a MacBook Pro. The display the game opens on decides, not the Mac. New, and not played with yet: if the picture looks wrong, turn it off."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo desenha em HDR10: o sol, as lâmpadas e os reflexos ficam mais claros que o branco. É preciso uma tela com HDR, como a do MacBook Pro. Quem decide é a tela em que o jogo abre, não o Mac. É novo e ainda não foi usado para jogar: se a imagem parecer errada, desligue."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра рисует в HDR10: солнце, фонари и блики становятся ярче белого. Нужен экран с HDR, например у MacBook Pro. Решает экран, на котором открывается игра, а не модель Mac. Функция новая, с ней ещё не играли: если картинка выглядит неправильно, выключите."
+          }
+        }
+      }
+    },
+    "main.hdr.none": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This display does not support HDR"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta tela não oferece suporte a HDR"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Этот экран не поддерживает HDR"
+          }
+        }
+      }
+    },
+    "main.profile": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль"
+          }
+        }
+      }
+    },
+    "main.profile.about.max": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For Max chips. Full picture."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para chips Max. Imagem completa."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для чипов Max. Полная картинка."
+          }
+        }
+      }
+    },
+    "main.profile.about.pro": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution, fewer people and cars."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para chips Pro, chips M comuns e Macs com 16 GB. Imagem mais simples: o mundo é visto até uma distância menor, a resolução é mais baixa, há menos pessoas e carros."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже, людей и машин меньше."
+          }
+        }
+      }
+    },
+    "main.profile.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has not been tried on a Mac with 16 GB yet."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro ainda não foi testado num Mac com 16 GB."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. На Mac с 16 ГБ профиль Pro ещё не пробовали."
+          }
+        }
+      }
+    },
     "main.profile.note": {
       "extractionState": "manual",
       "localizations": {
@@ -1650,6 +3030,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Профиль «%@» сам ставит %d ключей (список и правила скрипта запуска для этого Mac); ZverDVD добавляет два размера и выбранное здесь. Команда ниже — ровно то, что запускает «Играть»."
+          }
+        }
+      }
+    },
+    "main.profile.suggest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac has %d GB of memory: the Pro profile is meant for it. The profile stays as it is until you choose another."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este Mac tem %d GB de memória: o perfil Pro foi feito para ele. O perfil fica como está até você escolher outro."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "У этого Mac %d ГБ памяти: для таких сделан профиль Pro. Профиль не меняется, пока вы не выберете другой."
           }
         }
       }
@@ -1788,6 +3191,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Набор измерен на 1920x1080; 720p не измерялся."
+          }
+        }
+      }
+    },
+    "main.resolution.note.eco": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The output and the interface are set to %1$@; with Pro the game is rendered at %2$@ and scaled up. Pro was not measured."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A saída e a interface ficam em %1$@; com o Pro o jogo é renderizado em %2$@ e ampliado. O Pro não foi medido."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вывод и интерфейс ставятся в %1$@; с профилем Pro игра рисуется в %2$@ и увеличивается. Pro не измерялся."
           }
         }
       }
