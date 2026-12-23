@@ -150,7 +150,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 43
+#define ABI 45
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -8125,7 +8125,7 @@ static const char *PULL_SOURCE =
     "                      uint lane [[thread_index_in_threadgroup]]) {\n"
     "    threadgroup ulong sums[64];\n"
     "    threadgroup ulong run[3];\n"
-    // VICTORY_METAL_PULL_REPEATS=2: the header's units once this pass has its place, for dword 15 of its records.
+    // VICTORY_METAL_PULL_REPEATS=2 or 3: the header's units once this pass has its place, for dword 15 of its records.
     "#ifdef PULL_UNITS\n"
     "    threadgroup uint units_after;\n"
     "#endif\n"
@@ -8283,7 +8283,7 @@ static int pull_repeats(void);
 static MTLCompileOptions *pull_prep_options(void)
 {
     MTLCompileOptions *co = mesh_n00_options();
-    if (pull_repeats() != 2) return co;
+    if (pull_repeats() < 2) return co;
     if (!co) co = [MTLCompileOptions new];
     NSMutableDictionary *macros = [NSMutableDictionary dictionaryWithDictionary:co.preprocessorMacros ?: @{}];
     macros[@"PULL_UNITS"] = @1;
@@ -8325,8 +8325,8 @@ static id<MTLBuffer> pull_ring(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (!pull_prep_pipeline()) return;
-        // (VICTORY_METAL_PULL_REPEATS=2 reads vertices there.)
-        const MTLResourceOptions ring_kept = pull_repeats() == 2 ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        // (VICTORY_METAL_PULL_REPEATS=2 and 3 read vertices there.)
+        const MTLResourceOptions ring_kept = pull_repeats() >= 2 ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         id<MTLBuffer> ring = lg_buffer(LG_RING, PULL_RING_BYTES, ring_kept | MTLResourceHazardTrackingModeUntracked);
         id<MTLBuffer> head = lg_buffer(LG_RING, 4 * PH_WORDS, MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
         if (!ring || !head) {
@@ -8360,7 +8360,7 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
     os_unfair_lock_unlock(&pull_lock);
 }
 
-// VICTORY_METAL_PULL_REPEATS=1 or 2 (off by default; log only, with VICTORY_METAL_MESH_PULL=1): how many pulled draws
+// VICTORY_METAL_PULL_REPEATS=1, 2 or 3 (off by default; log only, with VICTORY_METAL_MESH_PULL=1): how many pulled draws
 // of a frame prepare what an earlier draw of the same frame prepared already, and what that is of the kernels' time.
 // The submitting thread notes a line a pulled draw (`pr_note`: a hash of its mesh program, heaps and root arguments,
 // its compute form, and how many of the title's dispatches, copies, clears and uploads were encoded before it); when
@@ -8369,8 +8369,11 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
 // neither is a repeat nor has any, and equal draws whose groups differ are none. In the order looked for:
 //   as it is: the same program, heaps, arguments, groups and compute form: that draw's vertices would do;
 //   another form: the same but for the compute form (VICTORY_METAL_PULL_LEAN makes one a set of channels read);
-//   other addresses: the same program, user data and groups, other root arguments: what the title may have copied to
-//   another address, and as well another model drawn with the same constants: at most so many.
+//   same user data, other root views: the same program, user data and groups, other root arguments. The user data are
+//   the title's root constants and, with them, where in the view heap its tables begin and a root view's index and
+//   offset there: so a draw whose tables or root views the title put at a new place is NOT found, equal or not. None
+//   in these three lines says only that no two draws had the same arguments, not that no two made the same vertices
+//   (=3 looks at that).
 // The earlier draw is the last such one. In the same pass it is safe to use: a pass's kernels all run before it. In
 // an earlier pass: "nothing between" is no dispatch, copy, clear or upload of the title's encoded between the two;
 // otherwise the data may have changed, and the line says what was between. Not seen at all: what the title's own
@@ -8379,37 +8382,43 @@ static void pull_gpu_note(int kind, double ms, double vms, double fms)
 // each pass by vertices, and by bytes written: two estimates, neither knows how long a program is.
 // =2: a few of the "as it is" repeats a frame are compared vertex by vertex in the ring, which is then shared memory
 // and not private (so the kernels' time is not to be compared with other runs'); `pr_check`.
+// =3 (the ring shared as well): of every 8th frame, what the kernels wrote, whatever the arguments were: `pr_output`.
 static int pull_repeats(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("VICTORY_METAL_PULL_REPEATS");
-        on = v && (strcmp(v, "1") == 0 || strcmp(v, "2") == 0) ? v[0] - '0' : 0;
-        if (v && v[0] && !on && strcmp(v, "0")) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%s: unknown (1, 2), off\n", v);
+        on = v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+        if (v && v[0] && !on && strcmp(v, "0")) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%s: unknown (1, 2, 3), off\n", v);
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_PULL_REPEATS=%d: pulled draws that prepare what the frame has already are counted%s\n", on,
-                        on == 2 ? "; =2: THE SCRATCH RING IS SHARED MEMORY: do not compare the kernels' time with other runs'" : "");
+                        on >= 2 ? "; =2 and =3: THE SCRATCH RING IS SHARED MEMORY: do not compare the kernels' time with other runs'" : "");
     }
     return on;
 }
 enum { PR_COMPUTE, PR_COPIES, PR_CLEARS, PR_UPLOADS, PR_EPOCHS };
 static uint32_t pr_epoch[PR_EPOCHS], pr_pass_no; // so far (under the submit lock)
 enum { PR_INDIRECT = 1, PR_OTHERS = 2, PR_CLEARING = 4 }; // the draw is indirect; its pass has other draws; clears a target
-struct pr_draw { u64 full, loose, form; uint32_t pass, out_off, threads, stride, flags, epoch[PR_EPOCHS]; int32_t enc; float ms; };
+struct pr_draw { u64 full, loose, form, program; uint32_t pass, out_off, threads, stride, flags, epoch[PR_EPOCHS]; int32_t enc; float ms; };
 enum { PR_AS_IS, PR_FORM, PR_ADDRESSES, PR_NEW, PR_CLASSES };
 enum { PR_SAME_PASS, PR_NOTHING, PR_ONE, PR_MORE_COMPUTE = PR_ONE + PR_EPOCHS, PR_MORE, PR_STATES }; // PR_ONE + k: epoch k alone
 struct pr_sum { u64 draws, indirect, groups, vertices; double by_vertices, by_bytes; };
 // What a comparison gave: the same, not, its place in the ring perhaps taken again, no budget left.
 enum { PR_SAME, PR_DIFFERS, PR_TAKEN, PR_BUDGET, PR_CHECKS };
+// =3: what a draw wrote, against the frame's earlier draws: all of it the same; the first four dwords of each vertex
+// alone, by the same mesh program or by another; neither; no triangle left to look at; the ring's place taken again.
+enum { PR_OUT_WHOLE, PR_OUT_FOUR, PR_OUT_FOUR_OTHER, PR_OUT_NEW, PR_OUT_BLANK, PR_OUT_UNREAD, PR_OUTS };
 struct pr_counts {
     struct pr_sum sum[PR_CLASSES][PR_STATES];
     u64 frames, empty, bytes, passes, empty_passes, alone_passes, idle_passes, untimed, unplaced, late, most;
     u64 check[PR_STATES][PR_CHECKS], check_bytes, note_ns, take_ns, check_ns; // the repeats compared, by what was between
+    u64 out[PR_OUTS], out_frames, pairs[2], differ[2]; // =3 (`pr_output`): draws by what they wrote; pairs and their dwords
+    double out_ms[PR_OUTS];
     u64 thinner; // draws of "another form" whose earlier one wrote fewer bytes a vertex: its vertices would not do
     double ms, empty_ms;
 };
 // The frame's draws by key (a place of another frame is free), used by `pr_queue` alone, as all below.
 enum { PR_PLACE_BITS = 16, PR_PLACES = 1 << PR_PLACE_BITS, PR_PLACES_MOST = PR_PLACES / 4 * 3, PR_KEYS = 3 };
-struct pr_place { u64 key, frame; uint32_t pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units, stride; };
+struct pr_place { u64 key, frame, program, out; uint32_t kept, pass, epoch[PR_EPOCHS], vertices_at, indices_at, first, units, stride; };
 static struct pr_place *pr_places;
 static struct pr_counts pr_now, pr_all;
 static u64 pr_frame, pr_used, pr_said_ns;
@@ -8450,6 +8459,7 @@ static struct pr_draw pr_note(const struct pull_draw *pd, int indirect, uint32_t
     const u64 user = pa[12] <= pa[1] ? pa[12] : pa[1], user_bytes = 4 * pa[13] <= pa[1] - user ? 4 * pa[13] : pa[1] - user;
     d.loose = pr_mix(pr_mix2(2, pa[14], pa[1]), args + user, user_bytes);
     d.form = pr_mix2(3, pa[15], pd->mode); // (VICTORY_METAL_PULL_CULL: what a form leaves out goes by the draw's mode)
+    d.program = pa[14];
     memcpy(d.epoch, pr_epoch, sizeof d.epoch);
     return d;
 }
@@ -8498,9 +8508,154 @@ static int pr_check(const struct pr_place *was, const struct pr_place *is, u64 v
     atomic_thread_fence(memory_order_seq_cst);
     return pr_taken_again(was->units) ? PR_TAKEN : same ? PR_SAME : PR_DIFFERS;
 }
+// =3: whether two draws made the same vertices, by the ring and not by their arguments: 64 of a draw's triangles, evenly
+// spread, their indices and their vertices, bit for bit. Two draws whose arguments differ in an address alone and whose
+// data are equal write the same; so where no two write the same no two could share their vertices, whatever address or
+// offset is left out of a comparison. (The other way round "the same" is of the triangles looked at.) Then what hides
+// or tells such draws from each other: of a draw and the last earlier one with its output, and of a draw and the last
+// earlier one of its program and groups whose output differs, which dwords of the root arguments differ. A dword of the
+// user data is called u<number>, one outside them b<its byte>; what each is the runtime's "pull words" lines say, by
+// program (a root constant, a table's place in the view heap, a root view's index or offset).
+enum { PR_WORDS = 96, PR_KEPT = 8192, PR_PROGRAMS = 256, PR_EVERY = 8, PR_TRIANGLES = 64 };
+struct pr_args { uint32_t n, user, user_n, words[PR_WORDS]; };
+struct pr_program { u64 program; uint32_t user, user_n, pairs[2], differ[2], times[2][PR_WORDS], example[2][PR_WORDS][2][2]; };
+static struct pr_args *pr_kept_args;     // of the frame looked at, PR_KEPT of them
+static struct pr_program *pr_programs;   // since the last line
+static uint32_t pr_kept_n, pr_programs_n;
+static u64 pr_out_frame, pr_kept_none, pr_programs_none;
+// (Under the submit lock, beside `pr_note`.)
+static void pr_note_args(struct pr_args *to, const u64 *pa)
+{
+    const u64 n = pa[1] / 4 < PR_WORDS ? pa[1] / 4 : PR_WORDS, user = pa[12] / 4 < n ? pa[12] / 4 : n;
+    to->n = (uint32_t)n; to->user = (uint32_t)user; to->user_n = (uint32_t)(pa[13] < n - user ? pa[13] : n - user);
+    memcpy(to->words, (const void *)(uintptr_t)pa[0], n * 4);
+}
+static void pr_pair(u64 program, int other, const struct pr_args *was, const struct pr_args *is)
+{
+    struct pr_program *p = NULL;
+    for (uint32_t i = 0; i < pr_programs_n && !p; i++) if (pr_programs[i].program == program) p = &pr_programs[i];
+    if (!p) {
+        if (pr_programs_n == PR_PROGRAMS) { pr_programs_none++; return; }
+        p = &pr_programs[pr_programs_n++];
+        memset(p, 0, sizeof *p);
+        p->program = program; p->user = is->user; p->user_n = is->user_n;
+    }
+    p->pairs[other]++; pr_now.pairs[other]++;
+    for (uint32_t k = 0; k < is->n && k < was->n; k++) {
+        if (is->words[k] == was->words[k]) continue;
+        const uint32_t t = p->times[other][k]++;
+        if (t < 2) { p->example[other][k][t][0] = was->words[k]; p->example[other][k][t][1] = is->words[k]; }
+        p->differ[other]++; pr_now.differ[other]++;
+    }
+}
+// Finds `key`'s earlier draw, if the frame has one (copied to `was`), and puts `is` in its place.
+static int pr_swap(u64 key, const struct pr_place *is, struct pr_place *was)
+{
+    struct pr_place *at = pr_find(key);
+    const int found = at->frame == pr_frame;
+    if (found) *was = *at;
+    else if (pr_used >= PR_PLACES_MOST) { pr_now.unplaced++; return 0; }
+    else pr_used++;
+    *at = *is;
+    at->key = key;
+    return found;
+}
+static void pr_output(struct pr_place is, const struct pr_args *args, u64 program, u64 groups, u64 v, double ms)
+{
+    struct pr_counts *c = &pr_now;
+    const uint8_t *ring = pull_ring_buf.contents;
+    const uint32_t *index = (const uint32_t *)(const void *)(ring + is.indices_at);
+    const uint32_t stride = is.stride & ~3u, four = stride < 16 ? stride : 16;
+    u64 whole = pr_mix2(5, groups, v), first = pr_mix2(6, groups, v), live = 0;
+    int class = PR_OUT_UNREAD;
+    if (!pr_taken_again(is.units)) {
+        const u64 looked = v < PR_TRIANGLES ? v : PR_TRIANGLES;
+        for (u64 k = 0; k < looked; k++) {
+            const uint32_t *t = index + 3 * (k * v / looked);
+            const uint32_t a[3] = { t[0] - is.first, t[1] - is.first, t[2] - is.first };
+            whole = pr_mix(whole, a, sizeof a); first = pr_mix(first, a, sizeof a);
+            // (A triangle left out has one vertex three times; a vertex it names may never have been written.)
+            if (a[0] == a[1] || a[1] == a[2] || a[0] == a[2] || a[0] >= v || a[1] >= v || a[2] >= v) continue;
+            live++;
+            for (int q = 0; q < 3; q++) {
+                const uint8_t *at = ring + is.vertices_at + (u64)a[q] * stride;
+                first = pr_mix(first, at, four);
+                whole = pr_mix(whole, at, stride);
+            }
+        }
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!pr_taken_again(is.units)) class = live ? PR_OUT_NEW : PR_OUT_BLANK;
+    }
+    if (class == PR_OUT_NEW) {
+        if (pr_kept_n == PR_KEPT) { pr_kept_none++; return; }
+        is.kept = pr_kept_n++;
+        pr_kept_args[is.kept] = *args;
+        is.program = program; is.out = whole;
+        struct pr_place was;
+        // (Every key gets this draw, so the earlier draw is always the last one with it.)
+        const int same = pr_swap(pr_mix(pr_mix2(7, program, stride), &whole, 8), &is, &was);
+        if (same) { class = PR_OUT_WHOLE; pr_pair(program, 0, &pr_kept_args[was.kept], args); }
+        if (pr_swap(pr_mix2(8, first, 0), &is, &was) && !same) class = was.program == program ? PR_OUT_FOUR : PR_OUT_FOUR_OTHER;
+        if (pr_swap(pr_mix(pr_mix2(9, program, groups), &v, 8), &is, &was) && was.out != whole) pr_pair(program, 1, &pr_kept_args[was.kept], args);
+    }
+    c->out[class]++;
+    c->out_ms[class] += ms;
+}
+static void pr_say_output(void)
+{
+    static const char *const name[PR_OUTS] = {"the same vertices as an earlier draw of the program", "the same first four dwords of each vertex, the same program",
+                                              "the same first four dwords, another mesh program", "neither", "no triangle left among those looked at",
+                                              "not read, the ring's place perhaps taken again"};
+    struct pr_counts *c = &pr_now;
+    const double f = c->out_frames ? (double)c->out_frames : 1.0;
+    char line[2400];
+    int n = 0;
+    #define PR_ADD(...) do { if (n < (int)sizeof line - 1) n += snprintf(line + n, sizeof line - (size_t)n, __VA_ARGS__); } while (0)
+    PR_ADD("victory_metal: pull output (VICTORY_METAL_PULL_REPEATS=3; %llu frames looked at, one in %d; %d triangles a draw; a frame: draws/kernel ms by vertices):",
+           c->out_frames, PR_EVERY, PR_TRIANGLES);
+    for (int k = 0; k < PR_OUTS; k++) PR_ADD("%s %s %.1f/%.2f", k ? ";" : "", name[k], (double)c->out[k] / f, c->out_ms[k] / f);
+    PR_ADD("; dwords of the arguments that differ from the earlier draw's: with the same vertices %.1f (%.1f pairs), same program and groups but other vertices %.1f (%.1f)",
+           c->pairs[0] ? (double)c->differ[0] / (double)c->pairs[0] : 0.0, (double)c->pairs[0] / f,
+           c->pairs[1] ? (double)c->differ[1] / (double)c->pairs[1] : 0.0, (double)c->pairs[1] / f);
+    if (pr_kept_none | pr_programs_none) PR_ADD("; NO ROOM: draws %llu, programs' pairs %llu", pr_kept_none, pr_programs_none);
+    fprintf(stderr, "%s\n", line);
+    // The programs with the most pairs of the same vertices, then the most of other ones: four of each at most.
+    uint64_t said[PR_PROGRAMS / 64] = {0};
+    for (int lines = 0; lines < 8; lines++) {
+        const int other = lines >= 4;
+        int best = -1;
+        for (uint32_t i = 0; i < pr_programs_n; i++)
+            if (pr_programs[i].pairs[other] && !(said[i >> 6] >> (i & 63) & 1) && (best < 0 || pr_programs[i].pairs[other] > pr_programs[best].pairs[other])) best = (int)i;
+        if (best < 0) continue;
+        said[best >> 6] |= 1ull << (best & 63);
+        struct pr_program *p = &pr_programs[best];
+        n = 0;
+        PR_ADD("victory_metal: pull words, program %016llx (user data: %u dwords from byte %u):", p->program, p->user_n, 4 * p->user);
+        for (int o = 0; o < 2; o++) {
+            PR_ADD("%s %s %u pairs, %.1f dwords differ:", o ? ";" : "", o ? "OTHER vertices" : "the SAME vertices", p->pairs[o],
+                   p->pairs[o] ? (double)p->differ[o] / p->pairs[o] : 0.0);
+            // (The dwords that differ the most often; `times` is used up by it.)
+            for (int m = 0; m < 10; m++) {
+                int k = -1;
+                for (int q = 0; q < PR_WORDS; q++) if (p->times[o][q] && (k < 0 || p->times[o][q] > p->times[o][k])) k = q;
+                if (k < 0) break;
+                const uint32_t t = p->times[o][k], w = (uint32_t)k;
+                if (w >= p->user && w < p->user + p->user_n) PR_ADD(" u%u", w - p->user);
+                else PR_ADD(" b%u", 4 * w);
+                PR_ADD(" x%u (%x>%x", t, p->example[o][k][0][0], p->example[o][k][0][1]);
+                if (t > 1) PR_ADD(", %x>%x", p->example[o][k][1][0], p->example[o][k][1][1]);
+                PR_ADD(")");
+                p->times[o][k] = 0;
+            }
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    #undef PR_ADD
+    pr_programs_n = 0; pr_kept_none = pr_programs_none = 0;
+}
 static void pr_say(void)
 {
-    static const char *const class_name[PR_CLASSES] = {"as it is", "another form", "other addresses", "not seen before"};
+    static const char *const class_name[PR_CLASSES] = {"as it is", "another form", "same user data, other root views", "not seen before"};
     static const char *const state_name[PR_STATES] = {"same pass", "another pass, nothing between", "dispatches between", "copies between", "clears between",
                                                       "uploads between", "several with dispatches", "several without"};
     const u64 now = now_ns();
@@ -8560,15 +8715,20 @@ static void pr_say(void)
         fprintf(stderr, "%s\n", line);
     }
     #undef PR_ADD
+    if (pull_repeats() == 3) pr_say_output();
     // (The tests' totals: whole numbers alone.)
+    for (int k = 0; k < PR_OUTS; k++) pr_all.out[k] += c->out[k];
+    for (int k = 0; k < 2; k++) { pr_all.pairs[k] += c->pairs[k]; pr_all.differ[k] += c->differ[k]; }
+    pr_all.out_frames += c->out_frames;
     for (int k = 0; k < PR_CLASSES; k++) for (int s = 0; s < PR_STATES; s++) pr_all.sum[k][s].draws += c->sum[k][s].draws;
     for (int w = 0; w < PR_STATES; w++) for (int q = 0; q < PR_CHECKS; q++) pr_all.check[w][q] += c->check[w][q];
     pr_all.empty += c->empty; pr_all.passes += c->passes; pr_all.empty_passes += c->empty_passes; pr_all.alone_passes += c->alone_passes;
     pr_all.idle_passes += c->idle_passes; pr_all.unplaced += c->unplaced;
     memset(c, 0, sizeof *c);
 }
-// The draws of a command buffer that is done, in the order of their encoding (on `pr_queue`).
-static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *scratch)
+// The draws of a command buffer that is done, in the order of their encoding (on `pr_queue`); `args`: theirs, in a frame
+// that =3 looks at.
+static void pr_take(const struct pr_draw *d, const struct pr_args *args, u64 n, u64 frame, const uint8_t *scratch)
 {
     const u64 began = now_ns();
     struct pr_counts *c = &pr_now;
@@ -8578,6 +8738,12 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
         for (int w = 0; w < PR_STATES; w++) { pr_pairs_before[w] = pr_pairs[w]; pr_pairs[w] = pr_checked[w] = 0; }
         pr_frame_bytes = 0;
     }
+    if (args && !pr_kept_args) {
+        pr_kept_args = calloc(PR_KEPT, sizeof *pr_kept_args);
+        pr_programs = calloc(PR_PROGRAMS, sizeof *pr_programs);
+    }
+    if (!pr_kept_args || !pr_programs || !pull_ring_buf) args = NULL;
+    if (args && pr_out_frame != frame) { pr_out_frame = frame; pr_kept_n = 0; c->out_frames++; }
     #define PR_RECORD(q_) ((const uint32_t *)(const void *)(scratch + d[q_].out_off))
     u64 buffer = 0; // what the ring gave the buffer's passes
     for (u64 at = 0; at < n;) {
@@ -8643,6 +8809,7 @@ static void pr_take(const struct pr_draw *d, u64 n, u64 frame, const uint8_t *sc
                 *to = is;
             }
             if (!placed) c->unplaced++;
+            if (args) pr_output(is, &args[at], d[at].program, groups, v, ms >= 0 ? ms * (double)v / (double)vertices : 0.0);
             struct pr_sum *s = &c->sum[class][state];
             s->draws++; s->indirect += d[at].flags & PR_INDIRECT; s->groups += groups; s->vertices += v;
             if (ms >= 0) {
@@ -8671,6 +8838,12 @@ static NTSTATUS pr_test(void *p)
         a->empty = pr_all.empty + pr_now.empty; a->passes = pr_all.passes + pr_now.passes;
         a->empty_passes = pr_all.empty_passes + pr_now.empty_passes; a->alone_passes = pr_all.alone_passes + pr_now.alone_passes;
         a->idle_passes = pr_all.idle_passes + pr_now.idle_passes; a->unplaced = pr_all.unplaced + pr_now.unplaced;
+        // (=3 compares no pairs the way =2 does: its own counts are there.)
+        if (a->on == 3) {
+            for (int k = 0; k < PR_OUTS; k++) a->check[k / 4][k % 4] = pr_all.out[k] + pr_now.out[k];
+            a->check[1][2] = pr_all.out_frames + pr_now.out_frames;
+            for (int k = 0; k < 2; k++) { a->check[2][2 * k] = pr_all.pairs[k] + pr_now.pairs[k]; a->check[2][2 * k + 1] = pr_all.differ[k] + pr_now.differ[k]; }
+        }
     });
     return 0;
 }
@@ -8869,8 +9042,11 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg; u64 pipe, ipipe, groups, root, lastp; double took; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg, told, steps, start; u64 pipe, ipipe, groups, root, lastp; double took; };
 // `took`: its GPU time in ms, which `gt_account` writes (0: not known).
+// `told`, `steps`, `start` (VICTORY_METAL_FENCE_DEPS=causes, `fd_told`): a compute encoder's title dispatches: 1 all of
+// them say in their word what stands before them, 2 one does not (4: besides, one came right after a pass of clears put
+// off alone); the steps at which every one of them is let go; those at which one's series reaches its list's start.
 // `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
 // how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
 // The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
@@ -8999,7 +9175,7 @@ static int gt_enabled(void)
         fprintf(stderr, "victory_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (VICTORY_METAL_GPU_TIMES and VICTORY_METAL_GPU_BY_PASS unset, or not supported)");
         // (VICTORY_METAL_FENCE_DEPS=count takes none itself: without them it has nothing to count from.)
         const char *fd_v = getenv("VICTORY_METAL_FENCE_DEPS");
-        if (!on && fd_v && (strcmp(fd_v, "count") == 0 || strcmp(fd_v, "check") == 0))
+        if (!on && fd_v && (strcmp(fd_v, "count") == 0 || strcmp(fd_v, "check") == 0 || strcmp(fd_v, "causes") == 0))
             fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: no GPU timestamps per encoder (VICTORY_METAL_GPU_TIMES=1 or VICTORY_METAL_GPU_BY_PASS=1 takes them): nothing is counted\n");
     }
     return on;
@@ -9254,8 +9430,9 @@ static int fd_on(void)
     if (on < 0) {
         const char *v = getenv("VICTORY_METAL_FENCE_DEPS");
         // (=check: the layer's count by runs of dispatches, `metal/fence_deps.rs`; this count goes with it.)
-        on = v && (strcmp(v, "count") == 0 || strcmp(v, "check") == 0);
-        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count, check), off\n", v);
+        // (=causes: the layer says in each title dispatch's word what stands before it, and `fd_causes` adds the time by cause.)
+        on = v && strcmp(v, "causes") == 0 ? 2 : v && (strcmp(v, "count") == 0 || strcmp(v, "check") == 0);
+        if (v && v[0] && !on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=%s: unknown (count, check, causes), off\n", v);
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_FENCE_DEPS=count: the schedule without the waits of title compute for shading, "
                                 "from the encoders' measured times (the \"fence deps\" line, every 5 s; log only)\n");
     }
@@ -9264,7 +9441,7 @@ static int fd_on(void)
 // Under gt_lock. `s0`, `d1`: a compute or blit encoder's start and duration, a pass's geometry's; `s2`, `d2`: a
 // pass's shading's; ms from the command buffer's first sample. `cs`, `ce`: where the walk at hand put a compute
 // encoder, or a pass's shading.
-static struct fd_enc { int kind, title, prep, there; double s0, d1, s2, d2, lag1, lag2, cs, ce; } fd_e[GT_MAX];
+static struct fd_enc { int kind, title, prep, there, let; uint32_t told, steps, start; double s0, d1, s2, d2, lag1, lag2, cs, ce; } fd_e[GT_MAX];
 static struct { u64 cbs, used, over, absent, rel_n, d2_n, early_n, edge; double ms, used_ms, span[4], rel_ms, under[2], early_ms; } fd;
 static int fd_last_kind = -1;
 static u64 fd_presents_seen;
@@ -9278,14 +9455,22 @@ static double fd_lag(double start, double ready)
 }
 // One walk over the command buffer's `n` encoders in the order they were encoded; gives its span (first start to
 // last end, ms). `measure`: the measured times by today's waits, keeping each encoder's lag. Else the times the
-// schedule `mode` gives (0 as now, 1 direction 1, 2 both directions), counting what it lets go.
+// schedule `mode` gives (0 as now, 1 direction 1, 2 both directions, 3 direction 1 for the title compute encoders with
+// `let` alone), counting what it lets go.
 static double fd_walk(int n, int mode, int measure)
 {
     double F = FD_NONE, G = FD_NONE, Gnt = FD_NONE, Gq = FD_NONE, lo = FD_NONE, hi = FD_NONE;
     int prev_kind = -1, prev_gonly = 0, prev_title = 0, prev_rel = 0, pass_since = 0;
     for (int i = 0; i < n; i++) {
         struct fd_enc *e = &fd_e[i];
-        if (!e->there) { prev_kind = e->kind; prev_gonly = prev_title = prev_rel = 0; continue; }
+        if (!e->there) {
+            prev_kind = e->kind; prev_gonly = prev_title = prev_rel = 0;
+            // (=causes: a pass with no timestamps, as one of clears alone may be, is a pass all the same: the compute after
+            // it is let go or not as after another. Else it would wait here for every shading that a run let go before the
+            // pass left going. =count and =check stay as they were, to be compared with the runs there are.)
+            if (e->kind == 1 && fd_on() == 2) pass_since = 1;
+            continue;
+        }
         double start, end;
         if (e->kind == 1) {
             // (`g`: the pass's geometry waits for `gfence`, its shading for `fence`.)
@@ -9304,7 +9489,7 @@ static double fd_walk(int n, int mode, int measure)
         } else {
             const int blit = e->kind == 2, title = !blit && e->title;
             const int gonly = !blit && e->prep && prev_kind == 1;
-            const int rel = mode >= 1 && title && pass_since;
+            const int rel = mode >= 1 && title && pass_since && (mode != 3 || e->let);
             const int quiet = rel || (mode == 2 && title);
             // (In the ceiling a title compute encoder that is not let go still follows every compute and blit encoder before it.)
             const double r = gonly ? (mode == 2 ? Gnt : G) : rel ? (G < 0 ? 0 : G) : fd_max(F, mode == 2 && title ? G : Gq);
@@ -9323,6 +9508,94 @@ static double fd_walk(int n, int mode, int measure)
         if (end > hi) hi = end;
     }
     return lo < 0 ? 0 : hi - lo;
+}
+// VICTORY_METAL_FENCE_DEPS=causes (log only): direction 1 by what the title put between a pass and its compute. Each
+// title dispatch's word says it (victory-gpu `metal/fence_causes.rs`): at step k what is up to k in FD_STEP's order is
+// taken to be no reason to wait, and the word has a bit for each step at which the dispatch is let go. An encoder is let
+// go at a step where every title dispatch in it is; one with a dispatch that says nothing (work of the layer's own) is
+// let go at none (so is one with a depth twin's sync, an unordered clear or the like in it: COMPUTE's `fd_told`), nor is
+// one with a dispatch before any pass of its list. The steps are not each a part of the one
+// after: letting a run go keeps the passes before it in the series, so a later run may be held at a higher step.
+#define FD_STEPS 6
+static const char *const FD_STEP[FD_STEPS] = {
+    "nothing between", "barriers with none of a pass's work before", "named barriers with drawing before, not told or everything",
+    "general barriers with the same", "other commands of the title's", "barriers that name a target of the passes" };
+enum { FD_TOLD_ALL = 1, FD_TOLD_NOT = 2, FD_TOLD_CLEARS = 4 };
+static struct {
+    // The spans' sums, ms: as now; by step; by step without encoders whose series reaches the list's start; at step 1
+    // without encoders right after a pass of clears put off.
+    double now, step[FD_STEPS], own[FD_STEPS], no_clears, all;
+    // Title compute encoders with a pass before them, and their own time: by the first step that lets them go
+    // (FD_STEPS: none), those of them right after such clears, and those with a dispatch that says nothing.
+    // `absent`: encoders with no timestamps, by kind (compute, render, blit).
+    u64 n[FD_STEPS + 1], clears_n, untold_n, cbs, bad, absent[3];
+    double ms[FD_STEPS + 1], clears_ms, untold_ms;
+} fc;
+// A title dispatch goes into the encoder `r`: what its word says.
+static void fd_told(struct gt_rec *r, u64 header)
+{
+    const uint32_t steps = (uint32_t)(header >> 34) & 63, start = (uint32_t)(header >> 40) & 63;
+    if (!(header >> 32 & 1)) { r->steps = 0; r->told = (r->told & ~1u) | FD_TOLD_NOT; return; }
+    if (!(r->told & (FD_TOLD_ALL | FD_TOLD_NOT))) { r->told |= FD_TOLD_ALL; r->steps = steps; }
+    else r->steps &= steps;
+    r->start |= start;
+    if (header >> 33 & 1) r->told |= FD_TOLD_CLEARS;
+}
+// The walk of mode 3 with the encoders `k` lets go (-1: none, FD_STEPS: every one); `own`: but those whose series
+// reaches the list's start; `past`: but those right after a pass of clears put off.
+static double fd_step(int n, int k, int own, int past)
+{
+    for (int i = 0; i < n; i++) {
+        struct fd_enc *e = &fd_e[i];
+        e->let = k == FD_STEPS || (k >= 0 && (e->steps >> k & 1) && !(own && (e->start >> k & 1)) && !(past && (e->told & FD_TOLD_CLEARS)));
+    }
+    return fd_walk(n, 3, 0);
+}
+// After `fd_note`'s walks (the lags are kept): `now`, `all` are what modes 0 and 1 gave.
+static void fd_causes(int n, double now, double all)
+{
+    fc.cbs++; fc.now += now; fc.all += all;
+    // (The two ends are the schedules there were before: with none let go as now, with every one direction 1.)
+    if (fabs(fd_step(n, -1, 0, 0) - now) > 1e-9 || fabs(fd_step(n, FD_STEPS, 0, 0) - all) > 1e-9) fc.bad++;
+    for (int k = 0; k < FD_STEPS; k++) { fc.step[k] += fd_step(n, k, 0, 0); fc.own[k] += fd_step(n, k, 1, 0); }
+    fc.no_clears += fd_step(n, 1, 0, 1);
+    for (int i = 0, pass_since = 0; i < n; i++) {
+        const struct fd_enc *e = &fd_e[i];
+        if (!e->there) { fc.absent[e->kind < 3 ? e->kind : 2]++; if (e->kind == 1) pass_since = 1; continue; }
+        if (e->kind == 1) { pass_since = 1; continue; }
+        if (e->kind == 0 && e->title && pass_since) {
+            int k = 0;
+            while (k < FD_STEPS && !(e->steps >> k & 1)) k++;
+            fc.n[k]++; fc.ms[k] += e->d1;
+            if (e->told & FD_TOLD_CLEARS) { fc.clears_n++; fc.clears_ms += e->d1; }
+            if ((e->told & FD_TOLD_NOT) || !(e->told & FD_TOLD_ALL)) { fc.untold_n++; fc.untold_ms += e->d1; }
+        }
+        pass_since = 0;
+    }
+}
+// The line, every 5 s, after "fence deps": `f` presents.
+static void fd_causes_say(double f)
+{
+    char by[1600]; int m = 0; double last = fc.now, last_own = fc.now;
+    for (int k = 0; k < FD_STEPS; k++) {
+        m += snprintf(by + m, sizeof by - (size_t)m, "%s%s: %.3f (%+.3f; without the lists' starts %.3f, %+.3f; encoders first let go here %.1f, %.3f ms)",
+                      k ? "; and " : "", FD_STEP[k], (fc.now - fc.step[k]) / f, (last - fc.step[k]) / f, (fc.now - fc.own[k]) / f,
+                      (last_own - fc.own[k]) / f, (double)fc.n[k] / f, fc.ms[k] / f);
+        if (m >= (int)sizeof by) m = (int)sizeof by - 1;
+        last = fc.step[k]; last_own = fc.own[k];
+    }
+    fprintf(stderr, "victory_metal: fence causes (VICTORY_METAL_FENCE_DEPS=causes, 5 s; by the model of \"fence deps\"): ms a frame the command "
+            "buffers' spans (as now %.3f) would be shorter if title compute did not wait for the shading before it where what the title put "
+            "between is no more than: %s (in brackets what each adds: it goes by this order, another order would share it otherwise); every "
+            "title compute encoder let go %.3f; of the second sum without encoders right after a pass of clears put off %.3f; title compute "
+            "encoders with a pass before them that no step lets go %.1f a frame, %.3f ms of their own time, of those with a dispatch that says "
+            "nothing of what is before it %.1f, %.3f ms; right after a pass of clears put off %.1f, %.3f ms; encoders with no timestamps, a frame: compute %.1f, passes %.1f (each is a pass "
+            "to the compute after it here, not to \"fence deps\" of =count and =check), blits %.1f; command buffers %llu, of them with a "
+            "self-check that failed %llu (none let go as now, all let go as \"fence deps\" says; it must be 0)\n",
+            fc.now / f, by, (fc.now - fc.all) / f, (fc.now - fc.no_clears) / f, (double)fc.n[FD_STEPS] / f, fc.ms[FD_STEPS] / f,
+            (double)fc.untold_n / f, fc.untold_ms / f, (double)fc.clears_n / f, fc.clears_ms / f,
+            (double)fc.absent[0] / f, (double)fc.absent[1] / f, (double)fc.absent[2] / f, fc.cbs, fc.bad);
+    memset(&fc, 0, sizeof fc);
 }
 // After a walk: the shading that ran while a title compute encoder did, ms (the passes' shadings come one after
 // another in every schedule, so the passes next to the encoder on either side are all there is to look at).
@@ -9370,6 +9643,7 @@ static void fd_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q
         e->kind = (int)rec[i].kind;
         e->title = rec[i].kind == 0 && rec[i].cause == ENC_TITLE;
         e->prep = rec[i].kind == 0 && (rec[i].cause == ENC_PASS_PREP || rec[i].cause == ENC_MESH_PULL);
+        e->told = rec[i].told; e->steps = rec[i].steps; e->start = rec[i].start;
         const int whole = FD_OK(a) && FD_OK(b) && b >= a;
         if (e->kind != 1) {
             if (whole) { e->there = 1; e->s0 = FD_MS(a); e->d1 = FD_MS(b) - e->s0; }
@@ -9390,11 +9664,13 @@ static void fd_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q
     #undef FD_MS
     fd.used++; fd.used_ms += cb_ms;
     fd.span[0] += fd_walk(n, 0, 1);
-    fd.span[1] += fd_walk(n, 0, 0);
-    fd.span[2] += fd_walk(n, 1, 0);
+    const double now = fd_walk(n, 0, 0), all = fd_walk(n, 1, 0);
+    fd.span[1] += now;
+    fd.span[2] += all;
     fd.under[0] += fd_under(n);
     fd.span[3] += fd_walk(n, 2, 0);
     fd.under[1] += fd_under(n);
+    if (fd_on() == 2) fd_causes(n, now, all);
 }
 // The line, every 5 s (before `bp_say`, which takes the window's presents when VICTORY_METAL_GPU_BY_PASS is on).
 static void fd_say(void)
@@ -9416,6 +9692,7 @@ static void fd_say(void)
             (double)fd.rel_n / f, fd.rel_ms / f, (double)fd.d2_n / f, fd.under[0] / f, fd.under[1] / f, fd.early_n, fd.early_ms / f,
             (double)fd.edge / f);
     memset(&fd, 0, sizeof fd);
+    if (fd_on() == 2) fd_causes_say(f);
 }
 static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
 {
@@ -10211,6 +10488,8 @@ static NTSTATUS submit(void *p)
             br_begin_encoder(last_enc == 1); \
             if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
             else [compute waitForFence:fence]; } \
+        /* (VICTORY_METAL_FENCE_DEPS=causes: work that is no title dispatch, in an encoder of the title's too: not let go.) */ \
+        if ((compute_cause == ENC_CLEAR_UAV || compute_cause == ENC_DEPTH_SYNC) && gt_cur && gt_cur->kind == 0) fd_told(gt_cur, 0); \
         compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; pull_run_broken = 1; \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -10293,6 +10572,7 @@ static NTSTATUS submit(void *p)
         u64 pull_n = 0;
         const int pr_on = pull_repeats();
         struct pr_draw *pr_lines = NULL; // VICTORY_METAL_PULL_REPEATS: a line for each of `pull_draws`
+        struct pr_args *pr_args = NULL; // =3, one frame in PR_EVERY: and its arguments
         int pull_vb = 0, pargs_pending = 0;
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on();
@@ -10374,6 +10654,7 @@ static NTSTATUS submit(void *p)
                 pull_draws = calloc(pargs, sizeof *pull_draws);
                 if (pull_draws && pull_sort() && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
                 if (pull_draws && pr_on) pr_lines = calloc(pargs, sizeof *pr_lines);
+                if (pr_lines && pr_on == 3 && (atomic_load(&present_no) + 1) % PR_EVERY == 0) pr_args = calloc(pargs, sizeof *pr_args);
                 if (pull_draws && indirect) pull_ind = calloc(indirect, sizeof(int32_t));
                 if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
             }
@@ -10681,6 +10962,7 @@ static NTSTATUS submit(void *p)
                         } else sw_chain = 1;
                     }
                     if (gt_cur && gt_cur->kind == 0) {
+                        fd_told(gt_cur, header);
                         if (!gt_cur->ipipe) gt_cur->ipipe = o[8];
                         if (gt_cur->lastp != o[8]) { gt_cur->pchg++; gt_cur->lastp = o[8]; }
                         if (sw_chain && !gt_cur->chain && !gt_cur->calls && !gt_cur->ind) {
@@ -10866,7 +11148,7 @@ static NTSTATUS submit(void *p)
                     } else sw_chain = 1;
                 }
                 want_conc = 0;
-                if (gt_cur && gt_cur->kind == 0 && compute) gt_cur->groups += o[5] * o[6] * o[7];
+                if (gt_cur && gt_cur->kind == 0 && compute) { gt_cur->groups += o[5] * o[6] * o[7]; fd_told(gt_cur, header); }
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (gt_cur && gt_cur->kind == 0 && compute && gt_cur->calls++ == 0) {
                     gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7]; gt_cur->pipe = o[0];
@@ -11376,7 +11658,10 @@ static NTSTATUS submit(void *p)
                             if (o[i] && (o[i + 2] & 0xff) == 1) flags |= PR_CLEARING;
                         }
                         pr_pass_no++;
-                        for (u64 q = pull_first; q < pull_n; q++) pr_lines[q] = pr_note(&pull_draws[q], pull_draws[q].args_gpu != 0, flags);
+                        for (u64 q = pull_first; q < pull_n; q++) {
+                            pr_lines[q] = pr_note(&pull_draws[q], pull_draws[q].args_gpu != 0, flags);
+                            if (pr_args) pr_note_args(&pr_args[q], pull_draws[q].pa);
+                        }
                         atomic_fetch_add(&pr_note_ns, now_ns() - pr_began);
                     }
                     if (pulled) {
@@ -12486,6 +12771,7 @@ static NTSTATUS submit(void *p)
             free(gq);
             free(mq);
             free(pr_lines);
+            free(pr_args);
             pull_seq = pull_seq_0;
             pfence_armed[0] = pfence_armed_0[0]; pfence_armed[1] = pfence_armed_0[1];
             a->bad = at;
@@ -12602,8 +12888,9 @@ static NTSTATUS submit(void *p)
                 // (On a queue of its own: the title waits for this handler.)
                 const int whole = done.status == MTLCommandBufferStatusCompleted;
                 dispatch_async(pr_queue(), ^{
-                    if (whole && pr_count) pr_take(pr_lines, pr_count, pr_frame_no, scratch.contents);
+                    if (whole && pr_count) pr_take(pr_lines, pr_args, pr_count, pr_frame_no, scratch.contents);
                     free(pr_lines);
+                    free(pr_args);
                     if (scratch_slot >= 0) atomic_fetch_sub(&scratch_held[scratch_slot], 1);
                 });
             }

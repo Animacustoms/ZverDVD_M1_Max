@@ -464,6 +464,120 @@ fn the_barrier_runs_lines_count_the_dispatches_between_barriers() {
     m.release(w.handle);
 }
 
+/// `VICTORY_METAL_FENCE_DEPS=causes`: the "fence causes" line of the bridge at
+/// set bits. A frame is eight passes, each with one compute encoder after it:
+/// 0. told, let go at every step;
+/// 1. told, let go from step 3;
+/// 2. a dispatch that says nothing;
+/// 3. told, let go at every step, the series from the list's start;
+/// 4. told, let go at every step, right after a pass of clears put off;
+/// 5. one of each of the first two: held as the second;
+/// 6. as the first, then an unordered clear in the same encoder: held;
+/// 7. indirect, let go from step 1.
+///
+/// The line (nothing is presented here: its numbers are of the whole five
+/// seconds) is to say, for each command buffer it counts: encoders first let go at the steps 3.0 (0, 3,
+/// 4), 1.0 (7), 0.0, 2.0 (1, 5), 0.0, 0.0; let go by none 2.0 (2, 6), of
+/// those with a dispatch that says nothing 2.0; after clears 1.0; and no
+/// self-check failed. (The clamp of an indirect dispatch has an encoder of
+/// its own before it where it is not run straight from the title's buffer:
+/// then 7 has no pass before it and that encoder is one more that says
+/// nothing. So it was on 22 December, before the case below: 3.0, 0.0, 0.0,
+/// 2.0, 0.0, 0.0, by none 3.0, all of them with nothing said.)
+///
+/// Then once more a pass and a dispatch let go at every step, a pass of a
+/// clear alone, which has no timestamps here, and such a dispatch: both are
+/// let go, so 5.0 at the first step and not 3.0, and one pass a command
+/// buffer has no timestamps.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "11 seconds, read by eye; needs VICTORY_METAL_FENCE_DEPS=causes VICTORY_METAL_RR_FRAG_WAIT=3 VICTORY_METAL_GPU_TIMES=1; alone, with --nocapture"]
+fn the_fence_causes_line_at_set_bits() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "the_fence_causes_line_at_set_bits";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let p = m.compute_pipeline(&with_root_signature(COUNT, &layout.serialize()).expect("container")).expect("a pipeline");
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const RECORD: usize = 0x8_0000;
+    memory.words()[RECORD / 4..][..4].copy_from_slice(&[64, 1, 1, 0]);
+    // (A pass draws draw-test.hlsl's triangle: one with no draw has no timestamps, and is taken as absent.)
+    const SIDE: u32 = 2048;
+    let (side, usage) = (u64::from(SIDE), 1 | 4);
+    const RGBA8_UNORM: u64 = 70;
+    let target =
+        m.texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: side, height: side, usage, storage: 0, ..Default::default() }).expect("target");
+    let draws = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &draws.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &draws.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let render = m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]).expect("render pipeline");
+    let told = |steps: u64| Stream::RUN_TOLD_BIT | steps << Stream::RUN_STEPS_SHIFT;
+    let start = std::time::Instant::now();
+    let mut frames = 0u32;
+    while start.elapsed() < Duration::from_millis(11_000) {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let mut s = Stream::default();
+        let arguments = w.gpu.to_le_bytes();
+        for case in 0..10 {
+            let clear = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(clear, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+            // (9: the pass of a clear alone.)
+            if case != 9 {
+                s.render_pipeline(render.handle, 0);
+                s.raster(0, 0, 0, [0.0; 3], 0);
+                s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, SIDE, SIDE]]);
+                s.args(stream::RenderStage::Fragment, (0, 0), &[0u8; 16]);
+                s.draw(3, 0, 3, 1, 0);
+            }
+            s.end_pass();
+            let dispatches: &[u64] = match case {
+                0 | 6 | 8 | 9 => &[told(0b11_1111)],
+                1 => &[told(0b11_1000)],
+                2 => &[0],
+                3 => &[told(0b11_1111) | 0b11_1111 << Stream::RUN_START_SHIFT],
+                4 => &[told(0b11_1111) | Stream::RUN_AFTER_CLEARS_BIT],
+                5 => &[told(0b11_1111), told(0b11_1000)],
+                _ => &[],
+            };
+            for &bits in dispatches {
+                s.run_bits(bits);
+                s.dispatch(p.handle, p.threads, (0, 0), &arguments, [64, 1, 1]);
+            }
+            if case == 6 {
+                s.clear_uav(0, w.handle, 0x8000, 16, 1, [0; 4]);
+            }
+            if case == 7 {
+                s.run_bits(told(0b11_1110));
+                let what = stream::Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps: (0, 0), arguments: &arguments };
+                s.indirect(what, (w.handle, RECORD as u64), 16, 1, None, 1 << 20);
+            }
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        frames += 1;
+    }
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    println!("{frames} frames");
+    for h in [p.handle, render.handle, target.handle, w.handle] {
+        m.release(h);
+    }
+}
+
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1`: copies beside dispatches land as a
 /// blit encoder's do: after the work before them, before the work behind, and
 /// in their order where one reads what another wrote. Sizes a kernel does not

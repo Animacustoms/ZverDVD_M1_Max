@@ -118,8 +118,8 @@ mod tests {
         assert_eq!(named(Some("skip_ready")), Some("skip_ready"));
         assert_eq!(named(Some("close_slots")), Some("close_slots"));
         assert_eq!(named(Some("w_cheap")), Some("w_cheap"));
-        assert_eq!(named(Some("record")), Some("record"));
         assert_eq!(named(Some("typed")), Some("typed"));
+        assert_eq!(named(Some("record")), Some("record"));
         assert_eq!(named(Some("yield")), Some("yield"));
         for other in [None, Some(""), Some("pad"), Some("sort"), Some("delays")] {
             assert_eq!(named(other), None, "{other:?}");

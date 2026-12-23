@@ -29,6 +29,8 @@ pub(crate) mod queue;
 pub(crate) mod barrier_stats;
 // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title's compute counted by runs between passes.
 pub(crate) mod fence_deps;
+// mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): what each of the title's dispatches after a pass waits for.
+pub(crate) mod fence_causes;
 pub(crate) mod clear_stats;
 pub(crate) mod evict_limits;
 pub(crate) mod evict_watch;
@@ -965,6 +967,10 @@ impl Metal {
             }
             // mac (`VICTORY_METAL_FENCE_DEPS=check`): the title's compute by runs between passes: known, and by the title's barriers.
             if let Some(line) = fence_deps::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`): its dispatches by what stands between them and the passes before.
+            if let Some(line) = fence_causes::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.

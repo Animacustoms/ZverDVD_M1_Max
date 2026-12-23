@@ -125,10 +125,13 @@ struct Draw {
     /// The compute form it is said to run as (`VICTORY_METAL_PULL_REPEATS`);
     /// none: its pipeline's.
     form: Option<u64>,
+    /// The mesh program it is said to be, for the same switch, in the
+    /// bridge's own ring; 0: 7, as every other.
+    program: u64,
 }
 
 const fn d(groups: u32) -> Draw {
-    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0, user: None, form: None }
+    Draw { groups, direct: false, pipe: 0, other: 0, n00: 0, user: None, form: None, program: 0 }
 }
 
 /// Whether the bridge runs an indirect mesh record (n, 0, 0) as (n, 1, 1):
@@ -280,7 +283,14 @@ impl Bench {
             }
             bytes[f.bytes + 8..].copy_from_slice(&draw.other.to_le_bytes());
             // (The two pipelines are, to `VICTORY_METAL_PULL_REPEATS`, two forms of one program.)
-            let names = (if own_ring { 7 } else { ones_own() }, draw.form.unwrap_or(draw.pipe as u64 + 1));
+            let program = if !own_ring {
+                ones_own()
+            } else if draw.program != 0 {
+                draw.program
+            } else {
+                7
+            };
+            let names = (program, draw.form.unwrap_or(draw.pipe as u64 + 1));
             s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4), names);
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
@@ -1355,15 +1365,16 @@ fn the_pull_repeats_lines_at_the_titles_numbers() {
 
 /// `VICTORY_METAL_PULL_REPEATS`: pulled draws that prepare what the frame has
 /// already, told by what they repeat (the same draw, the same in another
-/// compute form, the same at other addresses) and by what the stream has
-/// between the two (the same pass, nothing, a dispatch, a copy, a clear, an
-/// upload, several); a draw of other groups and an empty one repeat nothing,
-/// direct and indirect draws of the same groups are the same, and a present
-/// ends the frame. With `=2` the vertices of equal draws are the same, and of
-/// two draws said to be equal whose programs write another z they are found
-/// different. The ring is private but for `=2`. Run it without the switch in
-/// the shell's environment (the bridge reads that one), with `=1` and with
-/// `=2`; and with them the tests above, whose bytes and pictures stay.
+/// compute form, the same user data with other root views) and by what the
+/// stream has between the two (the same pass, nothing, a dispatch, a copy, a
+/// clear, an upload, several); a draw of other groups and an empty one repeat
+/// nothing, direct and indirect draws of the same groups are the same, and a
+/// present ends the frame. With `=2` the vertices of equal draws are the same,
+/// and of two draws said to be equal whose programs write another z they are
+/// found different. The ring is private but for `=2` and `=3`. Run it without
+/// the switch in the shell's environment (the bridge reads that one), with
+/// `=1`, `=2` and `=3`; and with them the tests above, whose bytes and
+/// pictures stay.
 #[cfg(victory_dxc_metal)]
 #[test]
 fn pulled_draws_that_repeat_are_counted() {
@@ -1375,6 +1386,7 @@ fn pulled_draws_that_repeat_are_counted() {
     let on = match std::env::var("VICTORY_METAL_PULL_REPEATS").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 0u64,
     };
     println!("{name}: VICTORY_METAL_PULL_REPEATS: {on}");
@@ -1422,7 +1434,7 @@ fn pulled_draws_that_repeat_are_counted() {
     present();
     let before = m.bridge.pull_repeats();
     let passes: [(&[Draw], bool); 11] = [
-        // New, new, the same, empty, another form, other addresses.
+        // New, new, the same, empty, another form, other root views.
         (&[a, model(1, 3), a, d(0), Draw { form: Some(9), ..a }, Draw { other: 5, ..a }], true),
         // Nothing between: the same, and other groups (new).
         (&[a, model(1, 4)], false),
@@ -1468,7 +1480,8 @@ fn pulled_draws_that_repeat_are_counted() {
         for (n, w) in draws.iter_mut().flatten().zip(was.draws.iter().flatten()) {
             *n -= w;
         }
-        let mut check = now.check;
+        // (`=3` has counts of its own there: the test below.)
+        let mut check = if on == 3 { was.check } else { now.check };
         for (n, w) in check.iter_mut().flatten().zip(was.check.iter().flatten()) {
             *n -= w;
         }
@@ -1476,7 +1489,7 @@ fn pulled_draws_that_repeat_are_counted() {
         (draws, now.empty - was.empty, passes, check)
     };
     assert_eq!(got.on, on, "{name}: the bridge's switch");
-    assert_eq!(got.ring, if on == 2 { 1 } else { 3 }, "{name}: the ring's storage: shared for =2 alone");
+    assert_eq!(got.ring, if on >= 2 { 1 } else { 3 }, "{name}: the ring's storage: shared for =2 and =3 alone");
     // (Every "as it is" repeat compared, and the same, whatever was between.)
     let all_same = if on == 2 { [1, 2, 1, 1, 1, 1, 1, 1].map(|n| [n, 0, 0, 0]) } else { [[0; 4]; 8] };
     let want = if on == 0 {
@@ -1512,4 +1525,72 @@ fn pulled_draws_that_repeat_are_counted() {
     for h in [marks.handle, staged.handle, count.handle] {
         m.release(h);
     }
+}
+
+/// `VICTORY_METAL_PULL_REPEATS=3`: in one frame of eight, draws are told by
+/// the vertices they wrote, whatever their arguments were: the same at
+/// another "address" (a dword outside the user data) and in another form are
+/// found; another model, and the same arguments in a program that writes
+/// another z, are not; the same positions by another mesh program are apart.
+/// The dwords that differ are counted for both kinds of pairs. Nothing
+/// without `=3` in the shell's environment.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn pulled_draws_are_told_by_what_they_wrote() {
+    let name = "pulled_draws_are_told_by_what_they_wrote";
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED {name}: no Metal bridge or converter");
+        return;
+    }
+    if std::env::var("VICTORY_METAL_PULL_REPEATS").as_deref() != Ok("3") {
+        println!("SKIPPED {name}: VICTORY_METAL_PULL_REPEATS is not 3");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    b.plain[1] = form(m, MARK_Z, false);
+    let present = || {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+    };
+    let seen = |c: &PullRepeats| c.empty + c.draws.iter().flatten().sum::<u64>();
+    // (What the tests before drew is counted by then.)
+    std::thread::sleep(Duration::from_millis(300));
+    let before = m.bridge.pull_repeats();
+    assert_eq!((before.on, before.ring), (3, 1), "{name}: the switch, and the ring's storage");
+    let a = Draw { user: Some(0), ..d(2) };
+    let draws = [
+        a,
+        Draw { user: Some(1), ..a },
+        Draw { other: 5, ..a },
+        d(0),
+        Draw { form: Some(9), ..a },
+        Draw { pipe: 1, ..a },
+        Draw { program: 8, ..a },
+    ];
+    for frame in 1..=8u64 {
+        present();
+        let mut s = Stream::default();
+        b.record_from(&mut s, &draws[..4], 0, true, 0, true);
+        b.record_from(&mut s, &draws[4..], 0, true, 4, false);
+        *b.cursor += draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let start = std::time::Instant::now();
+        while seen(&m.bridge.pull_repeats()) < seen(&before) + frame * draws.len() as u64 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{name}: frame {frame} is not counted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let now = m.bridge.pull_repeats();
+    let got: [[u64; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| now.check[r][k] - before.check[r][k]));
+    // The same vertices: at another address, and in another form. By another program: the last. New: the first, the
+    // other model, the other z.
+    assert_eq!(got[0], [2, 0, 1, 3], "{name}: the same vertices, the same first four dwords by the program, by another, neither");
+    assert_eq!(got[1], [0, 0, 1, 0], "{name}: no triangle, not read, frames looked at");
+    // Pairs with the same vertices: the dword outside the user data, there and back. With other vertices: the other
+    // model (three dwords of user data), from it to the third draw (those and the one outside), the other z (none).
+    assert_eq!(got[2], [2, 2, 3, 7], "{name}: pairs of the same vertices, their dwords, pairs of others, theirs");
 }

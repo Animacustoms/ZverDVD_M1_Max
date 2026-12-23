@@ -680,12 +680,63 @@ pub(crate) struct PullPipeline {
 /// mesh program `ms` from another, whatever form it runs as, and its compute
 /// form `pulled` from another: two pipelines whose pixel programs read the
 /// same channels have a form each with the same code, and so the same name.
-fn pull_names(ms: &Shader, pulled: &super::Pulled) -> (u64, u64) {
-    if !crate::mac_switches::pull_repeats() {
+fn pull_names(ms: &Shader, pulled: &super::Pulled, compute: &MetalPipeline) -> (u64, u64) {
+    let level = crate::mac_switches::pull_repeats();
+    if level == 0 {
         return (0, 0);
     }
     let program = ms.full_hash.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b));
-    (program, pulled.compute.translated().map_or(0, |t| bridge_fnv(&t.host.dxil)))
+    let Some(translated) = pulled.compute.translated() else { return (program, 0) };
+    if level == 3 {
+        // (Once a program: its forms take the same arguments.)
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(program) {
+            tracing::info!("pull words: program {program:016x} (mesh {}): {}", ms.hash, pull_words(&compute.layout, &translated.host.user_data));
+        }
+    }
+    (program, bridge_fnv(&translated.host.dxil))
+}
+
+/// `VICTORY_METAL_PULL_REPEATS=3`: what each dword of a compute form's user
+/// data is (`u`, as the bridge's "pull words" lines call them) and what lies
+/// at which byte outside them (`b`).
+fn pull_words(layout: &Layout, user: &[victory_shader::emit::UserData]) -> String {
+    use victory_shader::emit::root::ParamKind;
+    use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+    use victory_shader::native::RootType;
+    let mut words: Vec<String> = user
+        .iter()
+        .map(|u| {
+            let what = match (u.root, u.dword) {
+                (RootType::Constants, n) => format!("root constant {n}"),
+                (RootType::Table, _) => "table's place in the heap".to_owned(),
+                (RootType::Descriptor, ROOT_SRV_VIEW | ROOT_UAV_VIEW) => "root view's index".to_owned(),
+                (RootType::Descriptor, ROOT_VIEW_OFFSET) => "root view's offset".to_owned(),
+                (RootType::Descriptor, n) => format!("root view's address, dword {n}"),
+                (other, n) => format!("{other:?} {n}"),
+            };
+            format!("u{} {what} (slot {})", u.index, u.slot)
+        })
+        .collect();
+    let binding = &layout.stages[0];
+    let mut at = 0usize;
+    for (index, param) in layout.root.params.iter().enumerate() {
+        let index = index as u32;
+        if let ParamKind::Constants { dwords } = param.kind {
+            at += 4 * dwords as usize;
+            continue;
+        }
+        // (8-byte entries at 8-byte offsets, as the arguments are laid out.)
+        at = at.next_multiple_of(8);
+        let mut views = binding.root_cbvs.iter().chain(&binding.root_srvs).chain(&binding.root_uavs);
+        let what = match views.find(|(_, ours)| *ours == index) {
+            Some((slot, _)) => format!("{:?} address (slot {slot})", param.kind),
+            None => "ours".to_owned(),
+        };
+        words.push(format!("b{at} {what}"));
+        at += 8;
+    }
+    words.join(", ")
 }
 
 impl Drop for PullPipeline {
@@ -1005,7 +1056,7 @@ impl PullPipeline {
         note_graphics(shaders, render, "mesh pull", false);
         // mac (`VICTORY_METAL_NOBOUNDS_PS`): its second without the pixel program's bounds checks.
         pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
-        let names = pull_names(ms, &pulled);
+        let names = pull_names(ms, &pulled, &compute);
         let mut made = PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, lean: None, names };
         // The lean variant beside the plain one, for the lists of half B.
         if let Some(lean) = lean.filter(|_| halves) {
@@ -1019,7 +1070,7 @@ impl PullPipeline {
                 let render = m.render_pipeline(Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]).map_err(|e| e.to_string())?.handle;
                 note_graphics(shaders, render, "mesh pull (lean)", false);
                 pixel_without_bounds(m, pixel.map(Arc::as_ref), render, Program::Vertex(&vertex), fragment.as_deref(), &targets, &[]);
-                let names = pull_names(ms, &lean);
+                let names = pull_names(ms, &lean, &compute);
                 Ok(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(lean.stride), merged: None, user, lean: None, names })
             };
             match beside() {
