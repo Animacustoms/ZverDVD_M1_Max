@@ -23,6 +23,8 @@ VICTORY_METAL_RESIDENCY_KEEP=250
 VICTORY_PAGER_ARENA_IDLE=5
 # Textures no slot shows go once they pass 64 MiB, down to 32 (256 and 64 without this line).
 VICTORY_TEX_EVICT_UNUSED_MB=64,32
+# Shared buffers are made in heaps of 64 MiB, not 256: they empty, and go back to the system, sooner.
+VICTORY_METAL_BUF_HEAP_MB=64
 # Shader containers wait on disk until they are translated.
 VICTORY_SPILL_SHADERS=1
 # The title's hang watchdog is off: on a slow Mac the world may load for longer than it allows.

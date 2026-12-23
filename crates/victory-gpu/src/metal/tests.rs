@@ -2677,6 +2677,74 @@ fn a_buffer_made_without_residency_joins_the_set_when_asked() {
     assert_eq!(heap.lazy_calls(), Some(1));
 }
 
+/// `VICTORY_METAL_BUF_HEAP_MB` (from WinMac's test of its own switch,
+/// GPL-3.0): every buffer heap is 256 MiB without the switch, and of its size
+/// with it; the streaming arena's 32 MiB steps fill the heaps to the last
+/// byte; a buffer too large for them has memory of its own, resident. In a
+/// process of its own, so that no other test's buffers are in the heaps. The
+/// bridge reads the switch from the Mac's environment, which a program under
+/// Wine cannot set for another: run this once without it and once with
+/// `VICTORY_METAL_BUF_HEAP_MB=64` set outside.
+#[test]
+fn buffer_heaps_are_of_the_size_asked_and_hold_whole_steps() {
+    use bridge::ledger_words as lw;
+    const NAME: &str = "buffer_heaps_are_of_the_size_asked_and_hold_whole_steps";
+    const CHILD: &str = "VICTORY_TEST_BUF_HEAPS_CHILD";
+    const STEP: usize = 32 << 20;
+    const STEPS: usize = 16;
+    let Some(m) = bridge(NAME) else { return };
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("this test run again");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        text.lines().filter(|l| l.starts_with("buffer heaps:")).for_each(|l| println!("{l}"));
+        return;
+    }
+    let size = match std::env::var("VICTORY_METAL_BUF_HEAP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => 256 << 20,
+        Some(mb) => (mb.clamp(32, 256) / 32 * 32) << 20,
+    };
+    let heaps = || {
+        let w = m.ledger(lw::FULL).w;
+        (w[lw::BUF_N] as usize, w[lw::BUF_HEAPS] as usize, w[lw::BUF_USED] as usize)
+    };
+    let before = heaps();
+    let steps: Vec<_> = (0..STEPS).map(|_| m.new_buffer(STEP).expect("a step")).collect();
+    let full = heaps();
+    println!("buffer heaps: {} MiB each; before {before:?}, with {STEPS} steps of 32 MiB {full:?} (heaps, bytes, used)", size >> 20);
+    assert_eq!(full.1, full.0 * size, "heaps of another size");
+    assert_eq!(full.2 - before.2, STEPS * STEP, "the steps take more than their bytes, or are not in the heaps");
+    assert!(full.0 - before.0 <= (STEPS * STEP).div_ceil(size), "a heap left with room for a step");
+    for (k, s) in steps.iter().enumerate() {
+        assert_eq!(m.resident_args(s.handle).in_heap, 1, "step {k}");
+        // SAFETY: the step's 32 MiB, ours until released.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(s.cpu as *mut u8, STEP) };
+        assert!(bytes.iter().step_by(4096).all(|&b| b == 0), "step {k} is not zero");
+        (bytes[0], bytes[STEP - 1]) = (k as u8 + 1, k as u8 + 1);
+    }
+    for (k, s) in steps.iter().enumerate() {
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(s.cpu as *const u8, STEP) };
+        assert_eq!((bytes[0], bytes[STEP - 1]), (k as u8 + 1, k as u8 + 1), "step {k} lies over another");
+    }
+    // Past the heaps' largest section, and past a whole heap of 64 MiB and of 256.
+    for len in [STEP + (64 << 10), 65 << 20, 96 << 20, 257 << 20] {
+        let b = m.new_buffer(len).unwrap_or_else(|| panic!("no memory for {} MiB", len >> 20));
+        let r = m.resident_args(b.handle);
+        assert_eq!((r.in_heap, r.was), (0, 1), "{len} bytes: memory of its own, resident");
+        // SAFETY: the buffer's own bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(b.cpu as *mut u8, len) };
+        (bytes[0], bytes[len - 1]) = (1, 1);
+        m.release(b.handle);
+    }
+    assert_eq!(heaps(), full, "a large buffer touched the heaps");
+    steps.iter().for_each(|s| m.release(s.handle));
+}
+
 /// `VICTORY_METAL_LAZY_WRAPS` (`lazy_sections`, lever A): a commit wrapped
 /// without residency is out of the set until something hands it to GPU
 /// work: a lookup of an address in it (one call of the bridge however many
