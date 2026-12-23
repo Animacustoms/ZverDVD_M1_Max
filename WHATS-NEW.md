@@ -15,7 +15,7 @@ All off by default and not seen in the game yet; without a switch the picture's 
 
 ## Fewer people and vehicles (22 December 2026)
 
-- **New, off by default, not seen in the game yet and not measured:** `VICTORY_CROWD_DENSITY=0.5` and `VICTORY_TRAFFIC_DENSITY=0.5` leave half of the game's own crowd and traffic, for Macs whose processor is what holds the frame. Each works alone, from 0 to 1. From WinMac 769f306 (GPL-3.0-or-later).
+- **New, off by default, not seen in the game yet and not measured:** `VICTORY_CROWD_DENSITY=0.5` and `VICTORY_TRAFFIC_DENSITY=0.5` leave half of the game's own crowd and traffic, for Macs whose processor is what holds the frame. Each works alone, from 0 to 1. `zverdvd_eco` (**Pro** in the app) sets both; `zverdvd` (**Max**) keeps the game's own, so the performance test's scene is fuller there and the two profiles' figures are not of one scene. From WinMac 769f306 (GPL-3.0-or-later).
 
 ## HDR10 (22 December 2026)
 

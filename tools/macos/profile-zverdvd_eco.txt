@@ -8,6 +8,10 @@
 
 # Detailed models of the world reach 0.7 of the title's distance (its own scale is 1).
 VICTORY_LOD_SCALE=0.7
+# Half of the title's own crowd, and of its traffic with the parked vehicles: less for the processor. Not measured, and
+# what missions make of it is not known; 1 is the title's own.
+VICTORY_CROWD_DENSITY=0.5
+VICTORY_TRAFFIC_DENSITY=0.5
 # A share of the output: 1024x576 for 1920x1080, not 1280x720. Not 0.58, WinMac's share: here it makes 1113x626, and
 # one chain of compute passes took 5 ms more at that size (14 December). For the 1280x720 output the launch script
 # sets 0.5 (640x360): this share would make 682x384, a width that is no multiple of 8 either.

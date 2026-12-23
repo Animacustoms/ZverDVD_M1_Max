@@ -81,6 +81,8 @@ run "zverdvd_eco: its line in place of the main list's" 0 "VICTORY_KEPT_MIPS_MB=
 run "zverdvd_eco: the main list under it" 0 "VICTORY_MIPS_ON_CARD=1" "NOT STARTED"
 run "zverdvd_eco: a switch from outside wins" 0 "VICTORY_LOD_SCALE=0.9" "VICTORY_LOD_SCALE=0.7" VICTORY_LOD_SCALE=0.9
 run "zverdvd_eco: a share of the 1080p output" 0 "VICTORY_FFX_SCALE=0.533334" ""
+run "zverdvd_eco: half of the crowd" 0 "VICTORY_CROWD_DENSITY=0.5" ""
+run "zverdvd_eco: half of the traffic" 0 "VICTORY_TRAFFIC_DENSITY=0.5" ""
 run "zverdvd_eco: half of the 720p output" 0 "VICTORY_FFX_SCALE=0.5" "VICTORY_FFX_SCALE=0.53" VICTORY_OUTPUT=1280x720
 run "zverdvd_eco: a share from outside wins at 720p" 0 "VICTORY_FFX_SCALE=0.6" "VICTORY_FFX_SCALE=0.5" VICTORY_OUTPUT=1280x720 VICTORY_FFX_SCALE=0.6
 PROFILE=zverdvd
@@ -89,6 +91,8 @@ run "the test's keys take the place of the profile's" 0 "VICTORY_KEYS=menu:Enter
 PROFILE=zverdvd_eco run "zverdvd_eco: the test's keys as well" 0 "VICTORY_KEYS=menu:Enter" "20:Enter" VICTORY_KEYS=menu:Enter VICTORY_RUSH=1
 PROFILE=zverdvd
 run "zverdvd: nothing of zverdvd_eco's" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_LOD_SCALE"
+run "zverdvd: the title's own crowd" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_CROWD_DENSITY"
+run "zverdvd: the title's own traffic" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_TRAFFIC_DENSITY"
 # Two profiles: the four of before are refused with words that say so, before anything else is looked at.
 for old in recomendado balanceado baja ultra-calidad; do
     PROFILE=$old run "the profile \"$old\" of before is refused" 2 "the profiles are zverdvd and zverdvd_eco" "forjavi-play: built"

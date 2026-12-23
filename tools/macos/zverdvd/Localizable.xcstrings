@@ -2971,19 +2971,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution."
+            "value": "For Pro and base M chips and 16 GB Macs. Simpler picture: shorter view distance, lower resolution, fewer people and cars."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Para chips Pro, chips M comuns e Macs com 16 GB. Imagem mais simples: o mundo é visto até uma distância menor, a resolução é mais baixa."
+            "value": "Para chips Pro, chips M comuns e Macs com 16 GB. Imagem mais simples: o mundo é visto até uma distância menor, a resolução é mais baixa, há menos pessoas e carros."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже."
+            "value": "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже, людей и машин меньше."
           }
         }
       }
@@ -2994,19 +2994,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance and less memory for textures. Pro has not been tried on a Mac with 16 GB yet."
+            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has not been tried on a Mac with 16 GB yet."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta e menos memória para texturas. O Pro ainda não foi testado num Mac com 16 GB."
+            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro ainda não foi testado num Mac com 16 GB."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко и на текстуры отдано меньше памяти. На Mac с 16 ГБ профиль Pro ещё не пробовали."
+            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. На Mac с 16 ГБ профиль Pro ещё не пробовали."
           }
         }
       }
