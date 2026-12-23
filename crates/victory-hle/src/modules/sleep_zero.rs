@@ -9,7 +9,8 @@
 //! a frame on average on Windows and up to 14.5 in one frame. On macOS
 //! Wine's `Sleep(0)` is one `sched_yield`, which with every core busy
 //! depresses the thread's priority for up to 10 ms. The counting is ours;
-//! nothing is skipped here.
+//! nothing is skipped here (`sleep_yield` does that, by a switch of its own:
+//! a call it leaves out is not in the counts).
 //!
 //! With the switch the title's `Sleep` is taken (`sleep_direct`, whose own
 //! switch keeps its meaning: unset, every sleep is the host's), each
@@ -34,7 +35,7 @@ pub(crate) const SWITCH: &str = "VICTORY_SLEEP_ZERO";
 /// The return address of the recording task's `Sleep(0)`, from the title's
 /// base: the call before it goes to the taking of the flag, which jumps on
 /// to `Sleep`.
-const TASK_YIELD: usize = 0x0098_6b03;
+pub(super) const TASK_YIELD: usize = 0x0098_6b03;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -91,9 +91,12 @@ pub(crate) fn mode() -> Mode {
 }
 
 /// Whether the title's `Sleep` is taken at all (`VICTORY_SLEEP_ZERO=1`
-/// counts by it too, and changes none).
+/// counts by it too, and changes none; `VICTORY_SLEEP_ZERO_SKIP=1` leaves
+/// one `Sleep(0)` out).
 pub(crate) fn on() -> bool {
-    mode() != Mode::Off || super::sleep_zero::on()
+    // (Each asked, so that each says at the start what it does.)
+    let (zero, skip) = (super::sleep_zero::on(), super::sleep_yield::on());
+    mode() != Mode::Off || zero || skip
 }
 
 thread_local! {
@@ -196,6 +199,10 @@ fn note(asked: u32, took_us: u64, now_us: u64) {
 extern "system" fn sleep(ms: u32, caller: usize) {
     #[cfg(test)]
     tests::CALLER.with(|c| c.set(caller));
+    // mac (`VICTORY_SLEEP_ZERO_SKIP=1`; one load without it): the yield in the middle of a recording task.
+    if ms == 0 && super::sleep_yield::skip(caller) {
+        return;
+    }
     use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, Sleep, WaitForSingleObject};
     static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
     let audio = AUDIO.with(Cell::get);
