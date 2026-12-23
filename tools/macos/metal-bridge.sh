@@ -1891,6 +1891,20 @@ static NSString *const HDR_SOURCE = @
     "    float3 p = hdr_pow(w * (PAPER_WHITE / 10000.0), 0.1593017578125);\n"
     "    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);\n"
     "}\n"
+    // The interface over what is below it, both in PQ, mixed as light: PQ's codes are no measure of light, and a mix of
+    // them is too dark or too bright where the interface is half transparent. Where it is not there, or is all there,
+    // nothing is worked out and no code changes.
+    "static float3 pq_light(float3 e) {\n"
+    "    float3 p = hdr_pow(saturate(e), 1.0 / 78.84375);\n"
+    "    return hdr_pow(max(p - 0.8359375, float3(0.0)) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);\n"
+    "}\n"
+    "static float3 over_plane(float3 below, float4 o) {\n"
+    "    if (o.a <= 0.0) return below;\n"
+    "    float3 ui = out_ui(o.rgb);\n"
+    "    if (o.a >= 1.0) return ui;\n"
+    "    float3 p = hdr_pow(mix(pq_light(below), pq_light(ui), o.a), 0.1593017578125);\n"
+    "    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);\n"
+    "}\n"
     "#if SCENE_PQ\n"
     "#define out_plane(c) (c)\n"
     "#else\n"
@@ -2003,6 +2017,7 @@ static NSString *const PRESENT_SOURCE = @
     "#ifndef HDR_OUT\n"
     "#define out_plane(c) (c)\n"
     "#define out_ui(c) (c)\n"
+    "#define over_plane(below, o) mix(below, out_ui(o.rgb), o.a)\n"
     "#endif\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
@@ -2060,12 +2075,12 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_one_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float4 o = over.sample(lin, v.uv);\n"
-    "    return float4(mix(out_plane(sharp_sampled(plane, v.uv)), out_ui(o.rgb), o.a), 1);\n"
+    "    return float4(over_plane(out_plane(sharp_sampled(plane, v.uv)), o), 1);\n"
     "}\n"
     "fragment float4 present_one_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float4 o = over.sample(lin, v.uv);\n"
-    "    return float4(mix(out_plane(sharp_read(plane, v.position)), out_ui(o.rgb), o.a), 1);\n"
+    "    return float4(over_plane(out_plane(sharp_read(plane, v.position)), o), 1);\n"
     "}\n"
     "fragment float4 blend_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
     "    uint2 size = uint2(a.get_width(), a.get_height());\n"
@@ -2078,6 +2093,17 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 o = plane.read(at);\n"
     "    return float4(out_ui(o.rgb), o.a);\n"
     "}\n"
+    // The same two on a PQ layer: they read what is below from the target (`color(0)`), as fixed blending cannot mix light.
+    "#ifdef HDR_OUT\n"
+    "fragment float4 overlay_linear_fragment_hdr(V v [[stage_in]], texture2d<float> plane [[texture(0)]], float4 below [[color(0)]]) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    return float4(over_plane(below.rgb, plane.sample(lin, v.uv)), 1);\n"
+    "}\n"
+    "fragment float4 overlay_fragment_hdr(V v [[stage_in]], texture2d<float> plane [[texture(0)]], float4 below [[color(0)]]) {\n"
+    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
+    "    return float4(over_plane(below.rgb, plane.read(min(uint2(v.uv * float2(size)), size - 1))), 1);\n"
+    "}\n"
+    "#endif\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
     "    float4 inv_target;\n"
@@ -2294,8 +2320,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     d.colorAttachments[0].pixelFormat = hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
-    d.fragmentFunction = [library newFunctionWithName:sharp ? @"overlay_linear_fragment" : @"overlay_fragment"];
-    d.colorAttachments[0].blendingEnabled = YES;
+    NSString *const over = sharp ? @"overlay_linear_fragment" : @"overlay_fragment";
+    d.fragmentFunction = [library newFunctionWithName:hdr_layer ? [over stringByAppendingString:@"_hdr"] : over];
+    d.colorAttachments[0].blendingEnabled = hdr_layer ? NO : YES; // (on a PQ layer the pass mixes by itself)
     d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
@@ -5244,7 +5271,7 @@ static NTSTATUS present_tested(struct present_test_args *a)
 }
 // Tests of VICTORY_HDR, with no window and no screen. `op` 0: the passes of a PQ layer against the same sums done here,
 // as the largest difference of a channel, of 1,023: `scene`, the title's HDR10 plane (shown as it is); `sdr`, an SDR
-// picture; `ui`, the interface over the HDR10 plane; `one`, the picture and the interface in one pass against two, and
+// picture; `ui`, the interface over the HDR10 plane, mixed as light; `one`, picture and interface in one pass against two, and
 // read against sampled; `white`, the code of SDR white. `op` 1: which of `n` screens `frames` (x, y, width, height
 // each) the title's window opens on by `secondary` (`at`; -1: none). `op` 2: the nits said for a screen's room.
 struct hdr_test_args { u64 op, ok, scene, sdr, ui, one, white, n; int64_t at; double frames[16], most, now, nits; char secondary[32]; };
@@ -5259,6 +5286,11 @@ static void ht_sdr(const double c[3], double out[3])
     double l[3];
     for (int i = 0; i < 3; i++) l[i] = c[i] <= 0.04045 ? c[i] / 12.92 : pow((c[i] + 0.055) / 1.055, 2.4);
     for (int i = 0; i < 3; i++) out[i] = ht_pq((m[i][0] * l[0] + m[i][1] * l[1] + m[i][2] * l[2]) * hdr_paper_white());
+}
+static double ht_light(double e)
+{
+    const double p = pow(e, 1.0 / 78.84375);
+    return 10000.0 * pow(fmax(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
 }
 static id<MTLTexture> ht_flat(MTLPixelFormat format, uint32_t word)
 {
@@ -5311,13 +5343,18 @@ static NTSTATUS hdr_test(void *p)
                 const double hc[3] = {(pq & 1023) / 1023.0, (pq >> 10 & 1023) / 1023.0, (pq >> 20 & 1023) / 1023.0};
                 double want[3];
                 ht_sdr(sc, want);
+                double mixed[3]; // (the interface over the plane: as light; untouched where it is not there, or is all there)
+                for (int j = 0; j < 3; j++) {
+                    const double below = ht_light(hc[j]), ui = ht_light(want[j]);
+                    mixed[j] = alpha == 0 ? hc[j] : alpha == 255 ? want[j] : ht_pq(below + (ui - below) * alpha / 255.0);
+                }
                 id<MTLTexture> ps = ht_flat(MTLPixelFormatRGBA8Unorm, c | 0xff000000u), ph = ht_flat(MTLPixelFormatRGB10A2Unorm, pq | 0xc0000000u), pu = ht_flat(MTLPixelFormatRGBA8Unorm, c | alpha << 24);
                 uint8_t *shown[3] = { pt_draw(scene, nil, ph, ph, 8, 8), pt_draw(sdr, nil, ps, ps, 8, 8), pt_draw(scene, over, ph, pu, 8, 8) };
                 for (int k = 0; k < 3; k++) {
                     const uint32_t w = shown[k] ? ((uint32_t *)shown[k])[27] : 0; // (blue in the low bits)
                     const double got[3] = {w >> 20 & 1023, w >> 10 & 1023, w & 1023};
                     for (int j = 0; j < 3; j++)
-                        ht_most(k == 0 ? &a->scene : k == 1 ? &a->sdr : &a->ui, got[j], k == 0 ? hc[j] : k == 1 ? want[j] : hc[j] + (want[j] - hc[j]) * alpha / 255.0);
+                        ht_most(k == 0 ? &a->scene : k == 1 ? &a->sdr : &a->ui, got[j], k == 0 ? hc[j] : k == 1 ? want[j] : mixed[j]);
                     if (k == 1 && i == 1) a->white = (u64)got[0];
                     free(shown[k]);
                 }
