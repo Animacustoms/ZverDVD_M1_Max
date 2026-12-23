@@ -24,7 +24,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 **How it plays now** (M1 Max, Max profile):
 
-- **No more freezes.** The world keeps moving while it loads, on foot and at the wheel.
+- **No freezes.** The world keeps moving while it loads, on foot and at the wheel.
 - **A clean, beautiful picture.** Light, streets, cars and people look the way they should, without artefacts.
 - **The world keeps up with you at high speed.** Race through the city or down the motorway: buildings, roads and textures are there in full before you reach them.
 
