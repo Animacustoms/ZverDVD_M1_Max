@@ -334,8 +334,11 @@ impl Bench {
                 bytes[f.ring_at..][..8].copy_from_slice(&self.ring.gpu.to_le_bytes());
                 ring_at = f.bytes;
             }
-            // (Each form a program of its own: with one name for all `VICTORY_METAL_PULL_REPEATS=2` finds them to differ, and rightly.)
-            let names = (f.pipeline, f.pipeline);
+            // Into a ring of ours the bridge's stays unwritten where it gave the draw a place, and `VICTORY_METAL_PULL_REPEATS=2`
+            // compares there: such a draw is a program of its own, a repeat of none.
+            static ONES_OWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+            let program = if own_ring { f.pipeline } else { ONES_OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+            let names = (program, f.pipeline);
             s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, stride, f.threads, 0, (f.user_at as u64, 4), names);
             // SAFETY: the GPU is idle; the buffer holds 4096 records.
             unsafe { args.add(i).write([groups, 1, 1, 0]) };
