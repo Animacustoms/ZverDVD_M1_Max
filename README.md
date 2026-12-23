@@ -22,6 +22,14 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 @@TABLE@@
 
+**How it plays now**, on the M1 Max with the Max profile:
+
+- **The freezes are fixed.** The world no longer stops while it loads: in the clean runs of 23 December there was no freeze, and the longest single frame was under 0.2 s.
+- **The picture is clean and looks very good.** No artefacts were seen in the world.
+- **The world loads in full at high speed.** Driving fast through the city and down the motorway, streets, buildings and textures are in place in time.
+
+If you see it otherwise on your Mac, please open an issue.
+
 - Earlier runs, all of them free play and drives, are in [Earlier measurements](#earlier-measurements). They were made in other scenes, so their frame rates cannot be compared with these.
 - **Pro** (`zverdvd_eco`) and the 1280x720 output have no figures yet.
 
