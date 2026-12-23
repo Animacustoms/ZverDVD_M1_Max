@@ -40,6 +40,7 @@ cat <<'OBJC'
 // is read here in place.
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include <sys/stat.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
@@ -2380,11 +2381,14 @@ struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu
 // order), the presented plane, the overlay plane and the window's picture
 // are written as PNGs into the folder, each with a log line (size, format,
 // RGB min/max/mean, and whether the plane was a render target that frame).
+// A `go` that is not empty asks for two frames in a row: the first one's are
+// kept and written after the second's, so that nothing comes between them.
 static const char *shot_dir(void) { static const char *d; static int once; if (!once) { d = getenv("VICTORY_METAL_SHOT"); once = 1; } return d; }
 static _Atomic int shot_state; // 0 idle, 1 recording passes, 2 dump at this present
 static NSMutableArray<id<MTLTexture>> *shot_rts;
 static os_unfair_lock shot_lock = OS_UNFAIR_LOCK_INIT;
 static u64 shot_frame;
+static int shot_pair; // one more frame after this one (presents run one at a time)
 
 static void shot_note_pass(MTLRenderPassDescriptor *pass)
 {
@@ -3731,7 +3735,8 @@ static NTSTATUS present(void *p)
             int st = atomic_load(&shot_state);
             if (st == 0) {
                 char go[1024]; snprintf(go, sizeof go, "%s/go", shot_dir());
-                if (access(go, F_OK) == 0) { unlink(go); os_unfair_lock_lock(&shot_lock); shot_rts = [NSMutableArray new]; os_unfair_lock_unlock(&shot_lock); atomic_store(&shot_state, 1); }
+                struct stat ask;
+                if (stat(go, &ask) == 0) { shot_pair = ask.st_size > 0; unlink(go); os_unfair_lock_lock(&shot_lock); shot_rts = [NSMutableArray new]; os_unfair_lock_unlock(&shot_lock); atomic_store(&shot_state, 1); }
             } else if (st == 1) {
                 shooting = YES; shot_frame = a->frame;
                 id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
@@ -3802,8 +3807,18 @@ static NTSTATUS present(void *p)
         [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
-        if (shooting) {
+        static struct shot_item kept[40]; static int nkept; static u64 kept_frame;
+        if (shooting && shot_pair) {
+            for (nkept = 0; nkept < nshots; nkept++) kept[nkept] = shots[nkept];
+            kept_frame = a->frame; shot_pair = 0;
+            os_unfair_lock_lock(&shot_lock); shot_rts = [NSMutableArray new]; os_unfair_lock_unlock(&shot_lock);
+            atomic_store(&shot_state, 1);
+        } else if (shooting) {
             [commands waitUntilCompleted];
+            shot_frame = kept_frame;
+            for (int i = 0; i < nkept; i++) { shot_write(&kept[i], ""); kept[i].tex = nil; kept[i].buf = nil; }
+            nkept = 0;
+            shot_frame = a->frame;
             for (int i = 0; i < nshots; i++) shot_write(&shots[i], "");
             for (int i = 0; i < nshots; i++) { shots[i].tex = nil; shots[i].buf = nil; }
             fprintf(stderr, "victory_metal: shot frame %llu: %d images in %s\n", a->frame, nshots, shot_dir());
