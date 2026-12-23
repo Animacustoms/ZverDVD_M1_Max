@@ -88,7 +88,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 
 ## Switches
 
-"In the profile" means it is a line of the `zverdvd` profile. The whole list (155 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
+"In the profile" means it is a line of the `zverdvd` profile. The whole list (157 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
 
 | Switch | What it does | Recommended | Measured effect |
 |---|---|---|---|
