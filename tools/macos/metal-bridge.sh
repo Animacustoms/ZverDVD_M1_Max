@@ -1878,7 +1878,7 @@ static NSString *const HDR_SOURCE = @
     "using namespace metal;\n"
     "#define HDR_OUT 1\n"
     "static float3 hdr_pow(float3 v, float e) {\n"
-    "    return select(float3(0.0), pow(max(v, float3(1e-7)), e), v > float3(0.0));\n"
+    "    return select(float3(0.0), pow(max(v, float3(1e-12)), e), v > float3(0.0));\n" // (light goes through it: 1e-7 is 0.001 nits, code 6)
     "}\n"
     "static float3 out_ui(float3 c) {\n"
     "    float3 s = saturate(c), l = select(hdr_pow((s + 0.055) / 1.055, 2.4), s / 12.92, s <= 0.04045);\n" // (sRGB's own curve)
@@ -5331,11 +5331,13 @@ static NTSTATUS hdr_test(void *p)
         id<MTLRenderPipelineState> sdr = make_present_pipeline(0), scene = make_present_pipeline(1), over = overlay_pipeline;
         if (sdr && scene && over && fps_hud_pipeline && sdr != scene) {
             uint32_t noise = 0x9e3779b9u;
-            for (int i = 0; i < 48; i++) {
-                // (Black, white and the primaries first, then noise; the interface at every alpha.)
+            for (int i = 0; i < 60; i++) {
+                // (Black, white and the primaries first, then noise; the interface at every alpha. The last twelve: the darkest
+                // codes of the scene, 1 to 6, under a black interface at 128 and at 254.)
+                const int dark = i < 48 ? 0 : (i - 48) % 6 + 1;
                 static const uint32_t firsts[6] = {0x000000, 0xffffff, 0x0000ff, 0x00ff00, 0xff0000, 0x808080};
-                const uint32_t c = i < 6 ? firsts[i] : pt_noise(&noise) & 0xffffff, alpha = i % 3 == 0 ? 255 : i % 3 == 1 ? 0 : pt_noise(&noise) & 255;
-                const uint32_t pq = i < 6 ? (i & 1 ? 0x3fffffff : 0) : pt_noise(&noise) & 0x3fffffff;
+                const uint32_t c = dark ? 0 : i < 6 ? firsts[i] : pt_noise(&noise) & 0xffffff, alpha = dark ? (i < 54 ? 128 : 254) : i % 3 == 0 ? 255 : i % 3 == 1 ? 0 : pt_noise(&noise) & 255;
+                const uint32_t pq = dark ? (uint32_t)dark * 0x100401u : i < 6 ? (i & 1 ? 0x3fffffff : 0) : pt_noise(&noise) & 0x3fffffff;
                 const double sc[3] = {(c & 255) / 255.0, (c >> 8 & 255) / 255.0, (c >> 16 & 255) / 255.0};
                 const double hc[3] = {(pq & 1023) / 1023.0, (pq >> 10 & 1023) / 1023.0, (pq >> 20 & 1023) / 1023.0};
                 double want[3];
@@ -5353,8 +5355,14 @@ static NTSTATUS hdr_test(void *p)
                     for (int j = 0; j < 3; j++)
                         ht_most(k == 0 ? &a->scene : k == 1 ? &a->sdr : &a->ui, got[j], k == 0 ? hc[j] : k == 1 ? want[j] : mixed[j]);
                     if (k == 1 && i == 1) a->white = (u64)got[0];
-                    free(shown[k]);
                 }
+                if (dark) {
+                    uint8_t *one = pt_draw(hdr_passes[1][1], nil, ph, pu, 8, 8);
+                    const u64 d = ht_differ(shown[2], one, 64);
+                    if (d > a->one) a->one = d;
+                    free(one);
+                }
+                for (int k = 0; k < 3; k++) free(shown[k]);
             }
             // One pass against two, of the picture's size and scaled; the HDR10 plane is noise of ten bits.
             for (int i = 0; i < 2; i++) {
