@@ -2994,19 +2994,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has not been tried on a Mac with 16 GB yet."
+            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has not been tried in the game yet."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro ainda não foi testado num Mac com 16 GB."
+            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro ainda não foi testado no jogo."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. На Mac с 16 ГБ профиль Pro ещё не пробовали."
+            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. В игре профиль Pro ещё не пробовали."
           }
         }
       }
