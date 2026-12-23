@@ -78,6 +78,14 @@ struct MainView: View {
                     .frame(width: 300)
                     Toggle("DualSense", isOn: $model.settings.dualSense)
                         .help(t("main.dualsense.help"))
+                    if model.hasHDR {
+                        Toggle("HDR", isOn: Binding(get: { model.hdr }, set: { model.hdr = $0 }))
+                            .disabled(!model.hdrScreen)
+                            .help(t("main.hdr.help"))
+                        if !model.hdrScreen {
+                            Text(t("main.hdr.none")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                 }
                 Text(model.isEco ? t("main.resolution.note.eco", model.effectiveOutput, model.ecoRender ?? "?")

@@ -2873,6 +2873,52 @@
         }
       }
     },
+    "main.hdr.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game draws in HDR10: highlights such as the sun, lamps and reflections go brighter than white. It needs an HDR display, such as the one of a MacBook Pro. The display the game opens on decides, not the Mac. New, and not played with yet: if the picture looks wrong, turn it off."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo desenha em HDR10: o sol, as lâmpadas e os reflexos ficam mais claros que o branco. É preciso uma tela com HDR, como a do MacBook Pro. Quem decide é a tela em que o jogo abre, não o Mac. É novo e ainda não foi usado para jogar: se a imagem parecer errada, desligue."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Игра рисует в HDR10: солнце, фонари и блики становятся ярче белого. Нужен экран с HDR, например у MacBook Pro. Решает экран, на котором открывается игра, а не модель Mac. Функция новая, с ней ещё не играли: если картинка выглядит неправильно, выключите."
+          }
+        }
+      }
+    },
+    "main.hdr.none": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This display does not support HDR"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta tela não oferece suporte a HDR"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Этот экран не поддерживает HDR"
+          }
+        }
+      }
+    },
     "main.profile": {
       "extractionState": "manual",
       "localizations": {

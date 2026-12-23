@@ -156,6 +156,18 @@ enum Snapshot {
         written.append("main_ru_pro_720p")
         model.resolution = "1080p"
         try? (model.command + "\n").write(toFile: dir + "/command-pro.txt", atomically: true, encoding: .utf8)
+        // The HDR switch on, and as it stands on a screen without HDR.
+        model.settings.profile = ScriptProfile.name
+        model.settings.hdr = true
+        for (name, potential) in [("hdr", 16.0), ("no-hdr", 2.0)] {
+            model.screens = [HDRScreen(frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), potential: potential)]
+            for lang in Lang.allCases {
+                model.settings.language = lang.rawValue
+                render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_\(name).png")
+                written.append("main_\(lang.rawValue)_\(name)")
+            }
+        }
+        model.settings.hdr = false
         written += benchmark(model: model, into: dir)
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)

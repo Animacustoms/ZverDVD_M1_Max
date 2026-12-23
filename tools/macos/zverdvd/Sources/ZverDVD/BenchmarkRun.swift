@@ -101,6 +101,7 @@ final class BenchmarkRun {
             quitting = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.model.stop()
             }
+            model.screens = model.lookAtScreens()
             let env = Benchmark.environment(model.environment, data: Wine.path(path, prefix: model.prefix))
             let shown = EnvBuilder.command(env, profile: model.profile, exe: model.exeWine)
             model.start(env, shown: shown) { [weak self] code in self?.finish(exit: code) }

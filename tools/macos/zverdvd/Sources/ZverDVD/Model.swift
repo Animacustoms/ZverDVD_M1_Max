@@ -35,6 +35,13 @@ final class LauncherModel {
     var hasEco: Bool { scripts[ScriptProfile.ecoName] != nil }
     var isEco: Bool { profile == ScriptProfile.ecoName }
     var script: ScriptProfile? { scripts[profile] }
+    /// The Mac's screens as they are now: looked at again whenever one is connected, taken away or changed, and before
+    /// a run.
+    var screens: [HDRScreen] = []
+    @ObservationIgnored var lookAtScreens: () -> [HDRScreen] = {
+        NSScreen.screens.map { HDRScreen(frame: $0.frame, potential: $0.maximumPotentialExtendedDynamicRangeColorComponentValue) }
+    }
+    @ObservationIgnored private var screensChanged: NSObjectProtocol?
     var running = false
     var output: [String] = []
     @ObservationIgnored private(set) lazy var benchmark = BenchmarkRun(model: self)
@@ -58,6 +65,11 @@ final class LauncherModel {
         if !snapshot, !settings.repoRoot.isEmpty, !ScriptProfile.isCheckout(settings.repoRoot) { settings.repoRoot = "" }
         if settings.repoRoot.isEmpty, let found = LauncherModel.findRepo() { settings.repoRoot = found }
         reloadCatalog()
+        screens = lookAtScreens()
+        screensChanged = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.screens = self.lookAtScreens()
+        }
         if Settings.load() == nil || snapshot, let catalog, settings.flags.isEmpty {
             apply(preset: "recommended", catalog: catalog)
         }
@@ -334,7 +346,22 @@ final class LauncherModel {
     /// The variables the launcher gives the script, sorted, as the terminal runs set them.
     var environment: [(String, String)] {
         EnvBuilder.build(settings, prefix: prefix, numeric: catalog?.numericNames ?? [],
-                         renderSizeOK: renderOptions.contains(settings.renderSize))
+                         renderSizeOK: renderOptions.contains(settings.renderSize), hdrScreen: hasHDR && hdrScreen)
+    }
+
+    /// Whether the checkout's game knows HDR at all (an older one would take no notice of the switch).
+    var hasHDR: Bool { !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
+
+    /// Whether the screen the game opens on is an HDR one.
+    var hdrScreen: Bool {
+        // (Only what the launcher passes: a VICTORY_ variable of its own environment does not reach the game.)
+        HDRScreen.ofTheGame(screens, secondary: settings.flags["VICTORY_WINDOW_SECONDARY"])?.isHDR ?? false
+    }
+
+    /// The switch as shown: off where the screen is no HDR one, whatever was chosen; the choice stays.
+    var hdr: Bool {
+        get { hdrScreen && settings.hdr }
+        set { if hdrScreen { settings.hdr = newValue } }
     }
 
     var exeWine: String { settings.exePath.isEmpty ? "" : Wine.path(settings.exePath, prefix: prefix) }
@@ -447,6 +474,7 @@ final class LauncherModel {
 
     func play() {
         guard canPlay else { return }
+        screens = lookAtScreens()
         start(environment, shown: command)
     }
 

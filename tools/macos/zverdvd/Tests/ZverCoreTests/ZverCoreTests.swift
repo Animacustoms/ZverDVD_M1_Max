@@ -440,6 +440,45 @@ final class ScriptProfileTests: XCTestCase {
         if v["VICTORY_METAL_NOBOUNDS_ALL"] == "1" { XCTAssertEqual(v["VICTORY_METAL_NULL_GUARD"], "1") }
     }
 
+    /// An ordinary screen (up to 2 times SDR white by Apple) is no HDR one; an external HDR10 display (about 5) and an
+    /// XDR panel (16) are. The numbers of the bridge's own test, so that both read a screen the same way.
+    func testWhichScreensAreHDR() {
+        let screen = { HDRScreen(frame: .zero, potential: $0) }
+        XCTAssertEqual([0, 1, 1.25, 2, 2.5, 5, 16].map { screen($0).isHDR }, [false, false, false, false, true, true, true])
+        XCTAssertFalse(screen(.nan).isHDR)
+    }
+
+    /// The screen the game opens on decides: the first, or the one VICTORY_WINDOW_SECONDARY names (`hdr_screen_of`).
+    func testTheScreenOfTheGame() {
+        let a = HDRScreen(frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), potential: 16)
+        let b = HDRScreen(frame: CGRect(x: 1728, y: 100, width: 1920, height: 1080), potential: 1)
+        let c = HDRScreen(frame: CGRect(x: -1000, y: 0, width: 1000, height: 800), potential: 5)
+        XCTAssertNil(HDRScreen.ofTheGame([]))
+        XCTAssertEqual([[a], [a, b], [b, a], [a, b, c]].map { HDRScreen.ofTheGame($0) }, [a, a, b, a])
+        XCTAssertEqual([[a], [a, b], [a, b, c]].map { HDRScreen.ofTheGame($0, secondary: "1") }, [nil, b, nil])
+        XCTAssertEqual(["1800,-60", "1800,1016", "1800,1018", "-5,400", "10,10", "left"].map { HDRScreen.ofTheGame([a, b, c], secondary: $0) }, [b, b, nil, c, a, a])
+    }
+
+    /// The HDR switch: off by default, one variable when on, none on a screen without HDR though the choice is kept.
+    func testTheHDRSwitch() throws {
+        let build = { (s: Settings, hdr: Bool) in EnvBuilder.build(s, prefix: "/p", numeric: [], renderSizeOK: true, hdrScreen: hdr).map { "\($0.0)=\($0.1)" } }
+        var s = Settings()
+        XCTAssertFalse(s.hdr)
+        let plain = build(s, false)
+        XCTAssertEqual(build(s, true), plain, "off: the command is as before")
+        s.hdr = true
+        XCTAssertEqual(build(s, false), plain, "no HDR screen: not passed")
+        XCTAssertEqual(build(s, true).filter { !plain.contains($0) }, ["VICTORY_HDR=1"])
+        XCTAssertEqual(build(s, true).count, plain.count + 1)
+        s.flags["VICTORY_HDR"] = "0"
+        XCTAssertTrue(build(s, true).contains("VICTORY_HDR=0"), "set by hand it wins")
+        // Kept in the file; settings of before it load as off.
+        s = Settings()
+        s.hdr = true
+        XCTAssertTrue(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s)).hdr)
+        XCTAssertFalse(try JSONDecoder().decode(Settings.self, from: Data(#"{"dualSense":true}"#.utf8)).hdr)
+    }
+
     /// With nothing chosen the launcher passes the two sizes and nothing else (both always, for 1080p and for
     /// 720p: the size is never left to a default of the scripts): the run is the script's profile. The DualSense
     /// switch adds its four; a switch set by hand wins over the profile.
