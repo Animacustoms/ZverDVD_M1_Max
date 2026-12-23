@@ -438,6 +438,15 @@ final class ScriptProfileTests: XCTestCase {
         if v["VICTORY_ARGS_LEAN"] == "3" { XCTAssertEqual(v["VICTORY_METAL_ROOT_KEEP"], "2") }
         if v["VICTORY_METAL_BG_NO_WAIT"] == "1" { XCTAssertEqual(v["VICTORY_METAL_BG_REFRESH"], "1") }
         if v["VICTORY_METAL_NOBOUNDS_ALL"] == "1" { XCTAssertEqual(v["VICTORY_METAL_NULL_GUARD"], "1") }
+        // (The runtime refuses the arena without these two, and the wraps by portions without these three.)
+        if v["VICTORY_PAGER_ARENA"] == "1" {
+            XCTAssertEqual(v["VICTORY_MIPS_ON_CARD"], "1")
+            XCTAssertGreaterThan(Int(v["VICTORY_METAL_RESIDENCY_KEEP"] ?? "") ?? 0, 0)
+        }
+        if v["VICTORY_XMEM_WRAPS"] == "1" {
+            XCTAssertEqual([v["VICTORY_XMEM_BATCH"], v["VICTORY_UNWRAP_BATCH"], v["VICTORY_MIRROR_VIEW_NOLOCK"]], ["1", "1", "1"])
+        }
+        if v["VICTORY_DSTORAGE_BATCH"] == "oldest" { XCTAssertEqual(v["VICTORY_DSTORAGE_ORDER"], "1") }
     }
 
     /// An ordinary screen (up to 2 times SDR white by Apple) is no HDR one; an external HDR10 display (about 5) and an
@@ -503,10 +512,10 @@ final class ScriptProfileTests: XCTestCase {
     }
 
     /// What the script works out by itself and the launcher does not show with the profile: paths of the
-    /// checkout, the console named, and Wine's own variables but WINEMSYNC (a line of the list).
+    /// checkout, the console named, and Wine's own variables but WINEMSYNC (a line of the list, as rayon's is).
     private static let workedOut: Set<String> = ["VICTORY_CONSOLE", "VICTORY_METAL_DLL", "VICTORY_MSC_LIB", "VICTORY_HELPER_DXC"]
     private static func ofTheProfile(_ env: [String: String]) -> [String: String] {
-        env.filter { ($0.key.hasPrefix("VICTORY_") && !workedOut.contains($0.key)) || $0.key == "WINEMSYNC" }
+        env.filter { ($0.key.hasPrefix("VICTORY_") && !workedOut.contains($0.key)) || $0.key == "WINEMSYNC" || $0.key == "RAYON_NUM_THREADS" }
     }
 
     /// Both ways: what Advanced shows as the profile (the list and the rules, for this Mac's memory and the
@@ -570,9 +579,9 @@ final class ScriptProfileTests: XCTestCase {
             if s.name != "VICTORY_METAL_TEX_MIP_DROP" { XCTAssertNotEqual(main[s.name], s.value, "\(s.name): the main list has it") }
             if s.name != "VICTORY_NO_HANG_WATCHDOG" { XCTAssertNil(Self.whyNotInTheProfile(s.name, s.value), "\(s.name)=\(s.value)") }
         }
-        // The arena is refused by the runtime without these two.
-        XCTAssertEqual([eco.values["VICTORY_PAGER_ARENA"], main["VICTORY_MIPS_ON_CARD"]], ["1", "1"])
-        XCTAssertGreaterThan(Int(eco.values["VICTORY_METAL_RESIDENCY_KEEP"] ?? "") ?? 0, 0)
+        // The arena, what it needs and the rest of the streaming set come from the main list.
+        for name in ["VICTORY_PAGER_ARENA", "VICTORY_MIPS_ON_CARD", "VICTORY_METAL_RESIDENCY_KEEP"] { XCTAssertNil(eco.values[name], name) }
+        XCTAssertEqual(eco.values["VICTORY_DSTORAGE_UNPACK"], "0")
         // What the launcher shows for it, compared below with what runs.
         let root = listURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
         let shown = try XCTUnwrap(ScriptProfile.load("zverdvd_eco", root: root))
@@ -849,7 +858,7 @@ final class ScriptProfileTests: XCTestCase {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         var out: [String: String] = [:]
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.hasPrefix("VICTORY_") || line.hasPrefix("WINE") {
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") where line.hasPrefix("VICTORY_") || line.hasPrefix("WINE") || line.hasPrefix("RAYON_") {
             let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count == 2 { out[String(parts[0])] = String(parts[1]) }
         }

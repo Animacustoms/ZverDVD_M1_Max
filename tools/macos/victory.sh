@@ -130,7 +130,7 @@ esac
 if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
     echo "# environment"
     env | grep '^VICTORY_' | LC_ALL=C sort
-    env | grep -E '^(WINE[A-Z]*|ROSETTA_ADVERTISE_AVX|DXC_LIB)=' | LC_ALL=C sort
+    env | grep -E '^(WINE[A-Z]*|ROSETTA_ADVERTISE_AVX|DXC_LIB|RAYON_NUM_THREADS)=' | LC_ALL=C sort
     echo "# command"
     for a in "$@"; do printf '%s\n' "$a"; done
     exit 0

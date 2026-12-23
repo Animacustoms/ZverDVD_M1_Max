@@ -20,11 +20,10 @@ VICTORY_FFX_SCALE=0.533334
 VICTORY_METAL_TEX_MIP_DROP=0
 # Texture levels kept for the next time: 320 MiB, not 1024.
 VICTORY_KEPT_MIPS_MB=320
-# The title's streaming pool (3,977 MiB) is not made; an arena of 32 MiB steps stands in its place. It needs
-# VICTORY_MIPS_ON_CARD=1 (the main list has it) and the residency set asked for again every 250 ms.
-VICTORY_PAGER_ARENA=1
-VICTORY_METAL_RESIDENCY_KEEP=250
-# A step of the arena left empty goes back to the system after 5 s, not 30.
+# The helper process that unpacks streamed data is not started: its ten threads and 128 MiB of shared memory were
+# measured on an M1 Max only.
+VICTORY_DSTORAGE_UNPACK=0
+# A step of the streaming arena (the main list's VICTORY_PAGER_ARENA) left empty goes back to the system after 5 s, not 30.
 VICTORY_PAGER_ARENA_IDLE=5
 # Textures no slot shows go once they pass 64 MiB, down to 32 (256 and 64 without this line).
 VICTORY_TEX_EVICT_UNUSED_MB=64,32

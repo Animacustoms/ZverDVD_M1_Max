@@ -64,7 +64,7 @@ VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z
 The numbers of the table above were taken on 20 December with a set of 79 switches written out in the command (it is in the history of git); the `zverdvd` profile differs from that set, and there has been no long play with it yet.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
-- **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_PAGER_ARENA=1`, `VICTORY_KEPT_MIPS_MB=320`). Not run on a Mac with 16 GB: no figure of speed or memory is claimed for one. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
+- **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). Not run on a Mac with 16 GB: no figure of speed or memory is claimed for one. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
 - The set is sized for an M1 Max (8 performance cores, 32 GB or more): `VICTORY_RECORD_THREADS=6` and `VICTORY_KEPT_MIPS_MB=1024` among it. On a Mac with fewer performance cores or less memory set them lower yourself (`VICTORY_RECORD_THREADS` to the performance cores less two; `VICTORY_KEPT_MIPS_MB=512`); neither was measured on another Mac. Two rules of the launch script go by the Mac's memory: 24 GB or less, `VICTORY_METAL_TEX_MIP_DROP=2` (not in `zverdvd_eco`); 32 GB or less, `VICTORY_METAL_BUDGET_GB` at 45% of the memory.
 - **The first run after updating translates every shader again** (the translator changed): several minutes of stutter and a low frame rate, once. Judge the second run.
 - The profile has no diagnostic switch in it (a test of the launcher looks for any): the lines the measurements are read from are turned on apart (see Diagnostics below).
@@ -88,7 +88,7 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 
 ## Switches
 
-"In the profile" means it is a line of the `zverdvd` profile. The whole list (143 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
+"In the profile" means it is a line of the `zverdvd` profile. The whole list (155 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
 
 | Switch | What it does | Recommended | Measured effect |
 |---|---|---|---|
@@ -149,10 +149,14 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 | `VICTORY_METAL_ALIAS_SHARE=1` | The render targets of the title's pool are placed in one Metal heap and share memory where the title has them share pages (from WinMac) | in the profile | with the three above: peak wired memory 18.2 GiB against 20.7 GiB (three runs, 20 Dec) |
 | `VICTORY_AUDIO_STEADY=1` | When Wine's spatial audio buffer is full, the title's update is tried again for up to 40 ms instead of failing, so the title does not stop asking for sound (from WinMac) | in the profile | correctness |
 | `VICTORY_METAL_BG_NO_WAIT=1` | A submission does not wait for a background texture refresh still running | in the profile | — |
-| `VICTORY_DSTORAGE_BATCH=1` | Streaming batches with the fewest bytes left go first, as in WinMac; reads not yet answered are passed by eight batches at most | in the profile | the world fills in sooner (the owner's eye); status latency of large batches p50/p95 18/114 ms against 22/121 |
+| `VICTORY_DSTORAGE_BATCH=oldest` | The streaming batch the title asked for first goes first; with `=1`, the one with the fewest bytes left, as in WinMac | in the profile (`oldest`) | `=1`: the world fills in sooner (the owner's eye); status latency of large batches p50/p95 18/114 ms against 22/121. `=oldest`: not measured alone |
 | `VICTORY_DSTORAGE_INFLATE=libdeflate`, `VICTORY_DSTORAGE_INFLATE_CACHE=256` | Faster decompression of streamed data, with a cache of inflated data | `VICTORY_DSTORAGE_INFLATE=libdeflate`: in the profile; the cache: optional | works, not measured alone |
-| `VICTORY_DSTORAGE_SKIP_ADLER=1`, `VICTORY_DSTORAGE_BCPACK_DIRECT=1` | More decompression shortcuts | `VICTORY_DSTORAGE_BCPACK_DIRECT=1`: in the profile; `VICTORY_DSTORAGE_SKIP_ADLER=1`: optional | works, not measured |
-| `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | optional | works, not measured |
+| `VICTORY_DSTORAGE_SKIP_ADLER=1`, `VICTORY_DSTORAGE_BCPACK_DIRECT=1` | More decompression shortcuts | in the profile | works, not measured |
+| `VICTORY_DSTORAGE_UNPACK=arm` | Large streamed blocks are unpacked by a helper process built for Apple silicon (`victory-unpack-host` beside `victory.exe`; without it the program unpacks by itself) | in the profile (not in `zverdvd_eco`) | outside the game 1.2 to 1.3 times the speed; the frame not measured alone |
+| `VICTORY_PAGER_ARENA=1`, `VICTORY_METAL_RESIDENCY_KEEP=250` | The title's streaming pool is replaced by an arena of ours (from WinMac); the second is what it needs | in the profile | the world loads in full; not measured alone |
+| `VICTORY_XMEM_BATCH=1`, `VICTORY_XMEM_LEAN=1`, `VICTORY_XMEM_WRAPS=1`, `VICTORY_UNWRAP_BATCH=1`, `VICTORY_MIRROR_VIEW_NOLOCK=1` | The title's page mappings go in portions with fewer waits for locks; they work as one set | in the profile | the pauses of the world met while driving were gone with the first runs of the set |
+| `VICTORY_HEAP_SYNC_CALLER=1`, `RAYON_NUM_THREADS=4` | The thread that asks for a heap sync does its share itself; four helper threads instead of one a core | in the profile | with four threads 62 to 73 ms a frame less waiting for a core, summed over the threads; the frame within noise |
+| `VICTORY_QOS=1` | Starts Wine and the game at the highest throughput and latency tiers (`taskpolicy`) | in the profile | the frame within noise |
 | **Upscaler and frame generation** | | | |
 | `VICTORY_METAL_UPSCALER=metalfx` | MetalFX temporal upscaler, then sharpening (`VICTORY_METAL_UPSCALER_SHARPEN=<0..1>`) | in the profile | GPU 52.9 and 53.3 ms a frame against 55.5 ms with the title's own (single runs) |
 | `VICTORY_FRAMEGEN=mvfg` | A generated frame from the title's motion vectors | optional | 20 Dec, four-minute drives: 19.0–19.2 real fps (19.3 without), 1.0 ms of GPU time a generated frame. 13 Dec: about 29–30 fps on screen from about 15 real |
@@ -264,6 +268,8 @@ Requirements:
 ./setup.sh                                   # once: tools, Wine, D3DMetal (about an hour)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
+nice -n 10 cargo build --release -j4 -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin
+cp target/aarch64-apple-darwin/release/victory-unpack-host target/x86_64-pc-windows-gnullvm/release/
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
