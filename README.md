@@ -33,7 +33,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 ---
 
-## Why ZverDVD
+## About ZverDVD
 
 - **Made for M1 and M2, tuned on the M1 Max with 32 GB.** These chips have no hardware ray tracing and no hardware mesh shading. The port is built around that: mesh draws run as compute ahead of their pass, and the ray chain's empty work is left out.
 - **Native Metal.** The console's GPU programs are translated to Metal and run on a graphics layer of our own.
