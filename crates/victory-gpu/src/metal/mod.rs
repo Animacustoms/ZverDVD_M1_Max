@@ -1072,7 +1072,7 @@ impl Metal {
             },
         };
         // (The layer is in PQ exactly when the title was told HDR is on: one answer, worked out once.)
-        let hdr = u64::from(crate::hdr::display_info().is_some());
+        let hdr = crate::hdr::display_info().map_or(0, |nits| nits[1] as u64);
         let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, hdr, err: [0; 128] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };

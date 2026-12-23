@@ -1845,23 +1845,27 @@ static NTSTATUS hdr_display(void *p)
 }
 // The layer is in PQ: said with the layer (`make_layer`) by the layer of the title's own answer, so that the two agree.
 static int hdr_layer;
-// HDR10 on the layer (main thread): BT.2020 in PQ, ten bits, with extended range. No limits of the mastering display
-// are given, as in both references: the title maps its picture to the nits it was told.
-static void hdr_tag_layer(CAMetalLayer *l)
+// HDR10 on the layer (main thread): BT.2020 in PQ, ten bits, with extended range. The system is told that the picture
+// goes up to `nits`, what the title was told, so that it fits it to what the screen has at this brightness; without
+// that it may cut off what is over. As BareMetalVI #965 does (AnastasisKon, 83ae7a08, crates/baremetal-metal/src/present.rs;
+// GPL-3.0), its numbers too: 0.005 nits for black, and a scale of 100, which by Apple's header a layer of ten bits
+// does not use.
+static void hdr_tag_layer(CAMetalLayer *l, float nits)
 {
     l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
     CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
     l.colorspace = pq;
     if (pq) CGColorSpaceRelease(pq);
     l.wantsExtendedDynamicRangeContent = YES;
+    if (CAEDRMetadata.available) l.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.005f maxLuminance:nits opticalOutputScale:100.0f];
     // (The screen the window is really on, for the log: elsewhere than on the one asked the system brings the picture
     // down to what that one has.)
     @try {
         id screen = [[(__bridge id)metal_view valueForKey:@"window"] valueForKey:@"screen"];
         double most = 0.0, now = 0.0;
         if (screen) hdr_room(screen, &most, &now);
-        fprintf(stderr, "victory_metal: HDR: the layer is BT.2020 PQ, ten bits; its window's screen has %.2fx at most%s\n", most,
-                screen && most < HDR_LEAST_ROOM ? ": NOT an HDR screen, the system will darken the highlights" : "");
+        fprintf(stderr, "victory_metal: HDR: the layer is BT.2020 PQ, ten bits, up to %.0f nits%s; its window's screen has %.2fx at most%s\n", nits,
+                l.EDRMetadata ? "" : " (the system could not be told)", most, screen && most < HDR_LEAST_ROOM ? ": NOT an HDR screen, the system will darken the highlights" : "");
     } @catch (NSException *x) {
         fprintf(stderr, "victory_metal: HDR: the layer is BT.2020 PQ, ten bits (its window's screen is not known: %s)\n", x.reason.UTF8String ?: "?");
     }
@@ -1904,7 +1908,7 @@ static NSString *const HDR_SOURCE = @
     "#define out_plane(c) out_ui(c)\n"
     "#endif\n";
 
-// 2: a Metal layer on window `hwnd`'s client area, through winemac. `hdr`: in PQ (the title was told HDR is on).
+// 2: a Metal layer on window `hwnd`'s client area, through winemac. `hdr`: in PQ, the peak the title was told, in nits (0: SDR).
 struct layer_args { u64 hwnd, ok, width, height, hdr; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
@@ -1936,7 +1940,7 @@ static NTSTATUS make_layer(void *p)
             hdr_layer = a->hdr != 0;
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                if (hdr_layer) hdr_tag_layer(layer);
+                if (hdr_layer) hdr_tag_layer(layer, (float)a->hdr);
                 // VICTORY_LAYER_SRGB=1 (off by default; from Florida Driving Sim ab50149, scripts/build/metal-bridge.sh,
                 // GPL-3.0-or-later): the SDR layer is said to be sRGB, which the title's picture is, so that a P3 screen
                 // does not stretch its colours. The line says what the layer had: a layer newly made has sRGB by the

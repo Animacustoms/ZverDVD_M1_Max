@@ -592,7 +592,8 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
-    /// 1: a layer in PQ (`crate::hdr`: the title was told HDR is on).
+    /// A layer in PQ, up to this many nits: the peak the title was told
+    /// (`crate::hdr`). 0: SDR.
     pub(crate) hdr: u64,
     pub(crate) err: [u8; 128],
 }
