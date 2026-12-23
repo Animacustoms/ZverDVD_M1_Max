@@ -288,6 +288,9 @@ pub(crate) struct Mac {
     /// And one that leaves out the triangles that cannot show
     /// (`emit::Options::mesh_pull_cull`: 0 off, 1 on, 2 on and counted).
     pub mesh_pull_cull: u8,
+    /// And one that writes each thread's primitive once where it can
+    /// (`emit::Options::mesh_pull_once`).
+    pub mesh_pull_once: bool,
     /// And the channels of a vertex it writes, if not all (`emit::Options::pull_keep`).
     pub pull_keep: Option<crate::emit::PullKeep>,
     /// A store to a heap's buffer view only where it lies inside it

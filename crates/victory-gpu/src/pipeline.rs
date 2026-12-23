@@ -1044,6 +1044,27 @@ pub(crate) fn pull_cull() -> u8 {
     })
 }
 
+/// `VICTORY_METAL_PULL_ONCE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
+/// default until measured): a pull variant's compute form writes each
+/// thread's primitive to the ring once, not an empty one first
+/// (`victory_shader::emit::Options::mesh_pull_once`). With
+/// `VICTORY_METAL_PULL_CULL`, whose forms write at their end alone, it is
+/// for the forms for runs only.
+#[cfg(windows)]
+pub(crate) fn pull_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_PULL_ONCE").is_ok_and(|v| v.trim() == "1");
+        let on = asked && mesh_pull();
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_ONCE: pull variants' compute forms write each primitive to the ring once, not an empty one first");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_PULL_ONCE changes nothing without VICTORY_METAL_MESH_PULL=1");
+        }
+        on
+    })
+}
+
 /// [`pull_cull`]'s rule: `1` on, `count` on and counted, anything else off
 /// (as the bridge reads it).
 #[cfg(windows)]
@@ -1153,6 +1174,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
         options.mesh_pull_merged = merged;
         options.pull_keep = keep;
         options.mesh_pull_cull = if merged { 0 } else { pull_cull() };
+        options.mesh_pull_once = pull_once();
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None

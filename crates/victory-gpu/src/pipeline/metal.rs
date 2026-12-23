@@ -1424,6 +1424,29 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 mod tests {
     use super::*;
 
+    /// The `fnv` of the "metal compute pipeline" lines, by which
+    /// `VICTORY_METAL_SPLIT_FNV` names a program, without a run: of each
+    /// compute program `FNV_OF` lists (hashes, by commas) out of
+    /// `VICTORY_TEST_MESH_DIR`, translated as the switches of the shell's
+    /// environment have it. A switch that changes a translation changes it.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR, FNV_OF=<hashes>, and the profile's switches in the environment; read by eye"]
+    fn the_fnv_of_compute_programs() {
+        let dir = std::env::var_os("VICTORY_TEST_MESH_DIR").expect("the folder");
+        for hash in std::env::var("FNV_OF").expect("the hashes").split(',') {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            // (As `Shader::options` has a compute program's.)
+            let options = victory_shader::emit::Options {
+                store_guard_all: crate::mac_switches::nobounds_all_hash(hash),
+                ..crate::shader_cache::runtime_options()
+            };
+            let host = crate::shader_cache::host_shader_with(&bytes, options).0.expect(hash);
+            let layout = layout(&[(&host, Visibility::All)], true, true);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect(hash);
+            println!("fnv of {hash}: {:016x}, {} bytes", bridge_fnv(&container), container.len());
+        }
+    }
+
     /// `VICTORY_METAL_AB=loops` on the title's own programs, each once by each
     /// of its outcomes: the light's gather in the switch's list is built a
     /// second way; a program of the list with no loop is alike; one the list
