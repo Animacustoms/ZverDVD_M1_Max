@@ -224,7 +224,7 @@ pub(super) fn micros(d: Duration) -> u32 {
 }
 
 /// The nearest-rank `q` quantile of sorted `v`, in milliseconds.
-fn quantile_ms(v: &[u32], q: f64) -> f64 {
+pub(super) fn quantile_ms(v: &[u32], q: f64) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
