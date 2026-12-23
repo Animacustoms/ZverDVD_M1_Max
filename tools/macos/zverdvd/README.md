@@ -65,9 +65,11 @@ Tests:
 cd tools/macos/zverdvd && swift test
 ```
 
+`ZVER_BENCH_LOGS=<log>:<log> swift test --filter testRealLogs` prints what the performance test would show for finished runs' logs.
+
 The package has two parts:
 - `ZverCore` is a library without SwiftUI: the flag catalogue, settings, the environment, numbers, languages and the time slider. The tests cover it.
-- `ZverDVD` is the app.
+- `ZverDVD` is the app. Its tests take the performance test through on a made-up checkout, without the game.
 
 ## Opening an unsigned app
 
@@ -111,6 +113,21 @@ Version 0.3.3 (22 December 2026) has a short main screen; everything else is und
 **The profile presses Enter by itself** 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty, under Advanced) turns that off. **It is made for a pad:** the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`); for the keyboard with the mouse set `VICTORY_MOUSE=1`.
 
 **The first run after updating the checkout translates every shader again** (minutes of stutter, once): judge the second run.
+
+### Performance test
+
+**Performance test…** beside **Play** runs the game without hands and gives its frame rates.
+
+**You need a save from the open world.** A new game starts with the prologue and cutscenes, and the benchmark cannot run there. Play until you can walk around freely, save on foot, then come back. The game loads its latest save, so that is the one that must be on foot, not in a vehicle.
+
+- **What happens.** The game starts, plays one scene, always the same (on foot, through the city, a fight, the highway), and closes. About 5 minutes, the first run longer. Leave the keyboard, the mouse and the gamepad alone, and the Mac unlocked.
+- **The first run builds the shaders:** a black screen, stutter and drawing errors are possible. Run the test a second time and trust that result. ZverDVD marks a result as a first run's where 200 or more shaders and pipelines were built during it.
+- **Your saves do not change.** The test runs on a copy of the data folder (`~/Library/Application Support/ZverDVD/benchmark`), without old crash reports; the folder itself is only read. On APFS the copy takes no room; where the data folder is on another volume the window says how much will be copied. The copy is removed afterwards; if ZverDVD is closed meanwhile, the next test removes it.
+- **The result:** the average, the best and the worst of the 5-second reports, the 1% low (marked "≈": it is read from counts of frames in steps of 5 to 200 ms), the four parts, the Mac, the profile, the picture's size and the version. **Copy the result** gives the same as text, with no user name and no path.
+- **It never waits for ever.** ZverDVD closes the game it started if the scene has not begun after 5 minutes, stands still for 2, or the whole run takes 20, and says why. If the scene goes off its course there are no numbers, only the reason.
+- **What it was tried on:** the scene itself on an M1 Max with one save. The scene is written for one build of the game; with another the test says so and closes the game.
+
+The scene is the scenario run of `VICTORY_RUSH=1` ([docs/macos.md](../../../docs/macos.md)): "Rush Hour" from **vodka-macos** ee7f16f, itself from PengVIn 786830e6, GPL-3.0-or-later.
 
 ### This Mac
 
@@ -241,7 +258,8 @@ For each language it writes:
 - the main window;
 - the time slider's help;
 - Extra flags;
-- one switch's ⓘ card.
+- one switch's ⓘ card;
+- the performance test's screens (`--snapshot-bench <log>` adds those with numbers, from a finished test's log).
 
 It also writes one Russian main window with a 0.1 s step, Series X and a budget typed as "14,4".
 

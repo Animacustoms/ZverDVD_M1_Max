@@ -80,6 +80,8 @@ The numbers of the table above were taken on 20 December with a set of 79 switch
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
 > **ZverDVD 0.3.3, the macOS launcher app:** 1080p or 720p, a DualSense switch, the same `zverdvd` profile ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
+>
+> **Performance test** in the app: the game plays one scene by itself and the window shows the frame rates. You need a save from the open world. A new game starts with the prologue and cutscenes, and the benchmark cannot run there. Play until you can walk around freely, save on foot, then come back. The scene is from vodka-macos (GPL-3.0-or-later).
 
 ---
 

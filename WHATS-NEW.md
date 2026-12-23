@@ -4,6 +4,13 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## A performance test in the ZverDVD app (22 December 2026)
+
+- **New:** **Performance test…** in the launcher. The game plays one scene by itself (on foot, the city, a fight, the highway), closes, and the window shows the average frame rate, the best and the worst 5 seconds, the 1% low (about) and the rate of each part, with a button to copy them (no names or paths in the text).
+- **It needs a save from the open world**, the latest one, on foot. It runs on a copy of your data folder, which is removed afterwards; your saves are not changed.
+- **The first run builds the shaders** (a black screen, stutter, drawing errors): run it a second time. The window marks a first run's numbers as such.
+- The scene is the scenario of `VICTORY_RUSH=1`, from vodka-macos (GPL-3.0-or-later). Not yet run from the button in the game.
+
 ## A second profile, `zverdvd_eco` (22 December 2026)
 
 - **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output and 640x360 for 720p, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
