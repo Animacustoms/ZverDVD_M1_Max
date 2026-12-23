@@ -37,7 +37,7 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 | **Max, 720p** | **20.2** | 48.7 ms | 13.5 fps | 23.1 fps | 22.5 fps | 17.6 fps | 40.2 ms | 0.16 % |
 | **Pro, 720p** | **21.1** | 46.4 ms | 12.7 fps | 24.0 fps | 23.7 fps | 18.4 fps | 36.5 ms | 0.25 % |
 
-No crash and no GPU error in any of them.
+**All tests were run on a MacBook Pro with M1 Max and 32 GB.** No crash and no GPU error in any of them.
 
 **How it plays now** (M1 Max, Max profile):
 
