@@ -9547,7 +9547,7 @@ static struct {
 static const char *const FD_RULE[FD_RULES] = {
     "legal (a target only drawing uses after, no drawing before, a read to a read of what the series did not write)",
     "legal, the programs' signs asked too", "legal, and past a boundary of ExecuteCommandLists", "that with the signs",
-    "legal, and a side without a sync", "legal, and drawing alone after what is no target", "the last two past such a boundary",
+    "legal, and a side without a sync", "legal, the signs asked too, and drawing alone after what is no target", "the last two past such a boundary, the signs not asked",
     "only a barrier on a target holds", "everything but such a boundary and a wait", "everything but a wait" };
 enum { FD_RULE_COPY = 0x380 };
 static struct { double now, rule[FD_RULES], ms[FD_RULES]; u64 n[FD_RULES], before_n, cbs; double before_ms; } fr;

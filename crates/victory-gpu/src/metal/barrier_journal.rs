@@ -131,14 +131,16 @@ const QUEUE: u32 = of(&[Kind::Queue]);
 
 /// What each rule lets by, in the order of the word's bits; the bridge's
 /// `FD_RULE` names them in the same order. The first is the note's П1 and П2
-/// (review of 23 December), the second that with the programs' signs.
+/// (review of 23 December), the second that with the programs' signs: the
+/// one to decide by. The sixth is to be set against the second: what
+/// barriers of no target hold, drawing alone after them.
 pub(crate) const RULES: [u32; Stream::RUN_RULES] = [
     LEGAL | SIGNS,
     LEGAL,
     LEGAL | SIGNS | PAST_CALLS,
     LEGAL | PAST_CALLS,
     LEGAL | SIGNS | NONE_TOO,
-    LEGAL | SIGNS | DRAW_TOO,
+    LEGAL | DRAW_TOO,
     LEGAL | SIGNS | NONE_TOO | DRAW_TOO | PAST_CALLS,
     LEGAL | SIGNS | NOT_TARGETS,
     ALL & !PAST_CALLS & !QUEUE,
@@ -648,8 +650,12 @@ mod tests {
     fn the_programs_signs_hold_the_rules_that_ask_them() {
         let with = |signs, writes| goes(&[drawn(1), Event::Signs(signs), Event::Dispatch { writes }]);
         assert_eq!(with(sign::READS_ANYWHERE, false), EVERY);
-        assert_eq!(with(sign::READS_ANYWHERE, true) & 0b1111, 0b0101);
-        assert_eq!(with(sign::UNORDERED, false) & 0b1111, 0b0101);
+        assert_eq!(with(sign::READS_ANYWHERE, true), EVERY & !0b10_1010);
+        assert_eq!(with(sign::UNORDERED, false), EVERY & !0b10_1010);
+        // A texture that is no target of the series yet becomes one: the sixth rule lets it by, the second does not.
+        let next_target = Event::Barrier(vec![record(2, (PIXEL, TARGET_SYNC), (RESOURCE, TARGET))]);
+        assert_eq!(goes(&[drawn(1), next_target.clone(), DISPATCH]) & 0b10_0011, 0b10_0000);
+        assert_eq!(goes(&[drawn(1), Event::Signs(sign::UNORDERED), next_target, DISPATCH]) & 0b10_0011, 0);
     }
 
     /// The end of one list is the beginning of the next; a call's boundary,
