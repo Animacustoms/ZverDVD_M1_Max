@@ -14,7 +14,9 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 /// Files the size limit does not apply to, by exact path; every other check
 /// still does. The Metal bridge: the owner's decision of 16 December 2026,
 /// the bridge grows with the GPU work (moving the frame generator out of it
-/// to stay under the limit is not done).
+/// to stay under the limit is not done). Rust sources (`.rs`) have no limit
+/// either, since 23 December 2026: the shader translator's `lower.rs` is over
+/// it, and data hidden in a source is what the other checks look for.
 const SIZE_EXEMPT: &[&str] = &["tools/macos/metal-bridge.sh"];
 const MAX_ENCODED_RUN: usize = 512;
 
@@ -178,7 +180,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE && !SIZE_EXEMPT.contains(&path) {
+    let any_size = ext.as_deref() == Some("rs") || SIZE_EXEMPT.contains(&path);
+    if content.len() > MAX_FILE_SIZE && !any_size {
         problems.push(format!(
             "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
             content.len()
@@ -277,8 +280,24 @@ mod tests {
         super::run(&crate::workspace_root(), false).unwrap();
     }
 
-    /// The bridge alone is exempt from the size limit, by its exact path,
-    /// and still gets every other check.
+    /// A Rust source may be of any size and still gets every other check.
+    #[test]
+    fn a_rust_source_may_exceed_the_size_limit() {
+        let big = "fn f() {}\n".repeat(60 * 1024).into_bytes();
+        assert!(big.len() > super::MAX_FILE_SIZE);
+        assert!(check("crates/x/src/lower.rs", &big).is_empty());
+        for other in ["notes.md", "x.hlsl", "Cargo.toml", "x.rs.txt", "rs"] {
+            assert!(!check(other, &big).is_empty(), "{other}");
+        }
+        let with = |more: &str| [&big[..], more.as_bytes()].concat();
+        assert!(!check("a.rs", &with("\0")).is_empty(), "NUL byte");
+        assert!(!check("a.rs", &with(&"A1".repeat(400))).is_empty(), "encoded run");
+        assert!(!check("a.rs", &with(&"\\x4d".repeat(400))).is_empty(), "escaped run");
+        assert!(!check("a.rs", &[b"MZ", &big[..]].concat()).is_empty(), "magic");
+    }
+
+    /// Of the scripts the bridge alone is exempt from the size limit, by its
+    /// exact path, and still gets every other check.
     #[test]
     fn the_bridge_alone_may_exceed_the_size_limit() {
         let big = "echo x\n".repeat(600 * 1024 / 7).into_bytes();
@@ -382,7 +401,7 @@ mod tests {
         );
         assert!(
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
-            "too big"
+            "one long run"
         );
     }
 

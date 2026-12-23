@@ -9,7 +9,7 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 ## Rules the code follows
 
-- **Nothing from the game goes into git:** no executables, shaders, textures, keys, dumps or screenshots. `cargo xtask policy` checks this (it also holds a limit on a source file's size, which one file of the shader translator is over at present: that line of its output is known).
+- **Nothing from the game goes into git:** no executables, shaders, textures, keys, dumps or screenshots. `cargo xtask policy` checks this (it also holds a limit of 512 KiB on a file's size, which Rust sources and the Metal bridge's script are free of).
 - **One fix per commit.** A commit taken from another fork names its source at the start of the message, for example `from belobug da580e4e: ...`. Our own Mac changes start with `mac:`. This keeps a bad change easy to find and drop.
 - **New behaviour goes behind a `VICTORY_*` switch,** off by default until it has been measured. Mac-only changes stay in their own files or functions, so fixes from the Windows forks still apply cleanly.
 - **Build from source only.** Never run prebuilt binaries from any fork.
