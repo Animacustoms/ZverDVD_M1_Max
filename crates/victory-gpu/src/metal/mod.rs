@@ -1012,6 +1012,10 @@ impl Metal {
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_SLOT_NULLS`): the slots of empty references written from what their records gave once.
+            if let Some(line) = crate::descriptor::metal::nulls::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (log only): dispatches recorded with no groups, which still end a pass and take an encoder.
             let [empty, ended] = crate::list::metal::take_empty_dispatches();
             tracing::info!(
