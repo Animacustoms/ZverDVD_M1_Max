@@ -51,7 +51,11 @@ take() {
     done < "$1"
 }
 # What zverdvd_eco sets otherwise: before the rules below and the list, so that it wins over both.
-[ "$profile" != zverdvd_eco ] || take "$R/tools/macos/profile-zverdvd_eco.txt"
+if [ "$profile" = zverdvd_eco ]; then
+    # - Its render size for the 1280x720 output: half of it, 640x360 (its list's share would make 682x384).
+    [ "${VICTORY_OUTPUT:-}" != 1280x720 ] || d VICTORY_FFX_SCALE 0.5
+    take "$R/tools/macos/profile-zverdvd_eco.txt"
+fi
 mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
 # Rules, not lines of the list: what depends on this Mac or on another switch.
 # - 24 GB or less: the 2 finest mip levels of large sampled textures are left out (the world's textures otherwise

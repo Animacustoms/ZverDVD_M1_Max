@@ -930,6 +930,14 @@ mod tests {
         assert_eq!(parse_ffx_scale("0.4", out), None);
         assert_eq!(parse_ffx_scale("1.2", out), None);
         assert_eq!(render_size((1920, 1080), 0.58), (1113, 626));
+        // What zverdvd_eco sets for either output (tools/macos/profile-zverdvd_eco.txt, forjavi-play.sh): under the
+        // title's own 2/3, and both sides multiples of 8.
+        for (out, share, size) in [((1920, 1080), "0.533334", (1024, 576)), ((1280, 720), "0.5", (640, 360))] {
+            assert_eq!(render_size(out, parse_ffx_scale(share, out).unwrap()), size);
+            assert_eq!((size.0 % 8, size.1 % 8), (0, 0));
+            let own = render_size(out, 2.0 / 3.0);
+            assert!(size.0 < own.0 && size.1 < own.1, "{size:?} against the title's {own:?}");
+        }
     }
 
     #[cfg(windows)]

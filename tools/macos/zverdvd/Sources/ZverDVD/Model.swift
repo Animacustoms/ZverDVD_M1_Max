@@ -159,7 +159,8 @@ final class LauncherModel {
     /// and the script's rules (empty without a repository). What Advanced shows; a test compares it with a dry
     /// run of the script.
     var scriptValues: [String: String] {
-        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console) ?? [:]
+        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console,
+                            output: settings.output.isEmpty ? nil : settings.output) ?? [:]
     }
 
     func profileSetsIt(_ f: Catalog.Flag) -> Bool {
@@ -295,8 +296,9 @@ final class LauncherModel {
 
     /// The render size zverdvd_eco gives for the output chosen (its VICTORY_FFX_SCALE of each side), to be seen.
     var ecoRender: String? {
-        guard isEco, let scale = scriptValues["VICTORY_FFX_SCALE"].flatMap(Double.init), let (w, h) = Self.size(effectiveOutput) else { return nil }
-        return "\(Int(Double(w) * scale))x\(Int(Double(h) * scale))"
+        guard isEco, let share = scriptValues["VICTORY_FFX_SCALE"], let output = Self.size(effectiveOutput),
+              let (w, h) = ScriptProfile.render(output: output, share: share) else { return nil }
+        return "\(w)x\(h)"
     }
 
     static func size(_ s: String) -> (Int, Int)? {

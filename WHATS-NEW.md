@@ -6,7 +6,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## A second profile, `zverdvd_eco` (22 December 2026)
 
-- **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
+- **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output and 640x360 for 720p, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
 - **`zverdvd` is not changed:** a dry run gives the same environment as before.
 - **`VICTORY_METAL_BUF_HEAP_MB=<32-256>`** (from WinMac, GPL-3.0): the size of the Metal heaps shared buffers are made in, 256 MiB without it, as before. `zverdvd_eco` sets 64; not measured.
 - **In the ZverDVD app** the profile is chosen on the main screen, by Apple's chips: **Max** (`zverdvd`) or **Pro** (`zverdvd_eco`), each with its description. Max is the default on every Mac; one with 16 GB or less is told that Pro is there, and nothing is switched for you.

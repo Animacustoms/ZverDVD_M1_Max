@@ -23,6 +23,13 @@ public struct ScriptProfile: Sendable, Equatable {
     /// What a profile is called in the window, in every language: by Apple's chips it is for. The names above are
     /// the script's and the files', and are not shown (but in the command, which has to be the one that runs).
     public static func title(_ name: String) -> String { name == ecoName ? "Pro" : "Max" }
+    /// The size the game is rendered at for `output` with `share` of each side (VICTORY_FFX_SCALE; nil: the game's
+    /// own 2/3), as the game has it: each side multiplied in `Float` and cut to a whole number (resolution.rs,
+    /// render_size).
+    public static func render(output: (Int, Int), share: String?) -> (Int, Int)? {
+        guard let s = share.map({ Float($0) }) ?? (2.0 / 3.0) else { return nil }
+        return (Int(Float(output.0) * s), Int(Float(output.1) * s))
+    }
     /// The key of its description in Localizable.xcstrings: one of its own for each.
     public static func aboutKey(_ name: String) -> String { name == ecoName ? "main.profile.about.pro" : "main.profile.about.max" }
     /// The list's file, from the repository's root.
@@ -117,7 +124,12 @@ public struct ScriptProfile: Sendable, Equatable {
 
     /// What a run gets from the profile on a Mac with `memory` bytes, for `console`, when `outside` is set
     /// already: the list and the rules, without what `outside` names (the script leaves those as they are).
-    public func environment(memory: UInt64, outside: [String: String] = [:], console: String = "series-s") -> [String: String] {
+    /// `output`: the output's size chosen, where it is not in `outside`: zverdvd_eco renders at half of a 1280x720
+    /// one (the script's rule; its list's share would make 682x384, a width that is no multiple of 8).
+    public func environment(memory: UInt64, outside: [String: String] = [:], console: String = "series-s",
+                            output: String? = nil) -> [String: String] {
+        var over = over
+        if !over.isEmpty, (outside["VICTORY_OUTPUT"] ?? output) == "1280x720" { over["VICTORY_FFX_SCALE"] = "0.5" }
         var list = values
         if console != "series-s" {
             for name in Self.seriesSOnly { list.removeValue(forKey: name) }

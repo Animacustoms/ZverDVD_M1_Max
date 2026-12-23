@@ -150,6 +150,11 @@ enum Snapshot {
             render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_pro.png")
             written.append("main_\(lang.rawValue)_pro")
         }
+        model.settings.language = Lang.ru.rawValue
+        model.resolution = "720p"
+        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_pro_720p.png")
+        written.append("main_ru_pro_720p")
+        model.resolution = "1080p"
         try? (model.command + "\n").write(toFile: dir + "/command-pro.txt", atomically: true, encoding: .utf8)
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)

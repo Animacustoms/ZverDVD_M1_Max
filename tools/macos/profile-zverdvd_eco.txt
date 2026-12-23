@@ -8,8 +8,9 @@
 
 # Detailed models of the world reach 0.7 of the title's distance (its own scale is 1).
 VICTORY_LOD_SCALE=0.7
-# Rendered at 1024x576 for the 1920x1080 output, not 1280x720. Not 0.58, WinMac's share: here it makes 1113x626, and
-# one chain of compute passes took 5 ms more at that size (14 December).
+# A share of the output: 1024x576 for 1920x1080, not 1280x720. Not 0.58, WinMac's share: here it makes 1113x626, and
+# one chain of compute passes took 5 ms more at that size (14 December). For the 1280x720 output the launch script
+# sets 0.5 (640x360): this share would make 682x384, a width that is no multiple of 8 either.
 VICTORY_FFX_SCALE=0.533334
 # Every texture level is kept, as in the main list: this line is here to win over the script's rule for 24 GB or less.
 VICTORY_METAL_TEX_MIP_DROP=0
