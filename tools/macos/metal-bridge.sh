@@ -1846,12 +1846,13 @@ static NTSTATUS hdr_display(void *p)
 // The layer is in PQ: said with the layer (`make_layer`) by the layer of the title's own answer, so that the two agree.
 static int hdr_layer;
 // HDR10 on the layer (main thread): BT.2020 in PQ, ten bits, with extended range. The system is told that the picture
-// goes up to `nits`, what the title was told, so that it fits it to what the screen has at this brightness; without
+// goes up to `nits`, what the title was told (or to the interface's white, where that is set brighter), so that it fits it to what the screen has at this brightness; without
 // that it may cut off what is over. As BareMetalVI #965 does (AnastasisKon, 83ae7a08, crates/baremetal-metal/src/present.rs;
 // GPL-3.0), its numbers too: 0.005 nits for black, and a scale of 100, which by Apple's header a layer of ten bits
 // does not use.
 static void hdr_tag_layer(CAMetalLayer *l, float nits)
 {
+    nits = fmaxf(nits, hdr_paper_white());
     l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
     CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
     l.colorspace = pq;
