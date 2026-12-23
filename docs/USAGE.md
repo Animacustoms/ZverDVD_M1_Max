@@ -28,6 +28,8 @@ It installs anything missing through Homebrew, builds Wine from CrossOver's sour
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
+nice -n 10 cargo build --release -j4 -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin
+cp target/aarch64-apple-darwin/release/victory-unpack-host target/x86_64-pc-windows-gnullvm/release/
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 

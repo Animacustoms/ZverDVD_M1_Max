@@ -90,6 +90,10 @@ PROFILE=zverdvd
 run "the test's keys take the place of the profile's" 0 "VICTORY_KEYS=menu:Enter" "20:Enter" VICTORY_KEYS=menu:Enter VICTORY_RUSH=1
 PROFILE=zverdvd_eco run "zverdvd_eco: the test's keys as well" 0 "VICTORY_KEYS=menu:Enter" "20:Enter" VICTORY_KEYS=menu:Enter VICTORY_RUSH=1
 PROFILE=zverdvd
+run "zverdvd: rayon's threads reach the game" 0 "RAYON_NUM_THREADS=4" ""
+run "zverdvd: the arena with the thread it needs" 0 "VICTORY_METAL_RESIDENCY_KEEP=250" "VICTORY_PAGER_ARENA=0"
+PROFILE=zverdvd_eco run "zverdvd_eco: no unpacking helper" 0 "VICTORY_DSTORAGE_UNPACK=0" "VICTORY_DSTORAGE_UNPACK=arm"
+PROFILE=zverdvd
 run "zverdvd: nothing of zverdvd_eco's" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_LOD_SCALE"
 run "zverdvd: the title's own crowd" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_CROWD_DENSITY"
 run "zverdvd: the title's own traffic" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_TRAFFIC_DENSITY"

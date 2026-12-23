@@ -30,6 +30,12 @@ All off by default and not seen in the game yet; without a switch the picture's 
 - **The first run builds the shaders** (a black screen, stutter, drawing errors): run it a second time. The window marks a first run's numbers as such.
 - The scene is the scenario of `VICTORY_RUSH=1`, from vodka-macos (GPL-3.0-or-later). Not yet run from the button in the game.
 
+## The streaming switches are in the profile (23 December 2026)
+
+- **Changed default:** `zverdvd` has twelve more lines and one other value, the set the runs of 22 December went with: the page mappings in portions (`VICTORY_XMEM_BATCH`, `VICTORY_XMEM_LEAN`, `VICTORY_XMEM_WRAPS`, `VICTORY_UNWRAP_BATCH`, `VICTORY_MIRROR_VIEW_NOLOCK`), the streaming pool's arena (`VICTORY_PAGER_ARENA`, `VICTORY_METAL_RESIDENCY_KEEP=250`), `VICTORY_HEAP_SYNC_CALLER`, `RAYON_NUM_THREADS=4`, `VICTORY_QOS`, `VICTORY_DSTORAGE_SKIP_ADLER`, `VICTORY_DSTORAGE_UNPACK=arm`, and `VICTORY_DSTORAGE_BATCH=oldest` in place of `1`.
+- **`zverdvd_eco`** has them from the main list, but for the unpacking helper.
+- **One more thing to build:** `victory-unpack-host`, beside `victory.exe` (two more lines in the build steps of the README). Without it the game runs and unpacks by itself.
+
 ## A second profile, `zverdvd_eco` (22 December 2026)
 
 - **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output and 640x360 for 720p, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
