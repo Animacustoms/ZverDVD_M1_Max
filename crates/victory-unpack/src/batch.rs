@@ -99,9 +99,21 @@ struct Slot {
     written: AtomicU64,
 }
 
-const TABLE: usize = size_of::<Header>() + SLOTS * size_of::<Slot>();
+/// When the helper took a slot's job and when it had ended it, in
+/// nanoseconds of its own clock (0: not said).
+#[repr(C)]
+struct Times {
+    taken: AtomicU64,
+    ended: AtomicU64,
+}
+
+/// (Behind the slots: they are where they were, for a helper of an older
+/// build too, which leaves the times 0.)
+const TIMES_AT: usize = size_of::<Header>() + SLOTS * size_of::<Slot>();
+const TABLE: usize = TIMES_AT + SLOTS * size_of::<Times>();
 /// The area starts on a page (16 KiB on Apple silicon).
 const AREA_AT: usize = TABLE.next_multiple_of(16 << 10);
+const _: () = assert!(AREA_AT == 32 << 10, "the area moved: a helper of an older build would write beside it");
 const SIZE: usize = AREA_AT + AREA;
 
 struct Shared {
@@ -161,6 +173,12 @@ impl Shared {
         assert!(n < SLOTS);
         // SAFETY: `SLOTS` slots follow the header (zero bytes are valid ones).
         unsafe { &*self.at.add(size_of::<Header>()).cast::<Slot>().add(n) }
+    }
+
+    fn times(&self, n: usize) -> &Times {
+        assert!(n < SLOTS);
+        // SAFETY: `SLOTS` pairs of times follow the slots (zero bytes are valid ones).
+        unsafe { &*self.at.add(TIMES_AT).cast::<Times>().add(n) }
     }
 
     /// `len` bytes of the area from `at`, if they lie in it.
@@ -240,6 +258,51 @@ pub struct Job {
     at: usize,
     room: usize,
     caller: u32,
+}
+
+/// The moments of a job, in nanoseconds: when its caller posted it and when
+/// it saw it ended, by the caller's clock; when the helper took it and when
+/// it had ended it, by the helper's ([`Client::times`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moments {
+    pub posted: u64,
+    pub taken: u64,
+    pub ended: u64,
+    pub seen: u64,
+}
+
+impl Moments {
+    /// The job's three parts, in nanoseconds: posted to taken, taken to
+    /// ended, ended to seen; `apart`: the helper's clock less the caller's.
+    pub fn parts(&self, apart: i64) -> [u64; 3] {
+        let here = |theirs: u64| theirs as i64 - apart;
+        let part = |from: i64, to: i64| to.saturating_sub(from).max(0) as u64;
+        [part(self.posted as i64, here(self.taken)), self.ended.saturating_sub(self.taken), part(here(self.ended), self.seen as i64)]
+    }
+}
+
+/// How far the helper's clock is from its client's (the two count from
+/// moments of their own, and under Wine the client's is another one of the
+/// system's). Nothing is asked of the helper for it: no job is taken before
+/// it is posted, or seen ended before it is, so every job bounds the
+/// distance from both sides, and the quickest ones closely.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Clocks {
+    bounds: Option<(i64, i64)>,
+}
+
+impl Clocks {
+    pub fn add(&mut self, job: &Moments) {
+        let own = (job.ended as i64 - job.seen as i64, job.taken as i64 - job.posted as i64);
+        let (least, most) = self.bounds.map_or(own, |(least, most)| (least.max(own.0), most.min(own.1)));
+        // (No distance fits both: the clocks went apart since. From this job on anew.)
+        self.bounds = Some(if least <= most { (least, most) } else { own });
+    }
+
+    /// The helper's clock less the client's, and how far off that may be.
+    pub fn apart(&self) -> Option<(i64, u64)> {
+        self.bounds.map(|(least, most)| (least + (most - least) / 2, ((most - least) / 2).unsigned_abs()))
+    }
 }
 
 /// What became of a job.
@@ -489,6 +552,9 @@ impl Client {
         s.at.store(at as u64, SeqCst);
         s.room.store(room as u64, SeqCst);
         s.written.store(0, SeqCst);
+        let times = self.shared.times(slot);
+        times.taken.store(0, SeqCst);
+        times.ended.store(0, SeqCst);
         s.state.store(POSTED, SeqCst);
         // (The helper's thread counts itself idle before its last look at
         // the slots: either it sees this job, or this sees it idle.)
@@ -521,6 +587,15 @@ impl Client {
         }
     }
 
+    /// When the helper took `job` and when it had ended it, in nanoseconds
+    /// of its own clock; `None` if it did not say. Of a job that is ended
+    /// and not let go yet.
+    pub fn times(&self, job: &Job) -> Option<[u64; 2]> {
+        let times = self.shared.times(job.slot);
+        let said = [times.taken.load(SeqCst), times.ended.load(SeqCst)];
+        (said[0] != 0 && said[1] >= said[0]).then_some(said)
+    }
+
     /// Lets `job` go: its slot and its part of the area are free again. A
     /// job the helper may still be at keeps both (the helper is gone or
     /// being killed then: nothing is posted again).
@@ -548,7 +623,8 @@ impl Client {
 
     /// Waits, `wait` at most, until `oldest` (the oldest job its caller has
     /// out) is ended, or half of the `out` jobs that caller has out are, or
-    /// the helper is gone. `false`: `wait` passed with none of that (the
+    /// the helper is gone (`out` 1: until any one job of its caller's is
+    /// ended). `false`: `wait` passed with none of that (the
     /// caller's to say what then: [`Client::abandon`], [`Client::kill`]).
     pub fn wait(&self, wait: Duration, oldest: &Job, out: usize) -> bool {
         let (header, caller, slot) = (self.shared.header(), oldest.caller as usize, self.shared.slot(oldest.slot));
@@ -657,6 +733,8 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
     // keep a helper whose client is gone or has given it up.
     // `VICTORY_UNPACK_STALL_MS` (a test's): every job waits that long first.
     let stall: u64 = std::env::var("VICTORY_UNPACK_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let began = Instant::now();
+    let clock = move || began.elapsed().as_nanos() as u64 + 1;
     for n in 0..threads.max(1) {
         let (shared, files, turn, replies) = (shared.clone(), files.clone(), turn.clone(), replies.clone());
         std::thread::Builder::new().name(format!("unpack {n}")).spawn(move || {
@@ -687,12 +765,14 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
                     }
                 };
                 let s = shared.slot(slot);
+                shared.times(slot).taken.store(clock(), SeqCst);
                 // (A test's: a helper whose threads are stuck in their work.)
                 if stall != 0 {
                     std::thread::sleep(Duration::from_millis(stall));
                 }
                 let written = unpack(&shared, &files, s, &mut source, &mut tables);
                 s.written.store(written.unwrap_or(0) as u64, SeqCst);
+                shared.times(slot).ended.store(clock(), SeqCst);
                 s.state.store(if written.is_some() { DONE } else { FAILED }, SeqCst);
                 // The job is ended before its caller's wishes are looked at (see `Client::wait`).
                 let mut wake = s.wake.swap(0, SeqCst) != 0;
@@ -794,5 +874,39 @@ fn unpack(
             bcpack::decode(bc, source, into, tables).ok().map(|()| room)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// The helper's clock is 1,000,000 ahead: jobs bound the distance from
+    /// both sides, the quickest closest, and a job's parts come out right to
+    /// within what is left open.
+    #[test]
+    fn jobs_tell_how_far_the_clocks_are_apart() {
+        let job = |posted: u64, wait: u64, work: u64, seen: u64| {
+            let taken = posted + wait + 1_000_000;
+            Moments { posted, taken, ended: taken + work, seen: posted + wait + work + seen }
+        };
+        let mut clocks = Clocks::default();
+        assert_eq!(clocks.apart(), None);
+        let slow = job(1_000, 400, 5_000, 30_000);
+        clocks.add(&slow);
+        assert_eq!(clocks.apart(), Some((1_000_000 - 14_800, 15_200)));
+        for job in [job(50_000, 20, 900, 9_000), job(70_000, 700, 900, 60), slow] {
+            clocks.add(&job);
+        }
+        let (apart, off) = clocks.apart().unwrap();
+        assert_eq!((apart, off), (999_980, 40));
+        assert_eq!(slow.parts(apart), [420, 5_000, 29_980]);
+        // Never less than nothing, whatever the distance is taken for.
+        assert_eq!(slow.parts(apart + 100_000), [0, 5_000, 129_980]);
+        assert_eq!(slow.parts(apart - 100_000), [100_420, 5_000, 0]);
+        // The clocks went apart (one stood still while the machine slept): from there on anew.
+        let later = Moments { posted: 100_000, taken: 5_000_000, ended: 5_000_100, seen: 100_200 };
+        clocks.add(&later);
+        assert_eq!(clocks.apart(), Some((4_899_950, 50)));
     }
 }

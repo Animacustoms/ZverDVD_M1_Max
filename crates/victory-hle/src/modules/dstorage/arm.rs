@@ -29,6 +29,13 @@
 //! `VICTORY_DSTORAGE_UNPACK_HOST`: the helper's file as Wine names it
 //! (default: `victory-unpack-host` beside this program);
 //! `VICTORY_DSTORAGE_UNPACK_THREADS`: its threads (default 10).
+//!
+//! `VICTORY_DSTORAGE_UNPACK_WAKE=each` (off by default): the collector is
+//! woken for every read the helper ends. Without it, only when its oldest
+//! read is ended or half of those it has are: one that is ended sooner lies
+//! there until then. The line `dstorage unpack times` says, with the switch
+//! and without it, how long reads waited for the helper, were with it, lay
+//! ended until the collector saw them, and took to be written.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -38,7 +45,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_unpack::KIND_ZLIB;
-use victory_unpack::batch::{Client, Job as Posted, Taken, ZLIB_NO_ADLER, host_name_of, host_name_wide};
+use victory_unpack::batch::{Client, Clocks, Job as Posted, Moments, Taken, ZLIB_NO_ADLER, host_name_of, host_name_wide};
 
 use super::{BCPACK, File, HRESULT, Instance, Job, MEMORY_SOURCE, PAGE_DESTINATION, Request, Scheduler, ZLIB};
 
@@ -57,6 +64,17 @@ struct Settings {
     threads: usize,
     /// The longest a read is left with the helper.
     wait: Duration,
+    /// The collector is woken for every read ended (`VICTORY_DSTORAGE_UNPACK_WAKE=each`).
+    each: bool,
+}
+
+/// `VICTORY_DSTORAGE_UNPACK_WAKE`: whether the collector is woken for every read; `Err`: not a value of its.
+fn wake_from(value: &str) -> Result<bool, ()> {
+    match value.trim() {
+        "" | "0" => Ok(false),
+        "each" | "1" => Ok(true),
+        _ => Err(()),
+    }
 }
 
 /// Reads with the helper at most (a worker that finds as many unpacks its read here).
@@ -86,8 +104,14 @@ fn settings() -> &'static Settings {
                 Mode::Off
             }
         };
+        let wake = std::env::var("VICTORY_DSTORAGE_UNPACK_WAKE").unwrap_or_default();
+        let each = wake_from(&wake).unwrap_or_else(|()| {
+            tracing::warn!("VICTORY_DSTORAGE_UNPACK_WAKE={wake}: not each; off");
+            false
+        });
         let settings = Settings {
             mode,
+            each,
             from: number("VICTORY_DSTORAGE_UNPACK_FROM", 256 << 10, victory_unpack::batch::AREA),
             // (Ten: of 4, 6 and 10 measured outside the game with the cores
             // taken, the only number with which the reads were faster and
@@ -100,6 +124,7 @@ fn settings() -> &'static Settings {
                 from = settings.from,
                 threads = settings.threads,
                 wait_ms = settings.wait.as_millis() as u64,
+                wake_each = settings.each,
                 "VICTORY_DSTORAGE_UNPACK={}: zlib streams of `from` bytes and more are unpacked by the helper process (log: only counted)",
                 asked.trim()
             );
@@ -119,6 +144,14 @@ struct State {
     /// Reads posted and not yet the collector's.
     posted: Mutex<VecDeque<Flying>>,
     come: Condvar,
+    /// What our side's moments are counted from ([`Moments`]).
+    began: Instant,
+}
+
+impl State {
+    fn nanos(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.began).as_nanos() as u64
+    }
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -130,6 +163,8 @@ struct Flying {
     /// When its worker took it, and when it was posted.
     started: Instant,
     at: Instant,
+    /// Just before it was posted: the helper cannot have taken it sooner.
+    before: Instant,
 }
 
 /// Why a zlib read was unpacked here (the line's counts).
@@ -171,6 +206,9 @@ struct Counts {
     sizes: [[AtomicU64; 2]; 3],
     /// ms from posted to written into the title's memory.
     waits: Mutex<Vec<f32>>,
+    /// The moments of the reads the helper unpacked, and when each was
+    /// written; how far the two clocks are apart (kept for the run).
+    times: Mutex<(Clocks, Vec<(Moments, u64)>)>,
 }
 
 fn counts() -> &'static Counts {
@@ -220,7 +258,7 @@ fn begin() -> Result<State, String> {
         return Err(format!("{}: not built for Apple silicon, it would unpack no faster than we do", program.display()));
     }
     let caller = client.caller().ok_or("no caller's number")?;
-    Ok(State { client, caller, posted: Mutex::new(VecDeque::new()), come: Condvar::new() })
+    Ok(State { client, caller, posted: Mutex::new(VecDeque::new()), come: Condvar::new(), began: Instant::now() })
 }
 
 /// Counts a zlib read by its size; posts it to the helper if it is one for
@@ -271,6 +309,7 @@ pub(super) fn offer(job: Job, started: Instant) -> Result<(), Job> {
         };
         // (`VICTORY_DSTORAGE_SKIP_ADLER`: the helper checks what we would.)
         let adler = if super::inflate_options().check_adler { 0 } else { ZLIB_NO_ADLER };
+        let before = Instant::now();
         let Some(posted) = state.client.post(state.caller, KIND_ZLIB, adler, number, request.offset, request.source_size as usize, size) else {
             break 'ours Ours::NoRoom;
         };
@@ -285,7 +324,7 @@ pub(super) fn offer(job: Job, started: Instant) -> Result<(), Job> {
         FLYING.fetch_add(1, Ordering::AcqRel);
         counts().handed.fetch_add(1, Ordering::Relaxed);
         counts().bytes.fetch_add(size as u64, Ordering::Relaxed);
-        queue.push_back(Flying { job, posted, started, at: Instant::now() });
+        queue.push_back(Flying { job, posted, started, at: Instant::now(), before });
         drop(queue);
         state.come.notify_one();
         return Ok(());
@@ -326,6 +365,7 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
             // (In `hands` while it is worked on: see `Hands::drop`.)
             let flying = hands.now.insert(flying);
             let request = &flying.job.request;
+            let mut moments = None;
             let (result, given_up) = match state.client.look(&flying.posted) {
                 Taken::Running if flying.at.elapsed() < settings.wait => {
                     if let Some(flying) = hands.now.take() {
@@ -346,7 +386,9 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
                     (result, true)
                 }
                 Taken::Done(bytes) => {
+                    let seen = Instant::now();
                     (late, lost) = (0, 0);
+                    moments = state.client.times(&flying.posted).map(|[taken, ended]| Moments { posted: state.nanos(flying.before), taken, ended, seen: state.nanos(seen) });
                     (land(request, bytes, settings.mode == Mode::Check, &mut input), false)
                 }
                 // Lost: the helper is gone, or could not unpack it (a file
@@ -370,16 +412,25 @@ fn collect(state: &'static State, scheduler: &'static Scheduler) -> ! {
                 {
                     waits.push(flying.at.elapsed().as_secs_f32() * 1e3);
                 }
+                if let Some(moments) = moments
+                    && let Ok(mut times) = counts().times.lock()
+                {
+                    times.0.add(&moments);
+                    if times.1.len() < 1 << 16 {
+                        times.1.push((moments, state.nanos(Instant::now())));
+                    }
+                }
             }
             FLYING.fetch_sub(1, Ordering::AcqRel);
             drop(super::complete(scheduler, &flying.job, result, flying.started, super::read_halves::By::Helper));
             ended = true;
         }
-        // Nothing ended: until the oldest is, or half of them are, or the
-        // oldest has been there as long as a read may (the next turn takes
-        // it for late).
+        // Nothing ended: until the oldest is, or half of them are (`each`:
+        // or any one is, one posted since too), or the oldest has been
+        // there as long as a read may (the next turn takes it for late).
         if !ended && let Some(oldest) = hands.mine.front() {
-            state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, hands.mine.len());
+            let out = if settings.each { 1 } else { hands.mine.len() };
+            state.client.wait(settings.wait.saturating_sub(oldest.at.elapsed()), &oldest.posted, out);
         }
     }
 }
@@ -496,6 +547,34 @@ pub(super) fn tick() {
         sizes[1],
         sizes[2]
     );
+    let (clocks, passed) = counts.times.lock().map(|mut t| (t.0, std::mem::take(&mut t.1))).unwrap_or_default();
+    if let Some(line) = times_line(&clocks, &passed, secs, settings.each) {
+        tracing::info!("{line}");
+    }
+}
+
+/// The line of what the helper's reads spent their time on; none without any.
+fn times_line(clocks: &Clocks, passed: &[(Moments, u64)], secs: f64, each: bool) -> Option<String> {
+    let (apart, off) = clocks.apart().filter(|_| !passed.is_empty())?;
+    let mut parts: [Vec<u64>; 4] = Default::default();
+    for (moments, written) in passed {
+        let [before, with, lay] = moments.parts(apart);
+        for (part, ns) in parts.iter_mut().zip([before, with, lay, written.saturating_sub(moments.seen)]) {
+            part.push(ns);
+        }
+    }
+    let [before, with, lay, written] = parts.map(|mut part| {
+        part.sort_unstable();
+        let at = |hundredth: usize| part[(part.len() * hundredth / 100).min(part.len() - 1)] as f64 / 1e6;
+        format!("{:.2}/{:.2}/{:.2}", at(50), at(95), at(100))
+    });
+    Some(format!(
+        "dstorage unpack times ({secs:.1} s, the collector woken {}): {} streams; ms p50/p95/max: posted to taken {before}, with the helper {with}, ended to seen {lay}, seen to written {written}; \
+         the two clocks matched to {:.2} ms",
+        if each { "for each" } else { "for the oldest or half" },
+        passed.len(),
+        off as f64 / 1e6
+    ))
 }
 
 /// An open file's name on the host (Wine's own export gives it); none
@@ -512,4 +591,37 @@ fn host_name(file: &std::fs::File) -> Option<OsString> {
     wide.truncate(n);
     wide.push(0);
     host_name_wide(&wide)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wake_switch_is_off_unless_asked_for() {
+        assert_eq!(["", "0", "each", " 1 "].map(wake_from), [Ok(false), Ok(false), Ok(true), Ok(true)]);
+        assert_eq!(wake_from("half"), Err(()));
+    }
+
+    /// The helper's clock is 7 s ahead; the first read is seen at once, the
+    /// second lies ended for 20 ms.
+    #[test]
+    fn the_times_line_says_how_long_a_read_lay_ended() {
+        const MS: u64 = 1_000_000;
+        let ahead = 7_000 * MS;
+        let quick = Moments { posted: 10 * MS, taken: ahead + 10 * MS, ended: ahead + 12 * MS, seen: 12 * MS };
+        let lay = Moments { posted: 11 * MS, taken: ahead + 12 * MS, ended: ahead + 15 * MS, seen: 35 * MS };
+        let mut clocks = Clocks::default();
+        assert_eq!(times_line(&clocks, &[], 5.0, false), None);
+        clocks.add(&quick);
+        clocks.add(&lay);
+        assert_eq!(times_line(&clocks, &[], 5.0, false), None);
+        assert_eq!(
+            times_line(&clocks, &[(quick, 13 * MS), (lay, 35 * MS + MS / 2)], 5.0, true).as_deref(),
+            Some(
+                "dstorage unpack times (5.0 s, the collector woken for each): 2 streams; ms p50/p95/max: posted to taken 1.00/1.00/1.00, with the helper 3.00/3.00/3.00, \
+                 ended to seen 20.00/20.00/20.00, seen to written 1.00/1.00/1.00; the two clocks matched to 0.00 ms"
+            )
+        );
+    }
 }
