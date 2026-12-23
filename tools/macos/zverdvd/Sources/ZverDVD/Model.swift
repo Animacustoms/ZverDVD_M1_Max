@@ -37,6 +37,7 @@ final class LauncherModel {
     var script: ScriptProfile? { scripts[profile] }
     var running = false
     var output: [String] = []
+    @ObservationIgnored private(set) lazy var benchmark = BenchmarkRun(model: self)
     var lastExit: String?
     var snapshotMode = false
 
@@ -396,7 +397,7 @@ final class LauncherModel {
     func otherRun() -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "victory\\.exe run |wine-cx/.*bin/wineserver"]
+        p.arguments = ["-f", #"victory\.exe run |wine-cx/.*bin/wineserver|wine-app-[0-9]+/bin/wineserver|/target/[^/]*\.app/.*bin/wineserver"#]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
@@ -446,13 +447,18 @@ final class LauncherModel {
 
     func play() {
         guard canPlay else { return }
+        start(environment, shown: command)
+    }
+
+    /// Starts the launch script with these variables. `done`: its exit code, when it has ended.
+    func start(_ variables: [(String, String)], shown: String, done: ((Int) -> Void)? = nil) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = [scriptPath, profile, exeWine]
         p.currentDirectoryURL = URL(fileURLWithPath: repo)
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("VICTORY_") && !$0.key.hasPrefix("FORJA_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-        for (k, v) in environment { env[k] = v }
+        for (k, v) in variables { env[k] = v }
         // Always the prefix the window shows: a WINEPREFIX of the launcher's own environment (the app started
         // from a terminal) would else reach the scripts while the window showed another prefix's saves.
         env["WINEPREFIX"] = prefix
@@ -460,7 +466,7 @@ final class LauncherModel {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        output = ["$ " + command]
+        output = ["$ " + shown]
         lastExit = nil
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
@@ -476,6 +482,7 @@ final class LauncherModel {
                 self.process = nil
                 self.lastExit = self.t("run.exit", Int(proc.terminationStatus))
                 self.append("\n[exit \(proc.terminationStatus)]\n")
+                done?(Int(proc.terminationStatus))
             }
         }
         do {
@@ -484,6 +491,7 @@ final class LauncherModel {
             running = true
         } catch {
             output.append(t("run.failed", "\(error)"))
+            done?(-1)
         }
     }
 
@@ -496,7 +504,9 @@ final class LauncherModel {
     }
 
     /// Stops the run: tells the prefix's Wine server to end (that ends victory.exe and the game), then the script.
+    /// Only a run of this window's own: with none going on there is nothing here to stop.
     func stop() {
+        guard let process, process.isRunning else { return }
         let server = inRepo("target/wine-cx/bin/wineserver")
         if FileManager.default.isExecutableFile(atPath: server) {
             let k = Process()
@@ -507,7 +517,7 @@ final class LauncherModel {
             k.environment = env
             try? k.run()
         }
-        process?.terminate()
+        process.terminate()
         append("\n[wineserver -k: \(prefix)]\n")
     }
 

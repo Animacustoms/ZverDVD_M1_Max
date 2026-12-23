@@ -4,6 +4,7 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: LauncherModel
     var openFlags: () -> Void
+    @State private var benchmarkOpen = false
 
     var body: some View {
         let t = model.t
@@ -35,6 +36,7 @@ struct MainView: View {
         .padding(16)
         .frame(minWidth: 1000)
         .environment(\.locale, model.lang.locale)
+        .sheet(isPresented: $benchmarkOpen) { BenchmarkView(run: model.benchmark) }
     }
 
     // MARK: The simple screen
@@ -292,6 +294,7 @@ struct MainView: View {
                                 .disabled(!model.canPlay)
                             Button(t("run.stop")) { model.stop() }.disabled(!model.running)
                         }
+                        Button(t("bench.button")) { benchmarkOpen = true }.disabled(model.running)
                         HStack {
                             Button(t("run.open_logs")) { model.openLogs() }
                             Button(t("run.copy_command")) { model.copyCommand() }
