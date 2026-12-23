@@ -71,8 +71,7 @@
 //!   copies those whole to +0xa9437b8, once, before the surfaces are made.
 //!   The pair lies in memory the title fills itself, so nothing can be
 //!   written there at load; `VICTORY_UI_SURFACE=1` changes the answer
-//!   instead ([`UI_SURFACE`]), and with it the one place found that reads
-//!   the settings past that function ([`UI_LAYOUT`]).
+//!   instead ([`UI_SURFACE`]).
 // Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
@@ -386,10 +385,10 @@ pub fn display_mode_code(width: u32, height: u32) -> Vec<u8> {
 /// `VICTORY_UI_SURFACE=1`): the end of +0x7b4e10, which gives the sizes that
 /// follow from the settings (`rbx`). `rdi` and `rsi` point at the output's
 /// width and height; with `video/uiOverlay` on (+0x1e8) the interface's are
-/// `video/uiResolution` (+0x1ec/+0x1f0) instead. Who asks here: the device
-/// parameters (+0x1e0fb30, whose copy at +0xa9437b8 holds the pair
-/// +0xa9438ec that the surfaces of +0x5eb2590 are made by), +0x1df8700,
-/// +0x56fea90 and +0x5b94330. [`UI_LAYOUT`] reads the settings itself.
+/// `video/uiResolution` (+0x1ec/+0x1f0) instead. Every reader of that size
+/// asks here: the device parameters (+0x1e0fb30, whose copy at +0xa9437b8
+/// holds the pair +0xa9438ec that the surfaces of +0x5eb2590 are made by),
+/// +0x1df8700, +0x56fea90 and +0x5b94330.
 pub const UI_SURFACE: Site = Site {
     at: 0x7b4ec1,
     what: "the size of the title's interface surfaces",
@@ -424,47 +423,9 @@ pub fn ui_surface_code(width: u32, height: u32) -> Vec<u8> {
     c
 }
 
-/// The other reader of `video/uiResolution` (mac, `VICTORY_UI_SURFACE=1`):
-/// +0x26192a0, run on the render thread a step after the device is made. It
-/// takes the size from the settings (`rax`; the output's is in `ecx` and
-/// `edx`, `video/uiOverlay` in `r8b`) into parameters of its own (`rsi`) for
-/// +0x1de4030, which keeps the pair +0x92d7924/+0x92d7928 that the
-/// interface's layout goes by. Written with [`UI_SURFACE`] or not at all:
-/// alone, either leaves the layout and the surfaces at different sizes.
-pub const UI_LAYOUT: Site = Site {
-    at: 0x26192d9,
-    what: "the size the title's interface is laid out for",
-    bytes: &[
-        0x45, 0x84, 0xc0, // test r8b, r8b
-        0x0f, 0x45, 0x88, 0xec, 0x01, 0x00, 0x00, // cmovne ecx, [rax+1ech]
-        0x89, 0x8e, 0x34, 0x01, 0x00, 0x00, // mov [rsi+134h], ecx
-        0x48, 0x89, 0xf1, // mov rcx, rsi
-        0x0f, 0x45, 0x90, 0xf0, 0x01, 0x00, 0x00, // cmovne edx, [rax+1f0h]
-        0x89, 0x96, 0x38, 0x01, 0x00, 0x00, // mov [rsi+138h], edx
-        0x44, 0x88, 0x86, 0x3c, 0x01, 0x00, 0x00, // mov [rsi+13ch], r8b
-    ],
-};
-
-/// What goes at [`UI_LAYOUT`]: the same answer as [`ui_surface_code`]'s.
-pub fn ui_layout_code(width: u32, height: u32) -> Vec<u8> {
-    let mut c = Vec::with_capacity(UI_LAYOUT.bytes.len());
-    c.extend([0x45, 0x84, 0xc0]); // test r8b, r8b
-    c.extend([0x74, 0x0a]); // je past the two moves
-    c.push(0xb9); // mov ecx, width
-    c.extend(width.to_le_bytes());
-    c.push(0xba); // mov edx, height
-    c.extend(height.to_le_bytes());
-    c.extend([0x89, 0x8e, 0x34, 0x01, 0x00, 0x00]); // mov [rsi+134h], ecx
-    c.extend([0x89, 0x96, 0x38, 0x01, 0x00, 0x00]); // mov [rsi+138h], edx
-    c.extend([0x48, 0x89, 0xf1]); // mov rcx, rsi
-    c.extend([0x44, 0x88, 0x86, 0x3c, 0x01, 0x00, 0x00]); // mov [rsi+13ch], r8b
-    c.resize(UI_LAYOUT.bytes.len(), 0x90);
-    c
-}
-
-/// `VICTORY_UI_SURFACE=1` (mac; off by default): the interface is laid out
-/// for `VICTORY_UI_SIZE` and its surfaces are made at it. `None` without the
-/// switch; without a size to take, said why.
+/// `VICTORY_UI_SURFACE=1` (mac; off by default): the interface surfaces are
+/// made at `VICTORY_UI_SIZE`. `None` without the switch; without a size to
+/// take, said why.
 pub fn asked_ui_surface() -> Option<(u32, u32)> {
     let switch = std::env::var("VICTORY_UI_SURFACE").ok();
     let size = std::env::var("VICTORY_UI_SIZE").ok();
@@ -487,7 +448,7 @@ fn parse_ui_surface(switch: Option<&str>, size: Option<&str>) -> Option<(u32, u3
 /// patch, which takes it away for a smaller output, does not.
 #[cfg(any(windows, test))]
 fn ui_surface_parts(ui: (u32, u32), output: Option<(u32, u32)>) -> Vec<(&'static Site, Vec<u8>)> {
-    let mut parts = vec![(&UI_SURFACE, ui_surface_code(ui.0, ui.1)), (&UI_LAYOUT, ui_layout_code(ui.0, ui.1))];
+    let mut parts = vec![(&UI_SURFACE, ui_surface_code(ui.0, ui.1))];
     if ui != SETTINGS_OUTPUT && output.is_none_or(|o| o == SETTINGS_OUTPUT) {
         parts.push((&POOL_CHECK, pool_check_code()));
     }
@@ -987,30 +948,10 @@ mod tests {
         }
         // The pool's check goes once: with the output patch, or here.
         let sites = |ui, output| ui_surface_parts(ui, output).iter().map(|(s, _)| s.at).collect::<Vec<_>>();
-        let both = [UI_SURFACE.at, UI_LAYOUT.at];
-        let with_the_check = [UI_SURFACE.at, UI_LAYOUT.at, POOL_CHECK.at];
-        assert_eq!(sites((1920, 1080), Some((1920, 1080))), both);
-        assert_eq!(sites((1920, 1080), None), with_the_check);
-        assert_eq!(sites((1920, 1080), Some((3840, 2160))), with_the_check);
-        assert_eq!(sites((3840, 2160), None), both);
-    }
-
-    /// The same length, up to the title's own call, and the jump over the
-    /// two moves of the size and nothing else.
-    #[test]
-    fn the_ui_layout_code() {
-        let c = ui_layout_code(1920, 1080);
-        assert_eq!((UI_LAYOUT.bytes.len(), c.len()), (39, 39));
-        assert_eq!(UI_LAYOUT.at + c.len(), 0x2619300, "the title's own call");
-        assert_eq!(c[..3], UI_LAYOUT.bytes[..3]);
-        assert_eq!((c[3], 5 + c[4] as usize), (0x74, 15));
-        assert_eq!((c[5], &c[6..10]), (0xb9, &1920u32.to_le_bytes()[..]));
-        assert_eq!((c[10], &c[11..15]), (0xba, &1080u32.to_le_bytes()[..]));
-        assert_eq!(c[15..21], UI_LAYOUT.bytes[10..16]);
-        assert_eq!(c[21..27], UI_LAYOUT.bytes[26..32]);
-        assert_eq!(c[27..30], UI_LAYOUT.bytes[16..19]);
-        assert_eq!(c[30..37], UI_LAYOUT.bytes[32..39]);
-        assert_eq!(c[37..], [0x90, 0x90]);
+        assert_eq!(sites((1920, 1080), Some((1920, 1080))), [UI_SURFACE.at]);
+        assert_eq!(sites((1920, 1080), None), [UI_SURFACE.at, POOL_CHECK.at]);
+        assert_eq!(sites((1920, 1080), Some((3840, 2160))), [UI_SURFACE.at, POOL_CHECK.at]);
+        assert_eq!(sites((3840, 2160), None), [UI_SURFACE.at]);
     }
 
     /// The same length, the jump over the two moves of the size and nothing
@@ -1066,52 +1007,6 @@ mod tests {
                     VirtualFree(place, 0, MEM_RELEASE);
                 }
                 assert_eq!(got, if overlay { with_overlay } else { [1280, 720] });
-                assert_eq!(settings, kept);
-            }
-        }
-    }
-
-    /// The same for [`UI_LAYOUT`]: the title's block and ours, from the
-    /// settings to the parameters, `rcx` left at the parameters for the call.
-    #[cfg(windows)]
-    #[test]
-    fn the_ui_layout_code_runs() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
-        // (settings, parameters) -> rcx after the block
-        type Block = unsafe extern "system" fn(*const u8, *mut u8) -> *mut u8;
-        let ours = ui_layout_code(1920, 1080);
-        for (block, with_overlay) in [(UI_LAYOUT.bytes, [3840, 2160]), (&ours[..], [1920, 1080])] {
-            let mut code = vec![0x56]; // push rsi
-            code.extend([0x48, 0x89, 0xd6, 0x48, 0x89, 0xc8]); // mov rsi, rdx ; mov rax, rcx
-            code.extend([0x8b, 0x88, 0x04, 0x02, 0x00, 0x00]); // mov ecx, [rax+204h]
-            code.extend([0x8b, 0x90, 0x08, 0x02, 0x00, 0x00]); // mov edx, [rax+208h]
-            code.extend([0x44, 0x8a, 0x80, 0xe8, 0x01, 0x00, 0x00]); // mov r8b, [rax+1e8h]
-            code.extend(block);
-            code.extend([0x48, 0x89, 0xc8, 0x5e, 0xc3]); // mov rax, rcx ; pop rsi ; ret
-            for overlay in [false, true] {
-                let mut settings = [0u8; 0x220];
-                settings[0x1e8] = u8::from(overlay);
-                for (at, value) in [(0x1ec, 3840u32), (0x1f0, 2160), (0x204, 1280), (0x208, 720)] {
-                    settings[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                }
-                let (kept, mut got) = (settings, [0u8; 0x1e8]);
-                // SAFETY: memory of our own holding the code above, which keeps the registers it must,
-                // reads the settings and writes three fields of `got`.
-                let rcx = unsafe {
-                    let place = VirtualAlloc(std::ptr::null(), code.len(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                    assert!(!place.is_null());
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), place.cast(), code.len());
-                    let rcx = std::mem::transmute::<*mut core::ffi::c_void, Block>(place)(settings.as_ptr(), got.as_mut_ptr());
-                    VirtualFree(place, 0, MEM_RELEASE);
-                    rcx
-                };
-                let mut want = [0u8; 0x1e8];
-                let [w, h]: [u32; 2] = if overlay { with_overlay } else { [1280, 720] };
-                want[0x134..0x138].copy_from_slice(&w.to_le_bytes());
-                want[0x138..0x13c].copy_from_slice(&h.to_le_bytes());
-                want[0x13c] = u8::from(overlay);
-                assert_eq!(got, want);
-                assert_eq!(rcx, got.as_mut_ptr());
                 assert_eq!(settings, kept);
             }
         }
