@@ -16,8 +16,10 @@
 //! `VICTORY_STICK_DEADZONE` is.
 //!
 //! Before the scenario begins and after it ends the input is the player's,
-//! as without the switch. Without `VICTORY_RUSH=1` nothing here does
-//! anything: one load a poll (`victory_loader::rush::phase`).
+//! as without the switch, but for one thing: with no pad in the first slot
+//! the keyboard's stand-in is the first pad, not a device of its own
+//! ([`Rush::pad_first`]). Without `VICTORY_RUSH=1` nothing here does
+//! anything: two loads a poll (`victory_loader::rush::phase`).
 //!
 //! What is not here, of the source's input side (its `benchmark.rs`): the
 //! arming (the scenario arms itself on the script thread, by the title's own
@@ -102,6 +104,9 @@ pub(super) struct Rush {
     presses: [Option<Press>; 3],
     /// `VICTORY_RUSH_PRESS_HOLD=1`: the presses kept down for the title's reading.
     held: Held,
+    /// A test's: as with the scenario installed ([`Rush::pad_first`]).
+    #[cfg(test)]
+    first_in_a_test: bool,
 }
 
 /// The controls whose presses are short in the scenario: the D-pad's right
@@ -278,6 +283,25 @@ fn exit_wanted() -> bool {
 }
 
 impl Rush {
+    /// Whether the title is to see the first pad from the start to the end
+    /// (`VICTORY_RUSH=1`), whoever moves it. The scenario drives the first
+    /// pad; with no pad on the Mac the title had the keyboard's stand-in, a
+    /// device of its own, until then. When the scenario began the one came
+    /// and the other went, and the title stopped at its "pad disconnected"
+    /// screen (the run r1 of 23 December).
+    pub(super) fn pad_first(&self) -> bool {
+        #[cfg(test)]
+        if self.first_in_a_test {
+            return true;
+        }
+        victory_loader::rush::phase().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pad_first_in_a_test(&mut self) {
+        self.first_in_a_test = true;
+    }
+
     /// The pad the title is to see at this poll instead of every real
     /// input, while the scenario drives; `None`: the real input, as
     /// without the switch. `real`: whether any host pad or key shows input

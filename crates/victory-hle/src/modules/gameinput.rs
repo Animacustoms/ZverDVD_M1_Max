@@ -646,13 +646,20 @@ impl State {
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
         }
+        // macOS port (`VICTORY_RUSH=1`; one load without it): the keyboard's
+        // stand-in is the first pad for the whole run ([`rush::Rush::pad_first`]).
+        #[cfg(windows)]
+        let stand_in = (pads[0].is_none() && self.rush.pad_first()).then(|| self.keyboard_pad(&keys));
+        #[cfg(not(windows))]
+        let stand_in: Option<PadState> = None;
+        pads[0] = pads[0].or(stand_in);
         merge_scripted(&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let base = self.keyboard_pad(&keys);
+        let base = stand_in.unwrap_or_else(|| self.keyboard_pad(&keys));
         let fallback = (!any_pad).then(|| {
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
@@ -2141,6 +2148,46 @@ mod tests {
         hub.poll();
         set_rumble(&hub.devices[FALLBACK], &[1.0, 0.0, 0.0, 0.0]);
         assert!(host.lock().unwrap().rumble.is_empty());
+    }
+
+    /// `VICTORY_RUSH=1` with no pad on the Mac (the run r1 of 23 December
+    /// stopped at the title's "pad disconnected" screen): the stand-in is
+    /// the first pad from the first poll, and no device comes or goes when
+    /// the scenario takes over, nor after it.
+    #[cfg(windows)]
+    #[test]
+    fn with_the_scenario_the_first_pad_is_there_from_the_start_and_stays() {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), false);
+        hub.state().rush.pad_first_in_a_test();
+        hub.poll();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(0, STATUS_CONNECTED, 0)]);
+        let first = |hub: &Hub| pad(current(hub, GAMEPAD_KIND, 0).unwrap());
+        // The keyboard and the scripted keys are on it.
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().scripted = vec![key(0x0D)];
+        hub.poll();
+        assert_eq!((first(hub).left_x, first(hub).buttons), (1.0, A));
+        // A real pad switched on takes its place, as it takes the stand-in's now, and gives it back.
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().scripted.clear();
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: X, ..Default::default() });
+        hub.poll();
+        assert_eq!(first(hub).buttons, X);
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(first(hub), PadState::default());
+        // The scenario drives, and is over.
+        let driven = PadState { left_y: 1.0, ..Default::default() };
+        let events = hub.state().poll_scenario(&hub.devices, driven, false, now(), Vec::new());
+        assert!(events.is_empty());
+        assert_eq!(first(hub), driven);
+        hub.poll();
+        assert_eq!(first(hub), PadState::default());
+        assert!(!hub.state().slots[FALLBACK].connected);
+        assert_eq!(log.lock().unwrap().len(), 1, "a device came or went");
     }
 
     #[test]
