@@ -156,6 +156,9 @@ pub(crate) struct Call {
     pub(crate) unnamed: u32,
     pub(crate) global_not_render: u32,
     pub(crate) into_write: bool,
+    /// Its records by their sync before (a group of a kind not known is one
+    /// not told; `crate::metal::fence_causes`).
+    pub(crate) before: Records,
 }
 
 /// `D3D12_BARRIER_ACCESS` after a barrier that may write: common (0) or
@@ -181,6 +184,10 @@ pub(crate) enum Before {
     /// Indirect arguments (a draw may read them), and no such part by name.
     Indirect,
 }
+
+/// Records counted by their sync before ([`Before`]'s kinds in their order):
+/// those that name a resource, and those that do not.
+pub(crate) type Records = [[u32; 5]; 2];
 
 /// The kind of a sync before.
 fn before(sync: u32) -> Before {
@@ -225,13 +232,16 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
                 // SAFETY: `n` global barriers.
                 for b in unsafe { std::slice::from_raw_parts(g.barriers.cast::<GlobalBarrier>(), n) } {
                     call.unnamed += 1;
-                    call.global_not_render += u32::from(before(b.sync_before) == Before::Quiet);
+                    let kind = before(b.sync_before);
+                    call.global_not_render += u32::from(kind == Before::Quiet);
+                    call.before[1][kind as usize] += 1;
                 }
             }
             1 => {
                 call.textures = true;
                 // SAFETY: `n` texture barriers.
                 for b in unsafe { std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), n) } {
+                    call.before[usize::from(b.resource.is_null())][before(b.sync_before) as usize] += 1;
                     let mut class = class_of(b.access_before, b.access_after);
                     if b.resource.is_null() {
                         class = GENERAL;
@@ -251,6 +261,7 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
                 call.buffers = true;
                 // SAFETY: `n` buffer barriers.
                 for b in unsafe { std::slice::from_raw_parts(g.barriers.cast::<BufferBarrier>(), n) } {
+                    call.before[usize::from(b.resource.is_null())][before(b.sync_before) as usize] += 1;
                     let class = if b.resource.is_null() { GENERAL } else { class_of(b.access_before, b.access_after) };
                     if !b.resource.is_null() {
                         call.named.push(b.resource);
@@ -264,6 +275,7 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
             _ => {
                 call.class = GENERAL;
                 call.unnamed += 1;
+                call.before[1][Before::Unknown as usize] += 1;
             }
         }
     }

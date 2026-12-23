@@ -244,7 +244,7 @@ fn overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool {
 /// Whether a resource at `place` is the target `target` at `at`, as far as can be told: the same
 /// resource, the same Metal texture, memory that overlaps; or either is of the pool with its memory
 /// not known (then it may be).
-fn is_target(res: usize, place: Place, target: usize, at: Place) -> bool {
+pub(super) fn is_target(res: usize, place: Place, target: usize, at: Place) -> bool {
     res == target
         || (place.texture != 0 && place.texture == at.texture)
         || overlap(place.memory, at.memory)
