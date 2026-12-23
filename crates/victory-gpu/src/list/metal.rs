@@ -3441,6 +3441,7 @@ impl Recording {
                 EMPTY_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
             }
         }
+        r.note_hair_tables(p);
         r.flush_pending_clears(ClearWhy::Dispatch);
         r.end_pass();
         r.thread_counts = threads;
@@ -3901,6 +3902,7 @@ impl Recording {
                 crate::pipeline::note_left_out(self.pipeline as This);
                 return true;
             };
+            self.note_hair_tables(p);
             self.flush_pending_clears(ClearWhy::IndirectDispatch);
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -4237,7 +4239,41 @@ fn footprint_span(f: &crate::resource::PlacedFootprint, at: [u32; 3], size: [u32
     Some((offset, bytes, pitch, image))
 }
 
+/// The `bytes` of title memory at `va` as they are now, in a buffer of the
+/// list's own (`VICTORY_HAIR_TABLES`). None if a page of them is not
+/// readable, or there is no memory for them.
+fn rows_read_now(va: u64, bytes: u64) -> Option<TempBuffer> {
+    let len = usize::try_from(bytes).ok().filter(|&n| n > 0)?;
+    let buf = crate::metal::metal()?.new_buffer_from(len.next_multiple_of(1 << 16), crate::metal::buffer_sources::Source::Temp)?;
+    let rows = TempBuffer(buf.handle);
+    // SAFETY: a shared Metal buffer of at least `len` bytes, made just above and named nowhere else.
+    let to = unsafe { std::slice::from_raw_parts_mut(buf.cpu as *mut u8, len) };
+    crate::host::read_into(va as *const u8, to).then_some(rows)
+}
+
 impl Recording {
+    /// mac (`VICTORY_HAIR_TABLES=1`): the two textures of colour rows the
+    /// hair's resolve has in its first table, if `p` is one
+    /// (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        if !crate::hairtables::on() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.first() else { return };
+        crate::hairtables::note(&shader.hash, || {
+            let Some(&Root::Table(table)) = self.roots[1].first() else { return [None; 2] };
+            crate::hairtables::VIEWS_AT.map(|at| {
+                let pin = crate::descriptor::view(table + at)?;
+                let placed = crate::descriptor::host::placed_texture(&pin);
+                match placed.as_ref().unwrap_or(&pin) {
+                    &View::Shader(resource, _) if resource != 0 => Some(resource),
+                    _ => None,
+                }
+            })
+        });
+    }
+
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
@@ -4393,6 +4429,23 @@ impl Recording {
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
                 if !plain(&to) {
                     return false;
+                }
+                // mac (`VICTORY_HAIR_TABLES=1`): the hair's colour rows, read now
+                // and not as the GPU runs the copy.
+                if crate::hairtables::read_at_recording(dst.resource as usize) {
+                    let rows = rows_read_now(base as u64 + offset, bytes);
+                    crate::hairtables::recorded(rows.is_some(), bytes);
+                    if let Some(rows) = rows {
+                        self.end_pass();
+                        let s = &mut self.current.stream;
+                        s.barrier();
+                        s.upload(rows.0, 0, pitch, image, to.handle, level, slice, at, size);
+                        s.barrier();
+                        self.current.temp_buffers.push(rows);
+                        to.gpu_wrote();
+                        self.current.keep.push(to);
+                        return true;
+                    }
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
@@ -5092,6 +5145,54 @@ mod tests {
             assert!(wrong.is_empty(), "{what}: {} texels wrong, the first at {:?}", wrong.len(), wrong.first());
         }
         for &buffer in &rows {
+            crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
+        }
+    }
+
+    /// A texture the hair's resolve named takes the rows its source had as
+    /// the copy was recorded (`VICTORY_HAIR_TABLES`); any other takes those
+    /// it has as the GPU runs the copy, as before.
+    #[test]
+    fn a_hair_tables_rows_are_the_ones_of_its_recording() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_hair_tables_rows_are_the_ones_of_its_recording: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        let [table, other] = [(); 2].map(|_| test_texture(64, 64, RGBA8_UNORM, 1));
+        let [source, back] = [(); 2].map(|_| test_buffer(1 << 16));
+        for &buffer in &[source, back] {
+            let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+            crate::metal::memory::wrap(at as usize, len as usize);
+        }
+        // SAFETY: the source buffer's 64 KiB, and the GPU is not running when they are written.
+        let rows = unsafe { std::slice::from_raw_parts_mut(buffer_bytes(source).unwrap().0, 1 << 16) };
+        rows.fill(0x11);
+        let footprint = |offset| PlacedFootprint { offset, format: RGBA8_UNORM, width: 64, height: 64, depth: 1, row_pitch: 256 };
+        crate::hairtables::name(table as usize);
+        let mut r = Recording::default();
+        for (k, texture) in [table, other].into_iter().enumerate() {
+            // (Eight rows, a few in from the texture's corner.)
+            let rows = Some([0, 0, 0, 64, 8, 1]);
+            assert!(r.copy_region(&CopyLocation::whole(texture), [0, 4, 0], &CopyLocation::placed(source, footprint(512)), rows));
+            assert!(r.copy_region(&CopyLocation::placed(back, footprint(k as u64 * 64 * 256)), [0; 3], &CopyLocation::whole(texture), None));
+        }
+        r.close();
+        crate::hairtables::unname(table as usize);
+        // The title writes its next frame's rows before the list runs.
+        rows.fill(0x22);
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: as above; the GPU is done.
+        let got = unsafe { std::slice::from_raw_parts(buffer_bytes(back).unwrap().0.cast_const(), 2 * 64 * 256) };
+        for (k, want) in [0x11, 0x22].into_iter().enumerate() {
+            let texels = &got[k * 64 * 256..][..64 * 256];
+            assert!(texels.iter().enumerate().all(|(i, &b)| b == if (4..12).contains(&(i / 256)) { want } else { 0 }), "texture {k}: not {want:#x}");
+        }
+        for &buffer in &[source, back] {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
     }

@@ -96,6 +96,9 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+/// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
+#[cfg(windows)]
+mod hairtables;
 mod hold;
 #[cfg(windows)]
 mod host;
