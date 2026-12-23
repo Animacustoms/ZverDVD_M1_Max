@@ -39,6 +39,8 @@ mod inflate_cache;
 mod stats;
 // mac: what the reads did inside a pause of the title's world (`VICTORY_DSTORAGE_STATS=1` with `VICTORY_PAUSE_WATCH=1`).
 mod pause_reads;
+// mac: the reads by half of `VICTORY_METAL_AB=read` (the workers' priority).
+mod read_halves;
 mod store;
 mod unpack;
 
@@ -520,6 +522,8 @@ struct Lanes {
     overtaken: [u64; 3],
     /// mac: `VICTORY_DSTORAGE_STATS=1`, the lag line ([`stats`]).
     stats: Option<Box<stats::Stats>>,
+    /// mac: `VICTORY_METAL_AB=read`, the reads by half ([`read_halves`]).
+    by_half: Option<Box<read_halves::ReadHalves>>,
     /// mac: batches are read shortest first ([`batch_on`]), and the batches
     /// whose last read has started, by class: the age of one that waits.
     batched: bool,
@@ -790,6 +794,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     ordered: order_on(),
                     overtaken: [0; 3],
                     stats: stats::on().then(Box::default),
+                    by_half: super::priority::read_halves().then(Box::default),
                     batched: batch_on(),
                     batch_completions: [0; 3],
                     oldest: batch_order() == 2,
@@ -865,6 +870,9 @@ fn below_normal() {
 fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
     let mut input = Vec::new();
     let mut lanes = scheduler.lock();
+    // mac (`VICTORY_METAL_AB=read`, [`read_halves`]): whether the halves are counted, and whether this worker slept since its last read.
+    let by_halves = lanes.by_half.as_deref_mut().map(|h| h.worker()).is_some();
+    let mut woken = false;
     loop {
         let idle = pile.is_some_and(|pile| lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>() < pile);
         let Some(job) = (if idle { None } else { lanes.start() }) else {
@@ -872,9 +880,15 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
                 .work
                 .wait(lanes)
                 .unwrap_or_else(|e| e.into_inner());
+            woken = true;
             continue;
         };
+        if let Some(by_half) = lanes.by_half.as_deref_mut() {
+            by_half.taken(job.seq, std::mem::take(&mut woken), std::time::Instant::now());
+        }
         drop(lanes);
+        let processor = || if by_halves { victory_gpu::metal_thread_cpu_ns() } else { None };
+        let before = processor();
         let started = std::time::Instant::now();
         // `VICTORY_MIPS_ON_CARD`: a mip handle is no memory to write; a request
         // that names one fails.
@@ -887,6 +901,9 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
             match arm::offer(job, started) {
                 Ok(()) => {
                     lanes = scheduler.lock();
+                    if let Some(by_half) = lanes.by_half.as_deref_mut() {
+                        by_half.handed(std::time::Instant::now());
+                    }
                     continue;
                 }
                 Err(job) => {
@@ -897,14 +914,32 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
         };
         // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): its priority as macOS has it, for the line.
         super::priority::feed_tick();
-        lanes = complete(scheduler, &job, result, started);
+        let took = before.and_then(|before| Some(processor()?.saturating_sub(before)));
+        lanes = complete(scheduler, &job, result, started, read_halves::By::Worker(took));
+    }
+}
+
+/// mac (`VICTORY_METAL_AB=read`): the workers' priorities were just set to
+/// half B's (`b`) or A's (`super::priority`'s thread that turns them).
+pub(crate) fn halves_turned(b: bool) {
+    let Some(scheduler) = scheduler() else { return };
+    let line = scheduler.lock().by_half.as_deref_mut().and_then(|h| h.turned(b, std::time::Instant::now()));
+    // (Said with the lock given back.)
+    if let Some(line) = line {
+        tracing::info!("{line}");
     }
 }
 
 /// Ends a read that was run: by its worker, or (`VICTORY_DSTORAGE_UNPACK`)
 /// by the collector of what the helper process unpacked. Returns with the
-/// scheduler's lock held.
-fn complete(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>, started: std::time::Instant) -> MutexGuard<'static, Lanes> {
+/// scheduler's lock held. `by`: which of the two (for [`read_halves`]).
+fn complete(
+    scheduler: &'static Scheduler,
+    job: &Job,
+    result: Result<(), HRESULT>,
+    started: std::time::Instant,
+    by: read_halves::By,
+) -> MutexGuard<'static, Lanes> {
     // A read into a mip handle's transient buffer: its bytes are in (or
     // failed), and the buffer it completes is detiled and its upload
     // queued here, before the status entry after it is written
@@ -917,7 +952,12 @@ fn complete(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT
     // mac (`VICTORY_PAGER_ARENA=1`; one load without it): the read no longer writes its block of the arena.
     pager_read(&job.request, false);
     arm::tick();
+    let asked = super::priority::read_halves().then(std::time::Instant::now);
     let mut lanes = scheduler.lock();
+    if let (Some(asked), Some(by_half)) = (asked, lanes.by_half.as_deref_mut()) {
+        let now = std::time::Instant::now();
+        by_half.done(job.seq, by, u64::from(job.request.destination_size), now.saturating_duration_since(asked), now);
+    }
     lanes.finish(job, result);
     lanes.count(job, started);
     if std::mem::take(&mut lanes.starved) {
@@ -1176,6 +1216,9 @@ impl Lanes {
                         stats.submitted(seq, class, lane.reads.len());
                         pause_reads::ours(seq, id, class);
                     }
+                    if let Some(by_half) = self.by_half.as_deref_mut() {
+                        by_half.sent(seq, std::time::Instant::now());
+                    }
                 }
                 Command::Status(mut status) => {
                     // mac ([`pause_reads`]; one load without its switches): the batch is sent.
@@ -1344,7 +1387,7 @@ fn close_lane(id: u64) {
     };
     let mut lanes = scheduler.lock();
     let Lanes {
-        lanes: map, stats, ..
+        lanes: map, stats, by_half, ..
     } = &mut *lanes;
     let Some(lane) = map.get_mut(&id) else {
         return;
@@ -1352,6 +1395,9 @@ fn close_lane(id: u64) {
     if let Some(stats) = stats.as_deref_mut() {
         stats.dropped(lane.reads.keys().copied());
         stats::statuses_dropped(lane.statuses.keys().copied());
+    }
+    if let Some(by_half) = by_half.as_deref_mut() {
+        by_half.dropped(lane.reads.keys().copied(), std::time::Instant::now());
     }
     lane.closed = true;
     let mut dropped = std::mem::take(&mut lane.unsubmitted);
@@ -2831,6 +2877,7 @@ mod tests {
             ordered: false,
             overtaken: [0; 3],
             stats: None,
+            by_half: None,
             batched: false,
             batch_completions: [0; 3],
             oldest: false,
