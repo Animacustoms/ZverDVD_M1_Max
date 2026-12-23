@@ -4724,10 +4724,38 @@ static void br_close_run2(void)
     if (br_run2 > br_enc.longest2) br_enc.longest2 = br_run2;
     br_run2 = 0;
 }
+// Our own barriers by what they are for (the third of the senders, told apart: `br_barrier`'s `who` from 2), and
+// where they stand among the title's dispatches: the barriers with none of those between them are one place. With the
+// title's barrier or the encoder's edge at that place ours part nothing of the title's that is not parted without
+// them; with the group clamp's, the same but for that one; else ours alone part the dispatches before from those
+// after. (Dispatches of ours are not looked at: a barrier beside the title's may still order one of ours.) Under the
+// submit lock till a place is settled, the sums under br_lock.
+enum { BR_BY_COPY_BEFORE = 2, BR_BY_COPY_TITLES, BR_BY_COPY_MEET, BR_BY_COPY_AFTER, BR_BY_PREP_BEFORE, BR_BY_PREP_IN, BR_BY_RECTS, BR_BY_PULL,
+       BR_BY_DEPTH, BR_BY_CLEAR_BEFORE, BR_BY_CLEAR_AFTER, BR_BY_AMBIENT, BR_BY_UPSCALE, BR_BY_CHECK, BR_BY_END };
+enum { BR_CAUSES = BR_BY_END - 2 };
+static const char *const br_cause_name[BR_CAUSES] = {"before copies", "the title's own between copies", "between copies that meet", "after copies",
+    "before a pass's prep", "inside a prep", "rectangles' prep", "a prep to the pulled kernels", "depth twins", "before a clear", "after a clear",
+    "ambient passes", "the upscaler", "the clamp's check"};
+static u64 br_own[BR_CAUSES][4], br_own_places; // [all, at the title's or an edge, at the clamp's, alone]; the places of ours alone
+static uint32_t br_place_own[BR_CAUSES], br_place_n;
+static int br_place_ends; // bit 0 the title's barrier or an encoder's edge, bit 1 the group clamp's
+static void br_place_settle(void)
+{
+    if (br_place_n) {
+        const int where = br_place_ends & 1 ? 1 : br_place_ends & 2 ? 2 : 3;
+        os_unfair_lock_lock(&br_lock);
+        for (int c = 0; c < BR_CAUSES; c++) { br_own[c][0] += br_place_own[c]; br_own[c][where] += br_place_own[c]; }
+        br_own_places += where == 3;
+        os_unfair_lock_unlock(&br_lock);
+        memset(br_place_own, 0, sizeof br_place_own);
+    }
+    br_place_n = 0; br_place_ends = 0;
+}
 static void br_begin_encoder(int after_compute)
 {
     if (!barrier_runs()) return;
     br_left = BR_EDGE; br_left_class = 0;
+    br_place_ends = 1;
     os_unfair_lock_lock(&br_lock);
     br_encoders++; br_after_compute += after_compute != 0;
     os_unfair_lock_unlock(&br_lock);
@@ -4736,6 +4764,7 @@ static void br_begin_encoder(int after_compute)
 static void br_dispatch(u64 pipe, int indirect)
 {
     if (!barrier_runs()) return;
+    br_place_settle();
     if (!br_enc.seen) {
         br_enc.seen = 1; br_enc.of = -1;
         os_unfair_lock_lock(&br_lock);
@@ -4747,10 +4776,16 @@ static void br_dispatch(u64 pipe, int indirect)
     if (indirect) br_enc.indirect++; else br_enc.direct++;
     br_last_pipe = pipe; br_last_indirect = indirect;
 }
-// A barrier sent in the compute encoder: `who` 0 the title's, 1 the group clamp's, 2 another of ours.
+// A barrier sent in the compute encoder: `who` 0 the title's, 1 the group clamp's, from 2 another of ours (BR_BY_*).
 static void br_barrier(int who)
 {
     if (!barrier_runs()) return;
+    if (who < 2) {
+        br_place_ends |= who == 0 ? 1 : 2;
+    } else {
+        br_place_own[who - 2]++; br_place_n++;
+        who = 2;
+    }
     const int class = who == 0 && br_game_class < BR_CLASSES ? br_game_class : 0;
     br_close_run(who == 0 ? BR_TITLE : who == 1 ? BR_CLAMP : BR_OURS, class);
     if (!(who == 0 && class == 1)) br_close_run2();
@@ -4763,6 +4798,8 @@ static void br_barrier(int who)
 static void br_end_encoder(void)
 {
     if (!barrier_runs()) return;
+    br_place_ends |= 1;
+    br_place_settle();
     br_close_run(BR_EDGE, 0);
     br_close_run2();
     if (br_enc.seen && br_enc.of >= 0) {
@@ -4830,7 +4867,7 @@ static void br_say(void)
 {
     if (!barrier_runs()) return;
     const u64 now = now_ns();
-    char line[1200], classes[900], of[BR_OF_MAX][700], ones[5200], ones_sum[900];
+    char line[1200], classes[900], of[BR_OF_MAX][700], ones[5200], ones_sum[900], own[1800];
     int n_of = 0;
     os_unfair_lock_lock(&br_lock);
     if (!br_said_ns) br_said_ns = now;
@@ -4858,6 +4895,16 @@ static void br_say(void)
     memset(br_runs, 0, sizeof br_runs); memset(br_run_dispatches, 0, sizeof br_run_dispatches); memset(br_bars, 0, sizeof br_bars);
     memset(br_by_class, 0, sizeof br_by_class); memset(br_runs2, 0, sizeof br_runs2); memset(br_run_dispatches2, 0, sizeof br_run_dispatches2);
     br_encoders = br_after_compute = 0;
+    // Our own by cause.
+    int k = snprintf(own, sizeof own, "victory_metal: barrier runs, other ones of ours by cause (5 s, a present: all = with no dispatch of the title's "
+                     "between them and its barrier or the encoder's edge + the same with the group clamp's alone + ours alone):");
+    for (int c = 0; c < BR_CAUSES; c++)
+        if (br_own[c][0])
+            k += snprintf(own + k, sizeof own - (size_t)k, " %s %.1f = %.1f + %.1f + %.1f;", br_cause_name[c], (double)br_own[c][0] * per,
+                          (double)br_own[c][1] * per, (double)br_own[c][2] * per, (double)br_own[c][3] * per);
+    snprintf(own + k, sizeof own - (size_t)k, " places where ours alone part the title's dispatches %.1f\n", (double)br_own_places * per);
+    memset(br_own, 0, sizeof br_own);
+    br_own_places = 0;
     br_one_lines(per, ones, sizeof ones, ones_sum, sizeof ones_sum);
     for (int i = 0; i < br_of_n; i++) {
         typeof(br_of[0]) *o = &br_of[i];
@@ -4877,6 +4924,7 @@ static void br_say(void)
     }
     os_unfair_lock_unlock(&br_lock);
     fputs(line, stderr);
+    fputs(own, stderr);
     fputs(classes, stderr);
     fputs(ones, stderr);
     fputs(ones_sum, stderr);
@@ -11086,7 +11134,7 @@ static NTSTATUS submit(void *p)
                     // the buffer is done). The barrier ends the group's run here: with the check on the dispatches
                     // after it are not beside those before.
                     if (bfc_n && k == bfc_last) {
-                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        BR_BAR(BR_BY_CHECK, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         dispatch_clamp_batch_with(compute, scratch, bfc_jobs, bfc_n, bfc_budget);
                         RESET_COMPUTE_CACHE();
                         bfc_pairs_ok = bfc_pairs_n;
@@ -11334,14 +11382,14 @@ static NTSTATUS submit(void *p)
                         COMPUTE
                         // (VICTORY_METAL_FENCE_DEPS=causes: until a dispatch behind it tells of it.)
                         if (fd_on() == 2 && gt_cur && gt_cur->kind == 0) gt_cur->told |= FD_TOLD_COPY;
-                        if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        if (compute_dirty) BR_BAR(BR_BY_COPY_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         [compute setComputePipelineState:copy_pipeline()];
                         RESET_COMPUTE_CACHE();
                         u64 since = at; // the first copy no barrier has followed
                         for (u64 c = at; c < end; c += (w[c] >> 16) & 0xffff) {
                             if ((w[c] & 0xffff) != K_COPY) {
                                 // The title's own barrier between two copies stays one (several in a row: one).
-                                if (since < c) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                                if (since < c) BR_BAR(BR_BY_COPY_TITLES, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
                                 since = c + ((w[c] >> 16) & 0xffff);
                                 continue;
                             }
@@ -11354,14 +11402,14 @@ static NTSTATUS submit(void *p)
                                 meets = COPY_MEETS(q[0], q[1], e[2], e[3]) || COPY_MEETS(q[2], q[3], e[2], e[3]) || COPY_MEETS(q[2], q[3], e[0], e[1]);
                                 #undef COPY_MEETS
                             }
-                            if (meets) { BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]); since = c; }
+                            if (meets) { BR_BAR(BR_BY_COPY_MEET, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]); since = c; }
                             const uint32_t n = (uint32_t)(q[4] / 4);
                             [compute setBuffer:OBJ(q[0]) offset:q[1] atIndex:0];
                             [compute setBuffer:OBJ(q[2]) offset:q[3] atIndex:1];
                             [compute setBytes:&n length:sizeof n atIndex:2];
                             [compute dispatchThreadgroups:MTLSizeMake((n + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         }
-                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        BR_BAR(BR_BY_COPY_AFTER, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         compute_dirty = 0;
                         atomic_fetch_add(&copies_made, run);
                         atomic_fetch_add(&copy_runs, 1);
@@ -11797,7 +11845,7 @@ static NTSTATUS submit(void *p)
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
-                            BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                            BR_BAR(BR_BY_PREP_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                             compute_dirty = 0;
                         }
                         if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"mesh pull prep of ours, %llu draws", (unsigned long long)pulled]];
@@ -11811,7 +11859,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         if (run_jobs) {
                             // The runs' sums read the groups the prep just wrote.
-                            BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                            BR_BAR(BR_BY_PREP_IN, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
                             [compute setComputePipelineState:pull_runs_pipeline()];
                             [compute setBuffer:scratch offset:run_jobs_off atIndex:0];
                             [compute setBuffer:scratch offset:0 atIndex:1];
@@ -11872,7 +11920,7 @@ static NTSTATUS submit(void *p)
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
-                            BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                            BR_BAR(BR_BY_PREP_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                             compute_dirty = 0;
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
@@ -11884,7 +11932,7 @@ static NTSTATUS submit(void *p)
                         compute_cause = ENC_PASS_PREP;
                         COMPUTE
                         if (compute_dirty) {
-                            BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                            BR_BAR(BR_BY_PREP_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                             compute_dirty = 0;
                         }
                         if (ed) [compute insertDebugSignpost:[NSString stringWithFormat:@"merged runs' sums of ours, %llu runs", (unsigned long long)merge_jobs]];
@@ -11910,7 +11958,7 @@ static NTSTATUS submit(void *p)
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
                             compute_cause = ENC_PASS_PREP;
                             COMPUTE
-                            BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                            BR_BAR(BR_BY_RECTS, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff;
                                 if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
@@ -11965,13 +12013,13 @@ static NTSTATUS submit(void *p)
                                     }
                                     if (rp && args_off && min_max_rects != ~0ull) {
                                         struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed };
-                                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                                        BR_BAR(BR_BY_RECTS, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
                                         [compute setComputePipelineState:rp];
                                         [compute setBuffer:scratch offset:args_off atIndex:0];
                                         [compute setBytes:&rw length:sizeof(rw) atIndex:1];
                                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                                                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
+                                        BR_BAR(BR_BY_RECTS, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]);
                                     }
                                     RESET_COMPUTE_CACHE();
                                     i = group_end;
@@ -11990,7 +12038,7 @@ static NTSTATUS submit(void *p)
                     // VICTORY_METAL_PULL_ONE_ENC: into the prep's encoder; its level 3 wait (`prep_gonly`) stays as it is.
                     const int one_enc = pull_one_enc() && AB_ON("one_enc") && compute && compute_opened == ENC_PASS_PREP && (!serial_compute || compute_conc);
                     if (one_enc) {
-                        BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        BR_BAR(BR_BY_PULL, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         compute_dirty = 0;
                         RESET_COMPUTE_CACHE();
                         if (gt_cur && gt_cur->kind == 0) gt_cur->cause = ENC_MESH_PULL;
@@ -12492,14 +12540,14 @@ static NTSTATUS submit(void *p)
                     if (!sp) break;
                     compute_cause = ENC_DEPTH_SYNC;
                     COMPUTE
-                    if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
+                    if (compute_dirty) BR_BAR(BR_BY_DEPTH, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:TOBJ(o[1]) atIndex:0];
                     [compute setTexture:TOBJ(o[2]) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                    BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
+                    BR_BAR(BR_BY_DEPTH, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
                 } else if (mode == 0 || mode == 2 || mode == 4) {
                     // Color uint twin -> depth/stencil: use blit via scratch buffer (Apple Silicon forbids
                     // compute shader writes directly to depth/stencil pixel formats).
@@ -12526,7 +12574,7 @@ static NTSTATUS submit(void *p)
                         uint32_t stride = (uint32_t)(bpr / 4);
                         compute_cause = ENC_DEPTH_SYNC;
                         COMPUTE
-                        if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        if (compute_dirty) BR_BAR(BR_BY_DEPTH, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
                         [compute setTexture:sv atIndex:0];
@@ -12603,7 +12651,7 @@ static NTSTATUS submit(void *p)
                 }
                 compute_cause = ENC_CLEAR_UAV;
                 COMPUTE
-                if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                if (compute_dirty) BR_BAR(BR_BY_AMBIENT, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
@@ -12614,7 +12662,7 @@ static NTSTATUS submit(void *p)
                 if (o[3]) [compute setTexture:TOBJ(o[3]) atIndex:2];
                 if (store_depth || use_depth) [compute setBuffer:ambient_depth offset:0 atIndex:3];
                 [compute dispatchThreadgroups:ag threadsPerThreadgroup:at_];
-                BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                BR_BAR(BR_BY_AMBIENT, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                 compute_dirty = 0;
                 break;
             }
@@ -12668,7 +12716,7 @@ static NTSTATUS submit(void *p)
                 [compute setTexture:uout atIndex:1];
                 [compute dispatchThreadgroups:MTLSizeMake((uc[2] + 7) / 8, (uc[3] + 7) / 8, 1)
                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
+                BR_BAR(BR_BY_UPSCALE, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
                 compute_dirty = 0;
                 // VICTORY_FRAMEGEN=mvfg: the frame's depth and motion vectors, kept for the frame generated at its present
                 // (the depth through a buffer, into an R32Float texture: a blit does not change a format).
@@ -12715,21 +12763,21 @@ static NTSTATUS submit(void *p)
                     COMPUTE
                     // Both scopes, before and after: a typed view of the buffer is a texture to Metal, and dispatches
                     // that run beside each other read its old texels else (WinMac #254, 3056cd6, GPL-3.0).
-                    if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                    if (compute_dirty) BR_BAR(BR_BY_CLEAR_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                    BR_BAR(BR_BY_CLEAR_AFTER, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                     compute_dirty = 0;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     compute_cause = ENC_CLEAR_UAV;
                     COMPUTE
-                    if (compute_dirty) BR_BAR(2, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
+                    if (compute_dirty) BR_BAR(BR_BY_CLEAR_BEFORE, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:TOBJ(o[1]) atIndex:0];
