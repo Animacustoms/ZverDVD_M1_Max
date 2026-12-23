@@ -4,6 +4,11 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## A second profile, `zverdvd_eco` (22 December 2026)
+
+- **New:** `tools/macos/forjavi-play.sh zverdvd_eco '<the game>'`, for Macs with 16 GB and chips that are not a Max. It is `zverdvd` with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it, chosen after WinMac's settings for 16 GB (GPL-3.0): a shorter distance for detailed models, a render of 1024x576 for the 1080p output, 320 MiB of kept texture levels, the streaming pool's arena, shader containers on disk, the title's hang watchdog off. It has not been run on a Mac with 16 GB.
+- **`zverdvd` is not changed:** a dry run gives the same environment as before.
+
 ## One profile, `zverdvd`, and a cleaner tree (22 December 2026)
 
 - **One profile.** `tools/macos/forjavi-play.sh zverdvd '<the game>'` is the way to run. Its switches are one flat list, `tools/macos/profile-zverdvd.txt` (143 lines, a switch a line with its value), which the launch script, the launcher and their tests all read. The four profiles of before (`recomendado`, `balanceado`, `baja`, `ultra-calidad`) and `tools/macos/play-main-mac.sh` are gone; the old names are refused with a line that says so. A switch you set yourself still wins over the list's line.

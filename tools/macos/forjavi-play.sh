@@ -1,7 +1,8 @@
 #!/bin/sh
-# Plays with the ZverDVD profile (native Metal).
-# Usage: tools/macos/forjavi-play.sh zverdvd '<Windows path of the game executable>' [series-s|series-x]
-#   the profile: there is one, zverdvd (tools/macos/profile-zverdvd.txt: a flat list, a switch a line)
+# Plays with a ZverDVD profile (native Metal).
+# Usage: tools/macos/forjavi-play.sh zverdvd|zverdvd_eco '<Windows path of the game executable>' [series-s|series-x]
+#   the profile: zverdvd (tools/macos/profile-zverdvd.txt: a flat list, a switch a line), or zverdvd_eco for Macs
+#   with 16 GB and chips that are not a Max: the same list with the few lines of profile-zverdvd_eco.txt over it
 #   the console: the third argument, else VICTORY_CONSOLE, else series-s
 # Run from the repository root after the build and bridge steps of docs/USAGE.md. It builds nothing itself unless
 # ZV_REBUILD=1, and does not start a stale build unless ZV_ALLOW_STALE=1 (see "What runs is what was built" below).
@@ -18,10 +19,10 @@ R=$(cd "$(dirname "$0")/../.." && pwd)
 profile=${1:-zverdvd}; exe=$2
 [ -n "$exe" ] || { sed -n 3,15p "$0"; exit 2; }
 case "$profile" in
-    zverdvd) ;;
+    zverdvd|zverdvd_eco) ;;
     recomendado|balanceado|baja|ultra-calidad)
-        echo "forjavi-play: profile \"$profile\" is gone: there is one profile now, zverdvd (the output size and a pad's switches are set from outside: see the head of this script)" >&2; exit 2 ;;
-    *) echo "forjavi-play: unknown profile: $profile (there is one profile, zverdvd)" >&2; exit 2 ;;
+        echo "forjavi-play: profile \"$profile\" is gone: the profiles are zverdvd and zverdvd_eco (the output size and a pad's switches are set from outside: see the head of this script)" >&2; exit 2 ;;
+    *) echo "forjavi-play: unknown profile: $profile (the profiles are zverdvd and zverdvd_eco)" >&2; exit 2 ;;
 esac
 console=${3:-${VICTORY_CONSOLE:-series-s}}
 case "$console" in series-s|series-x) ;; *) echo "unknown console: $console (series-s or series-x)"; exit 2 ;; esac
@@ -29,28 +30,34 @@ case "$console" in series-s|series-x) ;; *) echo "unknown console: $console (ser
 given=$(env | grep '^VICTORY_' | sort | tr '\n' ' ')
 # Sets a variable unless it is set already.
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
-# The profile: one flat list, a switch a line with its value written out, nothing layered and no instrument in it
-# (a switch that only logs, counts or checks: tools/macos/zverdvd's tests look for any). A switch set from outside
-# wins over its line. The first run after a change of build translates every shader again (minutes of stutter): see
-# README.md.
+# The profile: one flat list, a switch a line with its value written out, and no instrument in it (a switch that only
+# logs, counts or checks: tools/macos/zverdvd's tests look for any). zverdvd_eco is a second, short list read before
+# it, so that its lines win. A switch set from outside wins over either. The first run after a change of build
+# translates every shader again (minutes of stutter): see README.md.
 list="$R/tools/macos/profile-zverdvd.txt"
-[ -r "$list" ] || { echo "forjavi-play: the profile's list is not there: $list" >&2; exit 2; }
+# `take <list>`: sets every line of it that is not set yet.
+take() {
+    [ -r "$1" ] || { echo "forjavi-play: the profile's list is not there: $1" >&2; exit 2; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        name=${line%%=*}
+        case "$name" in
+            ''|*[!A-Z0-9_]*|"$line") echo "forjavi-play: $1: not NAME=value: $line" >&2; exit 2 ;;
+            # - The world's plane shown, with the subtitles drawn over it, is the Series S profile's: these two lines
+            #   are not for series-x.
+            VICTORY_PRESENT_PLANE|VICTORY_PRESENT_COMPOSITE) [ "$console" = series-s ] || continue ;;
+        esac
+        d "$name" "${line#*=}"
+    done < "$1"
+}
+# What zverdvd_eco sets otherwise: before the rules below and the list, so that it wins over both.
+[ "$profile" != zverdvd_eco ] || take "$R/tools/macos/profile-zverdvd_eco.txt"
 mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
 # Rules, not lines of the list: what depends on this Mac or on another switch.
 # - 24 GB or less: the 2 finest mip levels of large sampled textures are left out (the world's textures otherwise
 #   fill the GPU working set); above, as the list says. Before the list, so that it wins over the list's line.
 [ "$mem" -le 0 ] || [ "$mem" -gt 25769803776 ] || d VICTORY_METAL_TEX_MIP_DROP 2
-while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in ''|'#'*) continue ;; esac
-    name=${line%%=*}
-    case "$name" in
-        ''|*[!A-Z0-9_]*|"$line") echo "forjavi-play: $list: not NAME=value: $line" >&2; exit 2 ;;
-        # - The world's plane shown, with the subtitles drawn over it, is the Series S profile's: these two lines are
-        #   not for series-x.
-        VICTORY_PRESENT_PLANE|VICTORY_PRESENT_COMPOSITE) [ "$console" = series-s ] || continue ;;
-    esac
-    d "$name" "${line#*=}"
-done < "$list"
+take "$list"
 # - 32 GB or less: empty Metal heaps go back once the device holds more than 45% of the Mac's memory. (LC_ALL=C: in
 #   a locale with a decimal comma awk wrote "14,4", which the bridge's atof read as 14.)
 if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then

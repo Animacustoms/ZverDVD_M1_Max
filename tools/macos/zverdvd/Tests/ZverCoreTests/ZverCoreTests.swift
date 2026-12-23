@@ -437,6 +437,42 @@ final class ScriptProfileTests: XCTestCase {
         }
     }
 
+    /// The second profile, zverdvd_eco (the script's alone: the launcher runs zverdvd): what the game gets is
+    /// zverdvd's environment with the lines of profile-zverdvd_eco.txt over it, those and nothing else, on a Mac of
+    /// any memory and for either console; a switch set from outside wins over its line; its list repeats no line
+    /// of the main one and holds no instrument.
+    func testEcoIsTheProfileWithItsOwnLinesOverIt() throws {
+        let main = try XCTUnwrap(ScriptProfile.load(from: listURL)).values
+        let list = listURL.deletingLastPathComponent().appendingPathComponent("profile-zverdvd_eco.txt")
+        let eco = try XCTUnwrap(ScriptProfile.load(from: list))
+        XCTAssertFalse(eco.settings.isEmpty)
+        XCTAssertEqual(eco.values.count, eco.settings.count, "a name twice")
+        for s in eco.settings {
+            // (The mip drop is there to win over the script's rule for 24 GB or less, not over the main list. The
+            // title's hang watchdog off is in the inventory of instruments; here it is for slow loads.)
+            if s.name != "VICTORY_METAL_TEX_MIP_DROP" { XCTAssertNotEqual(main[s.name], s.value, "\(s.name): the main list has it") }
+            if s.name != "VICTORY_NO_HANG_WATCHDOG" { XCTAssertNil(Self.whyNotInTheProfile(s.name, s.value), "\(s.name)=\(s.value)") }
+        }
+        // The arena is refused by the runtime without these two.
+        XCTAssertEqual([eco.values["VICTORY_PAGER_ARENA"], main["VICTORY_MIPS_ON_CARD"]], ["1", "1"])
+        XCTAssertGreaterThan(Int(eco.values["VICTORY_METAL_RESIDENCY_KEEP"] ?? "") ?? 0, 0)
+        let bin = try fakeSysctl()
+        defer { try? FileManager.default.removeItem(at: bin) }
+        for gib in [16, 24, 32, 64] {
+            for console in ["series-s", "series-x"] {
+                for outside in [[:], ["VICTORY_KEPT_MIPS_MB": "512", "VICTORY_LOD_SCALE": ""]] {
+                    var extra = outside
+                    extra["ZVERDVD_TEST_MEM"] = String(gib * 1_073_741_824)
+                    guard let base = dryRun(extra, pathFirst: bin.path, console: console),
+                          let ran = dryRun(extra, pathFirst: bin.path, console: console, profile: "zverdvd_eco")
+                    else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+                    let own = eco.values.filter { outside[$0.key] == nil }
+                    XCTAssertEqual(ran, base.merging(own) { _, new in new }, "\(gib) GB, \(console), \(outside.count) from outside")
+                }
+            }
+        }
+    }
+
     /// The data folder chosen in the window is the game's: VICTORY_DATA_DIR of the launcher's environment is that
     /// folder as Wine names it, and the script, run dry with that environment, gives the game the same value;
     /// with the field empty the switch is not passed at all (the game then keeps its data in the prefix).
@@ -537,7 +573,7 @@ final class ScriptProfileTests: XCTestCase {
         XCTAssertEqual(DataFolder.saves(in: base.path), 3)
     }
 
-    /// The four profiles of before are refused, with words that say there is one now.
+    /// The four profiles of before are refused, with words that name the two there are.
     func testTheOldProfilesAreRefused() throws {
         for old in ["recomendado", "balanceado", "baja", "ultra-calidad"] {
             let p = Process()
@@ -551,7 +587,7 @@ final class ScriptProfileTests: XCTestCase {
             let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
             XCTAssertEqual(p.terminationStatus, 2, old)
-            XCTAssertTrue(said.contains("there is one profile now, zverdvd"), said)
+            XCTAssertTrue(said.contains("the profiles are zverdvd and zverdvd_eco"), said)
         }
     }
 
@@ -670,10 +706,11 @@ final class ScriptProfileTests: XCTestCase {
 
     /// The variables the script's dry run prints for the game, given `extra` from outside (`pathFirst`: a
     /// folder put first in its PATH).
-    private func dryRun(_ extra: [String: String], pathFirst: String? = nil, console: String = "series-s") -> [String: String]? {
+    private func dryRun(_ extra: [String: String], pathFirst: String? = nil, console: String = "series-s",
+                        profile: String = ScriptProfile.name) -> [String: String]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = [scriptURL.path, ScriptProfile.name, "C:\\dry.exe", console]
+        p.arguments = [scriptURL.path, profile, "C:\\dry.exe", console]
         p.currentDirectoryURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let path = (pathFirst.map { $0 + ":" } ?? "") + "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
         var env = ["HOME": NSHomeDirectory(), "PATH": path, "FORJAVI_DRY_RUN": "1", "ZV_ALLOW_STALE": "1"]

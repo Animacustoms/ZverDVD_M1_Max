@@ -12,7 +12,7 @@
   - `cargo test --workspace --exclude victory-gpu --exclude victory-hle --exclude victory` (native tests; `victory-gpu` has no build for the Mac's own target, nor have `victory-hle` and the application, which depend on it)
   - `tools/macos/test-wine.sh --workspace` (under Wine: the tests of `victory-gpu`, `victory-hle` and the application run only here)
   - `cargo xtask policy` (the repository's rules)
-  - `tools/macos/forjavi-play.sh zverdvd '<exe>'` (run with the one profile, `tools/macos/profile-zverdvd.txt`)
+  - `tools/macos/forjavi-play.sh zverdvd '<exe>'` (run with the main profile, `tools/macos/profile-zverdvd.txt`; `zverdvd_eco` instead is the same with the lines of `profile-zverdvd_eco.txt` over it, for Macs with 16 GB and chips that are not a Max)
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).

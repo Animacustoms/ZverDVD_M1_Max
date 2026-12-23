@@ -12,7 +12,7 @@ git clone -q --no-checkout "$R" "$t/repo" && git -C "$t/repo" checkout -q "$(git
 c="$t/repo"
 gc() { git -C "$c" -c user.name=test -c user.email=test@invalid "$@"; }
 # (The launchers and the profile's list as they are here, committed or not; a file removed here is removed there.)
-for f in forjavi-play.sh victory.sh profile-zverdvd.txt; do cp "$R/tools/macos/$f" "$c/tools/macos/$f"; done
+for f in forjavi-play.sh victory.sh profile-zverdvd.txt profile-zverdvd_eco.txt; do cp "$R/tools/macos/$f" "$c/tools/macos/$f"; done
 [ -e "$R/tools/macos/play-main-mac.sh" ] || rm -f "$c/tools/macos/play-main-mac.sh"
 gc add -A tools/macos
 gc commit -qam "the launchers under test" --allow-empty || exit 1
@@ -73,9 +73,18 @@ run "no stamp, a source file newer: not started" 3 "victory.exe (2000-01-01 00:0
 rm -f "$so"
 run "no bridge: not started" 3 "victory_metal.so is missing" ""
 run "ZV_REBUILD=1 in a dry run: says it would build" 0 "ZV_REBUILD=1 would build" "NOT STARTED" ZV_REBUILD=1
-# One profile: the four of before are refused with words that say so, before anything else is looked at.
+# The second profile: its own lines win over the main list's and over the script's rule by memory; a switch set from
+# outside wins over its lines; the main profile has none of them.
+built "$(gc rev-parse HEAD)" clean
+PROFILE=zverdvd_eco
+run "zverdvd_eco: its line in place of the main list's" 0 "VICTORY_KEPT_MIPS_MB=320" "VICTORY_KEPT_MIPS_MB=1024"
+run "zverdvd_eco: the main list under it" 0 "VICTORY_MIPS_ON_CARD=1" "NOT STARTED"
+run "zverdvd_eco: a switch from outside wins" 0 "VICTORY_LOD_SCALE=0.9" "VICTORY_LOD_SCALE=0.7" VICTORY_LOD_SCALE=0.9
+PROFILE=zverdvd
+run "zverdvd: nothing of zverdvd_eco's" 0 "VICTORY_KEPT_MIPS_MB=1024" "VICTORY_LOD_SCALE"
+# Two profiles: the four of before are refused with words that say so, before anything else is looked at.
 for old in recomendado balanceado baja ultra-calidad; do
-    PROFILE=$old run "the profile \"$old\" of before is refused" 2 "there is one profile now, zverdvd" "forjavi-play: built"
+    PROFILE=$old run "the profile \"$old\" of before is refused" 2 "the profiles are zverdvd and zverdvd_eco" "forjavi-play: built"
 done
-PROFILE=nonesuch run "an unknown profile is refused" 2 "there is one profile, zverdvd" ""
+PROFILE=nonesuch run "an unknown profile is refused" 2 "the profiles are zverdvd and zverdvd_eco" ""
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
