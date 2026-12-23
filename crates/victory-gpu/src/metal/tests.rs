@@ -138,7 +138,7 @@ fn hdr_is_decided_by_the_screen_the_window_opens_on() {
         a.nits.round()
     };
     assert_eq!([told(0.0), told(1.0), told(2.0), told(f64::NAN)], [0.; 4], "no HDR screen");
-    assert_eq!([told(2.5), told(5.0), told(16.0), told(32.0)], [250., 500., 1600., 1600.]);
+    assert_eq!([told(2.5), told(5.0), told(16.0), told(32.0)], [250., 500., 1000., 1000.]);
 }
 
 /// mac (`VICTORY_HDR=1` set for this test alone, by hand): what this Mac's

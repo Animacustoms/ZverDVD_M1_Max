@@ -1748,7 +1748,8 @@ static CGSize fit_layer(void)
 //
 // The screen is asked of NSScreen once, on the main thread. The nits are the most room it can have times 100, as in
 // BareMetalVI #965 (AnastasisKon, 83ae7a08, crates/baremetal-core/src/display.rs; GPL-3.0): an XDR panel says 16x and
-// has 1,600 at its brightest. No more than 1,600 (ours). The room in effect is only said in the log: it is 1.0 until a
+// has 1,600 at its brightest. No more than 1,000 (ours): with 1,000 the light on concrete was seen to flicker, and
+// whether a brighter peak makes it worse is not known. The room in effect is only said in the log: it is 1.0 until a
 // layer with extended range is on the screen, and moves with the brightness, and the title is told once a run. The nits
 // are an estimate: the system gives a ratio, not a luminance.
 //
@@ -1789,7 +1790,7 @@ static int hdr_screen_of(const CGRect *frames, int n, const char *secondary)
     return -1;
 }
 // The peak the title is told of, in nits, from the most room a screen can have; 0: not an HDR screen.
-static double hdr_told(double most) { return most >= HDR_LEAST_ROOM ? fmin(most * 100.0, 1600.0) : 0.0; }
+static double hdr_told(double most) { return most >= HDR_LEAST_ROOM ? fmin(most * 100.0, 1000.0) : 0.0; }
 static double hdr_peak(void)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
