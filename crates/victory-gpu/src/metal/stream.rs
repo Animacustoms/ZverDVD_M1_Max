@@ -203,6 +203,9 @@ pub(crate) struct Stream {
     /// Log only: the class of the title's barrier call the next barrier
     /// word is of ([`Stream::barrier_class`]; 0: none noted).
     class_next: u8,
+    /// Log only: the bits of the next dispatch's word ([`Stream::run_bits`];
+    /// 0: none).
+    run_next: u64,
     /// Log only (`super::barrier_stats`): whether a compute dispatch was
     /// recorded with nothing but barriers since, and those barriers.
     dry_prev: bool,
@@ -261,7 +264,13 @@ impl Stream {
         self.last_barrier = matches!(kind, Kind::Barrier);
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
-        self.words.push(kind as u64 | len << 16);
+        // (`run_bits`: of the dispatch recorded next, whatever comes between.)
+        let run = match kind {
+            Kind::Dispatch => std::mem::take(&mut self.run_next),
+            Kind::Indirect if operands.first() == Some(&2) => std::mem::take(&mut self.run_next),
+            _ => 0,
+        };
+        self.words.push(kind as u64 | len << 16 | run);
         self.words.extend_from_slice(operands);
         self.commands += 1;
     }
@@ -347,6 +356,24 @@ impl Stream {
     pub(crate) fn no_barrier_class(&mut self) {
         self.class_next = 0;
     }
+
+    /// Log only (`super::fence_causes`, `VICTORY_METAL_FENCE_DEPS=causes`):
+    /// the dispatch recorded next, direct or indirect, has these `RUN_*`
+    /// bits in its word; the bridge counts by them and does nothing else
+    /// with them. Never called without the switch, and then a dispatch's
+    /// word is what it always was.
+    pub(crate) fn run_bits(&mut self, bits: u64) {
+        self.run_next = bits;
+    }
+
+    /// The dispatch says what stands before it.
+    pub(crate) const RUN_TOLD_BIT: u64 = 1 << 32;
+    /// It comes right after a pass of the title's clears put off.
+    pub(crate) const RUN_AFTER_CLEARS_BIT: u64 = 1 << 33;
+    /// The steps at which it is let go, six bits.
+    pub(crate) const RUN_STEPS_SHIFT: u32 = 34;
+    /// Those of them whose series reaches the list's start, six bits.
+    pub(crate) const RUN_START_SHIFT: u32 = 40;
 
     pub(crate) const BARRIER_CLASS_SHIFT: u32 = 40;
     pub(crate) const BARRIER_CLASS_BITS: u64 = 7 << Self::BARRIER_CLASS_SHIFT;
@@ -1104,6 +1131,43 @@ mod tests {
         let empty = Stream::default();
         first.append(&empty);
         assert_eq!(first.commands, commands + other.commands);
+    }
+
+    /// `Stream::run_bits` (log only): the bits go into the next dispatch's
+    /// word, direct or indirect, once, and into no other command's; the
+    /// stream is the same but for them, and without them it is what it was.
+    #[test]
+    fn a_dispatchs_run_bits_change_nothing_but_its_own_word() {
+        let all = Stream::RUN_TOLD_BIT | Stream::RUN_AFTER_CLEARS_BIT | 0x3f << Stream::RUN_STEPS_SHIFT | 0x3f << Stream::RUN_START_SHIFT;
+        assert_eq!(all.count_ones(), 14, "the bits are apart");
+        assert_eq!(all & 0xffff_ffff, 0, "and above the kind and the length");
+        let record = |bits: [u64; 2]| {
+            let mut s = Stream::default();
+            let mut at = Vec::new();
+            for bits in bits {
+                if bits != 0 {
+                    s.run_bits(bits);
+                }
+                s.barrier();
+                at.push(s.words.len());
+                if at.len() == 1 {
+                    s.dispatch(9, [64, 1, 1], (3, 4), &[1u8; 16], [1, 1, 1]);
+                } else {
+                    let what = Indirect::Dispatch { pipeline: 9, threads: [64, 1, 1], heaps: (3, 4), arguments: &[1u8; 16] };
+                    s.indirect(what, (5, 0), 12, 1, None, 1);
+                }
+                s.dispatch(9, [64, 1, 1], (3, 4), &[1u8; 16], [1, 1, 1]);
+            }
+            (s.words, at)
+        };
+        let (plain, at) = record([0, 0]);
+        assert!(at.iter().all(|&i| plain[i] >> 32 == 0), "without them a dispatch's word has nothing there");
+        let (mut told, _) = record([all, Stream::RUN_TOLD_BIT]);
+        assert_eq!((told[at[0]] & !0xffff_ffff, told[at[1]] & !0xffff_ffff), (all, Stream::RUN_TOLD_BIT));
+        for &i in &at {
+            told[i] &= 0xffff_ffff;
+        }
+        assert_eq!(told, plain);
     }
 
     /// `Stream::barrier_class` (log only): the class goes in bits of the

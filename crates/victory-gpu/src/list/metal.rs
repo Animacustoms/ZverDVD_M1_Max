@@ -399,6 +399,9 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_FENCE_DEPS=check` (log only): the list's runs of
     /// compute dispatches between passes (`crate::metal::fence_deps`).
     fence_runs: crate::metal::fence_deps::Runs,
+    /// `VICTORY_METAL_FENCE_DEPS=causes` (log only): what stands between the
+    /// list's passes and its dispatches (`crate::metal::fence_causes`).
+    fence_causes: crate::metal::fence_causes::Causes,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
     /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
@@ -920,6 +923,7 @@ impl Recording {
     fn clear_target(&mut self, record: &RtvRecord, colour: [f32; 4], rects: &[super::Rect]) {
         self.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(record, false) {
+            self.fence_clear(record.resource);
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
                     && rects[0].left <= 0
@@ -1371,6 +1375,30 @@ impl Recording {
             passes += close(&mut self.current.stream, g);
         }
         crate::metal::clear_stats::flushed(why, n, passes, half, past);
+        // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): the next dispatch comes after a pass of ours, not the title's.
+        if passes != 0 && crate::metal::fence_causes::on() {
+            self.fence_causes.clears_recorded();
+        }
+    }
+
+    /// `VICTORY_METAL_FENCE_DEPS=causes` (log only; one load without it):
+    /// the title clears `resource`'s target out of a pass. Told here, where
+    /// the title asks for it, not where the clear is recorded: a barrier of
+    /// the title's may come between the two.
+    fn fence_clear(&mut self, resource: This) {
+        if crate::metal::fence_causes::on() {
+            self.fence_causes.clear((resource as usize, fence_place(resource as usize)));
+        }
+    }
+
+    /// `VICTORY_METAL_FENCE_DEPS=causes` (log only; one load without it):
+    /// the title's dispatch recorded next says in its word what stands
+    /// between it and the passes before it.
+    fn fence_dispatch(&mut self) {
+        if crate::metal::fence_causes::on() {
+            let bits = self.fence_causes.dispatch();
+            self.current.stream.run_bits(bits);
+        }
     }
 
     /// One clear in passes of its own (a layered target's, or a 3D
@@ -2336,6 +2364,11 @@ impl Recording {
             let targets = self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
             let targets: Vec<(usize, crate::metal::fence_deps::Place)> = targets.map(|res| (res as usize, fence_place(res as usize))).collect();
             self.fence_runs.pass(targets.into_iter());
+        }
+        // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): the same, for the causes.
+        if crate::metal::fence_causes::on() {
+            let targets = self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
+            self.fence_causes.pass(targets.map(|res| (res as usize, fence_place(res as usize))));
         }
         self.current.stream.pass(
             &colors,
@@ -3479,6 +3512,7 @@ impl Recording {
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
+        r.fence_dispatch();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -3614,6 +3648,14 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
                 let barrier = crate::metal::fence_deps::Barrier { named: &named, unnamed: u32::from(global_barrier), global_not_render: 0, into_write: !named.is_empty() };
                 r.fence_runs.barrier(&barrier, fence_place);
             }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): it has no syncs, so nothing is told of the work before.
+            if crate::metal::fence_causes::on() {
+                let named: Vec<usize> = touched.iter().map(|&res| res as usize).collect();
+                let mut records = crate::barrier_classes::Records::default();
+                records[0][crate::barrier_classes::Before::Unknown as usize] = named.len() as u32;
+                records[1][crate::barrier_classes::Before::Unknown as usize] = u32::from(global_barrier);
+                r.fence_causes.barrier(&named, &records, fence_place);
+            }
         }
         r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
     });
@@ -3631,7 +3673,8 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the groups are read for it too.
     let by_runs = crate::metal::fence_deps::check();
-    if (crate::barrier_classes::on() || by_runs) && count != 0 && !groups.is_null() {
+    let causes = crate::metal::fence_causes::on();
+    if (crate::barrier_classes::on() || by_runs || causes) && count != 0 && !groups.is_null() {
         let twin = |res: This| crate::metal::texture::texture(res).is_some_and(|t| format::has_depth(t.format) && t.depth_twin().is_some());
         // SAFETY: the title passes `count` groups.
         let call = unsafe { crate::barrier_classes::read(count, groups, twin) };
@@ -3651,11 +3694,20 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 };
                 r.fence_runs.barrier(&barrier, fence_place);
             }
+            if causes {
+                let named: Vec<usize> = call.named.iter().map(|&res| res as usize).collect();
+                r.fence_causes.barrier(&named, &call.before, fence_place);
+            }
         });
     } else if by_runs {
         // (No groups: it names nothing.)
         let barrier = crate::metal::fence_deps::Barrier { unnamed: 1, ..Default::default() };
         with_state(this, |r| r.fence_runs.barrier(&barrier, fence_place));
+    } else if causes {
+        // (No groups: nothing is told.)
+        let mut records = crate::barrier_classes::Records::default();
+        records[1][crate::barrier_classes::Before::Unknown as usize] = 1;
+        with_state(this, |r| r.fence_causes.barrier(&[], &records, fence_place));
     }
     barrier_for(this, 0, std::ptr::null(), true);
 }
@@ -3675,6 +3727,9 @@ fn fence_place(res: usize) -> crate::metal::fence_deps::Place {
 fn fence_command(this: This, slot: u16) {
     if crate::metal::fence_deps::check() {
         with_state(this, |r| r.fence_runs.command(slot));
+    }
+    if crate::metal::fence_causes::on() {
+        with_state(this, |r| r.fence_causes.command());
     }
 }
 
@@ -3747,6 +3802,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
         }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
+            r.fence_clear(record.resource);
             if !rects.is_empty()
                 && !(rects.len() == 1
                     && rects[0].left <= 0
@@ -3919,6 +3975,7 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
+            self.fence_dispatch();
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
