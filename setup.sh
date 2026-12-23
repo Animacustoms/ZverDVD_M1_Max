@@ -75,7 +75,8 @@ else
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
-if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
+# (The shader converter in it is looked for too: tools/macos/forjavi-play.sh does not start without it.)
+if [[ -f $WINE_DIR/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib ]]; then
   say "D3DMetal already added"
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.

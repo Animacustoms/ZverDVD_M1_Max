@@ -31,6 +31,8 @@ public struct BenchmarkLog: Sendable {
     var translated = 0
     var misses = 0
     var realInput = 0
+    /// Pipelines the Metal side refused ("metal: render pipeline refused"): what they draw is missing.
+    var refused = 0
     var render: String?
     var output: String?
     public private(set) var commit: String?
@@ -62,6 +64,9 @@ public struct BenchmarkLog: Sendable {
             if line.contains("cached=false") { translated += 1 }
         } else if line.contains("pipeline archive: loaded") {
             if let n = Self.number(after: "misses ", in: line) { misses = max(misses, Int(n)) }
+        } else if line.contains("metal: render pipeline refused") || line.contains("metal: compute pipeline refused") {
+            // (Not "mesh pull: … refused": such a draw goes the way it went before.)
+            refused += 1
         } else if line.contains("rush: ") {
             scenario(line)
         } else if line.hasPrefix("resolution: ") {
@@ -172,6 +177,8 @@ public struct BenchmarkResult: Equatable, Sendable {
     public var firstRun: Bool
     /// A key, a button or a stick was moved during the run.
     public var disturbed: Bool
+    /// Pipelines refused: something was not drawn, so the numbers are not to be compared.
+    public var refused = 0
     public var render: String?
     public var output: String?
     public var commit: String?
@@ -192,7 +199,7 @@ extension BenchmarkLog {
         for s in BenchmarkSection.allCases { sections[s] = rate(s.seconds) }
         return BenchmarkResult(average: Double(end.frame - begin.frame) / (end.at - begin.at), best: best, worst: worst,
                                low1: low1(counted.map(\.report)), sections: sections,
-                               firstRun: translated + misses >= Self.firstRunFrom, disturbed: realInput > 0,
+                               firstRun: translated + misses >= Self.firstRunFrom, disturbed: realInput > 0, refused: refused,
                                render: render, output: output, commit: commit)
     }
 

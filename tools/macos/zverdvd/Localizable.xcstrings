@@ -990,6 +990,29 @@
         }
       }
     },
+    "bench.refused": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shader pipelines refused: %d. Something was not drawn, so do not compare this result with others. The log says why."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pipelines de shader recusados: %d. Algo não foi desenhado, então não compare este resultado com outros. O log diz por quê."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отклонено конвейеров шейдеров: %d. Что-то не рисовалось, поэтому этот результат нельзя сравнивать с другими. Причина в журнале."
+          }
+        }
+      }
+    },
     "bench.result": {
       "extractionState": "manual",
       "localizations": {
@@ -1400,6 +1423,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "нет папки %@"
+          }
+        }
+      }
+    },
+    "check.msc.missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "missing %@. It comes with Apple's Game Porting Toolkit: put its .dmg into Downloads and run ./setup.sh in the repository"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "falta %@. Vem com o Game Porting Toolkit da Apple: deixe o .dmg em Downloads e rode ./setup.sh no repositório"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нет %@. Он входит в Game Porting Toolkit от Apple: положите его .dmg в «Загрузки» и выполните ./setup.sh в папке репозитория"
           }
         }
       }

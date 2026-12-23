@@ -133,6 +133,7 @@ public enum BenchmarkReport {
 
     public static func notes(_ r: BenchmarkResult, _ t: Loc) -> [String] {
         (r.firstRun ? [t("bench.first_run")] : []) + (r.disturbed ? [t("bench.disturbed")] : [])
+            + (r.refused > 0 ? [t("bench.refused", r.refused)] : [])
     }
 
     public static func text(_ r: BenchmarkResult, mac: Mac, profile: String, version: String, own: Int, _ t: Loc) -> String {

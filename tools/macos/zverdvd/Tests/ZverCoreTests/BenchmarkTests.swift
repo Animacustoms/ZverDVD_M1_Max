@@ -49,6 +49,16 @@ final class BenchmarkLogTests: XCTestCase {
         XCTAssertFalse(r.firstRun || r.disturbed)
     }
 
+    /// Pipelines the Metal side refused are counted and said beside the numbers; a refused mesh pull variant is none.
+    func testRefusedPipelinesAreSaid() throws {
+        let line = { (what: String) in "\u{1b}[2m2026-12-22T10:00:03.000000Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m victory_gpu::pipeline::metal: metal: \(what) pipeline refused error=dlopen" }
+        let r = try XCTUnwrap(read(madeUpLog(extra: [line("render"), line("compute"), line("mesh pull: compute")])).result)
+        XCTAssertEqual(r.refused, 2)
+        XCTAssertEqual(try XCTUnwrap(read(madeUpLog()).result).refused, 0)
+        let t = Loc(.enGB, resources: nil)
+        XCTAssertEqual(BenchmarkReport.notes(r, t), ["bench.refused"])
+    }
+
     /// Of 100 frames one is of 80 to 90 ms, the rest of 50 to 55: the 99% end at 55 ms. Of 50, one is 2%: the 1% low
     /// is then among the slow ones, and no slower than the longest frame seen (80 ms).
     func testTheOnePercentLowComesFromTheCounts() throws {

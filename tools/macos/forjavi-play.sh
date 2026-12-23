@@ -12,12 +12,13 @@
 #   FORJA_LOG_DIR=<folder> writes the logs there instead of runs/; FORJA_TAG=<word> names the run in the file name.
 # It begins with what was run: the commit, when victory.exe and the Metal bridge were built, the switches given
 # from outside; the game then prints every VICTORY_ variable it was started with ("switch         NAME=value").
+# It does not start without a Wine and Apple's shader converter in it (exit 4; VICTORY_MSC_LIB names another).
 # FORJAVI_DRY_RUN=1 prints the game's environment and command and starts nothing. WINE, WINEPREFIX and
 # FORJAVI_BRIDGE (the bridge's folder in target/, metal-forja) are taken from outside too.
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
 profile=${1:-zverdvd}; exe=$2
-[ -n "$exe" ] || { sed -n 3,15p "$0"; exit 2; }
+[ -n "$exe" ] || { sed -n 3,17p "$0"; exit 2; }
 case "$profile" in
     zverdvd|zverdvd_eco) ;;
     recomendado|balanceado|baja|ultra-calidad)
@@ -80,7 +81,29 @@ cd "$R"
 # Paths of this checkout's build (not the profile's).
 d VICTORY_METAL_DLL "Z:$(echo "$R" | tr '/' '\\')\\target\\$B\\x86_64-windows\\victory_metal.dll"
 export WINEDLLPATH="$R/target/$B:${WINEDLLPATH:-}"
-d VICTORY_MSC_LIB "$R/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+# The Wine that will run, chosen as tools/macos/victory.sh chooses it: WINE (a relative one is from the repository root),
+# else this checkout's own, else the one behind the link in ~/Library/Caches/victory-macos.
+wine=${WINE:-}
+case "$wine" in ''|/*) ;; *) wine="$R/$wine" ;; esac
+if [ -z "$wine" ]; then
+    wine="$R/target/wine-cx/bin/wine"
+    [ -x "$wine" ] || wine="$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"
+fi
+# Apple's shader converter: the one of that Wine. (It was looked for in this checkout alone: runs from a checkout that
+# has no Wine of its own went without it on 23 December, and every shader not in the cache yet was not drawn.)
+msc_given=${VICTORY_MSC_LIB+x}
+d VICTORY_MSC_LIB "$(dirname "$(dirname "$wine")")/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+# Ends (exit 4) if the Wine or the converter is not there. In one line each: ZverDVD shows the last one.
+installed() {
+    [ -x "$wine" ] || { echo "forjavi-play: NOT STARTED: no Wine at $wine: run ./setup.sh in $R" >&2; exit 4; }
+    [ "${VICTORY_GPU:-}" = metal ] && [ ! -f "$VICTORY_MSC_LIB" ] || return 0
+    if [ -n "$msc_given" ]; then
+        echo "forjavi-play: NOT STARTED: Apple's shader converter is not at the place VICTORY_MSC_LIB names: \"$VICTORY_MSC_LIB\": correct it, or leave it unset for the one of the Wine that runs" >&2
+    else
+        echo "forjavi-play: NOT STARTED: Apple's shader converter is missing: $VICTORY_MSC_LIB: without it new shaders would not be drawn. It comes with Apple's Game Porting Toolkit: put its .dmg into Downloads and run ./setup.sh in $R" >&2
+    fi
+    exit 4
+}
 
 # What runs is what was built (mac). Nothing is built here unless ZV_REBUILD=1: then victory.exe (through
 # tools/macos/victory.sh, FORJAVI_BUILD_ONLY=1, as a run builds it) and the Metal bridge, before the log begins; each
@@ -185,9 +208,12 @@ ${problems}forjavi-play: =======================================================
 forjavi-play: sources of victory.exe: $tree; of the bridge: $btree
 forjavi-play: built $exe_line
 forjavi-play: built victory_metal.dll $(built "$dll_built"), $so_line
+forjavi-play: Wine $wine; shader converter $VICTORY_MSC_LIB
 forjavi-play: time step: $(time_step)
 "
 }
+
+installed
 
 # FORJAVI_DRY_RUN=1: nothing is built, stopped, waited for, logged or started; the verdict on what would run is printed,
 # then tools/macos/victory.sh prints the environment and the command the game would get.
@@ -206,8 +232,7 @@ fi
 # The run before must be gone, not only told to go: a victory.exe still unloading keeps its GPU memory counted, and a
 # game started beside it ran into the accelerator's limit and froze macOS (10 December). Its wineserver is told to
 # end, then both are waited for (3 minutes at most; then nothing is started). The prefix and the Wine are the ones
-# tools/macos/victory.sh will use (WINEPREFIX, WINE; a relative WINE is from the repository root, as there).
-wine=${WINE:-$R/target/wine-cx/bin/wine}
+# tools/macos/victory.sh will use (WINEPREFIX; `wine` above).
 WINEPREFIX="${WINEPREFIX:-$R/target/wineprefix-play}" "$(dirname "$wine")/wineserver" -k 2>/dev/null || true
 # (With VICTORY_APP=1 the server is the one of the bundle's copy of Wine, by the bundle's own path as it was seen with
 # the real Wine on 21 December: target/<name>.app/Contents/MacOS/../../bin/wineserver; or target/wine-app-<n>/bin/wineserver.

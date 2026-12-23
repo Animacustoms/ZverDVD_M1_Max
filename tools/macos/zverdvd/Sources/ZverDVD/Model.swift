@@ -388,7 +388,7 @@ final class LauncherModel {
                          detail: wine != nil ? "target/wine-cx/bin/wine" : t("check.wine.missing")))
         let msc = "target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         let mscOK = fm.fileExists(atPath: inRepo(msc))
-        out.append(Check(name: "Metal Shader Converter", ok: mscOK, detail: mscOK ? "libmetalirconverter.dylib" : t("check.missing_file", msc)))
+        out.append(Check(name: "Metal Shader Converter", ok: mscOK, detail: mscOK ? "libmetalirconverter.dylib" : t("check.msc.missing", msc)))
         let dll = "target/metal-forja/x86_64-windows/victory_metal.dll"
         let so = "target/metal-forja/x86_64-unix/victory_metal.so"
         let bridgeOK = fm.fileExists(atPath: inRepo(dll)) && fm.fileExists(atPath: inRepo(so))

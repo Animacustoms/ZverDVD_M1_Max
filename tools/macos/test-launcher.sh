@@ -18,6 +18,8 @@ gc add -A tools/macos
 gc commit -qam "the launchers under test" --allow-empty || exit 1
 mkdir -p "$t/wine/bin" "$t/wine/lib/external/D3DMetal.framework"
 printf '#!/bin/sh\n' > "$t/wine/bin/wine"; chmod +x "$t/wine/bin/wine"
+msc=lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib
+mkdir -p "$t/wine/$(dirname "$msc")"; : > "$t/wine/$msc"
 exe="$c/target/x86_64-pc-windows-gnullvm/release/victory.exe"
 so="$c/target/metal-forja/x86_64-unix/victory_metal.so"
 mkdir -p "$(dirname "$exe")" "$(dirname "$so")" "$c/target/metal-forja/x86_64-windows"
@@ -102,6 +104,22 @@ for old in recomendado balanceado baja ultra-calidad; do
     PROFILE=$old run "the profile \"$old\" of before is refused" 2 "the profiles are zverdvd and zverdvd_eco" "forjavi-play: built"
 done
 PROFILE=nonesuch run "an unknown profile is refused" 2 "the profiles are zverdvd and zverdvd_eco" ""
+# Apple's shader converter: the one of the Wine that runs, one named from outside before it, and no start without it.
+built "$(gc rev-parse HEAD)" clean
+run "the converter of the Wine that runs" 0 "VICTORY_MSC_LIB=$t/wine/$msc" "NOT STARTED"
+: > "$t/other.dylib"
+run "a converter named from outside wins" 0 "VICTORY_MSC_LIB=$t/other.dylib" "NOT STARTED" "VICTORY_MSC_LIB=$t/other.dylib"
+run "one named from outside that is not there" 4 "is not at the place VICTORY_MSC_LIB names: \"$t/none.dylib\"" "command" "VICTORY_MSC_LIB=$t/none.dylib"
+rm "$t/wine/$msc"
+run "no converter: not started, and what to do" 4 "put its .dmg into Downloads and run ./setup.sh" "command"
+run "no Wine: not started, and what to do" 4 "NOT STARTED: no Wine at $t/none/bin/wine: run ./setup.sh" "command" "WINE=$t/none/bin/wine"
+# (Without WINE: this checkout's own, else the one behind the link in ~/Library/Caches/victory-macos.)
+fresh="$t/home/Library/Caches/victory-macos/target/wine-cx"
+mkdir -p "$fresh/bin" "$fresh/$(dirname "$msc")"; cp "$t/wine/bin/wine" "$fresh/bin/wine"; : > "$fresh/$msc"
+run "no Wine in the checkout: the linked one, with its converter" 0 "VICTORY_MSC_LIB=$fresh/$msc" "NOT STARTED" WINE= "HOME=$t/home" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
+own="$c/target/wine-cx"
+mkdir -p "$own/bin" "$own/$(dirname "$msc")"; cp "$t/wine/bin/wine" "$own/bin/wine"; : > "$own/$msc"
+run "the checkout's own Wine goes before the linked one" 0 "/repo/target/wine-cx/$msc" "NOT STARTED" WINE= "HOME=$t/home" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
 # The app that is given away (zverdvd/build.sh): nothing in it names this Mac's folders. Made-up apps, and the built one
 # where there is one.
 app_says() {
