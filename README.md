@@ -167,7 +167,7 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 | `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 3.64 ms of GPU time a generated frame (20 Dec); trails behind moving things (the owner's eye) |
 | `VICTORY_FRAMEGEN_PACE=1` | With frame generation, holds a generated picture for whole refreshes so that the title's frame sits nearer the middle of its pair | optional | the title's frame off the middle of its pair by 6 ms against 16 ms, the pair no longer than the frame; 3–7 % of the title's frames go without a generated one shown (20 Dec) |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the profile | — |
-| `VICTORY_HDR=1` | HDR10 output on an HDR display | leave it off | in progress: the scene is black and the interface's colours are wrong |
+| `VICTORY_HDR=1` | HDR10 output on an HDR display | leave it off | in progress: the light on some things flickers |
 | **Pad** | | | |
 | `VICTORY_DUALSENSE=1` | PlayStation pads (DualSense, DualSense Edge, DualShock 4) read over HID, USB or Bluetooth | optional | about 2 % of one core over USB |
 | `VICTORY_DS_TRIGGERS=1` | Adaptive triggers, including the throttle notch in vehicles | optional | — |

@@ -33,7 +33,7 @@ All off by default and not seen in the game yet; without a switch the picture's 
 
 ## HDR10 (22 December 2026)
 
-- **Off by default, does not work yet: the scene is black, the interface's colours are wrong** (its first run in the game, 23 December): `VICTORY_HDR=1`, for those who want to work on it; the ZverDVD app has no switch for it. What it is meant to do: on an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
+- **Off by default, in progress: the light on some things flickers** (23 December): `VICTORY_HDR=1`, for those who want to work on it; the ZverDVD app has no switch for it. What it does: on an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim, WinMac and BareMetalVI (GPL-3.0-or-later).
 - **The display decides, not the Mac:** the one the game opens on. On a display without HDR the game stays in SDR, and a line of the log says why.
 - Not together with frame generation. Without the switch the picture is the same byte for byte.
 
