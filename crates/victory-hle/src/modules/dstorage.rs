@@ -887,8 +887,7 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
             by_half.taken(job.seq, std::mem::take(&mut woken), std::time::Instant::now());
         }
         drop(lanes);
-        let processor = || if by_halves { victory_gpu::metal_thread_cpu_ns() } else { None };
-        let before = processor();
+        let before = if by_halves { victory_gpu::metal_thread_cpu_ns() } else { None };
         let started = std::time::Instant::now();
         // `VICTORY_MIPS_ON_CARD`: a mip handle is no memory to write; a request
         // that names one fails.
@@ -914,8 +913,7 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
         };
         // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): its priority as macOS has it, for the line.
         super::priority::feed_tick();
-        let took = before.and_then(|before| Some(processor()?.saturating_sub(before)));
-        lanes = complete(scheduler, &job, result, started, read_halves::By::Worker(took));
+        lanes = complete(scheduler, &job, result, started, read_halves::By::Worker(before));
     }
 }
 
@@ -924,15 +922,25 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
 pub(crate) fn halves_turned(b: bool) {
     let Some(scheduler) = scheduler() else { return };
     let line = scheduler.lock().by_half.as_deref_mut().and_then(|h| h.turned(b, std::time::Instant::now()));
+    // (The pair's end: the sound decoder, above normal in both halves, may fall behind workers at highest.
+    // Taken at every one, so that the line has its own pair's.)
+    let sound = (!b).then(crate::modules::audio::xma_takes_by_half);
     // (Said with the lock given back.)
-    if let Some(line) = line {
-        tracing::info!("{line}");
+    if let (Some(line), Some([a, b])) = (line, sound) {
+        tracing::info!(
+            "{line}; the title's takes of XMA sound (all, and of them those that found the decoder behind): A {} {}, B {} {}",
+            a[0],
+            a[1],
+            b[0],
+            b[1]
+        );
     }
 }
 
 /// Ends a read that was run: by its worker, or (`VICTORY_DSTORAGE_UNPACK`)
 /// by the collector of what the helper process unpacked. Returns with the
-/// scheduler's lock held. `by`: which of the two (for [`read_halves`]).
+/// scheduler's lock held. `by`: which of the two (for [`read_halves`]); a
+/// worker with its thread's processor time as it was when it took the read.
 fn complete(
     scheduler: &'static Scheduler,
     job: &Job,
@@ -952,6 +960,14 @@ fn complete(
     // mac (`VICTORY_PAGER_ARENA=1`; one load without it): the read no longer writes its block of the arena.
     pager_read(&job.request, false);
     arm::tick();
+    // mac (`VICTORY_METAL_AB=read`): the worker's processor time for the read, the detiling just above in it
+    // (a review's finding: read before it, that work passed for a wait).
+    let by = match by {
+        read_halves::By::Worker(Some(before)) => {
+            read_halves::By::Worker(victory_gpu::metal_thread_cpu_ns().map(|now| now.saturating_sub(before)))
+        }
+        by => by,
+    };
     let asked = super::priority::read_halves().then(std::time::Instant::now);
     let mut lanes = scheduler.lock();
     if let (Some(asked), Some(by_half)) = (asked, lanes.by_half.as_deref_mut()) {

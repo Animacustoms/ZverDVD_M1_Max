@@ -24,7 +24,9 @@
 //!   taken by a worker that slept. With the workers highest it is shorter if
 //!   they wait for a core;
 //! - of the workers' time in reads the part they had a core, as macOS counts
-//!   it. The rest is the wait for the file, for a core and for the lock;
+//!   it, up to the lock at the read's end (the detiling of a level the read
+//!   completes is in it). The rest is the wait for the file, for a core and
+//!   for the lock;
 //! - the workers' wait for the scheduler's lock at a read's end.
 //!
 //! The cost when on: a hash map entry a read, two readings of the thread's
@@ -38,7 +40,8 @@ use std::time::{Duration, Instant};
 use super::stats::{micros, quantile_ms};
 
 /// Who ended a read: a worker, with the processor time it took for it (ns,
-/// if known), or the collector of what the helper process unpacked.
+/// if known; `super::complete` is given its thread's as the read began and
+/// makes that of it), or the collector of what the helper process unpacked.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum By {
     Worker(Option<u64>),
