@@ -85,6 +85,12 @@ struct MainWithFlags: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Drawing pictures (--snapshot) must not take the keyboard from whoever is at the Mac: what they typed
+        // went into the window's first field.
+        guard Snapshot.folder == nil else {
+            NSApp.setActivationPolicy(.prohibited)
+            return
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
