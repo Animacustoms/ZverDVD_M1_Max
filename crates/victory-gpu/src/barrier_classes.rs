@@ -165,11 +165,38 @@ fn may_write(access_after: u32) -> bool {
     access_after == 0 || access_after & (0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000) != 0
 }
 
-/// `D3D12_BARRIER_SYNC`: whether it has any part of a pass's work in it
-/// (all, draw, index input, vertex shading, pixel shading, depth stencil,
-/// render target, all shading, resolve); none (0) and no-sync have not.
-fn has_render(sync: u32) -> bool {
-    sync & (0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400) != 0
+/// What a record's sync before (`D3D12_BARRIER_SYNC`) says of the work it
+/// waits for: only [`Before::Quiet`] says that no pass's work is in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// Compute, copies, ray tracing, unordered clears, video: no part of a
+    /// pass's work.
+    Quiet,
+    /// A part of a pass's work is named.
+    Draw,
+    /// Everything, and no such part by name.
+    All,
+    /// Not told: no sync at all, a split barrier, a bit not known.
+    Unknown,
+    /// Indirect arguments (a draw may read them), and no such part by name.
+    Indirect,
+}
+
+/// The kind of a sync before.
+fn before(sync: u32) -> Before {
+    // Draw, index input, vertex shading, pixel shading, depth stencil, render target, resolve, all
+    // shading, non-pixel shading (vertex shading is in it).
+    const DRAW: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x1000 | 0x2000;
+    // Compute shading, ray tracing, copy, the acceleration structures' three, unordered clear, video.
+    const QUIET: u32 = 0x80 | 0x100 | 0x200 | 0x4000 | 0x8000 | 0x10_0000 | 0x20_0000 | 0x40_0000 | 0x80_0000 | 0x100_0000;
+    const INDIRECT: u32 = 0x800;
+    match sync {
+        s if s & DRAW != 0 => Before::Draw,
+        s if s & 0x1 != 0 => Before::All,
+        s if s == 0 || s & !(QUIET | INDIRECT) != 0 => Before::Unknown,
+        s if s & INDIRECT != 0 => Before::Indirect,
+        _ => Before::Quiet,
+    }
 }
 
 /// Reads `count` groups at `groups`. `depth_twin`: whether the resource is a
@@ -198,7 +225,7 @@ pub(crate) unsafe fn read(count: u32, groups: *const u8, depth_twin: impl Fn(Thi
                 // SAFETY: `n` global barriers.
                 for b in unsafe { std::slice::from_raw_parts(g.barriers.cast::<GlobalBarrier>(), n) } {
                     call.unnamed += 1;
-                    call.global_not_render += u32::from(!has_render(b.sync_before));
+                    call.global_not_render += u32::from(before(b.sync_before) == Before::Quiet);
                 }
             }
             1 => {
@@ -326,6 +353,45 @@ mod tests {
     const RENDER_TARGET: u32 = 0x8;
 
     #[test]
+    fn a_sync_before_is_without_a_passs_work_only_where_all_of_it_is_known() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let is = |sync: D3D12_BARRIER_SYNC| before(sync.0 as u32);
+        for draw in [
+            D3D12_BARRIER_SYNC_DRAW,
+            D3D12_BARRIER_SYNC_INDEX_INPUT,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_SYNC_RESOLVE,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        ] {
+            assert_eq!(is(draw), Before::Draw, "{draw:?}");
+            assert_eq!(is(draw | D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_COMPUTE_SHADING), Before::Draw, "{draw:?} beside others");
+        }
+        for quiet in [
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_RAYTRACING,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_SYNC_VIDEO_DECODE,
+            D3D12_BARRIER_SYNC_VIDEO_PROCESS,
+            D3D12_BARRIER_SYNC_VIDEO_ENCODE,
+        ] {
+            assert_eq!(is(quiet), Before::Quiet, "{quiet:?}");
+            assert_eq!(is(quiet | D3D12_BARRIER_SYNC_SPLIT), Before::Unknown, "{quiet:?}, split");
+        }
+        assert_eq!(is(D3D12_BARRIER_SYNC_ALL), Before::All);
+        assert_eq!(is(D3D12_BARRIER_SYNC_NONE), Before::Unknown);
+        assert_eq!(before(0x1_0000), Before::Unknown, "a bit not known");
+        assert_eq!(is(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING), Before::Indirect);
+    }
+
+    #[test]
     fn a_records_class_is_by_its_accesses_alone() {
         assert_eq!(class_of(SHADER_RESOURCE, 0x800), EMPTY, "a read to a read");
         assert_eq!(class_of(NO_ACCESS, SHADER_RESOURCE), EMPTY, "no access to a read");
@@ -389,6 +455,12 @@ mod tests {
         let global = GlobalBarrier { sync_before: 0, sync_after: 0, access_before: SHADER_RESOURCE, access_after: SHADER_RESOURCE };
         assert_eq!(read_of(&[group(0, 1, std::ptr::from_ref(&global).cast())], false).class, GENERAL);
         assert_eq!(read_of(&[group(7, 1, std::ptr::from_ref(&global).cast())], false).class, GENERAL);
+        // (Its sync before is none, which is not told; compute shading has no pass's work, all shading has.)
+        let quiet = |sync_before: u32| {
+            let global = GlobalBarrier { sync_before, ..global };
+            read_of(&[group(0, 1, std::ptr::from_ref(&global).cast())], false).global_not_render
+        };
+        assert_eq!([0, 0x80, 0x1000].map(quiet), [0, 1, 0]);
         // No group, or groups of no record: empty.
         assert_eq!(read_of(&[], false), Call { class: EMPTY, ..Call::default() });
         assert_eq!(read_of(&[group(1, 0, std::ptr::null())], false).class, EMPTY);
