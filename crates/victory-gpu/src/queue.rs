@@ -817,6 +817,11 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
             plane
                 .iter()
                 .map(|&r| {
+                    // mac: no host resource there with the Metal backend: the title's own size and its own
+                    // format number (the interface's surfaces are one of the planes).
+                    if crate::metal::on() {
+                        return crate::resource::texture_kind(r).map_or((0, 0, -1), |(w, h, f)| (w, h, f as i32));
+                    }
                     crate::resource::host_resource(r).map_or((0, 0, -1), |t| {
                         // SAFETY: a live resource.
                         let d = unsafe { t.GetDesc() };
