@@ -15,7 +15,7 @@
 //!
 //! Ours: HDR is not turned on while frame generation is (`VICTORY_FRAMEGEN`):
 //! that mixes finished frames and has no PQ way yet. Nor on a screen that is
-//! no HDR one, by the bridge's rule (`hdr_headroom`: 2.5 times SDR white and
+//! no HDR one, by the bridge's rule (`hdr_told`: 2.5 times SDR white and
 //! more, on the screen the window opens on). A line says why, the title is
 //! told "off", and everything is as without the switch.
 
@@ -87,6 +87,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         tracing::info!(
             min_nits = info[0],
             max_nits = info[1],
+            whole_screen_nits = info[2],
             paper_white = screen.paper_white,
             "{SWITCH}=1: HDR is on: the title is told the display's luminance and presents its scene in HDR10"
         );
@@ -113,10 +114,11 @@ pub fn peek(at: usize) -> Option<[u8; 16]> {
 }
 
 /// macOS gives no separate limit for the whole screen: the title gets the
-/// peak for both.
+/// peak, held to the 1,000 nits an XDR panel keeps up over all of it (from
+/// BareMetalVI #965, AnastasisKon, 83ae7a08, GPL-3.0).
 fn luminance(display: f32, asked: Option<&str>) -> [f32; 3] {
     let max = asked.and_then(|v| v.trim().parse::<f32>().ok()).filter(|n| n.is_finite()).map_or(display, |n| n.clamp(200.0, 10_000.0));
-    [0.001, max, max]
+    [0.001, max, max.min(1_000.0)]
 }
 
 /// Which of the presented planes carries the HDR10 scene, by their colour
@@ -140,7 +142,9 @@ mod tests {
 
     #[test]
     fn the_asked_luminance_is_held_to_what_hdr10_has() {
-        assert_eq!(luminance(1015.0, None), [0.001, 1015.0, 1015.0]);
+        assert_eq!(luminance(1600.0, None), [0.001, 1600.0, 1000.0]);
+        assert_eq!(luminance(500.0, None), [0.001, 500.0, 500.0]);
+        assert_eq!(luminance(500.0, Some("1200")), [0.001, 1200.0, 1000.0]);
         assert_eq!(luminance(1015.0, Some("600"))[1], 600.0);
         assert_eq!(luminance(1015.0, Some("5"))[1], 200.0);
         assert_eq!(luminance(1015.0, Some("99999"))[1], 10_000.0);

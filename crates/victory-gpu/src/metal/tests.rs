@@ -131,15 +131,14 @@ fn hdr_is_decided_by_the_screen_the_window_opens_on() {
     assert_eq!([on(3, "1800,-60"), on(3, "1800,1016"), on(3, "1800,1018"), on(3, "-5,400"), on(3, "10,10")], [1, 1, -1, 2, 0]);
     assert_eq!(on(2, "left"), 0, "not a display by the title's window rule: the first screen");
     assert_eq!(on(0, ""), -1);
-    let told = |most: f64, now: f64| {
-        let mut a = bridge::HdrTestArgs { op: 2, most, now, ..Default::default() };
+    let told = |most: f64| {
+        let mut a = bridge::HdrTestArgs { op: 2, most, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { m.bridge.call(Call::HdrTest, &mut a) };
         a.nits.round()
     };
-    assert_eq!([told(1.0, 1.0), told(2.0, 1.0), told(2.0, 2.0), told(0.0, 0.0), told(f64::NAN, 1.0)], [0.; 5], "no HDR screen");
-    assert_eq!([told(16.0, 1.0), told(16.0, 16.0), told(16.0, 3.2), told(5.0, 1.0), told(2.5, 1.0)], [1000., 1600., 650., 1000., 508.]);
-    assert_eq!([told(16.0, 1.2), told(16.0, 2.4)], [1000.; 2], "a room that is still growing, or another picture's, is not the screen's");
+    assert_eq!([told(0.0), told(1.0), told(2.0), told(f64::NAN)], [0.; 4], "no HDR screen");
+    assert_eq!([told(2.5), told(5.0), told(16.0), told(32.0)], [250., 500., 1600., 1600.]);
 }
 
 /// mac (`VICTORY_HDR=1` set for this test alone, by hand): what this Mac's

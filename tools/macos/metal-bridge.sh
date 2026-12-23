@@ -1745,12 +1745,11 @@ static CGSize fit_layer(void)
 // (scripts/build/metal-bridge-hdr.sh and metal-bridge.sh; GPL-3.0-or-later; there FDS_HDR), and looked over against
 // WinMac 54821e1 (tools/metal/bridge/hdr.h, GPL-3.0-or-later).
 //
-// The screen is asked of NSScreen once, on the main thread. "Now" is 1.0 until a layer with extended range is on the
-// screen, so before that the possible room is taken, held to 1,000 nits (the system counts it over the dimmest SDR
-// white, 16x on an XDR panel, not over PQ's 203 nits), and the room in effect is held to 1,600. A room in effect under
-// HDR_LEAST_ROOM is not taken either (ours): another HDR picture on the screen, or a room still growing, has it at 1.1
-// to 1.5, and the title, which is told once a run, would keep to 220 to 300 nits. These nits are an estimate: the
-// system gives a ratio, not a luminance.
+// The screen is asked of NSScreen once, on the main thread. The nits are the most room it can have times 100, as in
+// BareMetalVI #965 (AnastasisKon, 83ae7a08, crates/baremetal-core/src/display.rs; GPL-3.0): an XDR panel says 16x and
+// has 1,600 at its brightest. No more than 1,600 (ours). The room in effect is only said in the log: it is 1.0 until a
+// layer with extended range is on the screen, and moves with the brightness, and the title is told once a run. The nits
+// are an estimate: the system gives a ratio, not a luminance.
 //
 // Ours: the screen asked is the one the title's window opens on, not the best of all: the first (the one with the menu
 // bar: `fit_to_client` in victory-hle takes the primary monitor's area), or the one VICTORY_WINDOW_SECONDARY names. And
@@ -1788,19 +1787,15 @@ static int hdr_screen_of(const CGRect *frames, int n, const char *secondary)
     }
     return -1;
 }
-// The room the title is told of, over 203 nits, from a screen's room; 0: not an HDR screen.
-static double hdr_told(double most, double now)
-{
-    if (!(most >= HDR_LEAST_ROOM)) return 0.0;
-    return now >= HDR_LEAST_ROOM ? fmin(now, 1600.0 / HDR_REFERENCE_WHITE) : fmin(most, 1000.0 / HDR_REFERENCE_WHITE);
-}
-static double hdr_headroom(void)
+// The peak the title is told of, in nits, from the most room a screen can have; 0: not an HDR screen.
+static double hdr_told(double most) { return most >= HDR_LEAST_ROOM ? fmin(most * 100.0, 1600.0) : 0.0; }
+static double hdr_peak(void)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static double found = -1.0;
     pthread_mutex_lock(&lock);
     if (found < 0.0) {
-        __block double most = 0.0, now = 0.0;
+        __block double most = 0.0;
         const char *e = getenv("VICTORY_HDR");
         if (e && *e && strcmp(e, "0")) { // (as `crate::switch::on` reads it)
             dispatch_block_t look = ^{
@@ -1818,20 +1813,19 @@ static double hdr_headroom(void)
                         hdr_room(screens[i], &h, &r);
                         fprintf(stderr, "victory_metal: HDR: screen %d of %d%s: room above SDR white %.2fx now, %.2fx at most (HDR from %.1fx)\n",
                                 i + 1, n, i == at ? ", the title's" : "", r, h, HDR_LEAST_ROOM);
-                        if (i == at) { most = h; now = r; }
+                        if (i == at) most = h;
                     }
                 } @catch (NSException *x) {
                     fprintf(stderr, "victory_metal: HDR: the screens could not be asked: %s\n", x.reason.UTF8String ?: "?");
-                    most = now = 0.0;
+                    most = 0.0;
                 }
             };
             if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
             if (macdrv) macdrv->on_main_thread(look);
             else look();
         }
-        found = hdr_told(most, now);
-        if (found > 0.0)
-            fprintf(stderr, "victory_metal: HDR: the title is told of %.0f nits (an estimate: %.2fx of 203)\n", found * HDR_REFERENCE_WHITE, found);
+        found = hdr_told(most);
+        if (found > 0.0) fprintf(stderr, "victory_metal: HDR: the screen is taken for one of %.0f nits (an estimate: %.2fx of 100)\n", found, most);
     }
     double h = found;
     pthread_mutex_unlock(&lock);
@@ -1843,9 +1837,8 @@ static NTSTATUS hdr_display(void *p)
 {
     struct hdr_display_args *a = p;
     @autoreleasepool {
-        const double room = hdr_headroom();
-        a->on = room > 0.0;
-        a->max_nits = (float)(room * HDR_REFERENCE_WHITE);
+        a->max_nits = (float)hdr_peak();
+        a->on = a->max_nits > 0.0f;
         a->paper_white = hdr_paper_white();
     }
     return 0;
@@ -5273,8 +5266,8 @@ static NTSTATUS present_tested(struct present_test_args *a)
 // as the largest difference of a channel, of 1,023: `scene`, the title's HDR10 plane (shown as it is); `sdr`, an SDR
 // picture; `ui`, the interface over the HDR10 plane, mixed as light; `one`, picture and interface in one pass against two, and
 // read against sampled; `white`, the code of SDR white. `op` 1: which of `n` screens `frames` (x, y, width, height
-// each) the title's window opens on by `secondary` (`at`; -1: none). `op` 2: the nits said for a screen's room.
-struct hdr_test_args { u64 op, ok, scene, sdr, ui, one, white, n; int64_t at; double frames[16], most, now, nits; char secondary[32]; };
+// each) the title's window opens on by `secondary` (`at`; -1: none). `op` 2: the nits said for a screen's `most` room.
+struct hdr_test_args { u64 op, ok, scene, sdr, ui, one, white, n; int64_t at; double frames[16], most, nits; char secondary[32]; };
 static double ht_pq(double nits)
 {
     const double p = pow(nits / 10000.0, 0.1593017578125);
@@ -5322,7 +5315,7 @@ static NTSTATUS hdr_test(void *p)
         a->ok = 1;
         return 0;
     }
-    if (a->op == 2) { a->nits = hdr_told(a->most, a->now) * HDR_REFERENCE_WHITE; a->ok = 1; return 0; }
+    if (a->op == 2) { a->nits = hdr_told(a->most); a->ok = 1; return 0; }
     a->ok = 0;
     pthread_mutex_lock(&present_tests);
     @autoreleasepool {

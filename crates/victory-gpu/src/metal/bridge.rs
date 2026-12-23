@@ -129,7 +129,7 @@ pub(crate) struct HdrDisplay {
 /// picture; `ui`, the interface over the HDR10 plane; `one`, one pass
 /// against two; `white`, the code of SDR white. `op` 1: which of `n` screens
 /// `frames` (x, y, width, height each) the window opens on by `secondary`
-/// (`at`, -1: none). `op` 2: the nits said for a screen's room.
+/// (`at`, -1: none). `op` 2: the nits said for a screen's `most` room.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -145,7 +145,6 @@ pub(crate) struct HdrTestArgs {
     pub(crate) at: i64,
     pub(crate) frames: [f64; 16],
     pub(crate) most: f64,
-    pub(crate) now: f64,
     pub(crate) nits: f64,
     pub(crate) secondary: [u8; 32],
 }
