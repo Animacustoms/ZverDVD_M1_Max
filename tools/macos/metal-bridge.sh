@@ -1884,7 +1884,7 @@ static NSString *const HDR_SOURCE = @
     "    return select(float3(0.0), pow(max(v, float3(1e-7)), e), v > float3(0.0));\n"
     "}\n"
     "static float3 out_ui(float3 c) {\n"
-    "    float3 l = hdr_pow(saturate(c), 2.2);\n"
+    "    float3 s = saturate(c), l = select(hdr_pow((s + 0.055) / 1.055, 2.4), s / 12.92, s <= 0.04045);\n" // (sRGB's own curve)
     "    float3 w = float3(dot(l, float3(0.6274039, 0.3292830, 0.0433131)),\n"
     "                      dot(l, float3(0.0690973, 0.9195404, 0.0113623)),\n"
     "                      dot(l, float3(0.0163914, 0.0880133, 0.8955953)));\n"
@@ -5257,7 +5257,7 @@ static void ht_sdr(const double c[3], double out[3])
 {
     static const double m[3][3] = {{0.6274039, 0.3292830, 0.0433131}, {0.0690973, 0.9195404, 0.0113623}, {0.0163914, 0.0880133, 0.8955953}};
     double l[3];
-    for (int i = 0; i < 3; i++) l[i] = pow(c[i], 2.2);
+    for (int i = 0; i < 3; i++) l[i] = c[i] <= 0.04045 ? c[i] / 12.92 : pow((c[i] + 0.055) / 1.055, 2.4);
     for (int i = 0; i < 3; i++) out[i] = ht_pq((m[i][0] * l[0] + m[i][1] * l[1] + m[i][2] * l[2]) * hdr_paper_white());
 }
 static id<MTLTexture> ht_flat(MTLPixelFormat format, uint32_t word)
