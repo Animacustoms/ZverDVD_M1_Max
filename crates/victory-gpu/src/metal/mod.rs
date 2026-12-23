@@ -1043,8 +1043,16 @@ impl Metal {
             if let Some(line) = crate::list::arg_stats::line(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_ARGS_PLAN`): the calls whose arguments were made by their pipeline's plan.
+            if let Some(line) = crate::list::metal::plan::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
             if let Some(line) = crate::descriptor::metal::direct_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_SLOT_NULLS`): the slots of empty references written from what their records gave once.
+            if let Some(line) = crate::descriptor::metal::nulls::line(frames) {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.

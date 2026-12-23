@@ -192,6 +192,9 @@ fn building_short() -> bool {
 /// (to the end of the stripe it is in).
 pub(crate) const SHORT_CHUNK: usize = 256;
 
+/// mac (`VICTORY_SLOT_NULLS`): slots of empty references.
+pub(crate) mod nulls;
+
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]
 mod stress;
@@ -578,6 +581,7 @@ struct CountsPoured;
 impl Drop for CountsPoured {
     fn drop(&mut self) {
         direct::pour();
+        nulls::pour();
         made::pour();
     }
 }
@@ -933,6 +937,7 @@ mod direct {
     /// (it was not compared).
     pub(super) fn all_made() {
         FOUND.with_borrow_mut(Vec::clear);
+        super::nulls::all_made();
         let unmet = EXPECTED.with_borrow_mut(|e| std::mem::take(e).len());
         if unmet != 0 {
             UNMET.fetch_add(unmet as u64, Ordering::Relaxed);
@@ -2869,6 +2874,8 @@ impl MetalHeap {
         // was made before and kept is written from that; asked, found, and
         // found no longer good (its wrap released), counted for the line.
         let keeping = self.keeps_made();
+        // mac (`VICTORY_SLOT_NULLS`): what this sync does of empty references, asked once for all its slots.
+        let nulls_now = nulls::now();
         let (mut asked, mut found, mut stale) = (0u64, 0u64, 0u64);
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
@@ -2895,7 +2902,7 @@ impl MetalHeap {
                     None
                 } else {
                     // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
-                    let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                    let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
                     let (d, n) = if let Direct::Written(written) = direct {
                         written
                     } else {
@@ -3002,7 +3009,7 @@ impl MetalHeap {
                         kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
                         // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
-                        let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                        let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
                         if let Direct::Written((drop_item, use_item)) = direct {
                             if let Some(d) = drop_item {
                                 drops.push(d);
@@ -3362,6 +3369,10 @@ impl MetalHeap {
         if direct::mode() == direct::Mode::Check {
             direct::check(key, &slot);
         }
+        // mac (`VICTORY_SLOT_NULLS=check`; one load without it): against what was kept of the record.
+        if nulls::mode() == nulls::Mode::Check {
+            nulls::check(key, &slot);
+        }
         let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
@@ -3379,6 +3390,8 @@ impl MetalHeap {
     /// left for the usual way to make and compare ([`Direct::Checked`]).
     /// [`Direct::No`]: the usual way makes it (the switch is off, the heap
     /// is no view heap, or the slot is given to the usual way, counted).
+    /// `nulls`: what this sync does of empty references ([`nulls`]).
+    #[allow(clippy::too_many_arguments)]
     fn direct(
         &self,
         stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
@@ -3387,7 +3400,20 @@ impl MetalHeap {
         i: u32,
         generation: u32,
         kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+        nulls: nulls::Now,
     ) -> Direct {
+        // mac (`VICTORY_SLOT_NULLS`): an empty reference, from what its record gave once.
+        if nulls != nulls::Now::Off
+            && !self.sampler
+            && let Some((slot, from)) = nulls::slot(i, generation, self.memory.is_some(), self.strides.is_some())
+        {
+            if nulls == nulls::Now::Check {
+                nulls::expect(key, slot);
+                return Direct::Checked;
+            }
+            nulls::made(from);
+            return Direct::Written(self.write_made_in_stripe(stripe, index, key, Pin::Owned(None), slot, kinds));
+        }
         let mode = direct::mode();
         if mode == direct::Mode::Off || self.sampler {
             return Direct::No;

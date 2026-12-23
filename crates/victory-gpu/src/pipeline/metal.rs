@@ -84,6 +84,9 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// mac (`VICTORY_ARGS_PLAN`): what binding each stage takes (in `stages`' order), each worked out at
+    /// its first draw or dispatch.
+    pub(crate) plans: Vec<std::sync::OnceLock<crate::list::metal::plan::StagePlan>>,
     /// mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline's overlay variant ([`WireOverlay`]); none for any
     /// other pipeline, and without the switch.
     pub(crate) wire: Option<Arc<WireOverlay>>,
@@ -475,6 +478,7 @@ impl MetalPipeline {
                     wire: None,
                     raster: Raster::default(),
                     layout,
+                    plans: crate::list::metal::plan::unplanned(stages.len()),
                     stages,
                     geometry: None,
                     rect_vertex: None,
@@ -625,6 +629,7 @@ impl MetalPipeline {
             depth,
             raster,
             layout,
+            plans: crate::list::metal::plan::unplanned(stages.len()),
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             rect_vertex,
@@ -1010,6 +1015,7 @@ impl PullPipeline {
             raster: Raster::default(),
             layout,
             stages: vec![(pull, Visibility::All)],
+            plans: crate::list::metal::plan::unplanned(1),
             geometry: None,
             rect_vertex: None,
             barrier_after: false,
@@ -1193,6 +1199,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         raster: Raster::default(),
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
+        plans: crate::list::metal::plan::unplanned(1),
         geometry: None,
         rect_vertex: None,
         barrier_after: false,
