@@ -36,7 +36,7 @@ pub mod sleep_direct;
 // mac (`VICTORY_SLEEP_ZERO=1`, off by default, log only): the title's `Sleep(0)` inside a recording task, counted and timed.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod sleep_zero;
-// mac (`VICTORY_SLEEP_ZERO_SKIP=1`, off by default; from vodka-macos d16acab): that `Sleep(0)` returns at once.
+// mac (`VICTORY_SLEEP_ZERO_SKIP=1|2`, off by default; from vodka-macos d16acab): that `Sleep(0)`, or it and a second one, returns at once.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod sleep_yield;
 // mac (`VICTORY_PAUSE_WATCH=1` with `VICTORY_DSTORAGE_STATS=1`, log only): who wakes the title's thread that sends its reads.
