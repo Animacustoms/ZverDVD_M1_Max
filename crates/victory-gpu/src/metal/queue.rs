@@ -596,6 +596,7 @@ fn pump(s: &mut State) {
             // mac (`VICTORY_WIRE_OVERLAY`): its wire draws, kept in submission order.
             super::wire_overlay::submitted(&segment.wire_captures);
             let has_commands = !segment.stream.is_empty();
+            let mut own_words = 0;
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.push(super::Stream::BARRIER_WORD);
             }
@@ -635,6 +636,7 @@ fn pump(s: &mut State) {
                     res
                 };
                 segment.expand_rects();
+                own_words = batch_words.len();
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
                     keep_bytes.push(b);
@@ -642,6 +644,13 @@ fn pump(s: &mut State) {
                     batch_words.extend_from_slice(segment.stream.words());
                 }
                 any_commands = true;
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): what its commands say to
+            // the rules, in the GPU's order; with no commands too (its waits and barriers count).
+            if super::fence_causes::on() {
+                let (call, queue) = (segment.call.load(Ordering::Relaxed), segment.queue.load(Ordering::Relaxed));
+                let words = if has_commands { &mut batch_words[own_words..] } else { &mut [] };
+                super::barrier_journal::submitted(&segment.journal, words, call, queue, !segment.waits.is_empty());
             }
             // mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): the wires kept so far, drawn over the output
             // of the upscale this segment ends with. Their title addresses are resolved now and pinned with
@@ -858,6 +867,15 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if super::queue_stats::on() {
         let kind = crate::queue::kind(queue as usize);
         super::queue_stats::executed(kind, lists.len(), segments.iter().map(|s| s.stream.words()));
+    }
+    // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): which call submits them, and on
+    // which queue. (Of a list executed again before the first time is submitted, the later call.)
+    if super::fence_causes::on() {
+        let call = super::barrier_journal::next_call();
+        for segment in &segments {
+            segment.call.store(call, Ordering::Relaxed);
+            segment.queue.store(queue as usize, Ordering::Relaxed);
+        }
     }
     let mut s = state();
     for segment in segments {

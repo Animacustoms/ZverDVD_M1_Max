@@ -9042,11 +9042,12 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg, told, steps, start; u64 pipe, ipipe, groups, root, lastp; double took; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg, told, steps, start, rules; u64 pipe, ipipe, groups, root, lastp; double took; };
 // `took`: its GPU time in ms, which `gt_account` writes (0: not known).
 // `told`, `steps`, `start` (VICTORY_METAL_FENCE_DEPS=causes, `fd_told`): a compute encoder's title dispatches: 1 all of
 // them say in their word what stands before them, 2 one does not (4: besides, one came right after a pass of clears put
 // off alone); the steps at which every one of them is let go; those at which one's series reaches its list's start.
+// `rules`: the rules of the "barrier journal" by which every one of them is let go (FD_RULE).
 // `pchg`, `lastp`: the pipelines an encoder sets one after another (a change counts, the first too) and the last one:
 // how many pipelines share the time given to its first (`gpu by pipeline` lines), and so how sure that is.
 // The timestamps' own cost, every 5 s in the "gpu by pass" line (VICTORY_METAL_GPU_BY_PASS): CPU time making counter sample buffers and copying
@@ -9441,7 +9442,7 @@ static int fd_on(void)
 // Under gt_lock. `s0`, `d1`: a compute or blit encoder's start and duration, a pass's geometry's; `s2`, `d2`: a
 // pass's shading's; ms from the command buffer's first sample. `cs`, `ce`: where the walk at hand put a compute
 // encoder, or a pass's shading.
-static struct fd_enc { int kind, title, prep, there, let; uint32_t told, steps, start; double s0, d1, s2, d2, lag1, lag2, cs, ce; } fd_e[GT_MAX];
+static struct fd_enc { int kind, title, prep, there, let; uint32_t told, steps, start, rules; double s0, d1, s2, d2, lag1, lag2, cs, ce; } fd_e[GT_MAX];
 static struct { u64 cbs, used, over, absent, rel_n, d2_n, early_n, edge; double ms, used_ms, span[4], rel_ms, under[2], early_ms; } fd;
 static int fd_last_kind = -1;
 static u64 fd_presents_seen;
@@ -9538,14 +9539,27 @@ static struct {
     double loose[FD_COMMAND], copy_ms;
     u64 copy_n;
 } fc;
+// The "barrier journal" (=causes, log only): the same by rules, which victory-gpu's `metal/barrier_journal.rs` (RULES,
+// in this order) runs over the title's barriers at the submission, across its lists, where FD_STEP's steps stop at a
+// list's start: only a schedule is worked out, nothing is let go. The first seven hold an encoder with a copy of the
+// title's behind its last dispatch, as no word tells of it (FD_RULE_COPY: the rules that do not).
+#define FD_RULES 10
+static const char *const FD_RULE[FD_RULES] = {
+    "legal (a target only drawing uses after, no drawing before, a read to a read of what the series did not write)",
+    "legal, the programs' signs asked too", "legal, and past a boundary of ExecuteCommandLists", "that with the signs",
+    "legal, and a side without a sync", "legal, and drawing alone after what is no target", "the last two past such a boundary",
+    "only a barrier on a target holds", "everything but such a boundary and a wait", "everything but a wait" };
+enum { FD_RULE_COPY = 0x380 };
+static struct { double now, rule[FD_RULES], ms[FD_RULES]; u64 n[FD_RULES], before_n, cbs; double before_ms; } fr;
 // A title dispatch goes into the encoder `r`: what its word says.
 static void fd_told(struct gt_rec *r, u64 header)
 {
     const uint32_t steps = (uint32_t)(header >> 34) & 63, start = (uint32_t)(header >> 40) & 63;
+    const uint32_t rules = (uint32_t)(header >> 46) & ((1u << FD_RULES) - 1);
     r->told &= ~(uint32_t)FD_TOLD_COPY; // (Its word has the copies before it.)
-    if (!(header >> 32 & 1)) { r->steps = 0; r->told = (r->told & ~1u) | FD_TOLD_NOT; return; }
-    if (!(r->told & (FD_TOLD_ALL | FD_TOLD_NOT))) { r->told |= FD_TOLD_ALL; r->steps = steps; }
-    else r->steps &= steps;
+    if (!(header >> 32 & 1)) { r->steps = r->rules = 0; r->told = (r->told & ~1u) | FD_TOLD_NOT; return; }
+    if (!(r->told & (FD_TOLD_ALL | FD_TOLD_NOT))) { r->told |= FD_TOLD_ALL; r->steps = steps; r->rules = rules; }
+    else { r->steps &= steps; r->rules &= rules; }
     r->start |= start;
     if (header >> 33 & 1) r->told |= FD_TOLD_CLEARS;
 }
@@ -9590,6 +9604,39 @@ static void fd_causes(int n, double now, double all)
         }
         pass_since = 0;
     }
+}
+// After `fd_causes`: the schedule by each rule, and the title compute encoders behind a pass that it lets go.
+static int fd_rule_goes(const struct fd_enc *e, int k) { return (e->rules >> k & 1) && (!(e->told & FD_TOLD_COPY) || (FD_RULE_COPY >> k & 1)); }
+static void fd_rules(int n, double now)
+{
+    fr.cbs++; fr.now += now;
+    for (int k = 0; k < FD_RULES; k++) {
+        for (int i = 0; i < n; i++) fd_e[i].let = fd_rule_goes(&fd_e[i], k);
+        fr.rule[k] += fd_walk(n, 3, 0);
+    }
+    for (int i = 0, pass_since = 0; i < n; i++) {
+        const struct fd_enc *e = &fd_e[i];
+        if (e->there && e->kind == 0 && e->title && pass_since) {
+            fr.before_n++; fr.before_ms += e->d1;
+            for (int k = 0; k < FD_RULES; k++) if (fd_rule_goes(e, k)) { fr.n[k]++; fr.ms[k] += e->d1; }
+        }
+        if (e->kind == 1) pass_since = 1; else if (e->there) pass_since = 0;
+    }
+}
+static void fd_rules_say(double f)
+{
+    char by[1800]; int m = 0;
+    for (int k = 0; k < FD_RULES; k++) {
+        m += snprintf(by + m, sizeof by - (size_t)m, "%s%d %s: %.3f (encoders %.1f, %.3f ms)", k ? "; " : "", k, FD_RULE[k], (fr.now - fr.rule[k]) / f, (double)fr.n[k] / f, fr.ms[k] / f);
+        if (m >= (int)sizeof by) m = (int)sizeof by - 1;
+    }
+    fprintf(stderr, "victory_metal: barrier journal (VICTORY_METAL_FENCE_DEPS=causes, 5 s; log only, nothing is let go; by the model of \"fence deps\"): ms a "
+            "frame the command buffers' spans (as now %.3f) would be shorter if title compute did not wait for the shading before it where the title's "
+            "own barriers let it, by rule (in brackets the encoders behind a pass that go, and their own time; of %.1f, %.3f ms): %s. The boundary of two "
+            "ExecuteCommandLists alone holds %.3f of what the legal rule lets go past it, and %.3f of everything but a wait. The waits across command "
+            "buffers are in none; command buffers %llu\n",
+            fr.now / f, (double)fr.before_n / f, fr.before_ms / f, by, (fr.rule[0] - fr.rule[2]) / f, (fr.rule[8] - fr.rule[9]) / f, fr.cbs);
+    memset(&fr, 0, sizeof fr);
 }
 // The line, every 5 s, after "fence deps": `f` presents.
 static void fd_causes_say(double f)
@@ -9664,7 +9711,7 @@ static void fd_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q
         e->kind = (int)rec[i].kind;
         e->title = rec[i].kind == 0 && rec[i].cause == ENC_TITLE;
         e->prep = rec[i].kind == 0 && (rec[i].cause == ENC_PASS_PREP || rec[i].cause == ENC_MESH_PULL);
-        e->told = rec[i].told; e->steps = rec[i].steps; e->start = rec[i].start;
+        e->told = rec[i].told; e->steps = rec[i].steps; e->start = rec[i].start; e->rules = rec[i].rules;
         const int whole = FD_OK(a) && FD_OK(b) && b >= a;
         if (e->kind != 1) {
             if (whole) { e->there = 1; e->s0 = FD_MS(a); e->d1 = FD_MS(b) - e->s0; }
@@ -9691,7 +9738,7 @@ static void fd_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q
     fd.under[0] += fd_under(n);
     fd.span[3] += fd_walk(n, 2, 0);
     fd.under[1] += fd_under(n);
-    if (fd_on() == 2) fd_causes(n, now, all);
+    if (fd_on() == 2) { fd_causes(n, now, all); fd_rules(n, now); }
 }
 // The line, every 5 s (before `bp_say`, which takes the window's presents when VICTORY_METAL_GPU_BY_PASS is on).
 static void fd_say(void)
@@ -9713,7 +9760,7 @@ static void fd_say(void)
             (double)fd.rel_n / f, fd.rel_ms / f, (double)fd.d2_n / f, fd.under[0] / f, fd.under[1] / f, fd.early_n, fd.early_ms / f,
             (double)fd.edge / f);
     memset(&fd, 0, sizeof fd);
-    if (fd_on() == 2) fd_causes_say(f);
+    if (fd_on() == 2) { fd_causes_say(f); fd_rules_say(f); }
 }
 static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
 {
