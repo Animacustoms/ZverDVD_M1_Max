@@ -3546,26 +3546,36 @@ fn fg_frame(m: &Metal, pq: bool, flags: u64, a: &[u32], b: &[u32], ui: Option<&[
 /// The same of `w` x `h`, shown in a window of `scale` times that each way.
 #[allow(clippy::too_many_arguments)]
 fn fg_frame_of(m: &Metal, [w, h, scale]: [usize; 3], pq: bool, flags: u64, a: &[u32], b: &[u32], ui: Option<&[u32]>, motion: [f32; 2]) -> FgFrame {
-    let (n, window) = (w * h, w * h * scale * scale);
+    let asked = bridge::FgFrameTestArgs { scale: scale as u64, flags, mx: motion[0], my: motion[1], ..Default::default() };
+    fg_frame_asked(m, [w, h], w * h * scale * scale, pq, a, b, ui, asked)
+}
+
+/// A still scene of `w` x `h` in a window of `tw` x `th`, as with
+/// `VICTORY_PRESENT_FIT=1`, with the counter if `hud`.
+fn fg_frame_fitted(m: &Metal, size: [usize; 2], [tw, th]: [usize; 2], pq: bool, scene: &[u32], ui: Option<&[u32]>, hud: bool) -> FgFrame {
+    let asked = bridge::FgFrameTestArgs { tw: tw as u64, th: th as u64, hud: u64::from(hud), ..Default::default() };
+    fg_frame_asked(m, size, tw * th, pq, scene, scene, ui, asked)
+}
+
+/// `window`: how many pixels the window has by what is asked.
+#[allow(clippy::too_many_arguments)]
+fn fg_frame_asked(m: &Metal, [w, h]: [usize; 2], window: usize, pq: bool, a: &[u32], b: &[u32], ui: Option<&[u32]>, asked: bridge::FgFrameTestArgs) -> FgFrame {
+    let n = w * h;
     assert!(a.len() == n && b.len() == n && ui.is_none_or(|u| u.len() == n));
     let mut f = FgFrame { made: vec![0; n], shown: vec![0; window], shown_own: vec![0; window] };
     let mut args = bridge::FgFrameTestArgs {
         w: w as u64,
         h: h as u64,
-        scale: scale as u64,
         pq: u64::from(pq),
-        flags,
         a: a.as_ptr() as u64,
         b: b.as_ptr() as u64,
         ui: ui.map_or(0, |u| u.as_ptr() as u64),
         out: f.made.as_mut_ptr() as u64,
         shown: f.shown.as_mut_ptr() as u64,
         shown_own: f.shown_own.as_mut_ptr() as u64,
-        mx: motion[0],
-        my: motion[1],
-        ..Default::default()
+        ..asked
     };
-    // SAFETY: the entry's struct; the pictures are of the size it names and outlive the call.
+    // SAFETY: the entry's struct; the pictures and the window are of the sizes it names and outlive the call.
     unsafe { m.bridge.call(Call::FgFrameTest, &mut args) };
     assert_eq!(args.ok, 2, "0: the passes did not build; 1: nothing was generated");
     f
@@ -3688,6 +3698,75 @@ fn a_picture_in_pq_is_shown_in_the_screens_pixels_the_made_one_as_the_titles() {
     if std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_none() {
         let white = f.shown[2 * W * 900 + 2 * (12 * 128 + 64)];
         assert!([0, 10, 20].iter().all(|k| (593..=595).contains(&(white >> k & 1023))), "the interface's white is {white:#x}");
+    }
+}
+
+/// mac (`VICTORY_PRESENT_FIT=1`): an output of 1664x936 in windows of other
+/// shapes keeps its own, in the middle, and everything beside it is black, on
+/// a PQ layer and an SDR one; the generator's picture, the title's own, the
+/// interface and the counter all go to the same place. A window of its shape,
+/// or cut to whole points of it, has no bars and is drawn as without the
+/// switch.
+#[test]
+fn a_picture_keeps_its_shape_in_a_window_of_another() {
+    let Some(m) = bridge("a_picture_keeps_its_shape_in_a_window_of_another") else { return };
+    const W: usize = 1664;
+    const H: usize = 936;
+    // Fields of one colour, 16 pixels a side; none is black.
+    let mut noise = fg_noise(0x2545_f491);
+    let fields: Vec<u32> = (0..(W / 16) * H.div_ceil(16)).map(|_| noise() | 0xc010_0401).collect();
+    let scene: Vec<u32> = (0..W * H).map(|i| fields[i / W / 16 * (W / 16) + i % W / 16]).collect();
+    let white = vec![0xffff_ffff_u32; W * H];
+    // The window, and the picture's place in it: left, top, width, height.
+    let windows = [
+        ([3456, 2234], [0, 145, 3456, 1944]), // the owner's screen, all of it
+        ([3456, 2168], [0, 112, 3456, 1944]), // full screen there, below the camera
+        ([3456, 2160], [0, 108, 3456, 1944]),
+        ([1728, 1117], [0, 72, 1728, 972]),
+        ([2560, 1080], [320, 0, 1920, 1080]),
+        ([1664, 1040], [0, 52, 1664, 936]), // a pixel for a pixel, with bars
+        ([3328, 1872], [0, 0, 3328, 1872]),
+        ([1720, 967], [0, 0, 1720, 967]), // the window fitted to the screen, cut to whole points
+        ([W, H], [0, 0, W, H]),
+    ];
+    for (window @ [tw, th], [left, top, w, h]) in windows {
+        for pq in [true, false] {
+            let colour = if pq { 0x3fff_ffff } else { 0x00ff_ffff };
+            let inside = |i: usize| (left..left + w).contains(&(i % tw)) && (top..top + h).contains(&(i / tw));
+            // A white interface over all of the picture: its place to the pixel.
+            let f = fg_frame_fitted(&m, [W, H], window, pq, &scene, Some(&white), false);
+            let lit = f.shown[(top + h / 2) * tw + left + w / 2] & colour;
+            assert_ne!(lit, 0, "{window:?}");
+            let wrong = |got: &[u32]| (0..tw * th).filter(|&i| got[i] & colour != if inside(i) { lit } else { 0 }).count();
+            assert_eq!((wrong(&f.shown), wrong(&f.shown_own)), (0, 0), "{window:?}, pq {pq}: pixels not of the place, or not black beside it");
+            // The scene: each field where it belongs, by its middle (the filter has nothing to change there).
+            let f = fg_frame_fitted(&m, [W, H], window, pq, &scene, None, false);
+            assert_eq!(f.shown, f.shown_own, "{window:?}, pq {pq}: the made picture and the title's own");
+            let mut points = 0;
+            for i in (0..tw * th).filter(|&i| inside(i)) {
+                let (x, y) = (((i % tw - left) * 2 + 1) * W / (2 * w), ((i / tw - top) * 2 + 1) * H / (2 * h));
+                if !(4..12).contains(&(x % 16)) || !(4..12).contains(&(y % 16)) {
+                    continue;
+                }
+                let own = scene[y * W + x];
+                let want = if pq { fg_as_shown(own) } else { (own & 0xff) << 16 | own & 0xff00 | own >> 16 & 0xff };
+                assert_eq!((f.shown[i] ^ want) & colour, 0, "{window:?}, pq {pq}: at {}, {}", i % tw, i / tw);
+                points += 1;
+            }
+            assert!(points > w * h / 8, "{points}");
+            if [tw, th] == [2 * W, 2 * H] {
+                // No bars: the same bits as without the switch.
+                let plain = fg_frame_of(&m, [W, H, 2], pq, 0, &scene, &scene, None, [0.0, 0.0]);
+                assert!(plain.shown == f.shown && plain.shown_own == f.shown_own, "pq {pq}");
+            }
+            // The counter: on the picture's corner, over both alike, and not in the bars.
+            let hud = fg_frame_fitted(&m, [W, H], window, pq, &scene, None, true);
+            assert_eq!(hud.shown, hud.shown_own, "{window:?}, pq {pq}: the counter");
+            let changed: Vec<usize> = (0..tw * th).filter(|&i| hud.shown[i] != f.shown[i]).collect();
+            assert!(changed.len() > 500, "{window:?}: the counter is not there ({} pixels)", changed.len());
+            let corner = |i: usize| (left..left + w / 3).contains(&(i % tw)) && (top..top + h / 10).contains(&(i / tw));
+            assert!(changed.iter().all(|&i| corner(i)), "{window:?}, pq {pq}: the counter is out of its corner");
+        }
     }
 }
 
