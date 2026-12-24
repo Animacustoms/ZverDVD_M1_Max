@@ -110,7 +110,12 @@ struct Times {
 /// (Behind the slots: they are where they were, for a helper of an older
 /// build too, which leaves the times 0.)
 const TIMES_AT: usize = size_of::<Header>() + SLOTS * size_of::<Slot>();
-const TABLE: usize = TIMES_AT + SLOTS * size_of::<Times>();
+/// Behind the times, by slot: which post of its client's the job is, from 1
+/// (0: not said, by a client of an older build). The helper takes the oldest
+/// job first; by the slots' own order a job in a high one waited for as long
+/// as new ones kept coming into the lower ones.
+const ORDER_AT: usize = TIMES_AT + SLOTS * size_of::<Times>();
+const TABLE: usize = ORDER_AT + SLOTS * size_of::<AtomicU64>();
 /// The area starts on a page (16 KiB on Apple silicon).
 const AREA_AT: usize = TABLE.next_multiple_of(16 << 10);
 const _: () = assert!(AREA_AT == 32 << 10, "the area moved: a helper of an older build would write beside it");
@@ -179,6 +184,26 @@ impl Shared {
         assert!(n < SLOTS);
         // SAFETY: `SLOTS` pairs of times follow the slots (zero bytes are valid ones).
         unsafe { &*self.at.add(TIMES_AT).cast::<Times>().add(n) }
+    }
+
+    /// Which post of the client's slot `n`'s job is ([`ORDER_AT`]).
+    fn order(&self, n: usize) -> &AtomicU64 {
+        assert!(n < SLOTS);
+        // SAFETY: `SLOTS` numbers follow the times (zero bytes are valid ones).
+        unsafe { &*self.at.add(ORDER_AT).cast::<AtomicU64>().add(n) }
+    }
+
+    /// The helper's: takes the oldest job posted, if there is one.
+    #[cfg(unix)]
+    fn take(&self) -> Option<usize> {
+        loop {
+            let posted = |&n: &usize| self.slot(n).state.load(SeqCst) == POSTED;
+            let oldest = (0..SLOTS).filter(posted).min_by_key(|&n| self.order(n).load(SeqCst))?;
+            // (Taken by another thread since, or withdrawn: the next oldest.)
+            if self.slot(oldest).state.compare_exchange(POSTED, TAKEN, SeqCst, SeqCst).is_ok() {
+                return Some(oldest);
+            }
+        }
     }
 
     /// `len` bytes of the area from `at`, if they lie in it.
@@ -333,6 +358,8 @@ pub struct Client {
     /// By caller: the jobs of its let go after the helper ended them.
     settled: Vec<AtomicU64>,
     callers: AtomicU32,
+    /// Jobs posted, in all ([`ORDER_AT`]).
+    posts: AtomicU64,
     gone: Arc<AtomicBool>,
     native: Arc<AtomicBool>,
     /// Jobs given up and still the helper's, the oldest first, and when each was given up.
@@ -481,6 +508,7 @@ impl Client {
             turns,
             settled: (0..CALLERS).map(|_| AtomicU64::new(0)).collect(),
             callers: AtomicU32::new(0),
+            posts: AtomicU64::new(0),
             gone,
             native,
             abandoned: Mutex::new(Vec::new()),
@@ -562,6 +590,7 @@ impl Client {
         let times = self.shared.times(slot);
         times.taken.store(0, SeqCst);
         times.ended.store(0, SeqCst);
+        self.shared.order(slot).store(self.posts.fetch_add(1, SeqCst) + 1, SeqCst);
         s.state.store(POSTED, SeqCst);
         // (The helper's thread counts itself idle before its last look at
         // the slots: either it sees this job, or this sees it idle.)
@@ -748,7 +777,7 @@ pub fn serve(shared: &Path, threads: usize, mut messages: impl Read, replies: im
             let mut source = Vec::new();
             let mut tables: Option<Result<Tables, &'static str>> = None;
             let header = shared.header();
-            let take = || (0..SLOTS).find(|&n| shared.slot(n).state.compare_exchange(POSTED, TAKEN, SeqCst, SeqCst).is_ok());
+            let take = || shared.take();
             loop {
                 let slot = match take() {
                     Some(slot) => slot,
