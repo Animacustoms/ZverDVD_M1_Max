@@ -1571,6 +1571,15 @@ fn a_heap_samplers_lod_bias_by_the_converters_flags() {
             plain.copy_from_slice(&levels);
         }
     }
+    // A bias of the program's own (`crate::road_normals`) reaches the sample whatever the flags are.
+    for bias in [1.0f32, 1.585, 2.0] {
+        let level = shot(5, 3, 2, [SCALE, 2.0, bias])[0];
+        println!("  SampleBias({bias}) the level sampled with the entry's bias 0: {level:.3}");
+        // (With 0x100 every sample is of level 0.)
+        if plain[0] > 1.0 {
+            assert!((level - 2.0 - bias).abs() < 0.05, "SampleBias({bias}) is level {level}");
+        }
+    }
     let reaches = (plain[1] - plain[0]).abs() > 0.5 && (plain[2] - plain[0]).abs() > 0.5;
     println!("  the heap entry's LOD bias {} a plain Sample", if reaches { "REACHES" } else { "does NOT reach" });
     // The whole texel of a plain sample: red the level, alpha 1 where a texel was read.
