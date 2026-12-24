@@ -240,6 +240,9 @@ pub(crate) struct Sent {
     segments: u32,
     /// Pieces after it that the submit worker joined to it.
     joined: u32,
+    /// The half of `VICTORY_METAL_AB=first_piece` the submit worker took it
+    /// in ([`super::first_piece::Taken::half`]; 0: no halves).
+    pub(crate) half: u32,
 }
 
 /// [`Sent`] of a command buffer, the `piece`th of what went at once, with
@@ -259,7 +262,7 @@ fn sent_in<'a>(now: Option<&Call>, piece: u32, calls: impl Iterator<Item = &'a C
             newest = Some(call);
         }
     }
-    Some(Sent { by: *now.or(newest)?, by_value: now.is_none(), held, piece, segments, joined: 0 })
+    Some(Sent { by: *now.or(newest)?, by_value: now.is_none(), held, piece, segments, joined: 0, half: 0 })
 }
 
 /// When uploads go to the submit worker by themselves, in the calling
@@ -288,7 +291,7 @@ impl Sent {
         let ours = self.by.ours.iter().rev().fold(0, |all, ns| all << 16 | ns.div_ceil(10_000).min(0xffff));
         let [others, owns, unknown] = self.by.lists.map(|n| u64::from(n.min(0xffff)));
         [
-            u64::from(self.by.number) | u64::from(self.by.kind) << 32 | u64::from(self.by_value) << 40,
+            u64::from(self.by.number) | u64::from(self.by.kind) << 32 | u64::from(self.by_value) << 40 | u64::from(self.half) << 41,
             ago(self.by.at),
             list.map_or(0, |l| u64::from(l.thread)),
             list.map_or(0, |l| ago(l.began)),
@@ -331,7 +334,7 @@ mod tests {
     fn a_command_buffer_is_of_the_call_that_let_it_go() {
         let base = Instant::now();
         let (first, second, third) = (call_at(base, 1, 0, None), call_at(base, 2, 10, None), call_at(base, 3, 20, None));
-        let own = Sent { by: third, by_value: false, held: None, piece: 0, segments: 1, joined: 0 };
+        let own = Sent { by: third, by_value: false, held: None, piece: 0, segments: 1, joined: 0, half: 0 };
         assert_eq!(sent_in(Some(&third), 0, [&third].into_iter()), Some(own));
         let mixed = Sent { held: Some(at(base, 1)), piece: 2, segments: 3, ..own };
         assert_eq!(sent_in(Some(&third), 2, [&second, &first, &third].into_iter()), Some(mixed));
@@ -355,10 +358,10 @@ mod tests {
         let base = Instant::now();
         let list = Written { thread: 77, began: at(base, 2), closed: at(base, 8), cpu_ns: 5_000_000, after: Some(base) };
         let ms = |n: u64| n * 1_000_000;
-        let sent = Sent { by: call_at(base, 5, 10, Some(list)), by_value: true, held: Some(at(base, 11)), piece: 1, segments: 48, joined: 3 };
-        let first = [5 | 1 << 40, ms(2), 77, ms(10), ms(4), ms(5), ms(1), 1 | 3 << 16 | 48 << 32];
+        let sent = Sent { by: call_at(base, 5, 10, Some(list)), by_value: true, held: Some(at(base, 11)), piece: 1, segments: 48, joined: 3, half: 2 };
+        let first = [5 | 1 << 40 | 2 << 41,ms(2), 77, ms(10), ms(4), ms(5), ms(1), 1 | 3 << 16 | 48 << 32];
         assert_eq!(sent.words(at(base, 12)), [&first[..], &[1, 0, 0, 7, 0, 0, 0, ms(12)]].concat()[..]);
-        let bare = Sent { by: call_at(base, 5, 10, None), by_value: false, held: None, piece: 0, segments: 1, joined: 0 };
+        let bare = Sent { by: call_at(base, 5, 10, None), by_value: false, held: None, piece: 0, segments: 1, joined: 0, half: 0 };
         assert_eq!(bare.words(at(base, 10)), [5, 1, 0, 0, 0, 0, 0, 1 << 32, 0, 0, 0, 7, 0, 0, 0, 0]);
         // With the thread's own last list, its call before and its time in ours: a Close of 10 us, a present
         // of 25, no Signal or Wait, and more in fence waits than there is room for.

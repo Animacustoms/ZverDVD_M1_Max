@@ -26,7 +26,11 @@
 //! 5 s a line says what it did.
 //!
 //! The GPU's present of a frame has no serial here: while it alone runs, the
-//! GPU counts as having nothing to run.
+//! GPU counts as having nothing to run. And the end of a command buffer is
+//! known here only once its completion handler has run, later than the GPU
+//! ended it: some pieces taken while it stood still are joined as if it were
+//! busy, and neither "taken with the GPU empty" nor "empty at the commit"
+//! has them. Both are more than the line says.
 
 use std::time::{Duration, Instant};
 
@@ -58,19 +62,17 @@ enum Count {
     /// Of these sent alone with a piece behind them that would have been
     /// joined: the command buffers the switch costs.
     Alone,
-    /// Pieces joined all the same, as a pass goes on.
+    /// Pieces joined all the same, as a pass goes on. (Passes parted by a cut
+    /// are the bridge's to count, "gpu holes by list": here it would be the
+    /// rule above looked at again.)
     Pass,
-    /// Cuts of the switch that parted a pass from one that goes on with it:
-    /// none, or the rule above is broken. (The bridge's own count of such cuts
-    /// has those of the pieces' sizes too.)
-    Torn,
     /// Taken while the GPU was busy, but it had run all of it once they were
     /// committed: what the switch does not see.
     Late,
     /// Of these the ones with others joined to them.
     LateJoined,
 }
-const COUNTS: usize = 7;
+const COUNTS: usize = 6;
 
 /// The submit worker's own state; nothing else touches it.
 pub(super) struct Worker {
@@ -78,8 +80,6 @@ pub(super) struct Worker {
     /// The serial of the last command buffer that was not uploads alone:
     /// uploads the GPU still runs are no work it would begin the piece after.
     last_work: u64,
-    /// The last pass of a piece the switch sent alone, until the next is sent.
-    cut_at: Option<Vec<u64>>,
     counts: [[u64; COUNTS]; 2],
     /// The last line's time, and the frame it was in.
     said: Option<(Instant, u64)>,
@@ -89,6 +89,7 @@ pub(super) struct Worker {
 pub(super) struct Taken {
     /// Half B, or the switch without halves.
     acts: bool,
+    half: u32,
     idle: bool,
     alone: bool,
     joined: bool,
@@ -124,42 +125,42 @@ impl Worker {
     }
 
     fn with(how: How) -> Worker {
-        Worker { how, last_work: 0, cut_at: None, counts: [[0; COUNTS]; 2], said: None }
+        Worker { how, last_work: 0, counts: [[0; COUNTS]; 2], said: None }
     }
 
     /// A piece is taken, with the GPU at serial `completed`; `None` without
     /// the switch.
     pub(super) fn take(&self, completed: u64) -> Option<Taken> {
-        self.take_in(|| crate::frame::half_b(crate::frame::current()), completed)
+        self.take_in(crate::frame::current, completed)
     }
 
-    fn take_in(&self, b: impl FnOnce() -> bool, completed: u64) -> Option<Taken> {
-        let acts = match self.how {
+    fn take_in(&self, frame: impl FnOnce() -> u64, completed: u64) -> Option<Taken> {
+        let (acts, half) = match self.how {
             How::Off => return None,
-            How::On => true,
-            How::Halves => b(),
+            How::On => (true, 0),
+            How::Halves => {
+                // (Read once: the half it acts by is the one it is counted to.)
+                let frame = frame();
+                let b = crate::frame::half_b(frame);
+                (b, if frame % crate::frame::HALF_FRAMES < crate::frame::TURN_FRAMES { 3 } else { 1 + u32::from(b) })
+            }
         };
-        Some(Taken { acts, idle: completed >= self.last_work, alone: false, joined: false, passes: 0 })
+        Some(Taken { acts, half, idle: completed >= self.last_work, alone: false, joined: false, passes: 0 })
     }
 
-    /// `words`, taken as `taken`, went as serial `serial` (`None`: it did
+    /// The piece taken as `taken` went as serial `serial` (`None`: it did
     /// not), and `completed` is the GPU's serial after that.
-    pub(super) fn sent(&mut self, taken: Option<Taken>, words: &[u64], serial: Option<u64>, completed: u64) {
+    pub(super) fn sent(&mut self, taken: Option<Taken>, serial: Option<u64>, completed: u64) {
         let before = self.last_work;
         self.last_work = before.max(serial.unwrap_or(0));
         let Some(taken) = taken else { return };
         let late = !taken.idle && completed >= before;
-        let torn = self.cut_at.take().is_some_and(|last| goes_on(&last, words));
-        if taken.alone {
-            self.cut_at = last_pass(words).map(<[u64]>::to_vec);
-        }
         let counts = &mut self.counts[usize::from(taken.acts)];
         for (what, n) in [
             (Count::Sent, 1),
             (Count::Idle, u64::from(taken.idle)),
             (Count::Alone, u64::from(taken.alone)),
             (Count::Pass, taken.passes),
-            (Count::Torn, u64::from(torn)),
             (Count::Late, u64::from(late)),
             (Count::LateJoined, u64::from(late && taken.joined)),
         ] {
@@ -189,19 +190,25 @@ impl Worker {
 fn text(counts: &[u64; COUNTS], frames: u64) -> String {
     let n = |what: Count| counts[what as usize] as f64 / frames.max(1) as f64;
     format!(
-        "{frames} frames, command buffers {:.2}, taken with the GPU empty {:.2}, of them sent alone (command buffers more) {:.2}, joined as a pass goes on {:.2}, \
-         passes parted by it {} in all (0 is right); taken with the GPU busy and it was empty at the commit {:.2}, with others joined {:.2}",
+        "{frames} frames, command buffers {:.2}, taken with the GPU empty {:.2}, of them sent alone (command buffers more) {:.2}, joined as a pass goes on {:.2}; \
+         taken with the GPU busy and it was empty at the commit {:.2}, with others joined {:.2}",
         n(Count::Sent),
         n(Count::Idle),
         n(Count::Alone),
         n(Count::Pass),
-        counts[Count::Torn as usize],
         n(Count::Late),
         n(Count::LateJoined),
     )
 }
 
 impl Taken {
+    /// The half it was taken in, for the pauses' line (`hole_lists`): 1 A, 2
+    /// B, 3 one of the first frames after a turn (either half, counted to
+    /// none there), 0 without halves.
+    pub(super) fn half(&self) -> u32 {
+        self.half
+    }
+
     /// Whether the piece, `words` so far, goes without `next`, which would
     /// be joined to it.
     pub(super) fn goes_alone(&mut self, words: &[u64], next: &[u64]) -> bool {
@@ -308,9 +315,11 @@ mod tests {
     fn the_switch_and_its_halves() {
         assert_eq!([how(false, Some("first_piece")), how(false, None)], [How::Off; 2]);
         assert_eq!([how(true, None), how(true, Some("title")), how(true, Some(" first_piece "))], [How::On, How::On, How::Halves]);
-        assert!(Worker::with(How::Off).take_in(|| true, 0).is_none());
-        let halves = Worker::with(How::Halves);
-        assert_eq!([false, true].map(|b| halves.take_in(|| b, 0).unwrap().acts), [false, true]);
+        let taken = |how, frame| Worker::with(how).take_in(|| frame, 0).map(|taken| (taken.acts, taken.half()));
+        assert_eq!([taken(How::Off, 70), taken(How::On, 5)], [None, Some((true, 0))]);
+        // The first three frames after a turn act as their half does and count to none.
+        let halves = [2, 3, 63, 64, 66, 67, 127, 128].map(|frame| taken(How::Halves, frame).unwrap());
+        assert_eq!(halves, [(false, 3), (false, 1), (false, 1), (true, 3), (true, 3), (true, 2), (true, 2), (false, 3)]);
     }
 
     /// Alone while the GPU has run all but uploads, joined while it is busy
@@ -320,22 +329,22 @@ mod tests {
         let copy = stream(|s| s.fill(9, 0, 16, 1));
         let (drawn, more) = (stream(|s| pass(s, 7, 1)), stream(|s| pass(s, 7, 0)));
         let mut w = Worker::with(How::On);
-        let mut first = w.take_in(|| false, 0).unwrap();
+        let mut first = w.take_in(|| 0, 0).unwrap();
         assert!(first.goes_alone(&copy, &copy));
-        w.sent(Some(first), &copy, Some(4), 0);
+        w.sent(Some(first), Some(4), 0);
         // Serial 4 runs: the next are joined. It ends before they are committed.
-        let mut next = w.take_in(|| false, 3).unwrap();
+        let mut next = w.take_in(|| 0, 3).unwrap();
         assert!(!next.goes_alone(&copy, &copy));
-        w.sent(Some(next), &copy, Some(6), 5);
+        w.sent(Some(next), Some(6), 5);
         // (7 were uploads alone, of which the worker is not told: with 6 done the GPU counts as empty.)
-        let mut pass_on = w.take_in(|| false, 6).unwrap();
+        let mut pass_on = w.take_in(|| 0, 6).unwrap();
         assert!(!pass_on.goes_alone(&drawn, &more));
         assert!(pass_on.goes_alone(&[&drawn[..], &more].concat(), &copy));
-        w.sent(Some(pass_on), &drawn, Some(8), 6);
-        // A cut that parts a pass is seen, whoever made it.
-        w.sent(w.take_in(|| false, 6), &more, Some(9), 6);
-        // Sent, taken idle, alone, a pass went on, torn, late, late with others joined.
-        assert_eq!(w.counts, [[0; COUNTS], [4, 2, 2, 1, 1, 1, 1]]);
+        w.sent(Some(pass_on), Some(8), 6);
+        let last = w.take_in(|| 0, 6);
+        w.sent(last, Some(9), 6);
+        // Sent, taken idle, alone, a pass went on, late, late with others joined.
+        assert_eq!(w.counts, [[0; COUNTS], [4, 2, 2, 1, 1, 1]]);
     }
 
     /// What a command buffer more costs, by hand: `the_cost_of_a_cut --

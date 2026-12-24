@@ -1124,8 +1124,8 @@ fn raise_priority() {
 }
 
 /// The submit worker's next job from `q`, which has one, with the jobs behind
-/// it that go into the same command buffer; for a batch what `take` says of
-/// it (`VICTORY_METAL_FIRST_PIECE=1`, else `None`).
+/// it that go into the same command buffer; and what `take` says of it
+/// (`VICTORY_METAL_FIRST_PIECE=1`, else `None`).
 fn next_job(
     q: &mut VecDeque<SubmitJob>,
     take: impl FnOnce() -> Option<super::first_piece::Taken>,
@@ -1150,11 +1150,18 @@ fn next_job(
         }
         other => other,
     };
-    let mut taken = None;
+    let mut taken = take();
+    // mac (`VICTORY_HOLE_LISTS=1` with the halves of `VICTORY_METAL_AB=first_piece`, log only): a pause that ends
+    // with it, or with uploads alone, is of this half.
+    if let Some(taken) = taken.as_ref().filter(|taken| taken.half() != 0)
+        && let SubmitJob::Batch { owed: Owed { since, .. }, .. } | SubmitJob::Uploads { since, .. } = &mut job
+        && let Some(sent) = &mut since.sent
+    {
+        sent.half = taken.half();
+    }
     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
         && !words.is_empty()
     {
-        taken = take();
         const MAX_MERGED_WORDS: usize = 56_000;
         while let Some(SubmitJob::Batch { words: next, .. }) = q.front()
             && !next.is_empty()
@@ -1236,7 +1243,7 @@ fn workers() {
                             continue;
                         }
                         let res = m.submit_words_since(&words, owed.since);
-                        first_piece.sent(taken, &words, res.as_ref().ok().copied(), m.completed());
+                        first_piece.sent(taken, res.ok(), m.completed());
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -1453,7 +1460,7 @@ mod tests {
                         if words.is_empty() {
                             continue;
                         }
-                        worker.sent(taken, &words, Some(serial + 1), serial.saturating_sub(behind));
+                        worker.sent(taken, Some(serial + 1), serial.saturating_sub(behind));
                         ends.push(s);
                         all.extend(words.into_iter().filter(|&w| w != super::super::Stream::BARRIER_WORD));
                     }
