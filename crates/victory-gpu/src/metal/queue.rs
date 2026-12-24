@@ -1123,6 +1123,69 @@ fn raise_priority() {
     }
 }
 
+/// The submit worker's next job from `q`, which has one, with the jobs behind
+/// it that go into the same command buffer; for a batch what `take` says of
+/// it (`VICTORY_METAL_FIRST_PIECE=1`, else `None`).
+fn next_job(
+    q: &mut VecDeque<SubmitJob>,
+    take: impl FnOnce() -> Option<super::first_piece::Taken>,
+) -> (SubmitJob, Option<super::first_piece::Taken>) {
+    let first = q.pop_front().unwrap();
+    // Coalesce an Uploads job with an immediately-following non-empty Batch,
+    // and coalesce back-to-back queued non-empty Batches up to 56k words so
+    // steady-state CB count stays low while an idle queue still commits immediately.
+    let mut job = match first {
+        SubmitJob::Uploads { seq: up_seq, mut stream, staging, since: _ }
+            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
+        {
+            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
+                unreachable!()
+            };
+            let up = stream.sealed();
+            let mut combined = Vec::with_capacity(up.len() + words.len());
+            combined.extend_from_slice(up);
+            combined.extend_from_slice(&words);
+            owed.staging.extend(staging);
+            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+        }
+        other => other,
+    };
+    let mut taken = None;
+    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
+        && !words.is_empty()
+    {
+        taken = take();
+        const MAX_MERGED_WORDS: usize = 56_000;
+        while let Some(SubmitJob::Batch { words: next, .. }) = q.front()
+            && !next.is_empty()
+            && words.len() + next.len() <= MAX_MERGED_WORDS
+        {
+            // mac (`VICTORY_METAL_FIRST_PIECE=1`): the GPU has nothing to run, and this piece goes at once.
+            if taken.as_mut().is_some_and(|taken| taken.goes_alone(words, next)) {
+                break;
+            }
+            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) = q.pop_front() else {
+                unreachable!()
+            };
+            *seq = (*seq).max(next_seq);
+            words.push(super::Stream::BARRIER_WORD);
+            words.extend_from_slice(&next_words);
+            keep_bytes.extend(next_keep);
+            owed.writes.extend(next_owed.writes);
+            owed.signals.extend(next_owed.signals);
+            owed.pending_ids.extend(next_owed.pending_ids);
+            owed.segments.extend(next_owed.segments);
+            owed.pins.extend_from(next_owed.pins);
+            owed.staging.extend(next_owed.staging);
+            // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it).
+            if let Some(sent) = &mut owed.since.sent {
+                sent.join(next_owed.since.sent);
+            }
+        }
+    }
+    (job, taken)
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1138,63 +1201,15 @@ fn workers() {
             // (Never waits for what it is itself to do.)
             let _pays = super::unpaid::Pays::begin();
             let Some(m) = super::metal() else { return };
+            // mac (`VICTORY_METAL_FIRST_PIECE=1`; nothing without it): which pieces go alone.
+            let mut first_piece = super::first_piece::Worker::new();
             loop {
-                let job = {
+                let (job, taken) = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
-                    let first = q.pop_front().unwrap();
-                    // Coalesce an Uploads job with an immediately-following non-empty Batch,
-                    // and coalesce back-to-back queued non-empty Batches up to 56k words so
-                    // steady-state CB count stays low while an idle queue still commits immediately.
-                    let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging, since: _ }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
-                        {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
-                                unreachable!()
-                            };
-                            let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + words.len());
-                            combined.extend_from_slice(up);
-                            combined.extend_from_slice(&words);
-                            owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
-                        }
-                        other => other,
-                    };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
-                        && !words.is_empty()
-                    {
-                        const MAX_MERGED_WORDS: usize = 56_000;
-                        while matches!(
-                            q.front(),
-                            Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
-                        ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
-                                q.pop_front()
-                            else {
-                                unreachable!()
-                            };
-                            *seq = (*seq).max(next_seq);
-                            words.push(super::Stream::BARRIER_WORD);
-                            words.extend_from_slice(&next_words);
-                            keep_bytes.extend(next_keep);
-                            owed.writes.extend(next_owed.writes);
-                            owed.signals.extend(next_owed.signals);
-                            owed.pending_ids.extend(next_owed.pending_ids);
-                            owed.segments.extend(next_owed.segments);
-                            owed.pins.extend_from(next_owed.pins);
-                            owed.staging.extend(next_owed.staging);
-                            // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it).
-                            if let Some(sent) = &mut owed.since.sent {
-                                sent.join(next_owed.since.sent);
-                            }
-                        }
-                    }
-                    job
+                    next_job(&mut q, || first_piece.take(m.completed()))
                 };
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
@@ -1221,6 +1236,7 @@ fn workers() {
                             continue;
                         }
                         let res = m.submit_words_since(&words, owed.since);
+                        first_piece.sent(taken, &words, res.as_ref().ok().copied(), m.completed());
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -1384,6 +1400,80 @@ mod tests {
     fn a_failed_submission_of_uploads_is_said_first_and_every_64th() {
         let said: Vec<u64> = (1..=200).filter(|&n| upload_failure_said(n)).collect();
         assert_eq!(said, [1, 64, 128, 192]);
+    }
+
+    /// `VICTORY_METAL_FIRST_PIECE=1`: whether the GPU has nothing to run when
+    /// the worker takes a job, or always something, the same commands go in
+    /// the same order, with the same marks and signals behind them; only the
+    /// command buffers' ends differ.
+    #[test]
+    fn a_piece_sent_alone_changes_no_command_and_no_order() {
+        use super::super::first_piece::Worker;
+        // What each piece does is told by its number; no barrier of its own.
+        let words = |n: u64, len: u64| {
+            let mut s = super::super::Stream::default();
+            (0..len).for_each(|k| s.fill(n, k, 16, 1));
+            s
+        };
+        let batch = |n: u64, len: u64| SubmitJob::Batch {
+            seq: n,
+            words: words(n, len).sealed().to_vec(),
+            keep_bytes: vec![vec![u128::from(n)]],
+            owed: Owed { pending_ids: vec![n], ..Default::default() },
+        };
+        let jobs = || {
+            let uploads = |n| SubmitJob::Uploads { seq: n, stream: words(n, 2), staging: Vec::new(), since: Since::default() };
+            // (Two of 6,000 fills of 5 words do not fit into one command buffer of 56,000.)
+            VecDeque::from([
+                uploads(1),
+                batch(2, 40),
+                batch(3, 3),
+                batch(4, 6000),
+                batch(5, 6000),
+                SubmitJob::Signal { fence: 9, value: 1, pending_id: 100 },
+                batch(6, 1),
+                uploads(7),
+                batch(8, 2),
+                batch(9, 0),
+                batch(10, 5),
+                batch(11, 5),
+            ])
+        };
+        // The jobs as sent, with the GPU `behind` serials back: the commands in order, the ids, the command buffers.
+        let sent = |mut worker: Worker, behind: u64| {
+            let (mut q, mut all, mut ids, mut ends, mut seq) = (jobs(), Vec::new(), Vec::new(), Vec::new(), 0);
+            while !q.is_empty() {
+                let serial = ends.len() as u64;
+                let (job, taken) = next_job(&mut q, || worker.take(serial.saturating_sub(behind)));
+                match job {
+                    SubmitJob::Batch { seq: s, words, keep_bytes, owed } => {
+                        assert!(s > seq, "{s} after {seq}");
+                        assert_eq!(keep_bytes.len(), owed.pending_ids.len());
+                        (seq, ids) = (s, [ids, owed.pending_ids].concat());
+                        if words.is_empty() {
+                            continue;
+                        }
+                        worker.sent(taken, &words, Some(serial + 1), serial.saturating_sub(behind));
+                        ends.push(s);
+                        all.extend(words.into_iter().filter(|&w| w != super::super::Stream::BARRIER_WORD));
+                    }
+                    SubmitJob::Uploads { mut stream, .. } => all.extend_from_slice(stream.sealed()),
+                    SubmitJob::Signal { pending_id, .. } => ids.push(pending_id),
+                    _ => unreachable!(),
+                }
+            }
+            (all, ids, ends)
+        };
+        let without = sent(Worker::off(), 0);
+        assert_eq!(without.1, [2, 3, 4, 5, 100, 6, 8, 9, 10, 11]);
+        assert_eq!(without.2, [4, 5, 6, 8, 11], "the command buffers, by their last pieces");
+        // With work before it always unfinished the switch does nothing but for the very first.
+        let busy = sent(Worker::on(), 100);
+        assert_eq!((&busy.0, &busy.1), (&without.0, &without.1));
+        assert_eq!(busy.2, [2, 4, 5, 6, 8, 11]);
+        let idle = sent(Worker::on(), 0);
+        assert_eq!((&idle.0, &idle.1), (&without.0, &without.1));
+        assert_eq!(idle.2, [2, 3, 4, 5, 6, 8, 10, 11]);
     }
 
     #[test]

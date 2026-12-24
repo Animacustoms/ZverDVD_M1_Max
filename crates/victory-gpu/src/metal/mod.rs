@@ -10,6 +10,7 @@
 pub(crate) mod bridge;
 pub(crate) mod buffer_sources;
 pub(crate) mod discards;
+mod first_piece;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod frame_thread;
