@@ -2246,6 +2246,46 @@ fn recorded([tag, i, generation]: [u32; 3]) -> (SlotResource, Option<Arc<crate::
     (resource, texture)
 }
 
+/// mac (`VICTORY_ATOMIC_TEXTURES`, log only): the texture a title descriptor
+/// record names, from the record alone as [`recorded`] reads it: whether the
+/// view is an unordered one, and the texture as the counter says it, with the
+/// title memory it lies at.
+pub(crate) fn texture_viewed([tag, i, generation]: [u32; 3]) -> Result<(bool, crate::list::atomic_textures::Texture, usize), &'static str> {
+    if tag != VIEW_TAG || (i, generation) == (0, 0) {
+        return Err("an empty slot");
+    }
+    let view = view_at(i, generation).ok_or("a record no longer current")?;
+    let resource = match named(&view) {
+        SlotResource::Texture(resource) => resource,
+        SlotResource::Buffer(..) => return Err("a buffer"),
+        SlotResource::Null => return Err("a null view"),
+        SlotResource::Unknown => return Err("its resource is not known"),
+    };
+    let (unordered, format) = match &*view {
+        View::Shader(_, desc) => (false, desc.map_or(0, |d| d[0])),
+        View::Unordered(_, _, desc) => (true, desc.map_or(0, |d| d[0])),
+        View::Placed(unordered, _, desc) => (*unordered, desc[0]),
+        _ => return Err("not a texture's view"),
+    };
+    let (memory, desc, _) = crate::resource::texture_memory_keyed(resource as usize as This).ok_or("its resource is no texture")?;
+    let made = crate::metal::texture::known(resource as usize as This);
+    let bytes = crate::resource::element(if format != 0 { format } else { desc.format }).map_or(0, |(bytes, _)| bytes);
+    Ok((
+        unordered,
+        crate::list::atomic_textures::Texture {
+            bits: bytes * 8,
+            title: desc.format,
+            view: format,
+            metal: made.as_ref().map_or(0, |t| t.format),
+            size: [desc.width, u64::from(desc.height), u64::from(desc.depth_or_array_size)],
+            levels: crate::resource::mip_count(&desc),
+            pool: made.as_ref().is_some_and(|t| t.in_pool()),
+            resource,
+        },
+        memory as usize,
+    ))
+}
+
 /// [`recorded`] of the record's view.
 fn named(view: &View) -> SlotResource {
     let memory = |at: u64, len: u64| match crate::metal::memory::peek(at) {

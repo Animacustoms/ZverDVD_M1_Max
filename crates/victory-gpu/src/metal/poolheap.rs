@@ -445,6 +445,30 @@ pub(crate) fn place(memory: usize, args: &TextureArgs) -> Option<(Arc<PoolHeap>,
     Some((layout.heap.clone(), place.offset, placement))
 }
 
+/// mac (`VICTORY_ATOMIC_TEXTURES`, log only): the members that lie in the
+/// three times its size after the end of the one laid out for `memory`: how
+/// far each begins after that end (0: over it), its Metal format, width and
+/// height, the nearest first. `None`: the pool's layout has none there.
+pub(crate) fn behind(memory: usize) -> Option<Vec<(u64, u64, u64, u64)>> {
+    let range = range_of(memory)?;
+    let placement = placements();
+    let g = state();
+    let layout = g.as_ref()?.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    behind_in(&layout.places, memory)
+}
+
+fn behind_in(places: &HashMap<usize, Place>, memory: usize) -> Option<Vec<(u64, u64, u64, u64)>> {
+    let it = places.get(&memory)?;
+    let end = it.offset + it.size;
+    let mut after: Vec<_> = places
+        .iter()
+        .filter(|&(&at, p)| at != memory && p.offset < end + 3 * it.size && p.offset + p.size > end)
+        .map(|(_, p)| (p.offset.saturating_sub(end), p.shape[1], p.shape[2], p.shape[3]))
+        .collect();
+    after.sort_unstable();
+    Some(after)
+}
+
 /// A placement Metal refused: the caller made the texture on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
@@ -702,6 +726,16 @@ mod tests {
     use super::*;
 
     // (The packing's and the sharing's tests are winmac's.)
+
+    #[test]
+    fn what_lies_behind_a_member_is_said_nearest_first() {
+        let place = |offset, size, format| Place { offset, size, shape: [2, format, 320, 180, 1, 1, 1, 1] };
+        // 1 ends at 200; 2 lies over its end, 3 begins 100 after it, 4 past three times its size, 5 before it.
+        let places = HashMap::from([(1, place(100, 100, 13)), (2, place(150, 100, 10)), (3, place(300, 50, 53)), (4, place(500, 50, 20)), (5, place(0, 200, 25))]);
+        assert_eq!(behind_in(&places, 1), Some(vec![(0, 10, 320, 180), (100, 53, 320, 180)]));
+        assert_eq!(behind_in(&places, 4), Some(Vec::new()));
+        assert_eq!(behind_in(&places, 9), None);
+    }
 
     #[test]
     fn only_sharers_of_a_page_overlap_and_the_largest_goes_first() {

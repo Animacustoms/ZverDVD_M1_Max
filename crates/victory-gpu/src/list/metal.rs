@@ -1740,6 +1740,14 @@ impl Recording {
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
     ) -> bool {
+        // mac (`VICTORY_ATOMIC_TEXTURES`, log only; one load without it): the textures the program does atomic
+        // operations in, whichever way its arguments are made.
+        if super::atomic_textures::sampled()
+            && let Some((hash, uses)) = super::atomic_textures::uses_of(p.stages[stage].0.hash.as_str())
+        {
+            let found = self.atomic_textures(p, stage, compute, uses);
+            super::atomic_textures::seen(hash, found);
+        }
         // mac (`VICTORY_ARGS_PLAN`, [`plan`]): the list's way, taken at its start.
         if self.plan_now == plan::Now::Plan
             && let Some(ok) = self.arguments_by_plan(p, stage, compute, out, arg_fixes, true)
@@ -1774,6 +1782,45 @@ impl Recording {
             assert_eq!((ok, &*out, format!("{arg_fixes:?}")), (plain_ok, &plain, format!("{plain_fixes:?}")), "VICTORY_ARGS_LEAN: a call's arguments differ");
         }
         ok
+    }
+
+    /// mac (`VICTORY_ATOMIC_TEXTURES`, log only): what the slots of `uses`
+    /// name for stage `stage` of `p` now, by the title's descriptor records
+    /// (nothing is made), with the title memory each texture lies at; or why
+    /// one was not worked out.
+    #[allow(clippy::type_complexity)]
+    fn atomic_textures(
+        &mut self,
+        p: &crate::pipeline::metal::MetalPipeline,
+        stage: usize,
+        compute: bool,
+        uses: &[super::atomic_textures::Use],
+    ) -> Vec<(&'static str, Result<(super::atomic_textures::Texture, usize), &'static str>)> {
+        let Some(translated) = p.stages[stage].0.translated() else { return Vec::new() };
+        let mut one = |u: &super::atomic_textures::Use| {
+            let data = translated.host.user_data.iter().find(|d| d.index == u.word).ok_or("its user data word is not the program's")?;
+            if data.root == RootType::Descriptor {
+                return Err("its user data word is a root view's");
+            }
+            let base = self.user_value(compute, data.slot, data.root, data.dword).ok_or("its user data word is not set")?;
+            // (As the program works it out, clamped as it clamps it.)
+            let index = (base.wrapping_add(u.offset) >> 5).min(victory_shader::emit::HEAP_VIEWS - 1);
+            let (start, end, step, _) = self.heap_spans[0].ok_or("no view heap is bound")?;
+            let at = start + u64::from(index) * step;
+            if at >= end {
+                return Err("past the heap");
+            }
+            let mut words = [[0u8; 4]; 3];
+            if !crate::host::read_into(at as *const u8, words.as_flattened_mut()) {
+                return Err("its record is not readable");
+            }
+            let (unordered, texture, memory) = crate::descriptor::metal::texture_viewed(words.map(u32::from_le_bytes))?;
+            if !unordered && u.op != super::atomic_textures::READ {
+                return Err("not an unordered view");
+            }
+            Ok((texture, memory))
+        };
+        uses.iter().map(|u| (u.op, one(u))).collect()
     }
 
     /// [`Recording::arguments_into`], the plain way or `lean` (`VICTORY_ARGS_LEAN`, `crate::args_lean`).
@@ -6398,6 +6445,98 @@ mod tests {
         for b in buffers {
             crate::metal::memory::unwrap(buffer_bytes(b).unwrap().0 as usize, 0);
         }
+    }
+
+    /// mac (`VICTORY_ATOMIC_TEXTURES`): the texture a program does atomic
+    /// operations in is the one the title's record of its slot names when the
+    /// arguments are made, by its format and size; a slot that names none is
+    /// said, not left out; and nothing is made for it.
+    #[test]
+    fn the_textures_of_atomic_operations_are_said_by_their_records() {
+        use super::super::atomic_textures::{READ, Use};
+        use victory_shader::emit::{HostShader, UserData};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "the_textures_of_atomic_operations_are_said_by_their_records";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const STEP: u64 = 32;
+        const R8_UINT: u32 = 62;
+        const R32_UINT: u32 = 42;
+        // SAFETY: a fresh allocation of ours, zeros; kept for the run, as the twin that reads it.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(records, 0);
+        let twin: &'static crate::descriptor::metal::MetalHeap = Box::leak(Box::new(crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap")));
+        // Its user data word 9 is the third dword of the constants at the title's parameter 0.
+        let host = HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![UserData { index: 9, slot: 0, root: RootType::Constants, dword: 2 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: true,
+            heap_writes: true,
+            uav_writes: true,
+            view_marks: false,
+            host_reads: Default::default(),
+            heap_uses: Default::default(),
+        };
+        let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+        let shader = crate::pipeline::Shader::for_test("compute", crate::pipeline::Translated { host, used: Vec::new(), format: false, tables: Default::default() });
+        let p = crate::pipeline::metal::MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: 0,
+            threads: [1; 3],
+            depth: 0,
+            wire: None,
+            raster: Default::default(),
+            layout,
+            stages: vec![(shader, Visibility::All)],
+            plans: plan::unplanned(1),
+            geometry: None,
+            rect_vertex: None,
+            barrier_after: false,
+            light_tiles: false,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![0],
+        };
+        let mut r = Recording::default();
+        r.heap_spans[0] = Some((records, records + 8 * STEP, STEP, twin));
+        // The slots' base is slot 1's byte offset.
+        r.roots[1] = vec![Root::Constants(vec![0, 0, STEP as u32])];
+        let place = |slot: u32| records + u64::from(slot) * STEP;
+        let (title, none) = (std::ptr::null(), std::ptr::null());
+        let mask = crate::resource::test_texture_written(320, 180, R8_UINT);
+        let words = crate::resource::test_texture_written(320, 720, R32_UINT);
+        crate::descriptor::create_uav(title, words, none, std::ptr::null(), place(2));
+        crate::descriptor::create_srv(title, mask, std::ptr::null(), place(3));
+        let at = |offset, op| Use { word: 9, offset, op };
+        // Slot 2 first names the wide texture, then the mask: as the title's records say when they are asked.
+        let first = r.atomic_textures(&p, 0, true, &[at(32, "or")]);
+        let (found, _) = first[0].1.clone().expect("a texture");
+        assert_eq!((found.bits, found.title, found.size), (32, R32_UINT, [320, 720, 1]), "{name}");
+        crate::descriptor::create_uav(title, mask, none, std::ptr::null(), place(2));
+        let uses = [at(32, "or"), at(64, READ), at(64, "or"), at(96, "or"), at(1 << 20, "or"), Use { word: 8, offset: 0, op: "or" }];
+        let said = r.atomic_textures(&p, 0, true, &uses);
+        for k in 0..2 {
+            let (found, memory) = said[k].1.clone().expect("a texture");
+            assert_eq!((found.bits, found.title, found.size, found.levels, found.pool, found.resource), (8, R8_UINT, [320, 180, 1], 1, false, mask as usize as u64), "{name}: {k}");
+            assert_ne!(memory, 0, "{name}");
+        }
+        let why: Vec<_> = said[2..].iter().map(|(_, found)| found.clone().unwrap_err()).collect();
+        assert_eq!(why, ["not an unordered view", "an empty slot", "past the heap", "its user data word is not the program's"], "{name}");
+        // Only read: our slots are as they were.
+        assert!(twin.needs_mirror(2, place(2)) && twin.needs_mirror(3, place(3)), "{name}: the instrument made a slot");
     }
 
     #[test]
