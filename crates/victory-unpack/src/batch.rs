@@ -17,10 +17,14 @@
 //! [`crate::SOURCE_MOST`] before it is used. The helper ends when its input
 //! ends.
 //!
-//! A caller that waits longer than it may, or a helper that is gone, ends
-//! the exchange for good: the helper is killed, and every job not taken yet
-//! is the caller's to unpack by itself ([`Taken::Lost`]). What the helper
-//! wrote late stays in the shared area, which nobody reads then.
+//! A caller need not wait for a job that is late: it takes back one the
+//! helper has not begun ([`Client::withdraw`]), or gives up one it is at
+//! ([`Client::abandon`]), whose place nobody gets before the helper has
+//! ended it. A helper that is gone, or is ended ([`Client::kill`]), ends
+//! this exchange for good: every job not taken yet is the caller's to unpack
+//! by itself ([`Taken::Lost`]), and what the helper still writes stays in a
+//! shared area nobody reads. The next helper has an exchange and an area of
+//! its own ([`crate::keeper`]).
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
@@ -642,6 +646,35 @@ impl Client {
         }
         s.state.store(FREE, SeqCst);
         self.settled[job.caller as usize].fetch_add(1, SeqCst);
+        self.free(job);
+    }
+
+    /// Takes `job` back if no thread of the helper's has begun it: then the
+    /// helper never will, and its slot and its part of the area are free
+    /// again. `false`: it is the helper's (or ended), and nothing is changed.
+    pub fn withdraw(&self, job: &Job) -> bool {
+        // (The helper takes a job by the same exchange: one of the two has it.)
+        if self.shared.slot(job.slot).state.compare_exchange(POSTED, FREE, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        // (Not one of the `settled`: the helper has not counted it as ended.)
+        self.free(*job);
+        true
+    }
+
+    /// Whether a thread of the helper's is at `job` now.
+    pub fn taken(&self, job: &Job) -> bool {
+        self.shared.slot(job.slot).state.load(SeqCst) == TAKEN
+    }
+
+    /// The jobs of `caller`'s the helper has ended, in all: while this
+    /// grows, the helper works, however late it is.
+    pub fn ended(&self, caller: u32) -> u64 {
+        self.shared.header().ended.get(caller as usize).map_or(0, |n| n.load(SeqCst))
+    }
+
+    /// `job`'s slot (its state is `FREE`) and its part of the area, for other jobs.
+    fn free(&self, job: Job) {
         let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
         let (mut at, mut len) = (job.at, job.room.next_multiple_of(GRAIN));
         if let Some((&before, &size)) = books.free.range(..at).next_back()
