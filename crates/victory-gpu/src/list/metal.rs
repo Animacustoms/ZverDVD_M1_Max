@@ -1284,7 +1284,10 @@ impl Recording {
                             };
                             let slot = resolved.and_then(|(handle, start, end, step, twin)| {
                                 let at = handle + u64::from(u.table_offset_dwords) * 4;
-                                (at >= start && at < end && step != 0).then(|| twin.slot_resource(((at - start) / step) as u32))
+                                // (By its record where the slot is not made from it yet: put off, `crate::put_off`.)
+                                // SAFETY: a mapped descriptor slot in title memory, as `arguments_into` takes it.
+                                (at >= start && at < end && step != 0)
+                                    .then(|| twin.slot_now(((at - start) / step) as u32, Some(unsafe { (at as *const [u32; 3]).read_unaligned() })).resource)
                             });
                             match slot {
                                 Some(SlotResource::Null) => {}
@@ -2039,6 +2042,9 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
+        // mac (log only: a dispatch read by one of the instruments above): its tables' slots, for reading once
+        // those that changed are made: whose heap, which, its record, opened for writing, changed.
+        let mut table_slots: Vec<(&'static crate::descriptor::metal::MetalHeap, u32, u64, bool, bool)> = Vec::new();
         // mac (`VICTORY_ARGS_LEAN`): the program's tables picked out once, not at every call.
         let (mut picked, mut all);
         let tables: &mut dyn Iterator<Item = &victory_shader::UsedResource> = if lean {
@@ -2071,15 +2077,10 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if let Some(d) = &mut light {
-                        use super::light_sets::Access;
-                        let held = twin.slot_resource(index);
-                        d.slot(held, if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
-                        if for_seam {
-                            super::frame_seam::slot(twin, index, held, &mut seam_places);
-                        }
-                    }
                     let dirty = twin.needs_mirror(index, at);
+                    if light.is_some() {
+                        table_slots.push((twin, index, at, matches!(u.kind, victory_shader::ResourceType::Uav), dirty));
+                    }
                     if let Some(probe) = &mut probe {
                         probe.checked(dirty);
                     }
@@ -2134,8 +2135,19 @@ impl Recording {
             probe.part(super::arg_stats::TABLES, tables_started);
         }
         if let Some(mut d) = light {
+            for (twin, index, at, unordered, changed) in table_slots {
+                // SAFETY: a mapped descriptor slot in title memory, as `needs_mirror` took it above.
+                let record = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                // (Made just now, but where `crate::put_off` put it off: then by its record.)
+                let now = twin.slot_now(index, Some(record));
+                d.slot(true, now.resource, changed, if unordered { super::light_sets::Access::MayWrite } else { super::light_sets::Access::Read });
+                if for_seam {
+                    super::frame_seam::slot(twin, index, &now, &mut seam_places);
+                }
+            }
             let roots = &self.roots[roots_i];
             let heap = self.view_twin();
+            let records = self.heap_spans[0];
             d.heap_uses(
                 &t.heap_uses,
                 &mut |param, offset| match roots.get(param as usize) {
@@ -2146,12 +2158,18 @@ impl Recording {
                     _ => None,
                 },
                 &mut |index| {
-                    let Some(heap) = heap else { return crate::descriptor::metal::SlotResource::Unknown };
-                    let held = heap.slot_resource(index);
+                    let Some(heap) = heap else { return (crate::descriptor::metal::SlotResource::Unknown, false) };
+                    // Nothing makes these slots before the heap sync at the submission: one that changed is
+                    // read by its record (`None`: no title heap; or a page of it that is not there).
+                    let record = records.map(|(start, end, step, _)| (start + u64::from(index) * step, end)).filter(|(at, end)| at < end).and_then(|(at, _)| {
+                        let mut words = [0u8; 12];
+                        crate::host::read_into(at as *const u8, &mut words).then(|| [0, 4, 8].map(|k| u32::from_le_bytes([words[k], words[k + 1], words[k + 2], words[k + 3]])))
+                    });
+                    let now = heap.slot_now(index, record);
                     if for_seam {
-                        super::frame_seam::slot(heap, index, held, &mut seam_places);
+                        super::frame_seam::slot(heap, index, &now, &mut seam_places);
                     }
-                    held
+                    (now.resource, now.unmade)
                 },
             );
             if for_places || for_seam {
@@ -6241,6 +6259,136 @@ mod tests {
         assert!(bytes[512..1536].iter().all(|&v| v == 0), "{name}: the range");
         assert!(bytes[1536..].iter().all(|&v| v == 0x5a), "{name}: after the range");
         crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// mac (`VICTORY_FRAME_SEAM`, `VICTORY_CHAIN_PLACES`, `VICTORY_LIGHT_SETS`):
+    /// what a dispatch is said to touch is what the title's records name when
+    /// it is recorded, not what our slots were made from before: a slot of a
+    /// table, which is made while the dispatch is recorded, and one the
+    /// program takes from the heap itself, which is not made before the
+    /// submission, each written again between two dispatches of one program.
+    #[test]
+    fn a_dispatch_touches_what_its_slots_name_when_it_is_recorded() {
+        use super::super::light_sets::{Access, Domain};
+        use victory_shader::emit::host_slot::CONST;
+        use victory_shader::emit::{HeapUse, HostShader};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "a_dispatch_touches_what_its_slots_name_when_it_is_recorded";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const STEP: u64 = 32;
+        let (in_table, in_heap) = (2u32, 5u32);
+        // SAFETY: a fresh allocation of ours, zeros; kept for the run, as the twin that reads it.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(records, 0);
+        let twin: &'static crate::descriptor::metal::MetalHeap = Box::leak(Box::new(crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap")));
+        // A program that reads the first slot of its table and writes heap slot 5.
+        let host = HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: true,
+            heap_writes: true,
+            uav_writes: true,
+            view_marks: false,
+            host_reads: Default::default(),
+            heap_uses: Arc::new(vec![HeapUse { programs: vec![vec![CONST, in_heap]], unordered: true, written: true, ..HeapUse::default() }]),
+        };
+        let used = victory_shader::UsedResource {
+            kind: victory_shader::ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+        let shader = crate::pipeline::Shader::for_test("compute", crate::pipeline::Translated { host, used: vec![used], format: false, tables: Default::default() });
+        let p = crate::pipeline::metal::MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: 0,
+            threads: [1; 3],
+            depth: 0,
+            wire: None,
+            raster: Default::default(),
+            layout,
+            stages: vec![(shader, Visibility::All)],
+            plans: plan::unplanned(1),
+            geometry: None,
+            rect_vertex: None,
+            barrier_after: false,
+            light_tiles: false,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![0],
+        };
+        let buffers = [(); 4].map(|_| test_buffer(1 << 16));
+        let gpu = buffers.map(|b| {
+            let (at, len) = buffer_bytes(b).expect("buffer memory");
+            crate::metal::memory::wrap(at as usize, len as usize);
+            crate::metal::memory::peek(at as u64).expect("wrapped").0
+        });
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                super::super::frame_seam::FORCED.set(0);
+            }
+        }
+        let _off = Off;
+        super::super::frame_seam::FORCED.set(1);
+        let mut r = Recording::default();
+        r.heap_spans[0] = Some((records, records + 8 * STEP, STEP, twin));
+        r.roots[1] = vec![Root::Table(records + u64::from(in_table) * STEP)];
+        let place = |slot: u32| records + u64::from(slot) * STEP;
+        for (k, [read, written]) in [[0usize, 1], [2, 3]].into_iter().enumerate() {
+            let title = std::ptr::null();
+            crate::descriptor::create_srv(title, buffers[read], std::ptr::null(), place(in_table));
+            crate::descriptor::create_uav(title, buffers[written], std::ptr::null(), std::ptr::null(), place(in_heap));
+            let heap_slot_made = !twin.needs_mirror(in_heap, place(in_heap));
+            assert!(r.arguments_into_as(&p, 0, true, &mut Vec::new(), &mut Vec::new(), false));
+            let mut said = r.light.seam.dispatches();
+            let d = said.pop().expect("the dispatch is read");
+            assert!(said.is_empty());
+            let (_, ranges, stops) = d.parts();
+            assert_eq!(
+                ranges,
+                {
+                    let mut want = vec![
+                        (Domain::Buffer, Access::Read, gpu[read], gpu[read] + (1 << 16)),
+                        (Domain::Buffer, Access::Written, gpu[written], gpu[written] + (1 << 16)),
+                    ];
+                    want.sort_unstable();
+                    want
+                },
+                "{name}: dispatch {k}"
+            );
+            assert!(stops.is_empty(), "{name}: dispatch {k}: {stops:?}");
+            assert_eq!(d.slots.words(), "table:R:1/1/0;heap:W:1/1/0", "{name}: dispatch {k}");
+            // Only read: the heap's slot is as it was.
+            assert!(!heap_slot_made && twin.needs_mirror(in_heap, place(in_heap)), "{name}: the instrument made a slot");
+            if k == 0 {
+                // The submission's sync makes it: from now on it holds the first dispatch's.
+                twin.sync_ranges(&[(0, 8)], records, STEP);
+                assert!(!twin.needs_mirror(in_heap, place(in_heap)));
+            }
+        }
+        for b in buffers {
+            crate::metal::memory::unwrap(buffer_bytes(b).unwrap().0 as usize, 0);
+        }
     }
 
     #[test]

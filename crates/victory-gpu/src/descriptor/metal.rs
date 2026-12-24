@@ -2220,6 +2220,70 @@ pub(crate) enum SlotResource {
     Unknown,
 }
 
+/// What a slot names by the title's record ([`MetalHeap::slot_now`]).
+pub(crate) struct SlotNow {
+    pub(crate) resource: SlotResource,
+    /// The slot is not made from the record yet: what it holds is another's.
+    pub(crate) unmade: bool,
+    /// Then, of a texture, the one its resource has, if it has one.
+    pub(crate) texture: Option<Arc<crate::metal::texture::MetalTexture>>,
+}
+
+/// mac (log only, [`MetalHeap::slot_now`]): what a title descriptor record
+/// names, from the record alone: nothing is made, wrapped or marked as used.
+/// As [`entry`] makes it, but that a texture is said by its resource whether
+/// or not a view of it could be made, and that memory with no wrap is not
+/// known (`entry` makes a null view of it). With a texture's Metal texture,
+/// if it has one, looked up while the view holds the resource.
+fn recorded([tag, i, generation]: [u32; 3]) -> (SlotResource, Option<Arc<crate::metal::texture::MetalTexture>>) {
+    // Cleared, or a record no longer current: the slot will be an unwritten one.
+    let view = if tag != VIEW_TAG || (i, generation) == (0, 0) { None } else { view_at(i, generation) };
+    let resource = view.as_deref().map_or(SlotResource::Null, named);
+    let texture = match resource {
+        SlotResource::Texture(root) => crate::metal::texture::known(root as usize as This),
+        _ => None,
+    };
+    (resource, texture)
+}
+
+/// [`recorded`] of the record's view.
+fn named(view: &View) -> SlotResource {
+    let memory = |at: u64, len: u64| match crate::metal::memory::peek(at) {
+        _ if at == 0 || len == 0 => SlotResource::Null,
+        Some((gpu, left)) => SlotResource::Buffer(gpu, len.min(left)),
+        None => SlotResource::Unknown,
+    };
+    let part = |at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool| {
+        let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
+        memory(at + offset, size)
+    };
+    match view {
+        View::Constant(address, size) => memory(*address, u64::from(*size)),
+        View::Shader(resource, desc) | View::Unordered(resource, _, desc) => match crate::resource::buffer_bytes(*resource as This) {
+            Some((at, len)) => part(at as u64, len, desc.as_ref(), matches!(view, View::Unordered(..))),
+            None if *resource == 0 => SlotResource::Null,
+            None => SlotResource::Texture(*resource as u64),
+        },
+        View::Placed(unordered, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if resource[0] == 1 {
+                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                return part(address, len, desc[..10].try_into().ok(), *unordered);
+            }
+            // (A mip handle's texture is no title resource: `crate::metal::mipcard`.)
+            if address != 0 && crate::mips::is_handle(address) {
+                return SlotResource::Unknown;
+            }
+            match (address != 0).then(|| crate::resource::texture_found_at(address, resource)) {
+                None | Some(Some(None)) => SlotResource::Null,
+                Some(Some(Some(texture))) => SlotResource::Texture(texture as u64),
+                Some(None) => SlotResource::Unknown,
+            }
+        }
+        _ => SlotResource::Null,
+    }
+}
+
 /// A title heap's Metal twin.
 pub(crate) struct MetalHeap {
     sampler: bool,
@@ -2361,7 +2425,7 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_tex_root: (!sampler && (crate::metal::barrier_stats::wave_dry() || crate::list::light_sets::on())).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            slot_tex_root: (!sampler && (cfg!(test) || crate::metal::barrier_stats::wave_dry() || crate::list::light_sets::on())).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -2463,6 +2527,25 @@ impl MetalHeap {
         // A buffer view's entry: its GPU address, and its bytes in the low half of the metadata.
         let bytes = e.metadata & 0xffff_ffff;
         if e.gpu != 0 && bytes != 0 { SlotResource::Buffer(e.gpu, bytes) } else { SlotResource::Unknown }
+    }
+
+    /// mac (log only: `VICTORY_LIGHT_SETS`, `VICTORY_CHAIN_PLACES`,
+    /// `VICTORY_FRAME_SEAM`, the dry run of compute waves): what slot `index`
+    /// names by the title's descriptor `record`, and whether the slot is made
+    /// from another one still. [`Self::slot_resource`] alone tells what the
+    /// slot was made from last, which may be a resource of frames ago: a
+    /// table's slot changes when a list that reads it is recorded, one a
+    /// program takes from the heap itself (and one put off,
+    /// `crate::put_off`) not before the heap sync at the submission. Only
+    /// read: no slot is made for it. (`None`: a heap of ours, with no records.)
+    pub(crate) fn slot_now(&self, index: u32, record: Option<[u32; 3]>) -> SlotNow {
+        match record {
+            Some(record) if self.slot_tex_root.is_some() && index < self.count && self.differs(index, record) => {
+                let (resource, texture) = recorded(record);
+                SlotNow { resource, unmade: true, texture }
+            }
+            _ => SlotNow { resource: self.slot_resource(index), unmade: false, texture: None },
+        }
     }
 
     /// mac (`VICTORY_FRAME_SEAM`, log only): `f` of the texture slot `index`
@@ -2573,7 +2656,12 @@ impl MetalHeap {
             return false;
         }
         // SAFETY: the caller passes a mapped descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.differs(index, unsafe { (handle as *const [u32; 3]).read_unaligned() })
+    }
+
+    /// Whether slot `index`, one of the heap's, is made from another record than this one.
+    #[inline]
+    fn differs(&self, index: u32, [tag, i, generation]: [u32; 3]) -> bool {
         let key = u64::from(generation) << 32 | u64::from(i);
         let cur = self.keys[index as usize].load(Ordering::Acquire);
         !((tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0))
@@ -7504,6 +7592,84 @@ mod tests {
         }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(records as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// mac ([`MetalHeap::slot_now`]): a slot whose record changed since it was
+    /// made is read by the record (what it was made from is another's), and
+    /// named as it is once it is made; reading it makes nothing.
+    #[test]
+    fn a_changed_slot_is_read_by_its_record_as_it_will_be_made() {
+        let name = "a_changed_slot_is_read_by_its_record_as_it_will_be_made";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records, bare) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        let gpu = crate::metal::memory::peek(data).expect("wrapped").0;
+        let buffer = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let texture = crate::resource::test_texture(64, 64, 28, 1);
+        // (As in the test of the direct way below: 32 records of 16 bytes from the fourth; 100 dwords from the second.)
+        let placed = |at: u64, unordered: bool| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000);
+            let mut desc = [0u32; 16];
+            desc[1] = 1;
+            if unordered {
+                (desc[0], desc[2], desc[4], desc[8]) = (39, 2, 100, 1);
+            } else {
+                (desc[2], desc[4], desc[6], desc[7]) = (0x1688, 4, 32, 16);
+            }
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(unordered, resource, desc)
+        };
+        let words = |view: &View| {
+            let [i, generation] = super::super::inline::words(view, true).expect("named whole in its record");
+            [VIEW_TAG, i, generation]
+        };
+        // The record a view of a resource is written as.
+        let of = |write: &dyn Fn(u64)| {
+            write(records + 0x8000);
+            // SAFETY: inside `records`, just written.
+            unsafe { ((records + 0x8000) as *const [u32; 3]).read() }
+        };
+        let null = std::ptr::null();
+        let cases = [
+            (words(&View::Constant(data + 0x100, 256)), SlotResource::Buffer(gpu + 0x100, 256)),
+            (words(&placed(data + 0x1000, false)), SlotResource::Buffer(gpu + 0x1040, 512)),
+            (words(&placed(data + 0x2000, true)), SlotResource::Buffer(gpu + 0x2008, 400)),
+            (of(&|to| super::super::create_srv(null, buffer, null.cast(), to)), SlotResource::Buffer(crate::metal::memory::peek(at as u64).expect("wrapped").0, len)),
+            (of(&|to| super::super::create_srv(null, texture, null.cast(), to)), SlotResource::Texture(texture as u64)),
+            ([0; 3], SlotResource::Null),
+        ];
+        let heap = MetalHeap::new(false, 4).expect("a view heap");
+        let mut before = SlotResource::Null;
+        for (k, (record, want)) in cases.into_iter().enumerate() {
+            // SAFETY: slot 1's record, inside `records`.
+            unsafe { ((records + 32) as *mut [u32; 3]).write(record) };
+            assert!(heap.needs_mirror(1, records + 32), "{name}: {k}");
+            assert_eq!(heap.slot_resource(1), before, "{name}: {k}: what the slot was made from");
+            let now = heap.slot_now(1, Some(record));
+            assert_eq!((now.resource, now.unmade), (want, true), "{name}: {k}");
+            assert!(heap.needs_mirror(1, records + 32), "{name}: {k}: reading it made it");
+            heap.sync_ranges(&[(1, 2)], records, 32);
+            let now = heap.slot_now(1, Some(record));
+            assert_eq!((now.resource, now.unmade), (want, false), "{name}: {k}: once made");
+            before = want;
+        }
+        // Memory no wrap holds: not known, where the slot is made a null one.
+        let missing = words(&View::Constant(bare + 0x100, 256));
+        assert_eq!(heap.slot_now(1, Some(missing)).resource, SlotResource::Unknown);
+        // Past the heap, and with no record: as the slot itself.
+        assert_eq!(heap.slot_now(4, Some(missing)).resource, SlotResource::Unknown);
+        assert!(!heap.slot_now(1, None).unmade);
+        for wrapped in [data, at as u64] {
+            crate::metal::memory::unwrap(wrapped as usize, 0);
+        }
     }
 
     /// mac (`VICTORY_SLOT_DIRECT`): a slot made from its record's words is

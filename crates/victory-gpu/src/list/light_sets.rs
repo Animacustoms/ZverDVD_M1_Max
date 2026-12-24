@@ -14,7 +14,9 @@
 //!
 //! - its root views, by GPU address range: read, or may be written for an
 //!   unordered one;
-//! - its table slots, by what the slot holds when the dispatch is recorded;
+//! - its table slots, by what the slot names when the dispatch is recorded
+//!   (`MetalHeap::slot_now`: by the title's record where our slot is not made
+//!   from it yet; how many were so, the line says);
 //! - the resources its program takes from the resource heap
 //!   (`HostShader::heap_uses`, translated with the switch): the heap index
 //!   of each is worked out from the dispatch's user data by the programs
@@ -117,6 +119,35 @@ pub(super) enum Domain {
     Texture,
 }
 
+/// The slots looked at, by whose they are (a table's, one the program takes
+/// from the heap itself) and by [`Access`]: all, those the title had changed
+/// since they were last made (what they were made from says nothing of
+/// them: they are read by their records), and those not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Slots([[[u64; 3]; 3]; 2]);
+
+impl Slots {
+    pub(super) const NONE: Slots = Slots([[[0; 3]; 3]; 2]);
+
+    pub(super) fn add(&mut self, other: &Slots) {
+        for (all, now) in self.0.iter_mut().flatten().flatten().zip(other.0.iter().flatten().flatten()) {
+            *all += now;
+        }
+    }
+
+    /// `table:R:<all>/<changed>/<unknown>;heap:W:...`, those there are; `-`: none.
+    pub(super) fn words(&self) -> String {
+        let said: Vec<String> = ["table", "heap"]
+            .iter()
+            .zip(&self.0)
+            .flat_map(|(whose, by)| ["R", "M", "W"].iter().zip(by).map(move |(access, n)| (whose, access, n)))
+            .filter(|(.., n)| n[0] != 0)
+            .map(|(whose, access, n)| format!("{whose}:{access}:{}/{}/{}", n[0], n[1], n[2]))
+            .collect();
+        if said.is_empty() { "-".to_owned() } else { said.join(";") }
+    }
+}
+
 /// What a sampled dispatch was seen to touch, and its counts.
 #[derive(Clone, Default)]
 pub(super) struct Dispatch {
@@ -137,6 +168,7 @@ pub(super) struct Dispatch {
     /// the heap resources and slots looked at in all.
     stops: std::collections::BTreeMap<String, u64>,
     looked: u64,
+    pub(super) slots: Slots,
     /// A draw's stage of W (counted apart); and, for a dispatch that keeps
     /// only what it may write (none now: N-560 takes draws' reads too), the
     /// reads not taken.
@@ -210,10 +242,16 @@ impl Dispatch {
         (&self.hash, ranges, &self.stops)
     }
 
-    /// What a slot holds now (`MetalHeap::slot_resource`), touched so.
-    pub(super) fn slot(&mut self, held: crate::descriptor::metal::SlotResource, access: Access) {
+    /// What a slot names now (`MetalHeap::slot_now`), touched so: a slot of
+    /// a table of the title's or one the program takes from the heap itself,
+    /// which the title had `changed` since it was last made.
+    pub(super) fn slot(&mut self, table: bool, held: crate::descriptor::metal::SlotResource, changed: bool, access: Access) {
         use crate::descriptor::metal::SlotResource;
         self.looked += 1;
+        let counted = &mut self.slots.0[usize::from(!table)][access as usize];
+        counted[0] += 1;
+        counted[1] += u64::from(changed);
+        counted[2] += u64::from(held == SlotResource::Unknown);
         if held == SlotResource::Unknown {
             self.stop(format!("slot's content not known, {access:?}"));
         }
@@ -233,7 +271,7 @@ impl Dispatch {
         &mut self,
         uses: &[victory_shader::emit::HeapUse],
         root: &mut dyn FnMut(u32, u32) -> Option<u32>,
-        slot: &mut dyn FnMut(u32) -> crate::descriptor::metal::SlotResource,
+        slot: &mut dyn FnMut(u32) -> (crate::descriptor::metal::SlotResource, bool),
     ) {
         use victory_shader::emit::host_slot::{Load, loads, run_with};
         for u in uses {
@@ -280,7 +318,10 @@ impl Dispatch {
                 }
                 match index {
                     // As the shader clamps it: past the heap, the last slot (a review's note).
-                    Some(index) => self.slot(slot(index.min(victory_shader::emit::HEAP_VIEWS - 1)), access),
+                    Some(index) => {
+                        let (held, changed) = slot(index.min(victory_shader::emit::HEAP_VIEWS - 1));
+                        self.slot(false, held, changed, access);
+                    }
                     // Counted, not left out unsaid (a review's note).
                     None if memory => {
                         self.memory_unread += 1;
@@ -809,6 +850,7 @@ struct Window {
     /// Of the chains, then of W: what was not worked out, by program and
     /// why, and the heap resources and slots looked at in all.
     stops: [(std::collections::BTreeMap<(String, String), u64>, u64); 2],
+    slots: [Slots; 2],
 }
 
 impl Window {
@@ -816,6 +858,7 @@ impl Window {
     fn add_stops(&mut self, of: usize, d: &mut Dispatch) {
         let (stops, looked) = &mut self.stops[of];
         *looked += std::mem::take(&mut d.looked);
+        self.slots[of].add(&std::mem::take(&mut d.slots));
         for (why, n) in std::mem::take(&mut d.stops) {
             *stops.entry((d.hash.clone(), why)).or_default() += n;
         }
@@ -905,6 +948,7 @@ impl Window {
             w_again: 0,
             w_pages: (Vec::new(), 0),
             stops: [const { (std::collections::BTreeMap::new(), 0) }; 2],
+            slots: [Slots::NONE; 2],
         }
     }
 }
@@ -1060,6 +1104,9 @@ fn words(w: &Window, dispatches: [u64; 4]) -> String {
 /// frequent), and the 8 programs with the most, each with its own first why.
 fn stop_words(w: &Window) -> String {
     let mut line = String::new();
+    if w.slots != [Slots::NONE; 2] {
+        line += &format!("; slots looked at (all/changed since last made/not known): the chains {}, W {}", w.slots[0].words(), w.slots[1].words());
+    }
     for (whose, (stops, looked)) in ["the chains", "W"].into_iter().zip(&w.stops) {
         let all: u64 = stops.values().sum();
         if all == 0 {
@@ -1389,9 +1436,9 @@ mod tests {
             HeapUse { programs: vec![vec![CONST, 0, LOAD_ROOT, 3]], ..HeapUse::default() },
         ];
         let mut slot = |index: u32| match index {
-            2 => SlotResource::Buffer(0x1000, 0x100),
-            4 => SlotResource::Texture(0xabc),
-            _ => SlotResource::Unknown,
+            2 => (SlotResource::Buffer(0x1000, 0x100), true),
+            4 => (SlotResource::Texture(0xabc), false),
+            _ => (SlotResource::Unknown, false),
         };
         d.heap_uses(&uses, &mut |_, _| None, &mut slot);
         assert_eq!(
@@ -1408,6 +1455,9 @@ mod tests {
         // Every one not worked out has its why, and all looked at are counted (one use has two choices).
         assert_eq!(d.stops.values().sum::<u64>(), d.not_of_form + d.unknown_slots);
         assert_eq!(d.looked, 6);
+        d.slot(true, SlotResource::Unknown, true, Access::MayWrite);
+        assert_eq!(d.slots.words(), "table:M:1/1/1;heap:R:1/1/0;heap:M:1/0/0;heap:W:2/1/0");
+        (d.stops, d.looked, d.unknown_slots) = (d.stops.into_iter().filter(|(why, _)| !why.starts_with("slot's")).collect(), 6, 0);
         // In the line: by why and by program, W's apart.
         let mut w = Window::new();
         d.hash = "aaaa".to_owned();
@@ -1415,7 +1465,8 @@ mod tests {
         let line = stop_words(&w);
         assert_eq!(
             line,
-            "; not worked out in W: 2 of 6 looked at, by why (2): 1 page table, buffer Read | 1 run: a root view's dword not read, buffer Read; \
+            "; slots looked at (all/changed since last made/not known): the chains -, W table:M:1/1/1;heap:R:1/1/0;heap:M:1/0/0;heap:W:2/1/0\
+             ; not worked out in W: 2 of 6 looked at, by why (2): 1 page table, buffer Read | 1 run: a root view's dword not read, buffer Read; \
              by program (1): aaaa 2 (of them 1 run: a root view's dword not read, buffer Read)"
         );
     }

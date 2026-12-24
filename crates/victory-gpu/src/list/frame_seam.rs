@@ -13,21 +13,23 @@
 //! of the tail, and one line says a present:
 //!
 //! ```text
-//! frame seam: frame=<n> tail=<pieces> head=<pieces> end=draw|present|full lacks=<tail|head|both|-> sure=<k> may=<k> memory=<k> upscale=<sure>/<may> open=<tail>/<head> open_head=<piece,...|-> first=<at>:<piece>|- meets=<tail piece>@<i><<head piece>@<j>:<raw|war|waw>:<sure|may>:<how>:<start>+<length>x<times>;...|- more=<k>
+//! frame seam: frame=<n> tail=<pieces> head=<pieces> end=draw|present|full lacks=<tail|head|both|-> sure=<k> may=<k> memory=<k> upscale=<sure>/<may> open=<tail>/<head> open_head=<piece,...|-> first=<at>:<piece>|- meets=<tail piece>@<i><<head piece>@<j>:<raw|war|waw>:<sure|may>:<how>:<start>+<length>x<times>;...|- more=<k> more_by=<raw|war|waw>:<sure|may>x<k>;...|- tail_slots=<slots> head_slots=<slots> cleared=<resource>@<j>:<piece>@<k>:<R|M|W>,...|-;...|-
 //! ```
 //!
 //! and every 16th present said, one for all of them since the start:
 //!
 //! ```text
-//! frame seam total: pairs=<n> lacks=<n> none=<n> none_open=<n> none_upscale=<n> sure=<n> may=<n> resources=<how>:<start>+<length>x<pairs>;<how>:<resource>:<w>x<h>:f<Metal format>x<pairs>;...|- pieces=<tail piece><<head piece>:<raw|war|waw>:<how>x<pairs>;...|-
+//! frame seam total: pairs=<n> lacks=<n> none=<n> none_open=<n> none_upscale=<n> sure=<n> may=<n> resources=<how>:<start>+<length>x<pairs>;<how>:<resource>:<w>x<h>:f<Metal format>x<pairs>;...|- pieces=<tail piece><<head piece>:<raw|war|waw>:<how>x<pairs>;...|- sure_in=<pairs>:<meetings>,...|- may_in=<pairs>:<meetings>,...|- slots=<slots>
 //! ```
 //!
 //! Of the pairs that lack nothing (`pairs` less `lacks`), `none` met nowhere
 //! after the upscaling with nothing open, `none_open` with something open;
 //! `none_upscale` of both did not meet the upscaling either; `sure` have a
 //! sure meeting, `may` only possible ones. `resources` and `pieces`: the
-//! twelve met in the most pairs, as the head touches them. Of a line's
-//! fields:
+//! twenty-four met in the most pairs, as the head touches them. `sure_in`
+//! and `may_in`: how many meetings (by the two pieces' names, the hazard and
+//! `how`) were in how many pairs: `3:2` is two that three pairs had each. One
+//! that few of the pairs have is no steady one. Of a line's fields:
 //!
 //! - `sure`: pairs of a range each, one of them written, that name the same
 //!   memory to the GPU: a buffer's by address (`how` is `buffer`), the same
@@ -44,6 +46,22 @@
 //! - `lacks`: a list there was recorded in a frame that is not read.
 //! - `first`: the head's first piece that meets the tail (sure or may, the
 //!   upscaling left out): what is before it could begin.
+//! - `<start>+<length>`: a buffer's GPU addresses, a texture's title memory;
+//!   of a texture (`same`) with no title memory of its own to say, the
+//!   title's resource and `+0`.
+//! - `more`, `more_by`: the kinds of meeting past the 128 said, and those by
+//!   hazard and whether sure.
+//! - `tail_slots`, `head_slots`: the descriptor slots the pieces' programs
+//!   look at, `<table|heap>:<R|M|W>:<all>/<changed>/<unknown>;...|-`: by where
+//!   they are and what for (R read, M opened for writing, W written), how
+//!   many, how many of them the title had changed since ours were last made,
+//!   and how many could not be told. A changed one is read by the title's
+//!   record as it is when the dispatch is recorded (`MetalHeap::slot_now`):
+//!   a table's slot is made then, but the heap's, which a program takes by
+//!   itself, not before the submission.
+//! - `cleared`: each target the tail touches that the head's piece `j` clears,
+//!   with the other pieces of the head that touch it: one before `j` that
+//!   reads it reads the last frame's. (`meets` says no two reads.)
 //!
 //! A texture is one whole, whatever its levels and slices; a root view is as
 //! long as its buffer. So a meeting said may be none, and one not said is
@@ -60,16 +78,26 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use super::light_sets::{Access, Dispatch, Domain};
+use super::light_sets::{Access, Dispatch, Domain, Slots};
 use crate::object::This;
 
 /// The most pieces a head or a tail keeps.
 const PIECES: usize = 4096;
 /// The most meetings a line says.
-const SAID: usize = 32;
+const SAID: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the switch's value for this thread (0: the process's).
+    pub(super) static FORCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Every how many presents (0: off).
 fn every() -> u64 {
+    #[cfg(test)]
+    if FORCED.get() != 0 {
+        return FORCED.get();
+    }
     static EVERY: OnceLock<u64> = OnceLock::new();
     *EVERY.get_or_init(|| {
         let n = std::env::var("VICTORY_FRAME_SEAM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
@@ -114,11 +142,12 @@ pub(crate) struct Log {
     places: HashMap<u64, Place>,
 }
 
-/// Slot `index` of `heap` holds `held`, a piece's: where its texture is, into `into`.
-pub(super) fn slot(heap: &crate::descriptor::metal::MetalHeap, index: u32, held: crate::descriptor::metal::SlotResource, into: &mut Vec<(u64, Place)>) {
-    if let crate::descriptor::metal::SlotResource::Texture(root) = held
+/// Slot `index` of `heap` names `now`, a piece's: where its texture is, into
+/// `into` (what a slot not made from its record yet has is another texture).
+pub(super) fn slot(heap: &crate::descriptor::metal::MetalHeap, index: u32, now: &crate::descriptor::metal::SlotNow, into: &mut Vec<(u64, Place)>) {
+    if let crate::descriptor::metal::SlotResource::Texture(root) = now.resource
         && !into.iter().any(|p| p.0 == root)
-        && let Some(place) = heap.slot_texture(index, Place::of)
+        && let Some(place) = if now.unmade { now.texture.as_deref().map(Place::of) } else { heap.slot_texture(index, Place::of) }
     {
         into.push((root, place));
     }
@@ -227,6 +256,12 @@ impl Seam {
         self.push(Dispatch::touching(UPSCALE,&textures, &[]), [false; 2]);
     }
 
+    /// Tests: the pieces' dispatches, taken.
+    #[cfg(test)]
+    pub(super) fn dispatches(&mut self) -> Vec<Dispatch> {
+        std::mem::take(&mut self.log.pieces).into_iter().map(|p| p.dispatch).collect()
+    }
+
     /// What the list holds, for the submission (none: nothing of ours).
     pub(super) fn log(&self) -> Option<Log> {
         (!self.log.pieces.is_empty() || self.log.lacks || self.log.first_draw.is_some()).then(|| self.log.clone())
@@ -270,12 +305,14 @@ struct Done {
     name: String,
     touches: Vec<(Access, What)>,
     open: bool,
+    slots: Slots,
 }
 
 /// `p`, with where its textures are (one not in `places`: known by its resource alone).
 fn done(p: &Piece, places: &HashMap<u64, Place>) -> Done {
     let (name, ranges, stops) = p.dispatch.parts();
     Done {
+        slots: p.dispatch.slots,
         name: name.replace(' ', "-"),
         touches: ranges
             .into_iter()
@@ -305,7 +342,8 @@ fn meet(a: What, b: What) -> Option<(&'static str, u64, u64)> {
             // (By the title's resource only where a texture is not known: its address may be another's later.)
             let known = a.texture != 0 && b.texture != 0;
             if if known { a.texture == b.texture } else { ra != 0 && ra == rb } {
-                Some(("same", at, n))
+                // (With no title memory known: its title resource, of no length.)
+                Some(("same", if n == 0 { rb } else { at }, n))
             } else if n == 0 {
                 None
             } else {
@@ -368,7 +406,7 @@ impl State {
     fn present(&mut self, frame: u64, shown: Option<Place>) -> Option<(Pair, &'static str)> {
         let before = self.pair.take().map(|p| (p, "present"));
         if let Some((mut tail, tail_lacks)) = self.tail.take() {
-            tail.push(Done { name: "present".to_owned(), touches: shown.map(|p| (Access::Read, What::Texture(0, p))).into_iter().collect(), open: false });
+            tail.push(Done { name: "present".to_owned(), touches: shown.map(|p| (Access::Read, What::Texture(0, p))).into_iter().collect(), ..Done::default() });
             self.pair = Some(Pair { frame, tail, tail_lacks, ..Pair::default() });
         }
         before
@@ -413,6 +451,9 @@ struct Found {
     /// and the pieces by name.
     resources: BTreeSet<String>,
     pieces: BTreeSet<String>,
+    /// The pieces' meetings, those that are sure and those only possible.
+    by: [BTreeSet<String>; 2],
+    slots: Slots,
 }
 
 /// All pairs since the start.
@@ -429,6 +470,8 @@ struct Total {
     may: u64,
     resources: HashMap<String, u64>,
     pieces: HashMap<String, u64>,
+    by: [HashMap<String, u64>; 2],
+    slots: Slots,
 }
 
 static TOTAL: Mutex<Option<Total>> = Mutex::new(None);
@@ -448,7 +491,10 @@ impl Total {
             } else {
                 self.may += 1;
             }
-            for (all, now) in [(&mut self.resources, f.resources), (&mut self.pieces, f.pieces)] {
+            self.slots.add(&f.slots);
+            let [sure, may] = &mut self.by;
+            let [f_sure, f_may] = f.by;
+            for (all, now) in [(&mut self.resources, f.resources), (&mut self.pieces, f.pieces), (sure, f_sure), (may, f_may)] {
                 for name in now {
                     if all.len() < PIECES || all.contains_key(&name) {
                         *all.entry(name).or_default() += 1;
@@ -463,11 +509,18 @@ impl Total {
         let top = |all: &HashMap<String, u64>| {
             let mut all: Vec<_> = all.iter().collect();
             all.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            let said: Vec<String> = all.iter().take(12).map(|(name, n)| format!("{name}x{n}")).collect();
+            let said: Vec<String> = all.iter().take(24).map(|(name, n)| format!("{name}x{n}")).collect();
             if said.is_empty() { "-".to_owned() } else { said.join(";") }
         };
+        // In how many pairs a meeting is: how many meetings are in as many.
+        let spread = |all: &HashMap<String, u64>| {
+            let mut by: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+            all.values().for_each(|&n| *by.entry(n).or_default() += 1);
+            let said: Vec<String> = by.iter().map(|(pairs, n)| format!("{pairs}:{n}")).collect();
+            if said.is_empty() { "-".to_owned() } else { said.join(",") }
+        };
         format!(
-            "frame seam total: pairs={} lacks={} none={} none_open={} none_upscale={} sure={} may={} resources={} pieces={}",
+            "frame seam total: pairs={} lacks={} none={} none_open={} none_upscale={} sure={} may={} resources={} pieces={} sure_in={} may_in={} slots={}",
             self.pairs,
             self.lacks,
             self.none[0],
@@ -477,6 +530,9 @@ impl Total {
             self.may,
             top(&self.resources),
             top(&self.pieces),
+            spread(&self.by[0]),
+            spread(&self.by[1]),
+            self.slots.words(),
         )
     }
 }
@@ -519,7 +575,9 @@ fn line(pair: &Pair, end: &str) -> (String, Found) {
                             What::Buffer(at, end) => format!("{how}:{at:#x}+{}", end - at),
                             What::Texture(resource, Place { look: (w, h, format), .. }) => format!("{how}:{resource:#x}:{w}x{h}:f{format}"),
                         });
-                        found.pieces.insert(format!("{}<{}:{hazard}:{how}", t.name, h.name));
+                        let pieces = format!("{}<{}:{hazard}:{how}", t.name, h.name);
+                        found.by[usize::from(!sure)].insert(pieces.clone());
+                        found.pieces.insert(pieces);
                     }
                     let key = (t.name.as_str(), h.name.as_str(), hazard, sure, how);
                     let k = *at.entry(key).or_insert_with(|| {
@@ -545,11 +603,43 @@ fn line(pair: &Pair, end: &str) -> (String, Found) {
         .take(SAID)
         .map(|((t, h, hazard, sure, how), (i, j, start, len), n)| format!("{t}@{i}<{h}@{j}:{hazard}:{}:{how}:{start:#x}+{len}x{n}", if *sure { "sure" } else { "may" }))
         .collect();
+    // Those not said, by hazard and whether sure.
+    let mut unsaid: std::collections::BTreeMap<(&str, bool), u64> = std::collections::BTreeMap::new();
+    meets.iter().skip(SAID).for_each(|m| *unsaid.entry((m.0.2, !m.0.3)).or_default() += 1);
+    let unsaid: Vec<String> = unsaid.iter().map(|((hazard, may), n)| format!("{hazard}:{}x{n}", if *may { "may" } else { "sure" })).collect();
+    let slots = |pieces: &[Done]| {
+        let mut all = Slots::NONE;
+        pieces.iter().for_each(|p| all.add(&p.slots));
+        all
+    };
+    // What else of the head touches a target of the tail's that the head clears.
+    let mut cleared: Vec<String> = Vec::new();
+    for (j, clear) in pair.head.iter().enumerate().filter(|(_, h)| h.name == "clear") {
+        for &(_, target) in &clear.touches {
+            let met = |other: What| meet(target, other).is_some_and(|(how, ..)| how != "memory");
+            let What::Texture(resource, _) = target else { continue };
+            if !pair.tail.iter().flat_map(|t| &t.touches).any(|&(_, w)| met(w)) {
+                continue;
+            }
+            let mut by: Vec<String> = Vec::new();
+            for (k, h) in pair.head.iter().enumerate().filter(|&(k, _)| k != j) {
+                for (access, letter) in [(Access::Read, 'R'), (Access::MayWrite, 'M'), (Access::Written, 'W')] {
+                    if h.touches.iter().any(|&(a, w)| a == access && met(w)) {
+                        by.push(format!("{}@{k}:{letter}", h.name));
+                    }
+                }
+            }
+            cleared.push(format!("{resource:#x}@{j}:{}", or_none(by.join(","))));
+        }
+    }
+    let (tail_slots, head_slots) = (slots(&pair.tail), slots(&pair.head));
+    found.slots = tail_slots;
+    found.slots.add(&head_slots);
     found.after = after;
     found.upscale = upscale[0] + upscale[1];
     found.open = pair.tail.iter().chain(&pair.head).any(|p| p.open);
     let line = format!(
-        "frame seam: frame={} tail={} head={} end={end} lacks={} sure={} may={} memory={memory} upscale={}/{} open={}/{} open_head={} first={} meets={} more={}",
+        "frame seam: frame={} tail={} head={} end={end} lacks={} sure={} may={} memory={memory} upscale={}/{} open={}/{} open_head={} first={} meets={} more={} more_by={} tail_slots={} head_slots={} cleared={}",
         pair.frame,
         pair.tail.len(),
         pair.head.len(),
@@ -569,6 +659,10 @@ fn line(pair: &Pair, end: &str) -> (String, Found) {
         first.map_or_else(|| "-".to_owned(), |j| format!("{j}:{}", pair.head[j].name)),
         or_none(said.join(";")),
         meets.len().saturating_sub(SAID),
+        or_none(unsaid.join(";")),
+        tail_slots.words(),
+        head_slots.words(),
+        or_none(cleared.join(";")),
     );
     (line, found)
 }
@@ -639,13 +733,14 @@ mod tests {
         };
         assert!(s.list(&end).is_none());
         assert!(s.present(8, Some(place(3))).is_none());
-        let begin = Log {
+        let mut begin = Log {
             pieces: vec![
                 piece("copy", &[(Buffer, Read, 0x9000, 64)], [false; 2]),
                 piece("cccc", &[(Buffer, MayWrite, 0x180, 0x10), (Buffer, Read, 0x840, 0x10)], [false, true]),
             ],
             ..Log::default()
         };
+        begin.pieces[0].dispatch.slot(false, crate::descriptor::metal::SlotResource::Null, true, Read);
         assert!(s.list(&begin).is_none(), "the head goes on through lists with no draw");
         let next = Log { pieces: vec![piece("dddd", &[(Texture, Written, 2, 1)], [false; 2])], first_draw: Some(1), lacks: true, places: [(2, place(2))].into(), ..Log::default() };
         let (pair, why) = s.list(&next).expect("the draw ends the head");
@@ -660,14 +755,15 @@ mod tests {
         assert_eq!(
             total.line(),
             "frame seam total: pairs=16 lacks=1 none=13 none_open=1 none_upscale=13 sure=1 may=0 \
-             resources=buffer:0x180+16x1;buffer:0x840+16x1 pieces=bbbb<cccc:raw:bufferx1;draw-aaaa<cccc:war:bufferx1"
+             resources=buffer:0x180+16x1;buffer:0x840+16x1 pieces=bbbb<cccc:raw:bufferx1;draw-aaaa<cccc:war:bufferx1 \
+             sure_in=1:1 may_in=1:1 slots=heap:R:1/1/0"
         );
         assert_eq!(
             said,
             "frame seam: frame=8 tail=4 head=3 end=draw lacks=- sure=1 may=1 memory=3 upscale=1/0 open=1/1 open_head=cccc first=1:cccc \
              meets=bbbb@2<cccc@1:raw:sure:buffer:0x840+16x1;draw-aaaa@1<cccc@1:war:may:buffer:0x180+16x1;\
              upscale@0<dddd@2:war:sure:alias:0x2000+4096x1;draw-aaaa@1<dddd@2:war:sure:memory:0x2000+4096x1;\
-             present@3<dddd@2:war:sure:memory:0x2000+4096x1;upscale@0<dddd@2:waw:sure:memory:0x2000+4096x1 more=0"
+             present@3<dddd@2:war:sure:memory:0x2000+4096x1;upscale@0<dddd@2:waw:sure:memory:0x2000+4096x1 more=0 more_by=- tail_slots=- head_slots=heap:R:1/1/0 cleared=-"
         );
         // A frame with no upscaling read has no tail; a head with no draw ends at the next present.
         assert!(s.present(9, None).is_none());
@@ -676,6 +772,28 @@ mod tests {
         s.list(&Log { lacks: true, head_lacks: true, ..Log::default() });
         let (pair, why) = s.present(17, None).expect("the present ends the head");
         assert_eq!((pair.head.len(), pair.head_lacks, pair.tail_lacks, why), (0, true, false, "present"));
+    }
+
+    /// Of a target the tail reads and the head clears, the line says who else
+    /// of the head touches it, and on which side of the clear; not of one the
+    /// tail leaves alone.
+    #[test]
+    fn a_cleared_targets_other_uses_are_said() {
+        use Domain::Texture;
+        let one = |name: &str, touches: &[(Domain, Access, u64, u64)]| done(&piece(name, touches, [false; 2]), &[(1, place(1)), (5, place(9))].into());
+        let pair = Pair {
+            frame: 8,
+            tail: vec![one("draw aaaa", &[(Texture, Read, 1, 1)])],
+            head: vec![
+                one("bbbb", &[(Texture, Read, 1, 1)]),
+                one("clear", &[(Texture, Written, 1, 1)]),
+                one("clear", &[(Texture, Written, 5, 1)]),
+                one("cccc", &[(Texture, Read, 1, 1), (Texture, MayWrite, 1, 1), (Texture, Read, 5, 1)]),
+            ],
+            ..Pair::default()
+        };
+        let (said, _) = line(&pair, "draw");
+        assert!(said.ends_with(" cleared=0x1@1:bbbb@0:R,cccc@3:R,cccc@3:M"), "{said}");
     }
 
     #[test]
