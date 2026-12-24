@@ -473,7 +473,7 @@ fn collect(scheduler: &'static Scheduler) -> ! {
     const SOON: Duration = Duration::from_millis(5);
     let settings = settings();
     let mut input = Vec::new();
-    let mut hands = Hands { mine: VecDeque::new(), now: None, scheduler };
+    let mut hands = Hands { mine: VecDeque::new(), now: None, loose: None, scheduler };
     // The helper of the newest read.
     let mut watch: Option<Watch> = None;
     // Whether the last wait ended because the helper had ended something.
@@ -522,6 +522,8 @@ fn collect(scheduler: &'static Scheduler) -> ! {
                         // Late: whatever the helper makes of it is not read.
                         Err(how) => {
                             let Flying { job, lent, patience, started, at, before } = flying;
+                            // (In `hands` until it is decided whose it is: see `Hands::drop`.)
+                            hands.loose = Some((job, started));
                             let given_up = match &mut watch {
                                 Some(watch) if watch.link().generation() == lent.link().generation() => watch.give_up(lent, how),
                                 _ => {
@@ -529,6 +531,7 @@ fn collect(scheduler: &'static Scheduler) -> ! {
                                     Ok(false)
                                 }
                             };
+                            let Some((job, _)) = hands.loose.take() else { continue };
                             match given_up {
                                 // (Begun just now: it has its time from here.)
                                 Err(lent) => {
@@ -536,7 +539,6 @@ fn collect(scheduler: &'static Scheduler) -> ! {
                                     hands.mine.push_back(Flying { job, lent, patience, started, at, before });
                                 }
                                 Ok(begins) => {
-                                    // (First of all: no read is lost if anything below panics.)
                                     give_back(scheduler, job, started);
                                     late(how, at, begins);
                                     ended = true;
@@ -688,6 +690,8 @@ struct Hands {
     mine: VecDeque<Flying>,
     /// The one being worked on.
     now: Option<Flying>,
+    /// A late one's job while its part with the helper is given up, and when its worker took it.
+    loose: Option<(Job, Instant)>,
     scheduler: &'static Scheduler,
 }
 
@@ -702,10 +706,10 @@ impl Drop for Hands {
         let mut input = Vec::new();
         loop {
             let next = self.now.take().or_else(|| self.mine.pop_front()).or_else(|| POSTED.lock().unwrap_or_else(|e| e.into_inner()).pop_front());
-            let Some(flying) = next else { break };
-            let result = super::execute(&flying.job.request, &mut input);
+            let Some((job, started)) = next.map(|flying| (flying.job, flying.started)).or_else(|| self.loose.take()) else { break };
+            let result = super::execute(&job.request, &mut input);
             FLYING.fetch_sub(1, Ordering::AcqRel);
-            drop(super::complete(self.scheduler, &flying.job, result, flying.started, super::read_halves::By::Helper));
+            drop(super::complete(self.scheduler, &job, result, started, super::read_halves::By::Helper));
         }
     }
 }
