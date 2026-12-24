@@ -372,6 +372,7 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        crate::mac_switches::walk_copies_met(&self.hash, cached, &t.host.dxil);
                         // mac, log only: samplers an M1 has no filter for
                         // (minimum, maximum), the first 64 programs with one.
                         let extremes: Vec<String> =

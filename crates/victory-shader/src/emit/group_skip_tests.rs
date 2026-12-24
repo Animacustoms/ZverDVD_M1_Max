@@ -204,7 +204,7 @@ fn translated_with(
         lower::lower_with(&parts(&native, stages, reads, mac), None, plan)
     };
     let start = (&p, &st, &io, &res);
-    let made = walk::open_with(&native, start, true, group_skip, lower)
+    let made = walk::open_with(&native, start, true, group_skip, None, lower)
         .ok_or(crate::ShaderError::Unsupported { offset: 0, what: "not walked" })?;
     Ok((made, walk::GROUPED.get()))
 }

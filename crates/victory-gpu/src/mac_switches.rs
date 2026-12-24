@@ -390,6 +390,55 @@ mod site_slots_rest_tests {
     }
 }
 
+/// The compute programs of the sun's shadows whose skipped regions move
+/// scalars through other registers and put them back
+/// (`victory_shader::emit::Options::halves_walk_copies`).
+const WALK_COPIES: [&str; 4] = ["20b78ee12ecdb57d", "ce79e9eba7ae0348", "f133e35efed2a48a", "fa0bd10a35bfef3c"];
+
+/// From WinMac (a8574df, TeamConceptKR; GPL-3.0): the compute programs in
+/// which the halves' walk sees through copies of scalars.
+/// `VICTORY_HALVES_WALK_COPIES` (off by default; needs
+/// `VICTORY_HALVES_WALK=1`): `1` [`WALK_COPIES`], `all`, or a list of hashes.
+fn walk_copies_programs() -> Option<&'static Programs> {
+    static ASKED: OnceLock<Option<Programs>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            Programs::read(
+                "VICTORY_HALVES_WALK_COPIES",
+                &WALK_COPIES,
+                "in these compute programs a skipped region that only moves scalars about and puts them back is opened to every lane (dark stripes in the sun's shadows)",
+            )
+        })
+        .as_ref()
+}
+
+/// [`walk_copies_programs`] of the program in `container`.
+pub(crate) fn walk_copies_for(container: &[u8]) -> bool {
+    walk_copies_programs().is_some_and(|p| p.take(&blake3::hash(container).to_hex()[..16]))
+}
+
+/// Says of a program the switch takes, when it is translated, whether that
+/// changed it (`victory_shader::emit::walk_copies_used`): with `false` it was
+/// refused all the same and is what it is without the switch.
+pub(crate) fn walk_copies_made(container: &[u8], changed: bool) {
+    let hash = &blake3::hash(container).to_hex()[..16];
+    if changed || WALK_COPIES.contains(&hash) {
+        tracing::info!(hash, changed, "VICTORY_HALVES_WALK_COPIES: translated");
+    }
+}
+
+/// Says, when the title makes a pipeline of one of [`WALK_COPIES`], whether
+/// the switch took it, and which translation it got (the hash of its DXIL), so
+/// that one from the cache can be told from the one without the switch too.
+/// Whether the title then runs it is not known here.
+pub(crate) fn walk_copies_met(hash: &str, cached: bool, dxil: &[u8]) {
+    if WALK_COPIES.contains(&hash) {
+        let asked = walk() && walk_copies_programs().is_some_and(|p| p.take(hash));
+        let dxil = &blake3::hash(dxil).to_hex()[..16];
+        tracing::info!(hash, asked, cached, dxil, "VICTORY_HALVES_WALK_COPIES: a program of the sun's shadows is made");
+    }
+}
+
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a

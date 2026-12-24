@@ -913,6 +913,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the walk through a region's copies of scalars
+    // (`VICTORY_HALVES_WALK_COPIES`); off, nothing.
+    let key = if options.halves_walk_copies {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves walk copies");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -1072,6 +1082,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_site_slots: crate::mac_switches::site_slots() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Slots),
         // mac: `VICTORY_NOFENCE`.
         own_reads: crate::mac_switches::nofence() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::NoFence),
+        // Per program (`options_of`, `VICTORY_HALVES_WALK_COPIES`).
+        halves_walk_copies: false,
     }
 }
 
@@ -1114,8 +1126,13 @@ pub(crate) fn host_shader_with(
     options: victory_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
     let options = options_of(container, options);
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let made = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+        if options.halves_walk_copies {
+            crate::mac_switches::walk_copies_made(c, made.is_ok() && victory_shader::emit::walk_copies_used());
+        }
+        made
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
@@ -1145,6 +1162,8 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // a fence, in the programs asked for.
     options.halves_site_slots &= crate::mac_switches::site_slots_for(container);
     options.own_reads &= crate::mac_switches::nofence_for(container);
+    // Skipped regions that only move scalars about, opened (mac).
+    options.halves_walk_copies = options.halves_walk && crate::mac_switches::walk_copies_for(container);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {
@@ -1805,7 +1824,8 @@ mod tests {
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
     /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
-    /// `slots`: `Options::halves_site_slots`; `med3`: `Options::med3_nan`;
+    /// `slots`: `Options::halves_site_slots`; `copies`:
+    /// `Options::halves_walk_copies`; `med3`: `Options::med3_nan`;
     /// `gather`: `Options::gather_clamp`; `guard_all`:
     /// `Options::store_guard_all`), without it to
     /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
@@ -1841,6 +1861,7 @@ mod tests {
                                 "loops" => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
                                 "nofence" => victory_shader::emit::Options { own_reads: with, ..base },
                                 "slots" => victory_shader::emit::Options { halves_site_slots: with, ..base },
+                                "copies" => victory_shader::emit::Options { halves_walk_copies: with, ..base },
                                 "rcp" => victory_shader::emit::Options { rcp_fast: with, ..base },
                                 "med3" => victory_shader::emit::Options { med3_nan: with, ..base },
                                 "gather" => victory_shader::emit::Options { gather_clamp: with, ..base },
@@ -2216,6 +2237,19 @@ mod tests {
         let first = victory_shader::emit::Options { halves_fast_first: true, ..off };
         assert_ne!(translation_build(first), translation_build(victory_shader::emit::Options { halves_site_slots: true, ..first }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_site_slots: false, ..off }));
+    }
+
+    /// The walk through a region's copies (`Options::halves_walk_copies`)
+    /// changes translations, so the cache keys on it; off, the key is the one
+    /// without it.
+    #[test]
+    fn the_cache_keys_on_halves_walk_copies() {
+        let off = victory_shader::emit::Options { halves_walk: true, ..Default::default() };
+        let on = victory_shader::emit::Options { halves_walk_copies: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let sited = victory_shader::emit::Options { halves_site_slots: true, ..off };
+        assert_ne!(translation_build(on), translation_build(sited));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_walk_copies: false, ..off }));
     }
 
     /// The first lane handed over at one barrier
