@@ -3152,14 +3152,20 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     });
     assert_eq!(state(&raced), Some((false, 1)), "one call for four threads");
     // A page of it named in the page tables: after it was wrapped, and before.
+    // (A failure says what the tables know of the page: it failed once in a
+    // whole suite, with no call to the bridge, and nothing told why.)
+    let says = |memory: &Memory| {
+        let bridge = if crate::metal::metal().is_some() { "on" } else { "off" };
+        format!("{}; the bridge is {bridge}", pages::tests_page_says(memory.at as u64))
+    };
     let named = Memory::apart(1 << 16);
     lazily(&named);
     pages::name_buffer(named.at as u64, named.len as u64);
-    assert_eq!(state(&named), Some((false, 1)), "resident when its page was named");
+    assert_eq!(state(&named), Some((false, 1)), "resident when its page was named: {}", says(&named));
     let covered = Memory::apart(1 << 16);
     pages::name_buffer(covered.at as u64, covered.len as u64);
     lazily(&covered);
-    assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages");
+    assert_eq!(state(&covered), Some((false, 1)), "resident as it entered named pages: {}", says(&covered));
     // And where the pages were named as a window around an address no buffer
     // holds (`pages::name_holding`, 4 MiB kept for the run): a wrap made in
     // the window afterwards is resident as it enters. (What made this test
@@ -3168,7 +3174,7 @@ fn a_lazy_wrap_is_resident_once_looked_up_or_named() {
     let windowed = Memory::apart(1 << 16);
     pages::name_holding(windowed.at as u64 + (2 << 16), 1);
     lazily(&windowed);
-    assert_eq!(state(&windowed), Some((false, 1)), "resident as it entered a window named before");
+    assert_eq!(state(&windowed), Some((false, 1)), "resident as it entered a window named before: {}", says(&windowed));
     memory::unwrap(windowed.at as usize, 0);
     // The GPU writes one that a lookup made resident.
     let mut s = Stream::default();
