@@ -20,8 +20,8 @@
 //! list gets, and by the plan too, and the bytes and the fixes are compared;
 //! differences are counted. Not compared: the slots the two look at (the
 //! usual way has made them by then). It has no halves. With
-//! `VICTORY_LIGHT_SETS`, which reads the usual way's calls, `=1` is left off
-//! and `=check` works. `VICTORY_ARGS_STATS` does not see calls by the plan.
+//! `VICTORY_LIGHT_SETS`, `VICTORY_CHAIN_PLACES` or `VICTORY_FRAME_SEAM`,
+//! which read the usual way's calls, `=1` is left off and `=check` works. `VICTORY_ARGS_STATS` does not see calls by the plan.
 //!
 //! Tests run with `VICTORY_ARGS_PLAN` set compare every call, and fail at a
 //! difference.
@@ -50,7 +50,7 @@ enum Mode {
 fn rule(value: Option<&str>, light_sets: bool, once: bool) -> (Mode, Option<&'static str>) {
     match value.map(str::trim) {
         Some("check") => (Mode::Check, None),
-        Some("1") if light_sets => (Mode::Off, Some("VICTORY_ARGS_PLAN=1 does nothing with VICTORY_LIGHT_SETS, which reads the usual way's calls")),
+        Some("1") if light_sets => (Mode::Off, Some("VICTORY_ARGS_PLAN=1 does nothing with VICTORY_LIGHT_SETS, VICTORY_CHAIN_PLACES or VICTORY_FRAME_SEAM, which read the usual way's calls")),
         Some("1") if once => (Mode::Halves, None),
         Some("1") => (Mode::On, None),
         _ => (Mode::Off, None),
