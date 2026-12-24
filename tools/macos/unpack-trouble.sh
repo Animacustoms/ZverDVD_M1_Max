@@ -2,7 +2,8 @@
 # Reads through the unpacking helper (VICTORY_DSTORAGE_UNPACK=arm) under Wine, without the game, while the helper is given
 # trouble: every byte read is compared (the test `reads_through_the_helper_are_right_whatever_becomes_of_it`).
 #
-# tools/macos/unpack-trouble.sh [none|stops|kills|hangs|all] [seconds, 30 unless said] [threads that only spin, 0 unless said]
+# tools/macos/unpack-trouble.sh [none|rests|stops|kills|hangs|all] [seconds, 30 unless said] [threads that only spin, 0 unless said]
+#   rests: nothing is read for 6 s after every 2 s of reading (the helper has nothing to do: it is to stay);
 #   stops: the helper stands still for 0.4 s every 3 s (late: it is to be paused, not ended);
 #   kills: it is killed every 5 s (a new one is to be started);
 #   hangs: it stands still for good, once, after 5 s, and is let run again 9 s later (silent: a new one is to be started;
@@ -13,7 +14,7 @@ set -u
 cd "$(dirname "$0")/../.."
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 trouble="${1:-none}" seconds="${2:-30}" spin="${3:-0}"
-case "$trouble" in none|stops|kills|hangs|all) ;; *) sed -n '2,14p' "$0"; exit 2 ;; esac
+case "$trouble" in none|rests|stops|kills|hangs|all) ;; *) sed -n '2,15p' "$0"; exit 2 ;; esac
 if [ -z "${HELPER:-}" ]; then
     cargo build --quiet --release -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin || exit 1
     HELPER="$PWD/target/aarch64-apple-darwin/release/victory-unpack-host"
@@ -40,6 +41,7 @@ of_ours() {
     missed=1
 }
 missed=0
+[ "$trouble" != rests ] || export VICTORY_UNPACK_REST=6
 export VICTORY_DSTORAGE_UNPACK=arm VICTORY_UNPACK_READS="$seconds"
 export VICTORY_DSTORAGE_UNPACK_WAKE="${VICTORY_DSTORAGE_UNPACK_WAKE:-each}" VICTORY_DSTORAGE_UNPACK_PRIORITY="${VICTORY_DSTORAGE_UNPACK_PRIORITY:-high}"
 export VICTORY_DSTORAGE_INFLATE="${VICTORY_DSTORAGE_INFLATE:-libdeflate}"
@@ -68,5 +70,7 @@ status=$?
 cat "$own/out"
 sleep 0.5
 left=$(pgrep -f "$mark" | wc -l)
+# Where nothing is done to the helper, the first one is there to the end.
+case "$trouble" in none|rests) ! grep -q "dstorage unpack: helper [0-9]* is gone" "$own/out" || { echo "THE HELPER WAS REPLACED FOR NOTHING"; missed=1; } ;; esac
 echo "helpers left after the test: $((left))"
 [ $status -eq 0 ] && [ "$left" -eq 0 ] && [ $missed -eq 0 ]

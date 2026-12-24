@@ -147,6 +147,59 @@ fn came(lent: Lent, plain: &[u8]) -> bool {
     right
 }
 
+/// How long the thread that watches the helper does not look at it (in the game's run of 23 December: 11.3 s).
+const AWAY: Duration = Duration::from_secs(11);
+
+/// The jobs all came back, and then there were none for 11 s: the next one finds no silence behind it.
+#[test]
+fn a_rest_without_jobs_is_no_silence() {
+    let data = Data::new(1, 2, 192 << 10);
+    let link = Arc::new(link(2, 1).unwrap());
+    let named = Named::default();
+    let mut watch = Watch::new(link.clone());
+    // Seen at work, and at the next look ended, with nothing else to do: as a run of reads ends.
+    let first = lend(&link, &named, &data, 0).unwrap();
+    assert_eq!(watch.turn(false, true), Turn::Nothing);
+    assert!(came(first, &data.streams[0].2));
+    assert_eq!(watch.turn(false, false), Turn::Nothing);
+    std::thread::sleep(AWAY);
+    // (Stopped, so that the look is sure to find the job with it.)
+    signal(link.helper(), STOP);
+    let next = lend(&link, &named, &data, 1).unwrap();
+    assert_eq!(watch.turn(true, true), Turn::Nothing);
+    signal(link.helper(), CONT);
+    assert!(came(next, &data.streams[1].2));
+    assert_eq!(watch.turn(false, false), Turn::Nothing);
+    assert!(!link.gone());
+}
+
+/// The watching thread itself stands still for 11 s with a job out: what it did not see is no silence
+/// of the helper's. A helper that then ends nothing while it is watched is silent as ever.
+#[test]
+fn a_stall_of_the_watchers_is_no_silence() {
+    let data = Data::new(1, 2, 192 << 10);
+    let link = Arc::new(link(2, 1).unwrap());
+    let named = Named::default();
+    assert!(came(lend(&link, &named, &data, 0).unwrap(), &data.streams[0].2));
+    let mut watch = Watch::new(link.clone());
+    signal(link.helper(), STOP);
+    let job = lend(&link, &named, &data, 1).unwrap();
+    assert_eq!(watch.turn(true, true), Turn::Nothing);
+    std::thread::sleep(AWAY);
+    let back = Instant::now();
+    assert_eq!(watch.turn(true, true), Turn::Nothing);
+    let long = loop {
+        std::thread::sleep(Duration::from_millis(10));
+        match watch.turn(true, true) {
+            Turn::Silent(long) => break long,
+            turn => assert_eq!(turn, Turn::Nothing),
+        }
+    };
+    assert!(long >= SILENCE && back.elapsed() >= SILENCE && back.elapsed() < SILENCE * 2, "{long:?}, {:?}", back.elapsed());
+    signal(link.helper(), CONT);
+    assert!(came(job, &data.streams[1].2));
+}
+
 /// A helper that stands still for a while: its late jobs are given up and it is paused, not ended; it
 /// is the same process that goes on. What it writes late lands in no other job's place.
 #[test]

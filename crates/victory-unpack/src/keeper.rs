@@ -20,6 +20,9 @@ use crate::batch::{Client, Job, Taken};
 
 /// How long a helper that has jobs may end none before it is taken for stuck.
 pub const SILENCE: Duration = Duration::from_secs(5);
+/// A thread that has not looked at its helper for this long did not watch it. (It looks every few
+/// milliseconds once a job is late, whatever it waits for one before.)
+const UNSEEN: Duration = Duration::from_secs(1);
 /// Jobs the helper could not do, in a row, at which it is replaced (the jobs' own fault, or its files').
 pub const LOST_RUN: u32 = 8;
 /// The pause before a helper is started again: the first, and the longest. Each is twice the one before it.
@@ -310,10 +313,13 @@ impl Patience {
 /// late (then it is paused), has caught up, or is silent.
 pub struct Watch {
     link: Arc<Link>,
-    /// The jobs it had ended, and since when no more are.
-    ended: (u64, Instant),
+    /// The jobs it had ended by the last turn, and when that was.
+    ended: u64,
+    turned: Instant,
     /// Whether it had any job at the last turn (without one, it is not silent).
     had: bool,
+    /// How long it has been watched with a job, ending none.
+    silent: Duration,
     lost: u32,
     pause: Option<Pause>,
 }
@@ -340,8 +346,8 @@ pub enum Turn {
 
 impl Watch {
     pub fn new(link: Arc<Link>) -> Watch {
-        let ended = (link.client.ended(link.caller), Instant::now());
-        Watch { link, ended, had: false, lost: 0, pause: None }
+        let ended = link.client.ended(link.caller);
+        Watch { link, ended, turned: Instant::now(), had: false, silent: Duration::ZERO, lost: 0, pause: None }
     }
 
     pub fn link(&self) -> &Arc<Link> {
@@ -383,16 +389,21 @@ impl Watch {
         // (Given up and ended since: their places are free from here on.)
         let kept = self.link.client.reap().is_some();
         let ended = self.link.client.ended(self.link.caller);
-        // (From the first turn with a job on: the thread may have slept long before it, with none.)
-        if ended != self.ended.0 || !std::mem::replace(&mut self.had, kept || out) {
-            self.ended = (ended, now);
+        // Silence is what the thread itself saw of it: from one turn with a
+        // job to the next one, no job ended between them. A thread that
+        // slept, with no job or for want of a core, saw nothing meanwhile,
+        // and begins anew.
+        let (away, had) = (now - std::mem::replace(&mut self.turned, now), std::mem::replace(&mut self.had, kept || out));
+        if std::mem::replace(&mut self.ended, ended) == ended && had && self.had && away < UNSEEN {
+            self.silent += away;
+        } else {
+            self.silent = Duration::ZERO;
         }
         if self.link.gone() {
             return self.pause.take().map_or(Turn::Nothing, Turn::Cut);
         }
-        let silent = now - self.ended.1;
-        if silent >= SILENCE {
-            return Turn::Silent(silent);
+        if self.silent >= SILENCE {
+            return Turn::Silent(self.silent);
         }
         match self.pause {
             // Caught up: it is at nothing that was given up, and nothing waits for it.

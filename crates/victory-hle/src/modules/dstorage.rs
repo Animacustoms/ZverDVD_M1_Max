@@ -4080,9 +4080,13 @@ mod tests {
         let mut batches: Vec<Batch> = (0..BATCHES).map(|_| None).collect();
         let (mut next, mut reads, mut bytes, mut waits) = (0usize, 0u64, 0u64, Vec::new());
         let until = began.elapsed() + Duration::from_secs(seconds);
+        let rest = Duration::from_secs(std::env::var("VICTORY_UNPACK_REST").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        let mut burst = Instant::now();
         println!("reading from {:.3} on", began.elapsed().as_secs_f64());
         loop {
             let over = began.elapsed() >= until;
+            // (`VICTORY_UNPACK_REST`: every 2 s nothing is read for so many seconds, once all is there, as between two scenes.)
+            let hold = over || (!rest.is_zero() && burst.elapsed() >= Duration::from_secs(2));
             for (index, batch) in batches.iter_mut().enumerate() {
                 if let Some((_, at)) = batch {
                     if !done(array, index as u32) {
@@ -4099,7 +4103,7 @@ mod tests {
                         (reads, bytes) = (reads + 1, bytes + right.len() as u64);
                     }
                 }
-                if over {
+                if hold {
                     continue;
                 }
                 let mut into: Vec<(usize, usize, Vec<u8>)> = (0..READS)
@@ -4117,8 +4121,12 @@ mod tests {
                 void(queue, 0x30);
                 *batch = Some((into, Instant::now()));
             }
-            if over && batches.iter().all(Option::is_none) {
-                break;
+            if hold && batches.iter().all(Option::is_none) {
+                if over {
+                    break;
+                }
+                std::thread::sleep(rest);
+                burst = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(1));
         }
