@@ -5,13 +5,20 @@
 //! texture's end (D3D12.X allows it, and the title clears such textures each
 //! frame).
 //!
-//! The programs are a list ([`uses_of`]): every translated pixel and compute
-//! program with a 32-bit atomic on a texture (67 on 24 December); of one of
-//! them also a texture it is thought to read the others' bits from. Each takes its texture from the resource
-//! heap at `(user data word + offset) / 32`; the list holds the word and the
-//! offset, read off the translations, so nothing is translated for the
-//! counter (the shader cache is the run's own, `VICTORY_ARGS_PLAN` stays as it
-//! is). A program that is not in the list is not seen.
+//! The programs are a list ([`uses_of`]): the 67 with a 32-bit atomic on a
+//! texture among 1627 pixel and 2669 compute programs translated outside the
+//! game; of one of them also a texture it is thought to read the others' bits
+//! from. The title has more pixel programs: of the 2033 a run of 24 December
+//! loaded, 683 are not among those, and by the shader cache some of them have
+//! such atomics too (its compute programs are all there). A program that is
+//! not in the list is not seen, and the line does not say so: its programs,
+//! uses and narrow textures are the least there are, and "no other narrow
+//! texture" does not follow from it.
+//!
+//! Each takes its texture from the resource heap at
+//! `(user data word + offset) / 32`; the list holds the word and the offset,
+//! read off the translations, so nothing is translated for the counter (the
+//! shader cache is the run's own, `VICTORY_ARGS_PLAN` stays as it is).
 //!
 //! In every 16th frame each argument set made for such a program has its
 //! slots read by the title's descriptor records; nothing is made for it, and
