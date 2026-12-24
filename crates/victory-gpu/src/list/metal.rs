@@ -321,6 +321,24 @@ fn share(a: (usize, usize), b: (usize, usize)) -> bool {
 }
 
 impl PendingClear {
+    /// mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only): its target and value.
+    fn census(&self) -> crate::metal::clear_census::Target {
+        crate::metal::clear_census::Target {
+            depth: self.depth,
+            format: self.tex.format,
+            view: self.view_format,
+            size: self.size,
+            samples: self.tex.samples,
+            usage: self.tex.usage,
+            lazy: crate::metal::texture::would_promote(&self.tex),
+            pooled: self.tex.in_pool(),
+            level: self.a.level,
+            slices: (self.a.slice, self.slice_count),
+            color: self.color,
+            deep: (self.dval, self.sval, self.flags),
+        }
+    }
+
     /// Whether it clears any of these `slices` slices of `t` from `slice`.
     fn meets(&self, t: &Arc<MetalTexture>, level: u16, slice: u16, slices: u32) -> bool {
         let (from, own) = (u32::from(slice), u32::from(self.a.slice));
@@ -1349,6 +1367,9 @@ impl Recording {
         }
         let (n, mut passes) = (clears.len() as u64, 0u64);
         let (half, past) = (self.half(), clears.iter().filter(|c| c.past_pass).count() as u64);
+        // mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only; one load without it): their targets.
+        let census: Vec<crate::metal::clear_census::Target> =
+            if crate::metal::clear_census::on() { clears.iter().map(PendingClear::census).collect() } else { Vec::new() };
         // One open pass per size and sample count: clears of different
         // subresources do not depend on each other's order.
         let mut groups: Vec<Group> = Vec::new();
@@ -1387,6 +1408,7 @@ impl Recording {
             passes += close(&mut self.current.stream, g);
         }
         crate::metal::clear_stats::flushed(why, n, passes, half, past);
+        crate::metal::clear_census::flushed(why, &census, passes);
         // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): the next dispatch comes after a pass of ours, not the title's.
         if passes != 0 && crate::metal::fence_causes::on() {
             self.fence_causes.clears_recorded();
