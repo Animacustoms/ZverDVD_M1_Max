@@ -768,6 +768,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
+    super::metal::say_seconds();
     super::library::save(false);
 }
 

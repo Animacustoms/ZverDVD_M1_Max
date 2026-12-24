@@ -5525,7 +5525,7 @@ static void conc_drop(u64 handle)
 // with the switch is another container; its pipeline is the second one of the same program's without it, in the
 // same table (`ab`: NB_BOUNDS, NB_RCP, NB_LOOPS), and runs in its place in the command buffers begun in a B window.
 #define NB_MAX 8192 // (a long drive makes 3,900 compute pipelines, VICTORY_METAL_AB=bounds_all a second of nearly each)
-enum { NB_BOUNDS, NB_RCP, NB_LOOPS, NB_NOFENCE, NB_SLOTS, NB_ALL }; // (`Second` of victory-gpu `mac_switches`)
+enum { NB_BOUNDS, NB_RCP, NB_LOOPS, NB_NOFENCE, NB_SLOTS, NB_ALL, NB_SLOTS_ALL }; // (`Second` of victory-gpu `mac_switches`)
 static struct { u64 plain, title; __strong id<MTLComputePipelineState> pipe; int used, ab; } nb[NB_MAX];
 // By the first pipeline's handle, its place in `nb` plus one (open addressing; made again when one goes).
 static uint16_t nb_at[4 * NB_MAX];
@@ -7972,7 +7972,7 @@ static int pull_sort(void)
     return on;
 }
 // VICTORY_METAL_AB=<pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, sort, skip, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, slots_all, light2, one_enc, copies, barriers, bounds_all, sort, skip, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -7984,7 +7984,7 @@ static int ab_by_frames(void)
 {
     static int on = -1;
     if (on < 0) {
-        static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist", "cull"};
+        static const char *const names[] = {"nofence", "slots", "slots_all", "light2", "one_enc", "copies", "bounds_all", "sort", "skip", "barrier_free", "bounds_ps", "hoist", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -10586,10 +10586,10 @@ static NTSTATUS submit(void *p)
         // VICTORY_METAL_BARRIER_FREE: whether this command buffer leaves its groups' barriers out.
         const int bf_now = atomic_load(&bf_n) && AB_ON("barrier_free");
         #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
-        const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
+        const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL | 1 << NB_SLOTS_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
-                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0 || strcmp(ab_name(), "bounds_all") == 0);
+                                           || strcmp(ab_name(), "nofence") == 0 || strcmp(ab_name(), "slots") == 0 || strcmp(ab_name(), "slots_all") == 0 || strcmp(ab_name(), "bounds_all") == 0);
         const int nb_half = nb_named ? 1 + ab_now : 0;
         // VICTORY_METAL_AB=clearpass: the halves of its passes (1 A, 2 B, 3 both); by frames (`ab_by_frames`), its own.
         int cp_of = ab_by_frames() ? 1 + ab_now : 0;

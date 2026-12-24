@@ -1318,6 +1318,18 @@ fn pixel_without_bounds(
 /// [`crate::mac_switches::SecondMade`], then those built.
 static SECOND_MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// `VICTORY_METAL_AB` with a switch of translations: how many second pipelines
+/// there are, said when the workers ran out of work and there are more than
+/// when it was last said. The halves differ in full from the last such line on.
+pub(super) fn say_seconds() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let Some(which) = crate::mac_switches::ab_second() else { return };
+    let [alike, failed, no_bounds, not_asked, built] = [0, 1, 2, 3, 4].map(|k: usize| SECOND_MADE[k].load(Ordering::Relaxed));
+    if SAID.swap(built, Ordering::Relaxed) != built {
+        tracing::info!(built, alike, failed, no_bounds, not_asked, ?which, "VICTORY_METAL_AB: second pipelines all made (no pipeline waits)");
+    }
+}
+
 /// `VICTORY_METAL_AB=rcp` and `=loops`: for compute program `cs` just made as
 /// `plain`, its second pipeline, of its translation with the switch, if that
 /// is another program and takes the same arguments; and the programs whose
@@ -1501,6 +1513,8 @@ mod tests {
         let (taken, left) = match which {
             Second::NoFence => ("8bbcbda6008eaa37", "922e1d0ee1e19a85"),
             Second::Slots => ("922e1d0ee1e19a85", "8bbcbda6008eaa37"),
+            // (922e has it in both halves.)
+            Second::SlotsAll => ("9bdd33d77fb8ca0f", "922e1d0ee1e19a85"),
             // (With VICTORY_METAL_BOUNDS_KEEP=4e65e4280be47b4b.)
             Second::Bounds => ("8bbcbda6008eaa37", "4e65e4280be47b4b"),
             other => panic!("{other:?}"),
