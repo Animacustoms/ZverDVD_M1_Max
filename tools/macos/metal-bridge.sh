@@ -803,6 +803,18 @@ static _Atomic u64 pa_presents, pa_said_ns;
 static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
+// VICTORY_METAL_AB2=pull_title (off by default; a measure): a second switch with halves of its own in the same run, on in
+// every other AB2_FRAMES presents, half as many as the first's, both counted from the same present: the four pairs of
+// halves follow one another, each as long as the others. Every 5 s "ab pairs" says each pair's frames and GPU time
+// (`ap_say`), without the first AB2_SKIP frames after a turn. (VICTORY_METAL_AB2=once is the runtime's own.)
+enum { AB2_FRAMES = AB_FRAMES / 2, AB2_SKIP = 3 };
+static _Atomic int ab2_b, ab2_in; // the half now, and the presents since it began
+static int ab2_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_AB2"); on = v && strcmp(v, "pull_title") == 0; }
+    return on;
+}
 static int ab_by_frames(void);
 static void present_half(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
@@ -8082,6 +8094,26 @@ static int pull_one_enc(void)
     return on;
 }
 static _Atomic u64 pull_one; // passes whose kernels went into their prep's encoder, in the mesh pull window
+// VICTORY_METAL_PULL_IN_TITLE=1 (off by default): as VICTORY_METAL_PULL_ONE_ENC=1, for the passes whose prep went into an
+// open compute encoder of the title's: the kernels go into it too, after the same barrier, and not into an encoder of
+// their own (one encoder boundary less). That encoder waited for `fence` when it was opened, which every pass
+// updates after all its stages: the vertex stages of the passes before have read the ring, so the wait for `pfence`
+// (which stays) holds none of the title's dispatches back for longer. Hence only an encoder that did wait for it (not
+// one that waited for `gfence` alone, `prep_gonly`), and only one that dispatches concurrently. The encoder keeps the
+// title's name in the lines of the GPU's time, which leave it out where they go by program (`gt_rec.kern`): its time is
+// said in a line of its own, "title encoders with mesh pull kernels". With VICTORY_METAL_AB2=pull_title, in every other
+// AB2_FRAMES presents.
+static int pull_in_title(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_PULL_IN_TITLE");
+        on = v && strcmp(v, "1") == 0;
+        if (on) fprintf(stderr, "victory_metal: mesh pull: VICTORY_METAL_PULL_IN_TITLE=1: a pass's kernels go into the title's own encoder where its prep did, after a memory barrier\n");
+    }
+    return on;
+}
+static _Atomic u64 pull_titled; // passes whose kernels went into an encoder of the title's, in the mesh pull window
 // VICTORY_METAL_COPIES_IN_COMPUTE=1 (off by default; G3 of the 17 December gap review): a run of buffer to buffer copies
 // beside compute work (an open compute encoder, or a dispatch next after them) is made by a kernel of ours in that
 // encoder, not in a blit encoder between two others: two encoder boundaries less. Only a run of copies of whole 4-byte
@@ -9202,8 +9234,9 @@ static id<MTLCounterSet> gt_set;
 // `prep`: a render pass's jobs in the compute encoder just before it (indirect clamps, merged runs, rectangle
 // expansions); `first`: its first draw command (DK_*); `mesh_first`: its mesh draw commands before its first
 // vertex one; `vtx`: whether it has a vertex one.
-struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, pchg, told, steps, start, rules; u64 pipe, ipipe, groups, root, lastp; double took; };
+struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz, cause, loads, stores, chain, how, ind, prep, first, mesh_first, vtx, cont, dcmds, pull, kern, pchg, told, steps, start, rules; u64 pipe, ipipe, groups, root, lastp; double took; };
 // `took`: its GPU time in ms, which `gt_account` writes (0: not known).
+// `kern`: the mesh pull kernels in an encoder of the title's (VICTORY_METAL_PULL_IN_TITLE).
 // `told`, `steps`, `start` (VICTORY_METAL_FENCE_DEPS=causes, `fd_told`): a compute encoder's title dispatches: 1 all of
 // them say in their word what stands before them, 2 one does not (4: besides, one came right after a pass of clears put
 // off alone); the steps at which every one of them is let go; those at which one's series reaches its list's start.
@@ -9504,9 +9537,16 @@ static void cp_frame(int half)
 }
 // A present (under the submit lock): the frame it ends counted for its half, and the half turned where the halves
 // are blocks of presents (`ab_by_frames`).
+static void ap_frame(int pair);
 static void present_half(void)
 {
     atomic_fetch_add(&br_presents, 1);
+    if (ab2_on()) {
+        static u64 presents;
+        const int b = atomic_load(&ab2_b), in = atomic_load(&ab2_in);
+        ap_frame(in < AB2_SKIP ? 4 : (b != 0) << 1 | (ab_by_frames() && atomic_load(&ab_b) != 0));
+        if (++presents % AB2_FRAMES == 0) { atomic_store(&ab2_b, !b); atomic_store(&ab2_in, 0); } else atomic_store(&ab2_in, in + 1);
+    }
     if (ab_by_frames()) {
         static u64 presents;
         const int b = atomic_load(&ab_b);
@@ -9536,6 +9576,104 @@ static void cp_ring(int half)
     const uint32_t units = ((const uint32_t *)pull_head_buf.contents)[PH_UNITS];
     if (half == 1 || half == 2) cp[half - 1].ring += (uint32_t)(units - seen);
     seen = units;
+}
+// VICTORY_METAL_AB2: by pair of halves, the frames (under ap_lock) and the GPU's time (under gt_lock).
+static os_unfair_lock ap_lock = OS_UNFAIR_LOCK_INIT;
+static struct { u64 n, ns, slow, worst; } ap_took[4];
+static struct ap_pair { u64 cbs, untimed, kern_n, prep_n, draws, units; double busy, sum, cb_ms, compute, vertex, fragment, prep, kern, gaps, gaps_pull, gaps_pass; } ap[4];
+static const char *const AP_NAME[4] = {"AA", "AB", "BA", "BB"};
+static void ap_frame(int pair)
+{
+    static u64 last;
+    const u64 now = now_ns(), took = last ? now - last : 0;
+    last = now;
+    if (!took || pair < 0 || pair > 3) return;
+    os_unfair_lock_lock(&ap_lock);
+    ap_took[pair].n++; ap_took[pair].ns += took; ap_took[pair].slow += took > 100000000ull;
+    if (took > ap_took[pair].worst) ap_took[pair].worst = took;
+    os_unfair_lock_unlock(&ap_lock);
+}
+static int ap_span_by(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+// A completed command buffer's `n` encoders of pair `of` (4: only what the next one's time is counted from).
+// `busy` is the time in which anything ran: the union of the encoders' spans (a pass: its geometry's and its shading's,
+// not the wait between), on through the command buffers (`upto`); work beside other work is in it once, where the sum
+// of durations has it twice.
+static void ap_note(const uint64_t *t, const struct gt_rec *rec, int n, int gt_q, int untimed, double cb_ms, double ns_per_tick, int of)
+{
+    static uint64_t span[2 * GT_MAX][2], upto;
+    struct ap_pair none, *f = of >= 0 && of < 4 ? &ap[of] : (memset(&none, 0, sizeof none), &none);
+    const double ms = ns_per_tick / 1e6;
+    int m = 0;
+    #define AP_SPAN(a_, b_, into_) do { const uint64_t x_ = (a_), y_ = (b_); \
+        if (x_ && y_ && x_ != ~0ull && y_ != ~0ull && y_ > x_) { span[m][0] = x_; span[m++][1] = y_; f->into_ += (double)(y_ - x_) * ms; } } while (0)
+    uint64_t end = 0;
+    for (int i = 0; i < n && i < GT_MAX; i++) {
+        const uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
+        if (rec[i].kind == 1) {
+            const uint64_t ve = gt_q == 4 ? t[GT_AT(i) + 2] : 0, fs = gt_q == 4 ? t[GT_AT(i) + 3] : 0;
+            if (a && ve && fs && a != ~0ull && ve != ~0ull && fs != ~0ull && ve >= a && fs >= a && fs <= b) { AP_SPAN(a, ve, vertex); AP_SPAN(fs, b, fragment); }
+            else AP_SPAN(a && a != ~0ull ? a : fs, b, fragment);
+        } else if (rec[i].kind == 0) {
+            AP_SPAN(a, b, compute);
+            if (rec[i].kern) { f->kern_n++; f->kern += rec[i].took; }
+            else if (rec[i].cause == ENC_PASS_PREP || rec[i].cause == ENC_MESH_PULL) { f->prep_n++; f->prep += rec[i].took; }
+        } else AP_SPAN(a, b, sum);
+        if (!a || !b || a == ~0ull || b == ~0ull || b < a) { end = 0; continue; }
+        if (end && a > end) {
+            const double gap = (double)(a - end) * ms;
+            f->gaps += gap;
+            if (rec[i].kind == 0 && rec[i].cause == ENC_MESH_PULL) f->gaps_pull += gap;
+            if (rec[i].kind == 1) f->gaps_pass += gap;
+        }
+        if (b > end) end = b;
+    }
+    #undef AP_SPAN
+    qsort(span, (size_t)m, sizeof span[0], ap_span_by);
+    uint64_t ran = 0;
+    for (int i = 0; i < m; i++) {
+        const uint64_t from = span[i][0] > upto ? span[i][0] : upto;
+        if (span[i][1] > from) { ran += span[i][1] - from; upto = span[i][1]; }
+    }
+    f->busy += (double)ran * ms; f->cbs++; f->cb_ms += cb_ms; f->untimed += (u64)(untimed > 0 ? untimed : 0);
+}
+// What the pull kernels counted since the command buffer before finished, to this one's pair (as `cp_ring`); then the
+// line, every 5 s (under gt_lock). Whether `line` is to be written.
+static int ap_say(int of, char *line, size_t size)
+{
+    static uint32_t seen[2];
+    static u64 said;
+    if (pull_head_buf) {
+        const uint32_t *at = pull_head_buf.contents, now[2] = {at[PH_DRAWS], at[PH_UNITS]};
+        if (of >= 0 && of < 4) { ap[of].draws += (uint32_t)(now[0] - seen[0]); ap[of].units += (uint32_t)(now[1] - seen[1]); }
+        memcpy(seen, now, sizeof seen);
+    }
+    const u64 now = now_ns();
+    if (!said) said = now;
+    if (now - said < 5000000000ull) return 0;
+    said = now;
+    __typeof__(ap_took[0]) took[4];
+    os_unfair_lock_lock(&ap_lock);
+    memcpy(took, ap_took, sizeof took); memset(ap_took, 0, sizeof ap_took);
+    os_unfair_lock_unlock(&ap_lock);
+    // (Sums over the window, as the "ab frames" line's; the first letter is VICTORY_METAL_AB2's half, the second VICTORY_METAL_AB's.)
+    int n = snprintf(line, size, "victory_metal: ab pairs pull_title,%s (5 s):", ab_by_frames() ? ab_name() : "none");
+    for (int p = 0; p < 4; p++) {
+        const struct ap_pair *f = &ap[p];
+        if (n > (int)size - 1) n = (int)size - 1;
+        n += snprintf(line + n, size - (size_t)n, " %s frames %llu, gpu %.3f ms, compute %.3f, vertex %.3f, fragment %.3f, gaps %.3f, before kernels %.3f, before passes %.3f, frame time %.1f, "
+                      "frames over 100 ms %llu, the longest %.1f, encoders summed %.3f, command buffers %llu, command buffers summed %.3f, encoders of ours %llu, their time %.3f, title encoders with kernels %llu, "
+                      "their time %.3f, pulled draws %llu, ring %.1f MiB, encoders not timed %llu;", AP_NAME[p], took[p].n, f->busy, f->compute, f->vertex, f->fragment, f->gaps, f->gaps_pull, f->gaps_pass,
+                      (double)took[p].ns / 1e6, took[p].slow, (double)took[p].worst / 1e6, f->compute + f->vertex + f->fragment + f->sum, f->cbs, f->cb_ms, f->prep_n, f->prep, f->kern_n, f->kern, f->draws,
+                      (double)f->units * 64.0 / 1048576.0, f->untimed);
+    }
+    if (n > (int)size - 2) n = (int)size - 2;
+    line[n] = '\n'; line[n + 1] = 0;
+    memset(ap, 0, sizeof ap);
+    return 1;
 }
 // Counts command buffer's half `half` (1 A, 2 B, 3 both, 0 no pass), under gt_lock; the line when it is due.
 static int cp_note(int half, char *line, size_t size)
@@ -9924,7 +10062,33 @@ static void fd_say(void)
     memset(&fd, 0, sizeof fd);
     if (fd_on() == 2) { fd_causes_say(f); fd_rules_say(f); }
 }
-static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of)
+// VICTORY_METAL_PULL_IN_TITLE: the title's encoders with mesh pull kernels in them, by their first program: their time is
+// the title's and the kernels' together (nothing tells them apart inside an encoder), so it is in none of the lines by
+// cause and by program. Under gt_lock.
+static struct { u64 pipe, n, kern, calls; double ms; } gk[64];
+static int gk_n;
+static void gk_add(const struct gt_rec *r, double ms)
+{
+    const u64 pipe = r->pipe ? r->pipe : r->ipipe;
+    int g = 0;
+    while (g < gk_n && gk[g].pipe != pipe) g++;
+    if (g == 64) g = 63; // (the last row takes what is over)
+    if (g == gk_n) { gk_n++; memset(&gk[g], 0, sizeof gk[g]); gk[g].pipe = pipe; }
+    gk[g].n++; gk[g].kern += r->kern; gk[g].calls += r->calls; gk[g].ms += ms;
+}
+static void gk_say(void)
+{
+    if (!gk_n) return;
+    char line[4096]; double ms = 0; u64 enc = 0, kern = 0;
+    for (int g = 0; g < gk_n; g++) { ms += gk[g].ms; enc += gk[g].n; kern += gk[g].kern; }
+    int n = snprintf(line, sizeof line, "victory_metal: title encoders with mesh pull kernels (5 s; their time is of both, and in no line by cause or by program): %.1f ms in %llu encoders, "
+                     "%llu kernels; by the encoder's first program (fnv ms/encoders/title's dispatches/kernels):", ms, enc, kern);
+    for (int g = 0; g < gk_n && n < (int)sizeof line - 80; g++)
+        n += snprintf(line + n, sizeof line - (size_t)n, " %016llx %.1f/%llu/%llu/%llu;", pf_find(gk[g].pipe), gk[g].ms, gk[g].n, gk[g].calls, gk[g].kern);
+    fprintf(stderr, "%s\n", line);
+    gk_n = 0;
+}
+static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n, int untimed, int gt_q, double cb_ms, int nb_half, int cp_of, int ap_of)
 {
     const u64 own0 = now_ns();
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, (NSUInteger)GT_AT(n))];
@@ -9959,7 +10123,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 0) {
                 const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE;
-                gt.cause_ms[cz] += ms; gt.cause_n[cz]++;
+                if (rec[i].kern) gk_add(&rec[i], ms); else { gt.cause_ms[cz] += ms; gt.cause_n[cz]++; }
                 if (half && (cz == ENC_PASS_PREP || cz == ENC_MESH_PULL)) half->prep += ms;
             }
             // A render pass's stages: vertex start `a`, vertex end, fragment start, fragment end `b`.
@@ -9979,7 +10143,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
             // (A pass without its stages' times counts as fragment.)
             if (half && k == 1) { half->vertex += vms >= 0 ? vms : 0; half->fragment += vms >= 0 ? fms : ms; }
             if (rec[i].pull) pull_gpu_note(k, ms, vms, fms);
-            if (bp_on()) bp_add(&rec[i], ms, k == 1 && gt_q == 4 ? vms : -1, fms);
+            if (bp_on()) { struct gt_rec as = rec[i]; if (as.kern) as.pipe = 0; bp_add(&as, ms, k == 1 && gt_q == 4 ? vms : -1, fms); }
             if (k == 1 && rec[i].pipe) {
                 int g = -1;
                 for (int j = 0; j < gr_n; j++) if (gr_h[j] == rec[i].pipe) { g = j; break; }
@@ -9987,11 +10151,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
                 if (g >= 0) { gr_ms[g] += ms; gr_enc[g]++; gr_calls[g] += rec[i].dcmds; gr_pchg[g] += rec[i].pchg; if (vms >= 0) { gr_vms[g] += vms; gr_fms[g] += fms; } }
             }
             if (nb_half && k == 0) { nb_ab_ms[nb_half - 1][2] += ms; nb_ab_n[nb_half - 1][2]++; }
-            if (nb_half && k == 0 && rec[i].pipe) {
+            if (nb_half && k == 0 && rec[i].pipe && !rec[i].kern) {
                 const int chain = nb_chain_of(rec[i].pipe);
                 if (chain >= 0) { nb_ab_ms[nb_half - 1][chain] += ms; nb_ab_n[nb_half - 1][chain]++; }
             }
-            if (k == 0 && rec[i].pipe) {
+            if (k == 0 && rec[i].pipe && !rec[i].kern) {
                 int g = -1;
                 for (int j = 0; j < gp_n; j++) if (gp_h[j] == rec[i].pipe) { g = j; break; }
                 if (g < 0 && gp_n < GP_MAX) { g = gp_n++; gp_h[g] = rec[i].pipe; gp_ms[g] = 0; gp_enc[g] = 0; gp_calls[g] = 0; gp_pchg[g] = 0; }
@@ -10101,6 +10265,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
                 }
             }
         }
+        if (ap_of >= 0) ap_note(t, rec, n, gt_q, untimed, cb_ms, gt.ns_per_tick, ap_of);
         // VICTORY_METAL_FENCE_DEPS=count: the command buffer's schedule without the waits of title compute for shading.
         if (fd_on()) fd_note(t, rec, n, gt_q, untimed, cb_ms, gt.ns_per_tick);
     }
@@ -10153,6 +10318,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, struct gt_rec *rec, int n,
                 else if (r->kind == 2) fprintf(stderr, "victory_metal:   %6.2f ms blit, %u commands\n", gt.top_ms[j], r->calls);
                 else fprintf(stderr, "victory_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
+            gk_say();
             // A render pass is timed from its vertex start to its fragment end: its load and store actions
             // fall in the gaps before and after it.
             fprintf(stderr, "victory_metal: gpu gaps before encoders (5 s, within a command buffer): compute title %.0f ms/%llu, "
@@ -10488,6 +10654,8 @@ static void pull_say(void)
                           atomic_exchange(&bf_checked, 0), atomic_exchange(&bf_changed, 0));
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (pull_in_title()) n += snprintf(line + n, sizeof line - n, "; kernels in the title's encoder (VICTORY_METAL_PULL_IN_TITLE=1) %llu passes", atomic_exchange(&pull_titled, 0));
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pull_one_enc()) n += snprintf(line + n, sizeof line - n, "; kernels in their prep's encoder (VICTORY_METAL_PULL_ONE_ENC=1) %llu passes",
                                       atomic_exchange(&pull_one, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
@@ -10580,6 +10748,10 @@ static NTSTATUS submit(void *p)
         // `ab_now`: this command buffer's half; AB_ON(name): whether switch `name` works in it (`ab_for`).
         const int ab_now = atomic_load(&ab_b) != 0;
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
+        // VICTORY_METAL_AB2: whether its switch works in this command buffer (always without it), and the pair of halves
+        // the buffer counts to (0 to 3: this switch's half, then VICTORY_METAL_AB's; 4 a turn's first frames; -1 none).
+        const int ab2_now = !ab2_on() || atomic_load(&ab2_b);
+        const int ap_of = !ab2_on() ? -1 : atomic_load(&ab2_in) < AB2_SKIP ? 4 : (atomic_load(&ab2_b) != 0) << 1 | (ab_by_frames() && ab_now);
         // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
         const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
         const u64 sp_at = sp_no; // (the frame this command buffer is submitted in: "slow present")
@@ -12149,9 +12321,19 @@ static NTSTATUS submit(void *p)
                 // their own after the prep's (their groups and records are read in fence order). After a prep encoder
                 // that waited for `gfence` alone (level 3), this one does too.
                 if (pull_n > pull_first) {
+                    int in_title = 0;
                     // VICTORY_METAL_PULL_ONE_ENC: into the prep's encoder; its level 3 wait (`prep_gonly`) stays as it is.
-                    const int one_enc = pull_one_enc() && AB_ON("one_enc") && compute && compute_opened == ENC_PASS_PREP && (!serial_compute || compute_conc);
-                    if (one_enc) {
+                    const int conc_enc = compute && (!serial_compute || compute_conc);
+                    const int one_enc = pull_one_enc() && AB_ON("one_enc") && conc_enc && compute_opened == ENC_PASS_PREP;
+                    // VICTORY_METAL_PULL_IN_TITLE: into the title's (its dispatches, copies or clears opened it), which waited
+                    // for `fence` (not `prep_gonly`).
+                    in_title = pull_in_title() && ab2_now && conc_enc && compute_opened != ENC_PASS_PREP && !prep_gonly;
+                    if (in_title) {
+                        BR_BAR(BR_BY_PULL, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
+                        compute_dirty = 0;
+                        RESET_COMPUTE_CACHE();
+                        atomic_fetch_add(&pull_titled, 1);
+                    } else if (one_enc) {
                         BR_BAR(BR_BY_PULL, [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]);
                         compute_dirty = 0;
                         RESET_COMPUTE_CACHE();
@@ -12244,7 +12426,10 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(&pull_psets, psets);
                     atomic_fetch_add(&pull_psets_ab[ab_now], psets);
                     atomic_fetch_add(&pull_merge_n[PM_KERNELS], kernels);
-                    if (gt_cur && gt_cur->kind == 0) {
+                    if (in_title) {
+                        // (The title's record stays its own; `pr_lines` know no time for these draws.)
+                        if (gt_cur && gt_cur->kind == 0) gt_cur->kern += (uint32_t)kernels;
+                    } else if (gt_cur && gt_cur->kind == 0) {
                         // (Its time goes by the first kernel's pipeline in the "gpu by compute pipeline" lines.)
                         gt_cur->pull = (uint32_t)(pull_n - pull_first);
                         gt_cur->calls = (uint32_t)kernels;
@@ -13109,7 +13294,7 @@ static NTSTATUS submit(void *p)
             bp_cb_note(done);
             if (gt_copy) {
                 if (done.status == MTLCommandBufferStatusCompleted)
-                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of);
+                    gt_account(gt_sb, gt_copy, gt_count, gt_missed, gt_q, (done.GPUEndTime - done.GPUStartTime) * 1e3, nb_half, cp_of, ap_of);
                 for (u64 q = 0; pr_lines && q < pr_count; q++) {
                     const int32_t e = pr_lines[q].enc;
                     if (e >= 0 && e < gt_count && gt_copy[e].took > 0) pr_lines[q].ms = (float)gt_copy[e].took;
@@ -13125,6 +13310,13 @@ static NTSTATUS submit(void *p)
                     free(pr_args);
                     if (scratch_slot >= 0) atomic_fetch_sub(&scratch_held[scratch_slot], 1);
                 });
+            }
+            if (ap_of >= 0) {
+                char text[3400];
+                os_unfair_lock_lock(&gt_lock);
+                const int due = ap_say(ap_of, text, sizeof text);
+                os_unfair_lock_unlock(&gt_lock);
+                if (due) fputs(text, stderr);
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
             if (atomic_load(&rb_n) || atomic_load(&rb_sets)) rb_say();

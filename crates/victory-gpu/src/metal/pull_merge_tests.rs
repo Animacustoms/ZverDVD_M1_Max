@@ -778,7 +778,10 @@ fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
 /// pass, the prep goes there and the kernels have one of their own). Run it
 /// with `VICTORY_METAL_PULL_ONE_ENC=1` and
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1` together, each alone, and without: both
-/// move the encoders' boundaries the order hangs on.
+/// move the encoders' boundaries the order hangs on. And with the second and
+/// `VICTORY_METAL_PULL_IN_TITLE=1`: the pass's kernels go into the encoder the
+/// clear or the dispatch before it opened, behind the copy of their records.
+#[cfg(victory_dxc_metal)]
 #[test]
 fn copies_between_pulled_passes_keep_their_order() {
     if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
@@ -790,6 +793,11 @@ fn copies_between_pulled_passes_keep_their_order() {
     let m = metal().expect("the bridge");
     let b = &mut Bench::new(m);
     let (staged, kept, marks) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(64 << 20).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    let count = {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
     // (Its lines say which path was taken after five seconds: 600 rounds.)
     let rounds = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for round in 0..rounds {
@@ -812,8 +820,12 @@ fn copies_between_pulled_passes_keep_their_order() {
                 unsafe { (staged.cpu as *mut [u32; 4]).add(p * DRAWS + i).write([draw.groups, 1, 1, 0]) };
             }
             if !again(p) {
-                // (A dispatch of the bridge's own: an open compute encoder.)
-                s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                // (A dispatch of the bridge's own, or one of a pipeline as the title's: an open compute encoder.)
+                if p % 4 == 1 {
+                    s.dispatch(count.handle, count.threads, (0, 0), &(marks.gpu + 8192).to_le_bytes(), [1, 1, 1]);
+                } else {
+                    s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                }
                 s.barrier();
                 s.copy((staged.handle, (16 * DRAWS * p) as u64), (b.args.handle, 0), (16 * DRAWS) as u64);
                 if p % 3 == 0 {

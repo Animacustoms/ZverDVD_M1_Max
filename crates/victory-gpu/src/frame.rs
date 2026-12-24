@@ -459,6 +459,10 @@ pub(crate) fn pair(frame: u64) -> Option<usize> {
 /// The names `VICTORY_METAL_AB2` may have.
 const SECOND_NAMES: [&str; 1] = ["once"];
 
+/// And those the bridge turns by itself, by its presents (`ab2_on` in
+/// tools/macos/metal-bridge.sh); nothing here goes by them.
+const BRIDGE_NAMES: [&str; 1] = ["pull_title"];
+
 fn second_named(ab2: Option<&str>) -> Option<&'static str> {
     let ab2 = ab2?.trim();
     SECOND_NAMES.into_iter().find(|&name| name == ab2)
@@ -471,8 +475,8 @@ pub(crate) fn second_halves() -> Option<&'static str> {
     *NAME.get_or_init(|| {
         let asked = std::env::var("VICTORY_METAL_AB2").ok();
         let name = second_named(asked.as_deref());
-        if name.is_none() && asked.as_deref().is_some_and(|ab2| !ab2.trim().is_empty()) {
-            tracing::warn!("VICTORY_METAL_AB2 does nothing: its only name is {}", SECOND_NAMES.join(", "));
+        if name.is_none() && asked.as_deref().is_some_and(|ab2| !ab2.trim().is_empty() && !BRIDGE_NAMES.contains(&ab2.trim())) {
+            tracing::warn!("VICTORY_METAL_AB2 does nothing: its names are {} and {}", SECOND_NAMES.join(", "), BRIDGE_NAMES.join(", "));
         }
         name
     })
@@ -508,7 +512,8 @@ mod pair_tests {
     #[test]
     fn the_second_halves_go_by_their_own_names() {
         assert_eq!(second_named(Some(" once ")), Some("once"));
-        for other in [None, Some(""), Some("record"), Some("ones")] {
+        // (The bridge's own halves are none of the runtime's.)
+        for other in [None, Some(""), Some("record"), Some("ones"), Some("pull_title")] {
             assert_eq!(second_named(other), None, "{other:?}");
         }
     }
