@@ -35,14 +35,38 @@ impl Memory {
     /// that the page tables name nothing in: no other test of the process
     /// has memory there to leave a window over it (`pages::name_holding`'s
     /// windows stay for the run), so what is wrapped here is named only when
-    /// this test names it.
+    /// this test names it. Below 2^40, as title memory is: the page tables
+    /// pass over a page above it, and Wine now and then gives one there
+    /// where no place is asked for.
     fn apart(len: usize) -> Memory {
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, VirtualAlloc2,
+        };
         const WINDOW: usize = 4 << 20;
         assert!(len <= WINDOW);
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut _,
+            HighestEndingAddress: ((1usize << 40) - 1) as *mut _,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
         loop {
-            // SAFETY: a reservation of our own; one found named stays reserved, so the next is elsewhere.
-            let room = unsafe { VirtualAlloc(std::ptr::null(), 2 * WINDOW, MEM_RESERVE, PAGE_READWRITE) } as usize;
-            assert_ne!(room, 0);
+            // SAFETY: a reservation of our own; one found named stays reserved, so the next is elsewhere. The
+            // parameter points at `requirements`, which outlives the call.
+            let room = unsafe {
+                VirtualAlloc2(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    std::ptr::null(),
+                    2 * WINDOW,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            } as usize;
+            assert!(room != 0 && room + 2 * WINDOW <= 1 << 40, "memory below 2^40: {room:#x}");
             let at = (room + WINDOW - 1) & !(WINDOW - 1);
             if pages::tests_covered(at as u64, WINDOW as u64) {
                 continue;
