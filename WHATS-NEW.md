@@ -11,6 +11,10 @@ This repository has source code only. It contains nothing from the game. Bring y
 - **Pro** (`zverdvd_eco`) has both off: they have not run on it yet.
 - **The first run after the update translates every shader again**: several minutes of stutter, once. Judge the second run.
 
+## The unpacking helper stays in use (23 December 2026)
+
+- **Fixed:** `VICTORY_DSTORAGE_UNPACK=arm`: a few late reads no longer end the helper for the rest of the run. It gets no new reads until it has caught up, and one that is gone or stuck is replaced by a new one. It also takes the oldest read first now. Tested outside the game (`tools/macos/unpack-trouble.sh`), not in it yet.
+
 ## ZverDVD 0.4.0 (23 December 2026)
 
 - **The launcher has two profiles, Max and Pro**, and a performance test. Pro has run on an M1 Max only, not yet on a Mac with 16 GB.
