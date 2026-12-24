@@ -493,18 +493,20 @@ mod tests {
     fn the_waits_give_the_hosts_results_and_know_their_place() {
         use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_HANDLE, GetLastError, SetLastError, WAIT_FAILED, WAIT_IO_COMPLETION, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThread, INFINITE, QueueUserAPC, SetEvent};
-        /// Calls `f` with four arguments; its result and where it returned to.
-        fn call(f: usize, a: usize, b: usize, c: usize, d: usize) -> (u32, usize) {
-            let (after, result): (usize, usize);
-            // SAFETY: a call by the Windows convention with its 32 bytes of home space on an aligned stack.
-            unsafe {
-                core::arch::asm!(
-                    "mov r12, rsp", "and rsp, -16", "sub rsp, 32", "call r10", "2:", "mov rsp, r12", "lea r10, [rip + 2b]",
-                    inout("r10") f => after, inout("rcx") a => _, inout("rdx") b => _, inout("r8") c => _, inout("r9") d => _,
-                    lateout("rax") result, out("r12") _, clobber_abi("system"),
-                );
-            }
-            (result as u32, after)
+        /// Calls `f` with four arguments; its result. The compiler's own call:
+        /// one in assembly that moved the stack pointer had no unwind data for
+        /// it, and the walk to the place's caller (`event_watch::title_callers`)
+        /// went by what lay on the stack: with a build by a profile it never ended.
+        #[inline(never)]
+        fn call(f: usize, a: usize, b: usize, c: usize, d: usize) -> u32 {
+            // SAFETY: a function by the Windows convention that takes up to four plain values, each in a register of its own.
+            let f: extern "system" fn(usize, usize, usize, usize) -> u32 = unsafe { std::mem::transmute(f) };
+            // (Not the last thing done: a jump in place of the call would return past here.)
+            std::hint::black_box(f(a, b, c, d))
+        }
+        /// Whether a return address is in [`call`], which is shorter than this.
+        fn in_call(at: usize) -> bool {
+            at.wrapping_sub(call as *const () as usize) < 256
         }
         extern "system" fn nothing(_: usize) {}
         // SAFETY: events of ours that stay set until reset: the first is not set, the second is.
@@ -528,22 +530,23 @@ mod tests {
             // SAFETY: a plain value.
             unsafe { SetLastError(1234) };
             let began = Instant::now();
-            let (result, after) = call(f, args[0], args[1], args[2], args[3]);
+            CALLER.with(|c| c.set(0));
+            let result = call(f, args[0], args[1], args[2], args[3]);
             // SAFETY: no arguments.
             let error = unsafe { GetLastError() };
             assert_eq!((result, error), (want, 1234), "{args:x?}");
-            assert_eq!(CALLER.with(std::cell::Cell::get), after, "{args:x?}");
+            assert!(in_call(CALLER.with(std::cell::Cell::get)), "{args:x?}: returns to {:x?}", CALLER.with(std::cell::Cell::get));
             let ms = if f == many { args[3] } else { args[1] };
             assert!(want != WAIT_TIMEOUT || began.elapsed().as_millis() as usize + 1 >= ms, "{args:x?}: back after {:?}", began.elapsed());
         }
         // A call queued to the thread ends an alertable wait.
         // SAFETY: a function of ours that does nothing, to this thread.
         assert_ne!(unsafe { QueueUserAPC(Some(nothing), GetCurrentThread(), 0) }, 0);
-        assert_eq!(call(ex, unset, 5000, 1, 0).0, WAIT_IO_COMPLETION);
+        assert_eq!(call(ex, unset, 5000, 1, 0), WAIT_IO_COMPLETION);
         // The host's own error is the title's.
         // SAFETY: a plain value.
         unsafe { SetLastError(1234) };
-        let failed = call(one, 0x7fff_fff0, 20, 0, 0).0;
+        let failed = call(one, 0x7fff_fff0, 20, 0, 0);
         // SAFETY: no arguments.
         assert_eq!((failed, unsafe { GetLastError() }), (WAIT_FAILED, ERROR_INVALID_HANDLE));
         for e in events {
