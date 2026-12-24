@@ -151,7 +151,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 49
+#define ABI 50
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3084,6 +3084,7 @@ static const char *MVFG_SOURCE =
     "#define F_NOBOTH 128u\n"
     "#define F_MVFLIP 256u\n"
     "#define F_PQ 512u\n"
+    "#define F_NOPQ 1024u\n"
     "#define F_NOFRINGE 0x80000000u\n"
     "typedef texture2d<float> T;\n"
     "constexpr sampler linearClamp(filter::linear, mip_filter::none, address::clamp_to_edge);\n"
@@ -3308,6 +3309,14 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return a / 5.0f;\n"
     "}\n"
+    // How far apart two colours are, for the rules' thresholds, which were chosen in sRGB's codes. In PQ a step of
+    // sRGB's is 1.3 codes in the dark and a quarter of one at white; this makes it about one again (within a tenth up to
+    // SDR white). The colours themselves are mixed as they are.
+    "static inline float3 apart(const K k, float3 a, float3 b)\n"
+    "{\n"
+    "    const float3 d = abs(a - b);\n"
+    "    return (k.flags & (F_PQ | F_NOPQ)) == F_PQ ? d * (0.55f * exp2((a + b) * 0.01f)) : d;\n"
+    "}\n"
     "static inline float4 out_of(const K k, float3 c, float a)\n"
     "{\n"
     "    if ((k.flags & F_HDR) != 0u)\n"
@@ -3433,13 +3442,13 @@ static const char *MVFG_SOURCE =
     "    const float wA = (shA + shB) > 0.0f ? shA / (shA + shB) : wNone;\n"
     "    float4 o = cA * wA + cB * (1.0f - wA);\n"
     "    const float4 a0 = fetch(k, frameA, p), b0 = fetch(k, frameB, p);\n"
-    "    const float3 dd = abs(a0.rgb - b0.rgb);\n"
+    "    const float3 dd = apart(k, a0.rgb, b0.rgb);\n"
     "    const float du = max(dd.r, max(dd.g, dd.b));\n"
     "    if ((k.flags & F_NOSHADE) == 0u) {\n"
     "        bool want = false;\n"
     "        float kdis = 1.0f;\n"
     "        if (visA && visB && wA > 0.05f && wA < 0.95f && (k.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
-    "            const float3 dw3 = abs(cA.rgb - cB.rgb);\n"
+    "            const float3 dw3 = apart(k, cA.rgb, cB.rgb);\n"
     "            kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0f) / 10.0f);\n"
     "            if (min(fA, fB) < 1.0f)\n"
     "                kdis = max(kdis, saturate((abs(wA - 0.5f) * 2.0f - 0.1f) / 0.8f));\n"
@@ -3459,7 +3468,7 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "        if (want) {\n"
     "            const float3 A0 = lp5(k, frameA, float2(p)), B0 = lp5(k, frameB, float2(p));\n"
-    "            const float3 d0 = abs(A0 - B0);\n"
+    "            const float3 d0 = apart(k, A0, B0);\n"
     "            const float kst = kdis * (1.0f - saturate((max(d0.r, max(d0.g, d0.b)) - 6.0f) / 6.0f));\n"
     "            if (kst > 0.0f && (k.flags & F_NOCORE) == 0u)\n"
     "                o.rgb = mix(o.rgb, a0.rgb * (1.0f - t) + b0.rgb * t, kst);\n"
@@ -3478,7 +3487,7 @@ static const char *MVFG_SOURCE =
     "        int ns = 0;\n"
     "        for (int i = 0; i < 4; ++i) {\n"
     "            const int2 n = p + (i == 0 ? int2(2, 0) : i == 1 ? int2(-2, 0) : i == 2 ? int2(0, 2) : int2(0, -2));\n"
-    "            const float3 dn = abs(fetch(k, frameA, n).rgb - fetch(k, frameB, n).rgb);\n"
+    "            const float3 dn = apart(k, fetch(k, frameA, n).rgb, fetch(k, frameB, n).rgb);\n"
     "            ns += max(dn.r, max(dn.g, dn.b)) < 2.5f ? 1 : 0;\n"
     "        }\n"
     "        text_here = ns >= 3;\n"
@@ -3486,7 +3495,7 @@ static const char *MVFG_SOURCE =
     "    if (text_here)\n"
     "        o = (a0 + b0) * 0.5f;\n"
     "    else if (visA && visB && !thin) {\n"
-    "        const float3 dwv = abs(cA.rgb - cB.rgb);\n"
+    "        const float3 dwv = apart(k, cA.rgb, cB.rgb);\n"
     "        const float dw = max(dwv.r, max(dwv.g, dwv.b));\n"
     "        if (du < 0.25f * dw && du < 24.0f && dw > 48.0f)\n"
     "            o = a0 * (1.0f - t) + b0 * t;\n"
@@ -3544,9 +3553,9 @@ static uint32_t fg_switches(void)
     static int once; static uint32_t flags;
     if (!once) {
         const char *v = getenv("VICTORY_FRAMEGEN_OFF");
-        static const struct { const char *name; uint32_t bit; } all[7] = { {"nogap", 8}, {"noedge", 16}, {"noshade", 32}, {"nocore", 64},
-                                                                         {"noboth", 128}, {"mvflip", 256}, {"nofringe", 0x80000000u} };
-        for (int i = 0; v && i < 7; i++) if (strstr(v, all[i].name)) flags |= all[i].bit;
+        static const struct { const char *name; uint32_t bit; } all[8] = { {"nogap", 8}, {"noedge", 16}, {"noshade", 32}, {"nocore", 64},
+                                                                         {"noboth", 128}, {"mvflip", 256}, {"nofringe", 0x80000000u}, {"nopq", 1024} };
+        for (int i = 0; v && i < 8; i++) if (strstr(v, all[i].name)) flags |= all[i].bit;
         if (flags) fprintf(stderr, "victory_metal: framegen: rules off by VICTORY_FRAMEGEN_OFF=%s (flags %#x)\n", v, flags);
         once = 1;
     }
@@ -3643,12 +3652,13 @@ static void fg_timed(id<MTLCommandBuffer> commands)
     }];
 }
 // Records the frame half-way between slots a (the older) and b into fg_gen[b]; NO where it cannot be.
+static uint32_t fg_test_flags; // (tests, under submit_lock: rules off besides VICTORY_FRAMEGEN_OFF's)
 static BOOL fg_generate(int a, int b)
 {
     id<MTLTexture> pa = fg_ring[a], pb = fg_ring[b];
     const struct fg_inputs *ia = &fg_in[a], *ib = &fg_in[b];
     MTLPixelFormat pf = pb.pixelFormat;
-    uint32_t flags = fg_switches() | (ib->inverted ? 1u : 0u);
+    uint32_t flags = fg_switches() | fg_test_flags | (ib->inverted ? 1u : 0u);
     if (fg_pq[b]) flags |= 512u;
     if (pf == MTLPixelFormatRGBA16Float && !fg_pq[b]) flags |= 2u; // (light: made PQ and back; a picture in PQ is not that)
     else if (pf == MTLPixelFormatRGBA16Float || (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGB10A2Unorm)) {
@@ -5940,6 +5950,98 @@ static NTSTATUS hdr_test(void *p)
         for (int i = 0; i < 2; i++) for (int k = 0; k < 4; k++) hdr_passes[i][k] = nil;
         present_pipeline = kept[0]; one_pipeline = kept[1]; one_exact_pipeline = kept[2]; sharp_exact_pipeline = kept[3];
         overlay_pipeline = overlay_kept; fps_hud_pipeline = hud_kept;
+    }
+    pthread_mutex_unlock(&present_tests);
+    return 0;
+}
+// Tests of the frame generator (mvfg), with no window: from the frames `a` and `b` of `w` x `h` (RGBA8, or with `pq`
+// RGB10A2 on a layer in PQ), a depth the same everywhere and the motion `mx`, `my` everywhere (from a point of b to
+// its place in a), what fg_generate makes of them (`out`), and that and `b` as fg_draw shows them with the interface
+// `ui` over them (`shown`, `shown_own`; blue in the low bits). `flags`: rules off. All pictures a word a texel. `ok` 2: as asked;
+// 1: the passes were there and nothing was generated.
+struct fg_frame_test_args { u64 ok, w, h, pq, flags, a, b, ui, out, shown, shown_own; float mx, my; u64 scale; };
+static void fgt_read(id<MTLTexture> from, u64 to)
+{
+    id<MTLBuffer> at = [device newBufferWithLength:from.width * from.height * 4 options:MTLResourceStorageModeShared];
+    pthread_mutex_lock(&submit_lock);
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> e = [commands blitCommandEncoder];
+    [e waitForFence:fence];
+    [e copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(from.width, from.height, 1)
+              toBuffer:at destinationOffset:0 destinationBytesPerRow:from.width * 4 destinationBytesPerImage:0];
+    [e updateFence:fence];
+    [e endEncoding];
+    [commands commit];
+    pthread_mutex_unlock(&submit_lock);
+    [commands waitUntilCompleted];
+    memcpy((void *)to, at.contents, at.length);
+}
+static id<MTLTexture> fgt_filled(NSUInteger w, NSUInteger h, MTLPixelFormat format, const void *px)
+{
+    id<MTLTexture> t = pt_texture(w, h, format, NULL, 0);
+    [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * (format == MTLPixelFormatRG32Float ? 8 : 4)];
+    return t;
+}
+static NTSTATUS fg_frame_test(void *p)
+{
+    struct fg_frame_test_args *a = p;
+    a->ok = 0;
+    pthread_mutex_lock(&present_tests);
+    @autoreleasepool {
+        id<MTLRenderPipelineState> kept[4] = { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, overlay_kept = overlay_pipeline, hud_kept = fps_hud_pipeline, blend_kept = blend_pipeline;
+        const int layer_kept = hdr_layer;
+        for (int i = 0; i < 6000 && !fg_pipelines() && atomic_load(&fg_pipe_state) != 3; i++) usleep(10000);
+        hdr_layer = a->pq != 0;
+        present_pipeline = nil;
+        const NSUInteger w = a->w, h = a->h, scale = a->scale ? a->scale : 1; // (the window's pixels for one of the picture's)
+        if (fg_pipelines() && make_present_pipeline(a->pq != 0)) {
+            // (A present of an SDR picture in between, as the title's thread may make one: the drawing below must not look.)
+            make_present_pipeline(0);
+            a->ok = 1;
+            const MTLPixelFormat pf = a->pq ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
+            float *one = malloc(w * h * 8);
+            for (NSUInteger i = 0; i < w * h; i++) one[i] = 0.01f;
+            id<MTLTexture> depth = fgt_filled(w, h, MTLPixelFormatR32Float, one);
+            for (NSUInteger i = 0; i < w * h; i++) { one[2 * i] = a->mx; one[2 * i + 1] = a->my; }
+            id<MTLTexture> motion = fgt_filled(w, h, MTLPixelFormatRG32Float, one);
+            free(one);
+            const struct fg_inputs in = { .valid = 1, .rsz = { (uint32_t)w, (uint32_t)h }, .inverted = 1, .vscale = { 1, 1 }, .planes = { 0.05f, 10000.0f }, .fov = 1.0f };
+            pthread_mutex_lock(&submit_lock);
+            for (int i = 0; i < 2; i++) {
+                fg_ring[i] = fgt_filled(w, h, pf, (const void *)(i ? a->b : a->a));
+                fg_pq[i] = a->pq != 0; fg_in[i] = in; fg_depth[i] = depth; fg_motion[i] = motion;
+            }
+            fg_test_flags = (uint32_t)a->flags;
+            const BOOL made = fg_generate(0, 1);
+            fg_test_flags = 0;
+            pthread_mutex_unlock(&submit_lock);
+            if (made) {
+                fgt_read(fg_gen[1], a->out);
+                const struct fg_pics x = { fg_ring[1], nil, fg_gen[1], a->ui ? fgt_filled(w, h, MTLPixelFormatRGBA8Unorm, (const void *)a->ui) : nil, present_four_for(fg_pq[1]), 1, -1, 0.0, 0.0 };
+                for (int i = 0; i < 2; i++) {
+                    id<MTLTexture> target = pt_texture(w * scale, h * scale, hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm, NULL, 1);
+                    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    pass.colorAttachments[0].texture = target;
+                    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    pthread_mutex_lock(&submit_lock);
+                    id<MTLCommandBuffer> commands = [queue commandBuffer];
+                    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+                    [e waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    fg_draw(e, target, &x, i ? -1 : -2);
+                    [e updateFence:fence afterStages:MTLRenderStageFragment];
+                    [e endEncoding];
+                    [commands commit];
+                    pthread_mutex_unlock(&submit_lock);
+                    fgt_read(target, i ? a->shown_own : a->shown);
+                }
+                a->ok = 2;
+            }
+            for (int i = 0; i < 2; i++) { fg_ring[i] = nil; fg_pq[i] = 0; memset(&fg_in[i], 0, sizeof fg_in[i]); fg_depth[i] = fg_motion[i] = fg_gen[i] = nil; }
+        }
+        hdr_layer = layer_kept;
+        for (int i = 0; i < 2; i++) for (int k = 0; k < 4; k++) hdr_passes[i][k] = nil;
+        present_pipeline = kept[0]; one_pipeline = kept[1]; one_exact_pipeline = kept[2]; sharp_exact_pipeline = kept[3];
+        overlay_pipeline = overlay_kept; fps_hud_pipeline = hud_kept; blend_pipeline = blend_kept;
     }
     pthread_mutex_unlock(&present_tests);
     return 0;
@@ -14839,6 +14941,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     hdr_display,
     hdr_test,
     thread_level,
+    fg_frame_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \

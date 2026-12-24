@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 49;
+pub(crate) const ABI: u64 = 50;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -84,6 +84,36 @@ pub(crate) enum Call {
     HdrTest = 38,
     /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`; ABI 46): [`ThreadLevel`].
     ThreadLevel = 39,
+    #[cfg(test)]
+    FgFrameTest = 40,
+}
+
+/// `fg_frame_test` (tests; `VICTORY_FRAMEGEN=mvfg`, ABI 50): the frame made
+/// between `a` and `b`, pictures of `w` x `h` words (RGBA8, or with `pq`
+/// RGB10A2 on a layer in PQ), at the same depth everywhere and with the same
+/// motion everywhere (`mx`, `my`: from a point of `b` to its place in `a`),
+/// goes to `out`; that and `b` as the window would show them, under the
+/// interface `ui`, to `shown` and `shown_own` (blue in the low bits).
+/// `flags`: the generator's rules turned off. `ok` is 2 when all is there.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgFrameTestArgs {
+    pub(crate) ok: u64,
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) pq: u64,
+    pub(crate) flags: u64,
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    pub(crate) ui: u64,
+    pub(crate) out: u64,
+    pub(crate) shown: u64,
+    pub(crate) shown_own: u64,
+    pub(crate) mx: f32,
+    pub(crate) my: f32,
+    /// The window's pixels for one of the picture's, each way (0 as 1).
+    pub(crate) scale: u64,
 }
 
 /// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives

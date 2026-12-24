@@ -3520,6 +3520,221 @@ fn a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame
     assert_eq!(mid([0.05, 0.05, 0.05]), 0.05);
 }
 
+/// The frame the generator makes, and that and the newer one as shown.
+struct FgFrame {
+    made: Vec<u32>,
+    shown: Vec<u32>,
+    shown_own: Vec<u32>,
+}
+
+const FG_W: usize = 256;
+const FG_H: usize = 144;
+
+fn fg_frame(m: &Metal, pq: bool, flags: u64, a: &[u32], b: &[u32], ui: Option<&[u32]>, motion: [f32; 2]) -> FgFrame {
+    fg_frame_of(m, [FG_W, FG_H, 1], pq, flags, a, b, ui, motion)
+}
+
+/// The same of `w` x `h`, shown in a window of `scale` times that each way.
+#[allow(clippy::too_many_arguments)]
+fn fg_frame_of(m: &Metal, [w, h, scale]: [usize; 3], pq: bool, flags: u64, a: &[u32], b: &[u32], ui: Option<&[u32]>, motion: [f32; 2]) -> FgFrame {
+    let (n, window) = (w * h, w * h * scale * scale);
+    assert!(a.len() == n && b.len() == n && ui.is_none_or(|u| u.len() == n));
+    let mut f = FgFrame { made: vec![0; n], shown: vec![0; window], shown_own: vec![0; window] };
+    let mut args = bridge::FgFrameTestArgs {
+        w: w as u64,
+        h: h as u64,
+        scale: scale as u64,
+        pq: u64::from(pq),
+        flags,
+        a: a.as_ptr() as u64,
+        b: b.as_ptr() as u64,
+        ui: ui.map_or(0, |u| u.as_ptr() as u64),
+        out: f.made.as_mut_ptr() as u64,
+        shown: f.shown.as_mut_ptr() as u64,
+        shown_own: f.shown_own.as_mut_ptr() as u64,
+        mx: motion[0],
+        my: motion[1],
+        ..Default::default()
+    };
+    // SAFETY: the entry's struct; the pictures are of the size it names and outlive the call.
+    unsafe { m.bridge.call(Call::FgFrameTest, &mut args) };
+    assert_eq!(args.ok, 2, "0: the passes did not build; 1: nothing was generated");
+    f
+}
+
+/// Red and blue changed about: a picture's ten bits a channel (red low) as the layer has them (blue low).
+fn fg_as_shown(word: u32) -> u32 {
+    (word & 0x3ff) << 20 | word & 0xffc00 | word >> 20 & 0x3ff
+}
+
+fn fg_noise(seed: u32) -> impl FnMut() -> u32 {
+    let mut x = seed;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    }
+}
+
+/// mac (`VICTORY_FRAMEGEN=mvfg` with `VICTORY_HDR`): a scene in PQ that
+/// stands still comes out of the generator as it went in, every code of the
+/// 1,024 (1,000 nits is 769, 10,000 is 1,023), and both the made picture and
+/// the title's own are shown by the pass of the HDR10 plane, though the
+/// title's thread took the SDR one in between; the interface is over both
+/// alike, its white at 203 nits (code 594). An SDR scene comes out as it
+/// went in too.
+#[test]
+fn a_still_picture_in_pq_is_generated_and_shown_as_it_is() {
+    let Some(m) = bridge("a_still_picture_in_pq_is_generated_and_shown_as_it_is") else { return };
+    let n = FG_W * FG_H;
+    let mut noise = fg_noise(0x9e37_79b9);
+    let scene: Vec<u32> = (0..n)
+        .map(|i| match i {
+            0..1024 => (i as u32) * 0x0010_0401 | 0xc000_0000,
+            _ => noise() | 0xc000_0000,
+        })
+        .collect();
+    let f = fg_frame(&m, true, 0, &scene, &scene, None, [0.0, 0.0]);
+    let off = |got: &[u32], want: &dyn Fn(usize) -> u32| (0..n).filter(|&i| (got[i] ^ want(i)) & 0x3fff_ffff != 0).count();
+    assert_eq!(off(&f.made, &|i| scene[i]), 0, "points of the made picture that are not the title's");
+    // The present pass sharpens (VICTORY_METAL_PRESENT_SHARP, on unless 0), so noise is not shown as it is: by the
+    // pass's formula in whole numbers 33,945 to 33,956 of these 36,864 points change (halves of a code rounded one
+    // way and the other), by it in 32-bit floats 33,949, and 33,949 did on the GPU. Each point shown is therefore held
+    // to the formula's own value, in tenths of a code; the nearest code is asked for, no more (5 tenths: either
+    // code for a half).
+    let sharp = std::env::var("VICTORY_METAL_PRESENT_SHARP").map_or(true, |v| v != "0");
+    let not_shown = |got: &[u32], i: usize| {
+        let (x, y) = (i % FG_W, i / FG_W);
+        let shown_as = |x: usize, y: usize, k: u32| i64::from(fg_as_shown(scene[y * FG_W + x]) >> k & 1023);
+        [0, 10, 20].into_iter().any(|k| {
+            let c = shown_as(x, y, k);
+            let around = [
+                shown_as(x, y.saturating_sub(1), k),
+                shown_as(x, (y + 1).min(FG_H - 1), k),
+                shown_as(x.saturating_sub(1), y, k),
+                shown_as((x + 1).min(FG_W - 1), y, k),
+            ];
+            let (lo, hi) = around.iter().fold((c, c), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let tenths = if sharp { (14 * c - around.iter().sum::<i64>()).clamp(10 * lo, 10 * hi) } else { 10 * c };
+            (10 * i64::from(got[i] >> k & 1023) - tenths).abs() > 5
+        })
+    };
+    let off_shown = |got: &[u32]| (0..n).filter(|&i| not_shown(got, i)).count();
+    assert_eq!(off_shown(&f.shown), 0, "points of the made picture changed on the way to the window");
+    assert_eq!(off_shown(&f.shown_own), 0, "points of the title's own picture changed on the way");
+    // The interface: white all there on the left half, not there on the right.
+    let ui: Vec<u32> = (0..n).map(|i| if i % FG_W < FG_W / 2 { 0xffff_ffff } else { 0 }).collect();
+    let f = fg_frame(&m, true, 0, &scene, &scene, Some(&ui), [0.0, 0.0]);
+    assert_eq!(f.shown, f.shown_own, "the interface over the made picture and over the title's own");
+    if std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_none() {
+        let white = f.shown[FG_W * 70 + 20];
+        for k in [0, 10, 20] {
+            assert!((593..=595).contains(&(white >> k & 1023)), "the interface's white is {:#x}", white);
+        }
+    }
+    let right = |i: usize| i % FG_W >= FG_W / 2;
+    assert_eq!((0..n).filter(|&i| right(i) && not_shown(&f.shown, i)).count(), 0, "beside the interface");
+    // SDR, by the program of its own (inverted depth alone among the flags).
+    let sdr: Vec<u32> = (0..n).map(|_| noise() | 0xff00_0000).collect();
+    let f = fg_frame(&m, false, 0, &sdr, &sdr, None, [0.0, 0.0]);
+    assert_eq!(f.made, sdr);
+    assert_eq!(f.shown, f.shown_own);
+}
+
+/// mac (`VICTORY_PRESENT_SCALE=screen` with both): an output of 1664x936 in
+/// PQ shown in a window of 3328x1872, two by two pixels each of its own.
+/// Fields of one colour, 16 pixels a side, keep their code in the middle (the
+/// present's filter and its sharpening have nothing to change there), all
+/// 1,024 of them; and the made picture and the title's own come out the same
+/// everywhere, under an interface of every alpha too, its white at 203 nits.
+#[test]
+fn a_picture_in_pq_is_shown_in_the_screens_pixels_the_made_one_as_the_titles() {
+    let Some(m) = bridge("a_picture_in_pq_is_shown_in_the_screens_pixels_the_made_one_as_the_titles") else { return };
+    const W: usize = 1664;
+    const H: usize = 936;
+    let mut noise = fg_noise(0x1234_5677);
+    let fields: Vec<u32> = (0..(W / 16) * H.div_ceil(16))
+        .map(|i| if i < 1024 { i as u32 * 0x0010_0401 } else { noise() } | 0xc000_0000)
+        .collect();
+    let field = |x: usize, y: usize| y / 16 * (W / 16) + x / 16;
+    let scene: Vec<u32> = (0..W * H).map(|i| fields[field(i % W, i / W)]).collect();
+    let f = fg_frame_of(&m, [W, H, 2], true, 0, &scene, &scene, None, [0.0, 0.0]);
+    assert!(f.made.iter().zip(&scene).all(|(&g, &w)| (g ^ w) & 0x3fff_ffff == 0), "the made picture");
+    assert_eq!(f.shown.len(), 3328 * 1872);
+    assert_eq!(f.shown, f.shown_own, "the made picture and the title's own");
+    let mut points = 0;
+    for y in (0..2 * H).filter(|y| (8..24).contains(&(y % 32))) {
+        for x in (0..2 * W).filter(|x| (8..24).contains(&(x % 32))) {
+            let want = fg_as_shown(scene[y / 2 * W + x / 2]);
+            assert_eq!((f.shown[y * 2 * W + x] ^ want) & 0x3fff_ffff, 0, "at {x}, {y}");
+            points += 1;
+        }
+    }
+    assert!(points >= 1024 * 256, "{points}");
+    // White at every alpha, a column each of a thirteenth of the width; the whole white one at 203 nits.
+    let ui: Vec<u32> = (0..W * H).map(|i| ((i % W / 128) as u32 * 255 / 12) << 24 | 0x00ff_ffff).collect();
+    let f = fg_frame_of(&m, [W, H, 2], true, 0, &scene, &scene, Some(&ui), [0.0, 0.0]);
+    assert_eq!(f.shown, f.shown_own, "the interface over the made picture and over the title's own");
+    if std::env::var_os("VICTORY_HDR_PAPER_WHITE").is_none() {
+        let white = f.shown[2 * W * 900 + 2 * (12 * 128 + 64)];
+        assert!([0, 10, 20].iter().all(|k| (593..=595).contains(&(white >> k & 1023))), "the interface's white is {white:#x}");
+    }
+}
+
+/// A colour of sRGB's (0 to 255) as its code in PQ, white at 203 nits.
+fn fg_pq_code(srgb: f64) -> u32 {
+    let e = srgb / 255.0;
+    let light = if e <= 0.04045 { e / 12.92 } else { ((e + 0.055) / 1.055).powf(2.4) };
+    let p = (light * 203.0 / 10_000.0).powf(0.159_301_757_812_5);
+    (((0.835_937_5 + 18.851_562_5 * p) / (1.0 + 18.6875 * p)).powf(78.843_75) * 1023.0).round() as u32
+}
+
+/// mac (`VICTORY_FRAMEGEN=mvfg` with `VICTORY_HDR`): what moves is half way
+/// in the made picture, its colours of up to 10,000 nits kept; and a weak
+/// detail on a light ground, moving, is taken for what it is in PQ as in
+/// sRGB (`apart`: the rules' thresholds are sRGB's), where without that
+/// (`nopq`) it is taken for standing still and shown twice at half strength.
+#[test]
+fn a_picture_in_pq_moves_half_way_and_a_weak_detail_is_not_doubled() {
+    let Some(m) = bridge("a_picture_in_pq_moves_half_way_and_a_weak_detail_is_not_doubled") else { return };
+    // Bars a detail wide, `shift` further in the older frame: a point of the newer one at x was at x + shift there.
+    let bars = |shift: usize, ground: u32, detail: u32, top: u32| -> Vec<u32> {
+        (0..FG_W * FG_H)
+            .map(|i| if (i % FG_W + FG_W - shift) % 32 < 8 { detail } else { ground })
+            .map(|c| c * if top == 0xc000_0000 { 0x0010_0401 } else { 0x0001_0101 } | top)
+            .collect()
+    };
+    // The middle of the picture, away from the edges, whose rules are others.
+    let differ = |got: &[u32], want: &[u32], by: u32, bits: u32| {
+        let mut points = 0;
+        for y in 40..FG_H - 40 {
+            for x in 64..FG_W - 64 {
+                let (g, w) = (got[y * FG_W + x], want[y * FG_W + x]);
+                let mask = (1 << bits) - 1;
+                points += usize::from((0..3).any(|k| (g >> (k * bits) & mask).abs_diff(w >> (k * bits) & mask) > by));
+            }
+        }
+        points
+    };
+    const PQ: u32 = 0xc000_0000;
+    let strong = |shift| bars(shift, 300, 1023, PQ);
+    let f = fg_frame(&m, true, 0, &strong(8), &strong(0), None, [8.0, 0.0]);
+    assert_eq!(differ(&f.made, &strong(4), 1, 10), 0, "10,000 nits over code 300, 8 points further: half way");
+    // sRGB 248 on 240: eight codes of 255 apart, three times the threshold of 2.5; as PQ under it.
+    let (ground, detail) = (fg_pq_code(240.0), fg_pq_code(248.0));
+    assert!(f64::from(detail - ground) * 255.0 / 1023.0 < 2.4, "{ground} {detail}");
+    let sdr = |shift| bars(shift, 240, 248, 0xff00_0000);
+    let f = fg_frame(&m, false, 0, &sdr(8), &sdr(0), None, [8.0, 0.0]);
+    assert_eq!(differ(&f.made, &sdr(4), 1, 8), 0, "in sRGB it moves");
+    let weak = |shift| bars(shift, ground, detail, PQ);
+    let f = fg_frame(&m, true, 0, &weak(8), &weak(0), None, [8.0, 0.0]);
+    assert_eq!(differ(&f.made, &weak(4), 1, 10), 0, "in PQ as well");
+    const NOPQ: u64 = 1024;
+    let f = fg_frame(&m, true, NOPQ, &weak(8), &weak(0), None, [8.0, 0.0]);
+    assert!(differ(&f.made, &weak(4), 1, 10) > 0, "without the measure it is taken for standing still");
+}
+
 /// mac (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): whether a
 /// pipeline's dispatches are left out is read from a table without the lock,
 /// and says what the list walked under the lock says (the way it was found
