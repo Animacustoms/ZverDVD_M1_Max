@@ -229,7 +229,7 @@ pub(crate) struct Chain {
 }
 
 /// A piece of a list's work in a sampled frame.
-pub(crate) enum Piece {
+enum Piece {
     /// Work that is not of a chain: a compute dispatch or draw (by its
     /// program), a pass's targets, a copy or a clear.
     Other(Dispatch),
