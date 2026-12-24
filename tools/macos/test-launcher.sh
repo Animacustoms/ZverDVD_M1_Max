@@ -81,6 +81,7 @@ run "zverdvd_eco: its line in place of the main list's" 0 "VICTORY_KEPT_MIPS_MB=
 run "zverdvd_eco: the main list under it" 0 "VICTORY_MIPS_ON_CARD=1" "NOT STARTED"
 run "zverdvd_eco: a switch from outside wins" 0 "VICTORY_LOD_SCALE=0.9" "VICTORY_LOD_SCALE=0.7" VICTORY_LOD_SCALE=0.9
 run "zverdvd_eco: a share of the 1080p output" 0 "VICTORY_FFX_SCALE=0.533334" ""
+run "zverdvd_eco: the recording threads as it ran" 0 "VICTORY_THREAD_PRIORITY=record_high" "VICTORY_THREAD_PRIORITY=record_fixed"
 run "zverdvd_eco: half of the crowd" 0 "VICTORY_CROWD_DENSITY=0.5" ""
 run "zverdvd_eco: half of the traffic" 0 "VICTORY_TRAFFIC_DENSITY=0.5" ""
 run "zverdvd_eco: half of the 720p output" 0 "VICTORY_FFX_SCALE=0.5" "VICTORY_FFX_SCALE=0.53" VICTORY_OUTPUT=1280x720
@@ -94,7 +95,7 @@ run "zverdvd: rayon's threads reach the game" 0 "RAYON_NUM_THREADS=4" ""
 run "zverdvd: the arena with the thread it needs" 0 "VICTORY_METAL_RESIDENCY_KEEP=250" "VICTORY_PAGER_ARENA=0"
 PROFILE=zverdvd_eco run "zverdvd_eco: no unpacking helper" 0 "VICTORY_DSTORAGE_UNPACK=0" "VICTORY_DSTORAGE_UNPACK=arm"
 # The switches of the main list that Pro says 0 for: without its lines it would take them over unsaid.
-for key in VICTORY_METAL_PULL_ONCE VICTORY_METAL_STEP_PLACE VICTORY_SLOT_NULLS VICTORY_ARGS_PLAN VICTORY_FAULT_PRIORITY; do
+for key in VICTORY_METAL_PULL_ONCE VICTORY_METAL_STEP_PLACE VICTORY_SLOT_NULLS VICTORY_ARGS_PLAN VICTORY_FAULT_PRIORITY VICTORY_METAL_PULL_IN_TITLE; do
     PROFILE=zverdvd_eco run "zverdvd_eco: $key off" 0 "$key=0" "$key=1"
     PROFILE=zverdvd run "zverdvd: $key on" 0 "$key=1" "$key=0"
 done

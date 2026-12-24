@@ -364,6 +364,7 @@ impl Runs {
     /// Whether the run going on would be let go as far as is told by now
     /// (the first class, not cut), and why not if not: for the switch that
     /// lets go. `strict`: only with the three signs clean.
+    #[cfg(test)]
     pub(crate) fn lets_go(&self, strict: bool) -> Result<(), Kept> {
         if self.dispatches == 0 || !self.after {
             return Err(Kept::NoPassBefore);
@@ -506,6 +507,7 @@ impl Runs {
 }
 
 /// Why a run is not let go ([`Runs::lets_go`]).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kept {
     NoPassBefore,

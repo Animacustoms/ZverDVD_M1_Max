@@ -324,9 +324,70 @@ pub(crate) fn site_slots() -> bool {
     site_slots_programs().is_some()
 }
 
-/// [`site_slots_programs`] of the program in `container`.
+/// [`site_slots_programs`] of the program in `container`; and, in a second
+/// translation of `VICTORY_METAL_AB=slots_all`, [`site_slots_rest`].
 pub(crate) fn site_slots_for(container: &[u8]) -> bool {
-    site_slots_programs().is_some_and(|p| p.take(&blake3::hash(container).to_hex()[..16]))
+    site_slots_programs().is_some_and(|p| {
+        let hash = blake3::hash(container).to_hex();
+        p.take(&hash[..16]) || (REST_NOW.get() && site_slots_rest(&hash[..16]))
+    })
+}
+
+/// The compute programs `VICTORY_HALVES_SITE_SLOTS=all` changes and `=1` does
+/// not: the 102 two runs of the scenario built a second way on 23 December,
+/// less those two. One a line, in order. By the list no other program is
+/// translated a second time only to find it alike.
+const SITE_SLOTS_REST: &str = include_str!("metal/site_slots_all.txt");
+
+/// Whether `VICTORY_METAL_AB=slots_all` builds program `hash` a second way.
+fn site_slots_rest(hash: &str) -> bool {
+    SITE_SLOTS_REST.lines().any(|h| h == hash) && !site_slots_programs().is_some_and(|p| p.take(hash))
+}
+
+thread_local! {
+    /// Whether this thread is making a second translation of
+    /// `VICTORY_METAL_AB=slots_all`.
+    static REST_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `translate` with [`site_slots_for`] true of the programs of
+/// [`site_slots_rest`] too: for their second translation alone, so that every
+/// other way to a translation, and its key in the cache, is the run's without
+/// the halves.
+pub(crate) fn with_site_slots_rest<T>(translate: impl FnOnce() -> T) -> T {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            REST_NOW.set(false);
+        }
+    }
+    REST_NOW.set(true);
+    let _back = Back;
+    translate()
+}
+
+#[cfg(test)]
+mod site_slots_rest_tests {
+    use super::*;
+
+    /// The list is whole and in order, without the two `=1` has; and a second
+    /// translation's programs are asked for in it alone, on its thread alone.
+    #[test]
+    fn the_rest_is_a_list_of_hashes_and_is_taken_only_for_a_second_translation() {
+        let list: Vec<&str> = SITE_SLOTS_REST.lines().collect();
+        assert_eq!(list.len(), 100);
+        assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
+        assert!(list.windows(2).all(|w| w[0] < w[1]));
+        assert!(!list.contains(&"922e1d0ee1e19a85") && !list.contains(&"be6ce5d849d51127"));
+        assert!(!REST_NOW.get());
+        with_site_slots_rest(|| {
+            assert!(REST_NOW.get());
+            assert!(!std::thread::spawn(|| REST_NOW.get()).join().unwrap());
+        });
+        assert!(!REST_NOW.get());
+        assert!(std::panic::catch_unwind(|| with_site_slots_rest(|| panic!("a translation"))).is_err());
+        assert!(!REST_NOW.get());
+    }
 }
 
 /// Whether the console's flush of 32-bit denormals is left out where the
@@ -530,13 +591,16 @@ pub(crate) enum Second {
     Slots = 4,
     /// Built without bounds checks, its writes guarded ([`nobounds_all`]).
     Bounds = 5,
+    /// With lockstep slots of their own, the programs `=all` changes and the
+    /// run's list leaves out ([`site_slots_rest`]).
+    SlotsAll = 6,
 }
 
 impl Second {
     /// Whether a program `VICTORY_METAL_NOBOUNDS` lists is made the second way
     /// too (both ways without bounds checks).
     pub(crate) fn with_nobounds(self) -> bool {
-        matches!(self, Second::NoFence | Second::Slots | Second::Bounds)
+        matches!(self, Second::NoFence | Second::Slots | Second::Bounds | Second::SlotsAll)
     }
 }
 
@@ -645,6 +709,7 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
         Second::NoFence => nofence_programs().is_some_and(|p| p.take(hash)),
         Second::Slots => site_slots_programs().is_some_and(|p| p.take(hash)),
         Second::Bounds => nobounds_all_takes(hash),
+        Second::SlotsAll => site_slots_rest(hash),
     }
 }
 
@@ -654,7 +719,9 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
 /// the second pipelines in every other window of the run. (Graphics programs
 /// are without it in both.) And so `=nofence` with `VICTORY_NOFENCE`, `=slots`
 /// with `VICTORY_HALVES_SITE_SLOTS`, `=bounds_all` with [`nobounds_all`], in
-/// every other 64 presents.
+/// every other 64 presents. And `=slots_all` with `VICTORY_HALVES_SITE_SLOTS`
+/// `1` or a list: every program is translated as without the halves, and in
+/// the other half those run too that only `all` has ([`site_slots_rest`]).
 pub(crate) fn ab_second() -> Option<Second> {
     static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
@@ -663,6 +730,11 @@ pub(crate) fn ab_second() -> Option<Second> {
         Some("nofence") if nofence() => Some(Second::NoFence),
         Some("slots") if site_slots() => Some(Second::Slots),
         Some("bounds_all") if nobounds_all() => Some(Second::Bounds),
+        Some("slots_all") if matches!(site_slots_programs(), Some(Programs::These(_))) => Some(Second::SlotsAll),
+        Some("slots_all") => {
+            tracing::warn!("VICTORY_METAL_AB=slots_all does nothing: VICTORY_HALVES_SITE_SLOTS is neither 1 nor a list");
+            None
+        }
         Some(ab @ ("rcp" | "loops" | "nofence" | "slots")) => {
             tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS, VICTORY_NOFENCE, VICTORY_HALVES_SITE_SLOTS) is off");
             None

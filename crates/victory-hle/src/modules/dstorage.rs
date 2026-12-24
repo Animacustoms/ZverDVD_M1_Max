@@ -18,7 +18,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
@@ -164,7 +164,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // mac (`VICTORY_DSTORAGE_STORE`): the file as the store tells it apart.
     let id = store::asked().and_then(|_| store::FileId::of(&name, &file));
     let file =
-        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation, id, helper: OnceLock::new() });
+        Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, generation, id, helper: Default::default() });
     put(out, file)
 }
 
@@ -306,9 +306,9 @@ struct File {
     /// mac: its path, size and modification time, for the store
     /// (`VICTORY_DSTORAGE_STORE`); none without it.
     id: Option<store::FileId>,
-    /// mac (`VICTORY_DSTORAGE_UNPACK`): its number with the helper process,
-    /// named to it at the first read sent there; none if it could not be.
-    helper: OnceLock<Option<u32>>,
+    /// mac (`VICTORY_DSTORAGE_UNPACK`): its number with the helper process in
+    /// use, named to it at the first read sent there; a new helper gives a new one.
+    helper: victory_unpack::keeper::Named,
 }
 
 /// The last [`File::generation`] given.
@@ -520,6 +520,10 @@ struct Lanes {
     /// (with [`Lanes::ordered`] these keep their place, else they go
     /// behind the later reads).
     overtaken: [u64; 3],
+    /// mac (`VICTORY_DSTORAGE_UNPACK`): running reads the helper process was
+    /// late with or lost, and when a worker first took each: the workers' to
+    /// run before any that waits.
+    returned: VecDeque<(Job, std::time::Instant)>,
     /// mac: `VICTORY_DSTORAGE_STATS=1`, the lag line ([`stats`]).
     stats: Option<Box<stats::Stats>>,
     /// mac: `VICTORY_METAL_AB=read`, the reads by half ([`read_halves`]).
@@ -793,6 +797,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     ordered: order_on(),
                     overtaken: [0; 3],
+                    returned: VecDeque::new(),
                     stats: stats::on().then(Box::default),
                     by_half: super::priority::read_halves().then(Box::default),
                     batched: batch_on(),
@@ -874,6 +879,15 @@ fn work(scheduler: &'static Scheduler, pile: Option<usize>) {
     let by_halves = lanes.by_half.as_deref_mut().map(|h| h.worker()).is_some();
     let mut woken = false;
     loop {
+        // mac (`VICTORY_DSTORAGE_UNPACK`): a read the helper process did not bring back in time comes first.
+        if let Some((job, started)) = lanes.returned.pop_front() {
+            drop(lanes);
+            let began = std::time::Instant::now();
+            let result = execute(&job.request, &mut input);
+            arm::ran_back(began.elapsed());
+            lanes = complete(scheduler, &job, result, started, read_halves::By::Helper);
+            continue;
+        }
         let idle = pile.is_some_and(|pile| lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>() < pile);
         let Some(job) = (if idle { None } else { lanes.start() }) else {
             lanes = scheduler
@@ -2892,6 +2906,7 @@ mod tests {
             since: None,
             ordered: false,
             overtaken: [0; 3],
+            returned: VecDeque::new(),
             stats: None,
             by_half: None,
             batched: false,
@@ -3972,5 +3987,152 @@ mod tests {
         scheduler.lock().staged -= 1;
         scheduler.work.notify_all();
         assert_dropped(handle, at, "closing a queue with a submitted read");
+    }
+
+    /// The log's lines on the test's output.
+    struct Lines(Instant);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+            *of.level() <= tracing::Level::INFO && of.target().ends_with("dstorage::arm")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            println!("{:8.3} {} {}", self.0.elapsed().as_secs_f64(), event.metadata().level(), message.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// mac (`VICTORY_DSTORAGE_UNPACK=arm`): the title's way of reading, with
+    /// the helper process as it is built, for as many seconds as
+    /// `VICTORY_UNPACK_READS` says: two files of streams of 256 KiB to
+    /// 6 MiB, read by batches, some of them at once. Every byte is compared,
+    /// and so is what lies behind each destination. What the helper meets
+    /// meanwhile (stopped, killed, short of cores) comes from outside
+    /// (`tools/macos/unpack-trouble.sh`); no read may be wrong or missing.
+    #[test]
+    #[ignore = "needs the helper: tools/macos/unpack-trouble.sh"]
+    fn reads_through_the_helper_are_right_whatever_becomes_of_it() {
+        const BATCHES: usize = 6;
+        const READS: usize = 12;
+        /// Behind every destination: written by nobody.
+        const BEHIND: usize = 4096;
+        let seconds = std::env::var("VICTORY_UNPACK_READS").ok().and_then(|v| v.parse::<u64>().ok()).expect("VICTORY_UNPACK_READS: seconds");
+        let began = Instant::now();
+        let _ = tracing::subscriber::set_global_default(Lines(began));
+        // The streams of both files have the same places and lengths there, and other bytes.
+        let sizes = [256 << 10, 300_000, 512 << 10, 777_777, 1 << 20, 1 << 20, 2 << 20, 3_333_333, 6 << 20, 256 << 10, 400_000, 1 << 19];
+        let plain = |file: usize, n: usize| -> Vec<u8> {
+            let mut seed = (n * 7919 + 13) as u32;
+            (0..sizes[n])
+                .map(|i| {
+                    if i % 5 == 0 {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    }
+                    (seed >> 27) as u8 ^ if file == 0 { 0 } else { 0x80 }
+                })
+                .collect()
+        };
+        let made: Vec<Vec<(u64, usize, Vec<u8>)>> = (0..2)
+            .map(|file| {
+                let mut at = 0u64;
+                (0..sizes.len())
+                    .map(|n| {
+                        let bytes = plain(file, n);
+                        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
+                        let stream = (at, packed.len(), bytes);
+                        at += packed.len() as u64;
+                        stream
+                    })
+                    .collect()
+            })
+            .collect();
+        let files: Vec<_> = made
+            .iter()
+            .map(|streams| {
+                let mut whole = Vec::new();
+                for (_, _, bytes) in streams {
+                    whole.extend(miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1));
+                }
+                file_with(&whole)
+            })
+            .collect();
+        let queue = new_queue(0);
+        let array = status_array(BATCHES as u32);
+        let done: extern "system" fn(*mut c_void, u32) -> bool = call(array, 0x18);
+        // By batch: its reads (file, stream, destination), and when it was submitted.
+        type Batch = Option<(Vec<(usize, usize, Vec<u8>)>, Instant)>;
+        let mut batches: Vec<Batch> = (0..BATCHES).map(|_| None).collect();
+        let (mut next, mut reads, mut bytes, mut waits) = (0usize, 0u64, 0u64, Vec::new());
+        let until = began.elapsed() + Duration::from_secs(seconds);
+        let rest = Duration::from_secs(std::env::var("VICTORY_UNPACK_REST").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        let mut burst = Instant::now();
+        println!("reading from {:.3} on", began.elapsed().as_secs_f64());
+        loop {
+            let over = began.elapsed() >= until;
+            // (`VICTORY_UNPACK_REST`: every 2 s nothing is read for so many seconds, once all is there, as between two scenes.)
+            let hold = over || (!rest.is_zero() && burst.elapsed() >= Duration::from_secs(2));
+            for (index, batch) in batches.iter_mut().enumerate() {
+                if let Some((_, at)) = batch {
+                    if !done(array, index as u32) {
+                        assert!(at.elapsed() < Duration::from_secs(20), "a batch never ended");
+                        continue;
+                    }
+                    assert_eq!(result(array, index as u32), S_OK);
+                    let (into, at) = batch.take().unwrap();
+                    waits.push(at.elapsed().as_secs_f64() * 1e3);
+                    for (file, n, out) in into {
+                        let right = &made[file][n].2;
+                        assert!(out[..right.len()] == right[..], "WRONG BYTES: file {file}, stream {n}");
+                        assert!(out[right.len()..].iter().all(|&b| b == 0xa5), "written behind the destination: file {file}, stream {n}");
+                        (reads, bytes) = (reads + 1, bytes + right.len() as u64);
+                    }
+                }
+                if hold {
+                    continue;
+                }
+                let mut into: Vec<(usize, usize, Vec<u8>)> = (0..READS)
+                    .map(|_| {
+                        next += 1;
+                        let (file, n) = (next % 2, next * 5 % sizes.len());
+                        (file, n, vec![0xa5u8; sizes[n] + BEHIND])
+                    })
+                    .collect();
+                for (file, n, out) in &mut into {
+                    let (at, len, right) = &made[*file][*n];
+                    enqueue(queue, &request(ZLIB, out.as_mut_ptr().cast(), right.len(), files[*file].1, *at, *len));
+                }
+                enqueue_status(queue, array, index as u32);
+                void(queue, 0x30);
+                *batch = Some((into, Instant::now()));
+            }
+            if hold && batches.iter().all(Option::is_none) {
+                if over {
+                    break;
+                }
+                std::thread::sleep(rest);
+                burst = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waits.sort_by(f64::total_cmp);
+        let at = |hundredth: usize| waits[(waits.len() * hundredth / 100).min(waits.len() - 1)];
+        println!("{reads} reads, {:.1} MB, all right; a batch's ms p50 {:.1} p95 {:.1} p99 {:.1} max {:.1}", bytes as f64 / 1e6, at(50), at(95), at(99), at(100));
+        println!("{}", arm::run_line().unwrap_or_else(|| "the helper was in time with every read".into()));
     }
 }

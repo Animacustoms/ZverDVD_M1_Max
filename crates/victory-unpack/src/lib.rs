@@ -23,6 +23,8 @@
 
 #[cfg(any(target_os = "macos", windows))]
 pub mod batch;
+#[cfg(any(target_os = "macos", windows))]
+pub mod keeper;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]

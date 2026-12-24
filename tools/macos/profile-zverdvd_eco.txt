@@ -40,3 +40,6 @@ VICTORY_METAL_STEP_PLACE=0
 VICTORY_SLOT_NULLS=0
 VICTORY_ARGS_PLAN=0
 VICTORY_FAULT_PRIORITY=0
+VICTORY_METAL_PULL_IN_TITLE=0
+# Not the main list's record_fixed, which ran on the Max profile only: what this profile ran with.
+VICTORY_THREAD_PRIORITY=record_high

@@ -269,10 +269,11 @@ impl Shader {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
             crate::mac_switches::Second::NoFence => options.own_reads = true,
-            crate::mac_switches::Second::Slots => options.halves_site_slots = true,
+            crate::mac_switches::Second::Slots | crate::mac_switches::Second::SlotsAll => options.halves_site_slots = true,
             crate::mac_switches::Second::Bounds => options.store_guard_all = true,
         }
-        let made = crate::shader_cache::host_shader_with(&container, options).0?;
+        let translate = || crate::shader_cache::host_shader_with(&container, options).0;
+        let made = if which == crate::mac_switches::Second::SlotsAll { crate::mac_switches::with_site_slots_rest(translate) } else { translate() }?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
     }

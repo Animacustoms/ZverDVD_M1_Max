@@ -778,7 +778,10 @@ fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
 /// pass, the prep goes there and the kernels have one of their own). Run it
 /// with `VICTORY_METAL_PULL_ONE_ENC=1` and
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1` together, each alone, and without: both
-/// move the encoders' boundaries the order hangs on.
+/// move the encoders' boundaries the order hangs on. And with the second and
+/// `VICTORY_METAL_PULL_IN_TITLE=1`: the pass's kernels go into the encoder the
+/// clear or the dispatch before it opened, behind the copy of their records.
+#[cfg(victory_dxc_metal)]
 #[test]
 fn copies_between_pulled_passes_keep_their_order() {
     if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
@@ -790,6 +793,11 @@ fn copies_between_pulled_passes_keep_their_order() {
     let m = metal().expect("the bridge");
     let b = &mut Bench::new(m);
     let (staged, kept, marks) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(64 << 20).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    let count = {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
     // (Its lines say which path was taken after five seconds: 600 rounds.)
     let rounds = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for round in 0..rounds {
@@ -812,8 +820,12 @@ fn copies_between_pulled_passes_keep_their_order() {
                 unsafe { (staged.cpu as *mut [u32; 4]).add(p * DRAWS + i).write([draw.groups, 1, 1, 0]) };
             }
             if !again(p) {
-                // (A dispatch of the bridge's own: an open compute encoder.)
-                s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                // (A dispatch of the bridge's own, or one of a pipeline as the title's: an open compute encoder.)
+                if p % 4 == 1 {
+                    s.dispatch(count.handle, count.threads, (0, 0), &(marks.gpu + 8192).to_le_bytes(), [1, 1, 1]);
+                } else {
+                    s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                }
                 s.barrier();
                 s.copy((staged.handle, (16 * DRAWS * p) as u64), (b.args.handle, 0), (16 * DRAWS) as u64);
                 if p % 3 == 0 {
@@ -909,12 +921,16 @@ fn the_halves_of_an_ab_run_take_turns() {
 /// Nothing is checked here (the line goes to the bridge's stderr): the first
 /// line after 5 s is to say, for 192 presents with a pulled draw each, A
 /// frames 128 with 1 over 100 ms, the longest about 150 ms, and B frames 64
-/// with 2 over 100 ms, the longest about 250 ms.
+/// with 2 over 100 ms, the longest about 250 ms. With
+/// `VICTORY_METAL_AB2=pull_title` and `VICTORY_METAL_PULL_IN_TITLE=1` too, "ab
+/// pairs" says 39 frames of each pair, and in each as many stretches as
+/// command buffers timed.
 #[test]
 #[ignore = "6 seconds, read by eye; needs VICTORY_METAL_AB=sort (or another of the bridge's by frames); alone, with --nocapture"]
 fn the_ab_frames_line_has_each_halfs_slow_frames() {
     let m = metal().expect("the bridge");
     let mut b = Bench::new(m);
+    let marks = m.new_buffer(1 << 16).expect("a buffer");
     let start = std::time::Instant::now();
     for i in 0..192 {
         // Presents 0..64 and 128..192 are of half A, 64..128 of half B.
@@ -929,7 +945,14 @@ fn the_ab_frames_line_has_each_halfs_slow_frames() {
         let mut shown = PresentArgs::default();
         // SAFETY: the entry's struct.
         unsafe { m.bridge.call(Call::Present, &mut shown) };
-        b.run(&[d(1)], 0, false);
+        // (Behind a clear of the title's, whose encoder the kernels may go into.)
+        let mut s = Stream::default();
+        s.clear_uav(0, marks.handle, 0, 1 | 1 << 32, 0, [1, 0, 0, 0]);
+        s.barrier();
+        b.record(&mut s, &[d(1)], 0, false);
+        *b.cursor += need(1);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
     }
     println!("192 presents in {:.1} s", start.elapsed().as_secs_f64());
     // The command buffer whose completed handler says the line.
