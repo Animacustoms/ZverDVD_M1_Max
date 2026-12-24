@@ -1960,6 +1960,12 @@ impl MetalTexture {
         self.pool.is_some()
     }
 
+    /// mac (`VICTORY_METAL_R8_ATOMICS`): whether it is the title's R8Uint
+    /// texture kept as R32Uint (`super::wide_r8`; none without the switch).
+    pub(crate) fn wide_r8(&self) -> bool {
+        super::wide_r8::is(self.format, self.console_format)
+    }
+
     /// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title memory
     /// it is laid out in, start and end (to the farthest subresource's
     /// end); none without a layout.
@@ -2163,7 +2169,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         Some(l) => (memory, l.size as usize),
         None => (memory, 0),
     };
-    let args = TextureArgs {
+    let mut args = TextureArgs {
         kind,
         format,
         width: (desc.width >> drop).max(1),
@@ -2195,10 +2201,20 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
             None
         }
     });
+    // mac (`VICTORY_METAL_R8_ATOMICS`, off unless set; `super::wide_r8`): an
+    // R8Uint texture programs write is R32Uint, outside the pool only.
+    let mut format = format;
+    if placed.is_none() && card.is_none() && super::wide_r8::wanted(desc) {
+        format = mtl::R32_UINT;
+        args.format = format;
+    }
     let (made, pool) = match placed {
         Some((made, pool)) => (made, Some(pool)),
         None => (m.texture(args)?, None),
     };
+    if super::wide_r8::is(format, desc.format) {
+        super::wide_r8::made(desc);
+    }
     super::ledger::texture_kind(
         made.handle,
         if card.is_some() {
@@ -3073,6 +3089,8 @@ impl MetalTexture {
             return n.view(title_key);
         }
         let (format, kind, level, levels, slice, slices, swizzle) = key;
+        // mac (`VICTORY_METAL_R8_ATOMICS`): the format its views have.
+        let format = if self.wide_r8() { super::wide_r8::view_format(format)? } else { format };
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) {
             return None;

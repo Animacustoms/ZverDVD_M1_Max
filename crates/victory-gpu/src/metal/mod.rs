@@ -52,6 +52,8 @@ pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod pull_merge_tests;
 pub(crate) mod waits;
+// mac (`VICTORY_METAL_R8_ATOMICS=1`): R8Uint textures programs write, kept as R32Uint.
+pub(crate) mod wide_r8;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
