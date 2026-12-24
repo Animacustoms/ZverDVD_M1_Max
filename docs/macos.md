@@ -196,6 +196,24 @@ This was the "signed zero in minimums" difference listed here before. Each `v_mi
 
 `container::shader_hash` now writes the MD5 of the program into the `HASH` part. The minimum cases run under Wine again, and both tests pass in every order on an M5 Pro with D3DMetal 4.0 beta 3. Cache entries written under the old zero hash are never looked up again, so old caches need no cleaning.
 
+## A build by the record of a run (PGO)
+
+Off by default; whether it makes a frame shorter is not measured yet. The compiler can lay the program out by how often each part of it ran. It takes two builds of the same sources, with the same compiler (LLVM's `llvm-profdata` of the same major version, 22 for Rust 1.98):
+
+```sh
+# 1. The build that records (slower to run). The folder is outside the repository; the program makes it.
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS='-Cprofile-generate=Z:\path\to\record --cfg pgo_record'
+FORJAVI_BUILD_ONLY=1 tools/macos/victory.sh
+# 2. A run that ends by itself (VICTORY_RUSH_EXIT=1) or by closing its window: the log says
+#    "lifecycle: the record for the compiler: written". A run stopped from outside, or one that crashes, leaves none.
+llvm-profdata merge -o /path/to/run.profdata /path/to/record
+# 3. The build by the record.
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS='-Cprofile-use=/path/to/run.profdata'
+FORJAVI_BUILD_ONLY=1 tools/macos/victory.sh
+```
+
+The variable is the one of the Windows target alone, not `RUSTFLAGS`: the unpacking helper, built for the Mac in the same script, would record too. The record goes by the functions' names, so nothing that renames them may differ between the two builds (a feature, the version of a crate). What did not run in the recorded run is taken as rare and made small: record a drive, not the tests.
+
 ## Open differences under D3DMetal
 
 The merge of VIctory's changes up to 70564ae on 25 November 2026 brought new shader tests, and three of them find real differences in D3DMetal 4.0 beta 3 on an M4. The tests skip only those checks under Wine, so the rest of each test still runs.

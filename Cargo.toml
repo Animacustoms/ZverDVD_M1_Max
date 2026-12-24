@@ -60,6 +60,9 @@ opus-pure = "0.2.4"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+# `pgo_record`: given by hand with `-Cprofile-generate` (docs/macos.md), not a
+# feature: a feature renames the crate's functions, and the record is by name.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgo_record)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
