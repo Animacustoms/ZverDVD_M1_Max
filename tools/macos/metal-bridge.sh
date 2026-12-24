@@ -8368,6 +8368,9 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
     }
 }
 
+static int up_clamp_on(void);
+static int up_clamp_counts(void);
+static id<MTLComputePipelineState> up_clamp_pipeline(int count);
 // The upscaler for these textures and constants (c: K_UPSCALE's) and the picture it writes (*scratch), or nil while
 // it is being made or after MetalFX refused it. A size or a format that changes asks for a new one, made on another
 // thread; what it was made for, or that it was not, is said once for each.
@@ -8399,6 +8402,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     uint32_t rw = c[0], rh = c[1];
     int content = up_content;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (up_clamp_on() || up_clamp_counts()) up_clamp_pipeline(0); // (built here, not in the first upscaled frame)
         uint64_t t0 = mach_absolute_time();
         id<MTLFXTemporalScaler> s = nil;
         id<MTLTexture> picture = nil;
