@@ -429,6 +429,8 @@ pub(crate) struct Recording {
     fence_causes: crate::metal::fence_causes::Causes,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
+    /// mac (`VICTORY_CHAIN_PLACES`, log only): the chain being read place by place, if one is.
+    chain_places: super::chain_places::Places,
     /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
     /// (taken for the call and given back); and a draw's heap handles while the heaps bound are the same.
     lean_values: Vec<u32>,
@@ -888,6 +890,8 @@ impl Recording {
         touched: &[This],
         syncs: Vec<(Arc<MetalTexture>, bool)>,
     ) {
+        // mac (`VICTORY_CHAIN_PLACES`, log only): whose the next barrier is.
+        self.chain_places.title_barrier();
         for c in &mut self.pending_clears {
             c.barrier = true;
         }
@@ -1771,6 +1775,11 @@ impl Recording {
         // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): a dispatch of a chain of the light, read.
         let mut light =
             if super::light_sets::on() { self.light.dispatch(compute, shader.hash.as_str(), &mut self.current.stream) } else { None };
+        // mac (`VICTORY_CHAIN_PLACES`, log only; one load without it): read by the same hand, for that one too or alone.
+        let (for_light, for_places) = (light.is_some(), self.chain_places.wants(compute, shader.hash.as_str()));
+        if for_places && light.is_none() {
+            light = Some(super::light_sets::Dispatch::of(shader.hash.as_str()));
+        }
         // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
         let mut probe = super::arg_stats::begin(
             compute,
@@ -2119,9 +2128,39 @@ impl Recording {
                 },
                 &mut |index| heap.map_or(crate::descriptor::metal::SlotResource::Unknown, |h| h.slot_resource(index)),
             );
-            self.light.done(d);
+            if for_places {
+                let d = self.with_root_views(d.clone(), translated, roots_i);
+                self.chain_places.read(d, [binding.memory.is_some(), binding.memory_dirty.is_some()]);
+            }
+            if for_light {
+                self.light.done(d);
+            }
         }
         true
+    }
+
+    /// mac (`VICTORY_CHAIN_PLACES`, `VICTORY_FRAME_SEAM`, log only): `d`, a
+    /// dispatch or a draw's stage as read, with the root views its program
+    /// reaches through the view heap or the page table, whose addresses are
+    /// among its constants (those bound as root views are in `d`).
+    fn with_root_views(&mut self, mut d: super::light_sets::Dispatch, t: &crate::pipeline::Translated, roots_i: usize) -> super::light_sets::Dispatch {
+        use super::light_sets::{Access, Domain};
+        for u in t.used.iter().filter(|u| u.root == RootType::Descriptor) {
+            let Some(Root::View(address)) = self.roots[roots_i].get(usize::from(u.slot)) else { continue };
+            let address = *address;
+            if address == 0 {
+                continue;
+            }
+            let access = if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read };
+            // (The bytes `arguments_into` gives a root view.)
+            let (fallback, cap): (u64, u64) = if matches!(u.kind, victory_shader::ResourceType::Cbv) { (1 << 16, 1 << 16) } else { (1 << 20, 256 << 20) };
+            let len = crate::shadow::buffer_holding(address, 1).map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
+            match self.translate_cached(address, len) {
+                Some(p) => d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64)),
+                None => d.stop(format!("root view with no wrap, {access:?}")),
+            }
+        }
+        d
     }
 
     /// Mirrors changed `slots` of `twin` and notes what the draw needs of
@@ -3051,6 +3090,7 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         // mac (`VICTORY_LIGHT_SETS`, log only): a chain of the light under way ends with the list.
         if crate::list::light_sets::on() {
             r.light.list_closed(&mut r.current.stream);
+            r.chain_places.list_closed();
         }
         r.close_with(uploads);
     });
@@ -3594,6 +3634,7 @@ impl Recording {
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
         r.fence_dispatch(p);
+        r.chain_places.placed(r.done.len(), r.current.stream.words(), None);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -4067,6 +4108,12 @@ impl Recording {
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
             self.fence_dispatch(p);
+            // mac (`VICTORY_CHAIN_PLACES`, `VICTORY_FRAME_SEAM`, log only): and what an indirect one reads besides.
+            if super::chain_places::on() {
+                let reads = read.map(|(va, len)| (self.translate_cached(va, len).filter(|p| p.left as u64 >= len).map(|p| p.gpu), len));
+                let reads = &reads[..if count_va.is_some() { 2 } else { 1 }];
+                self.chain_places.placed(self.done.len(), self.current.stream.words(), Some(reads));
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);

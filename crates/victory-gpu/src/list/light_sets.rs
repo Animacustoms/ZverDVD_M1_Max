@@ -83,7 +83,14 @@ fn parse(value: Option<&str>) -> [Option<String>; 2] {
 
 /// Whether the switch names a program (the translations then list their
 /// heap resources: `crate::shader_cache`).
+/// (And `VICTORY_CHAIN_PLACES`, which reads its dispatches by the same
+/// translations: `super::chain_places`.)
 pub(crate) fn on() -> bool {
+    sets_on() || super::chain_places::on()
+}
+
+/// Whether the switch itself names a program.
+fn sets_on() -> bool {
     chains().iter().any(Option::is_some)
 }
 
@@ -110,7 +117,7 @@ pub(super) enum Domain {
 }
 
 /// What a sampled dispatch was seen to touch, and its counts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Dispatch {
     hash: String,
     ranges: Vec<(Domain, Access, u64, u64)>,
@@ -149,8 +156,44 @@ impl Dispatch {
     }
 
     /// One more not worked out, for `why`.
-    fn stop(&mut self, why: String) {
+    pub(super) fn stop(&mut self, why: String) {
         *self.stops.entry(why).or_default() += 1;
+    }
+
+    /// Of program `hash`, with nothing read yet.
+    pub(super) fn of(hash: &str) -> Dispatch {
+        Dispatch { hash: hash.to_owned(), ..Dispatch::default() }
+    }
+
+    /// Work that is no program's (`what`): title resources (textures, 0: none)
+    /// and title memory ranges written and read.
+    pub(super) fn touching(what: &str, textures: &[(u64, Access)], memory: &[(u64, u64, Access)]) -> Dispatch {
+        let mut d = Dispatch::of(what);
+        for &(resource, access) in textures {
+            if resource != 0 {
+                d.touch(Domain::Texture, access, resource, 1);
+            }
+        }
+        for &(va, len, access) in memory {
+            match crate::metal::memory::peek(va) {
+                Some((gpu, left)) => d.touch(Domain::Buffer, access, gpu, len.min(left)),
+                None => {
+                    d.unknown_slots += 1;
+                    d.looked += 1;
+                    d.stop(format!("title memory with no wrap, {access:?}"));
+                }
+            }
+        }
+        d
+    }
+
+    /// Its program, its ranges (those of a domain and an access that touch as
+    /// one) and what was not worked out, by why (`super::chain_places`).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn parts(&self) -> (&str, Vec<(Domain, Access, u64, u64)>, &std::collections::BTreeMap<String, u64>) {
+        let mut ranges = self.ranges.clone();
+        merge(&mut ranges);
+        (&self.hash, ranges, &self.stops)
     }
 
     /// What a slot holds now (`MetalHeap::slot_resource`), touched so.
@@ -544,7 +587,7 @@ impl Chain {
     /// chain it is a place of, if it is one and its frame is sampled, with
     /// the dispatch to fill (given back by [`Chain::done`]).
     pub(super) fn dispatch(&mut self, compute: bool, hash: &str, stream: &mut crate::metal::stream::Stream) -> Option<Dispatch> {
-        if !on() {
+        if !sets_on() {
             return None;
         }
         self.other_open = false;
@@ -608,26 +651,10 @@ impl Chain {
     /// W's passes, copies and clears (`what`), in a sampled frame: their
     /// title resources (textures) and title memory ranges written and read.
     pub(super) fn wrote(&mut self, what: &'static str, textures: &[(u64, Access)], memory: &[(u64, u64, Access)]) {
-        if !on() || !crate::frame::current().is_multiple_of(8) {
+        if !sets_on() || !crate::frame::current().is_multiple_of(8) {
             return;
         }
-        let mut d = Dispatch { hash: what.to_owned(), ..Dispatch::default() };
-        for &(resource, access) in textures {
-            if resource != 0 {
-                d.touch(Domain::Texture, access, resource, 1);
-            }
-        }
-        for &(va, len, access) in memory {
-            match crate::metal::memory::peek(va) {
-                Some((gpu, left)) => d.touch(Domain::Buffer, access, gpu, len.min(left)),
-                None => {
-                    d.unknown_slots += 1;
-                    d.looked += 1;
-                    d.stop(format!("title memory with no wrap, {access:?}"));
-                }
-            }
-        }
-        self.piece(Piece::Other(d));
+        self.piece(Piece::Other(Dispatch::touching(what, textures, memory)));
     }
 
     /// The list's pieces of sampled frames, for the submission.
@@ -1153,7 +1180,7 @@ fn say_meetings(w: &Window) {
 
 /// The line after the frame summary, `None` without the switch; a new window.
 pub(crate) fn line() -> Option<String> {
-    if !on() {
+    if !sets_on() {
         return None;
     }
     let mut w = std::mem::replace(&mut *window(), Window::new());
