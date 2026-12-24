@@ -210,7 +210,7 @@ mod stress;
 /// the tests of slots put off, which try to take it and must not fail to,
 /// failed whenever they ran in that time.
 #[cfg(test)]
-static BUILDING_TESTS: Mutex<()> = Mutex::new(());
+pub(super) static BUILDING_TESTS: Mutex<()> = Mutex::new(());
 
 /// The stress test turns the stalls on ([`stall_point`]).
 #[cfg(test)]
@@ -255,7 +255,7 @@ thread_local! {
     /// What a test does at each step of a slot that found no wrap
     /// (`MetalHeap::write_made_in_stripe`): called with the step's number on
     /// the thread that makes the slot.
-    static MISSED_STOP: std::cell::RefCell<Option<Box<dyn Fn(u8)>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static MISSED_STOP: std::cell::RefCell<Option<Box<dyn Fn(u8)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A step of a slot that found no wrap, for the test that lets a view enter
@@ -2536,6 +2536,14 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// What slot `index` holds now, for a test with no thread writing it.
+    #[cfg(test)]
+    pub(super) fn entry_at(&self, index: u32) -> Entry {
+        assert!(index < self.count);
+        // SAFETY: inside the entries.
+        unsafe { self.entries.add(index as usize).read() }
+    }
+
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle
@@ -2993,6 +3001,8 @@ impl MetalHeap {
             stats::add(Stat::SeenBefore, seen);
         }
         stats::add(Stat::Changed, changed.len() as u64);
+        // mac (`VICTORY_HEAP_SYNC_AHEAD=1`, log only; one load without it): made before a call, or in it.
+        super::metal_ahead::changed(changed.len());
         stats::add(Stat::Cleared, cleared);
         stats::add(Stat::Written, changed.len() as u64 - cleared);
         let writing = std::time::Instant::now();
