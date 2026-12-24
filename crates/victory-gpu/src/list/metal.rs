@@ -429,7 +429,7 @@ pub(crate) struct Recording {
     fence_causes: crate::metal::fence_causes::Causes,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
-    /// mac (`VICTORY_CHAIN_PLACES`, log only): the chain being read place by place, if one is.
+    /// mac (`VICTORY_CHAIN_PLACES`, log only): the list's dispatches, place by place, in a frame that is read.
     chain_places: super::chain_places::Places,
     /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
     /// (taken for the call and given back); and a draw's heap handles while the heaps bound are the same.
@@ -682,6 +682,15 @@ pub(crate) fn seam_log(this: This) -> Option<super::frame_seam::Log> {
     let list = unsafe { &*this.cast::<List>() };
     let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     r.as_ref().and_then(|r| r.light.seam.log())
+}
+
+/// mac (`VICTORY_CHAIN_PLACES`, log only): the list's dispatches as they were
+/// read, for the submission.
+pub(crate) fn places_log(this: This) -> Option<Arc<super::chain_places::Log>> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|r| r.chain_places.log())
 }
 
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {

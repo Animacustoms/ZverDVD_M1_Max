@@ -865,6 +865,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
                 crate::list::light_sets::executed(log, queue as usize);
             }
         }
+        // mac (`VICTORY_CHAIN_PLACES`, log only): their dispatches, for the chains that go on through them.
+        if crate::list::chain_places::on() {
+            lists.iter().filter_map(|&list| crate::list::metal::places_log(list)).for_each(|log| crate::list::chain_places::executed(&log, queue as usize));
+        }
         // mac (`VICTORY_FRAME_SEAM`, log only): and for the seam of two frames.
         if crate::list::frame_seam::on() {
             lists.iter().filter_map(|&list| crate::list::metal::seam_log(list)).for_each(|log| crate::list::frame_seam::executed(&log));

@@ -198,6 +198,10 @@ impl Dispatch {
         Dispatch { hash: hash.to_owned(), ..Dispatch::default() }
     }
 
+    pub(super) fn hash(&self) -> &str {
+        &self.hash
+    }
+
     /// The same, named as a draw's stage.
     pub(super) fn of_draw(mut self) -> Dispatch {
         if !self.hash.starts_with("draw ") {
