@@ -56,6 +56,13 @@ pub(crate) struct Began {
     at: Instant,
     thread: u32,
     cpu_ns: Option<u64>,
+    /// The thread's Close before.
+    after: Option<Instant>,
+}
+
+thread_local! {
+    /// When this thread last closed a list.
+    static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn this_thread() -> u32 {
@@ -73,14 +80,21 @@ pub(crate) struct Written {
     /// Its processor time between the two (0: not known, as for a list that
     /// another thread had begun).
     pub(crate) cpu_ns: u64,
+    /// The Close before of the thread that began it: up to there that thread
+    /// wrote its earlier lists, in our recording too.
+    pub(crate) after: Option<Instant>,
 }
 
 /// At a list's Reset; `None` without the switch.
 pub(crate) fn began() -> Option<Began> {
-    on().then(|| Began { at: Instant::now(), thread: this_thread(), cpu_ns: super::thread_cpu_ns() })
+    on().then(Began::now)
 }
 
 impl Began {
+    fn now() -> Began {
+        Began { at: Instant::now(), thread: this_thread(), cpu_ns: super::thread_cpu_ns(), after: CLOSED.get() }
+    }
+
     /// At its Close.
     pub(crate) fn closed(self) -> Written {
         let thread = this_thread();
@@ -88,7 +102,9 @@ impl Began {
             (Some(from), Some(to)) if thread == self.thread => to.saturating_sub(from),
             _ => 0,
         };
-        Written { thread, began: self.at, closed: Instant::now(), cpu_ns }
+        let closed = Instant::now();
+        CLOSED.set(Some(closed));
+        Written { thread, began: self.at, closed, cpu_ns, after: self.after }
     }
 }
 
@@ -118,7 +134,7 @@ pub(crate) struct Call {
 }
 
 /// Our functions whose time on a thread is counted between its calls (the
-/// bridge names them so, `hl_in`).
+/// bridge's line has them in this order).
 #[derive(Clone, Copy)]
 pub(crate) enum Ours {
     Close,
@@ -267,8 +283,9 @@ impl Sent {
     /// is what is not known.
     pub(crate) fn words(&self, now: Instant) -> [u64; WORDS] {
         let ago = |at: Instant| (now.saturating_duration_since(at).as_nanos() as u64).max(1);
-        let (list, own, ours) = (self.by.other, self.by.own, self.by.ours);
-        let most = (1..ours.len()).fold(0, |most, k| if ours[k] > ours[most] { k } else { most });
+        let (list, own) = (self.by.other, self.by.own);
+        // (16 bits each, in 10 us, begun ones whole: up to 655 ms.)
+        let ours = self.by.ours.iter().rev().fold(0, |all, ns| all << 16 | ns.div_ceil(10_000).min(0xffff));
         let [others, owns, unknown] = self.by.lists.map(|n| u64::from(n.min(0xffff)));
         [
             u64::from(self.by.number) | u64::from(self.by.kind) << 32 | u64::from(self.by_value) << 40,
@@ -281,17 +298,18 @@ impl Sent {
             u64::from(self.piece.min(0xffff)) | u64::from(self.joined.min(0xffff)) << 16 | u64::from(self.segments) << 32,
             others | owns << 16 | unknown << 32,
             self.by.before.map_or(0, ago),
-            ours.iter().sum::<u64>().min((1 << 56) - 1) | (most as u64) << 56,
+            ours,
             u64::from(self.by.thread),
             own.map_or(0, |l| ago(l.began)),
             own.map_or(0, |l| ago(l.closed)),
             own.map_or(0, |l| l.cpu_ns),
+            list.and_then(|l| l.after).map_or(0, ago),
         ]
     }
 }
 
 /// How many words [`Sent::words`] are (`hole` of the bridge's `submit_args`).
-pub(crate) const WORDS: usize = 15;
+pub(crate) const WORDS: usize = 16;
 
 #[cfg(test)]
 mod tests {
@@ -335,17 +353,18 @@ mod tests {
     #[test]
     fn the_words_are_times_before_now_and_0_is_not_known() {
         let base = Instant::now();
-        let list = Written { thread: 77, began: at(base, 2), closed: at(base, 8), cpu_ns: 5_000_000 };
+        let list = Written { thread: 77, began: at(base, 2), closed: at(base, 8), cpu_ns: 5_000_000, after: Some(base) };
         let ms = |n: u64| n * 1_000_000;
         let sent = Sent { by: call_at(base, 5, 10, Some(list)), by_value: true, held: Some(at(base, 11)), piece: 1, segments: 48, joined: 3 };
         let first = [5 | 1 << 40, ms(2), 77, ms(10), ms(4), ms(5), ms(1), 1 | 3 << 16 | 48 << 32];
-        assert_eq!(sent.words(at(base, 12)), [&first[..], &[1, 0, 0, 7, 0, 0, 0]].concat()[..]);
+        assert_eq!(sent.words(at(base, 12)), [&first[..], &[1, 0, 0, 7, 0, 0, 0, ms(12)]].concat()[..]);
         let bare = Sent { by: call_at(base, 5, 10, None), by_value: false, held: None, piece: 0, segments: 1, joined: 0 };
-        assert_eq!(bare.words(at(base, 10)), [5, 1, 0, 0, 0, 0, 0, 1 << 32, 0, 0, 0, 7, 0, 0, 0]);
-        // With the thread's own last list, its call before and its time in ours, most of it in a Signal.
-        let own = Written { thread: 7, began: at(base, 7), closed: at(base, 9), cpu_ns: 1_000_000 };
-        let by = Call { own: Some(own), lists: [2, 3, 4], before: Some(at(base, 1)), ours: [1, 2, 9, 4], ..sent.by };
-        let rest = [2 | 3 << 16 | 4 << 32, ms(11), 16 | 2 << 56, 7, ms(5), ms(3), ms(1)];
+        assert_eq!(bare.words(at(base, 10)), [5, 1, 0, 0, 0, 0, 0, 1 << 32, 0, 0, 0, 7, 0, 0, 0, 0]);
+        // With the thread's own last list, its call before and its time in ours: a Close of 10 us, a present
+        // of 25, no Signal or Wait, and more in fence waits than there is room for.
+        let own = Written { thread: 7, began: at(base, 7), closed: at(base, 9), cpu_ns: 1_000_000, after: None };
+        let by = Call { own: Some(own), lists: [2, 3, 4], before: Some(at(base, 1)), ours: [10_000, 25_000, 0, ms(700)], ..sent.by };
+        let rest = [2 | 3 << 16 | 4 << 32, ms(11), 1 | 3 << 16 | 0xffff << 48, 7, ms(5), ms(3), ms(1), ms(12)];
         assert_eq!(Sent { by, ..sent }.words(at(base, 12)), [&first[..], &rest].concat()[..]);
     }
 
@@ -359,7 +378,7 @@ mod tests {
         BEFORE.set(None);
         OURS.set([0; 4]);
         // (No thread has an odd id.)
-        let list = |thread, closed| Some(Written { thread, began: base, closed: at(base, closed), cpu_ns: 0 });
+        let list = |thread, closed| Some(Written { thread, began: base, closed: at(base, closed), cpu_ns: 0, after: None });
         let (call, inside) = super::call(2, base, [list(1, 5), list(3, 9), list(5, 7), list(me, 12), None, list(me, 11)].into_iter());
         assert_eq!((call.other, call.own, call.lists), (list(3, 9), list(me, 12), [3, 2, 1]));
         assert_eq!((call.kind, call.thread, call.before), (2, me, None));
@@ -375,13 +394,27 @@ mod tests {
         assert_eq!((third.other, third.lists, third.before, third.ours), (None, [0; 3], Some(at(base, 20)), [0; 4]));
     }
 
+    /// A list says when its thread closed the one before it.
+    #[test]
+    fn a_list_knows_the_close_before_it() {
+        CLOSED.set(None);
+        let first = Began::now().closed();
+        let second = Began::now().closed();
+        assert_eq!((first.after, second.after), (None, Some(first.closed)));
+        assert!(second.after.is_some_and(|after| after <= second.began));
+        // Another thread's Close is none of this one's.
+        std::thread::spawn(|| Began::now().closed()).join().expect("the other thread");
+        assert_eq!(Began::now().after, Some(second.closed));
+    }
+
     /// Pauses of known parts, for the bridge's line, by hand: `known_pauses
     /// -- --ignored --nocapture` with `VICTORY_HOLE_LISTS=1` and the bridge's
     /// variables, alone. In turns, for 6 s: a list written by another thread
     /// for 4 ms with a processor (call 1) or asleep (call 2), closed 2 ms
     /// before its call, then 1 ms of ours. The line is to say 4 ms of writing
     /// each, of it with a processor 4 for call 1 and next to 0 for call 2, 2
-    /// closed, 1 in our call. The calling thread's own list, closed right
+    /// closed, 1 in our call; and 3 ms not begun, for 2 of them its writer
+    /// between two lists, for 1 before. The calling thread's own list, closed right
     /// before the call, is to show in the longest pauses alone. Of the 2 ms
     /// before call 2, 1 is in our Close. Call 3 has no list of another thread
     /// for 3 ms, 2 of them in our Close; call 4 has one closed before call 3,
@@ -408,7 +441,12 @@ mod tests {
             presented();
             for asleep in [false, true] {
                 let write = || {
-                    let began = began().expect("the switch is on");
+                    // (A list before it, written for 1 ms, and 2 ms between the two.)
+                    let earlier = Began::now();
+                    std::thread::sleep(Duration::from_millis(1));
+                    earlier.closed();
+                    std::thread::sleep(Duration::from_millis(2));
+                    let began = Began::now();
                     if asleep {
                         std::thread::sleep(Duration::from_millis(4));
                     } else {
@@ -459,7 +497,7 @@ mod tests {
         let from = Instant::now();
         let mut last = None;
         for _ in 0..N {
-            last = Some(Began { at: Instant::now(), thread: this_thread(), cpu_ns: crate::metal::thread_cpu_ns() }.closed());
+            last = Some(Began::now().closed());
         }
         let list = from.elapsed() / N;
         let written = last.unwrap();

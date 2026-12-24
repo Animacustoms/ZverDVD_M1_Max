@@ -691,9 +691,10 @@ static void gap_note(id<MTLCommandBuffer> done, double prepared, double queued, 
 // VICTORY_HOLE_LISTS=1 (off by default, log only; ABI 48): each pause of the GPU over 1 ms by what stands behind it. The
 // layer says of a command buffer (hole_lists.rs) which ExecuteCommandLists of the frame sent it; of the lists of that call
 // written by other threads than the calling one the one closed last (its thread, when it was begun and closed, its
-// processor time: the last closed, not known to be the one the title waited for), and the calling thread's own last one;
+// processor time: the last closed, not known to be the one the title waited for; and that thread's Close before it: up to
+// there it wrote its lists before, through us too), and the calling thread's own last one;
 // how many there were of each; the calling thread's call before, and how long it was between the two in our functions
-// (`hl_in`, those alone); since when work of it had been held behind another queue, and which piece of the submission it
+// (four of them alone); since when work of it had been held behind another queue, and which piece of the submission it
 // is, with the pieces the submit worker joined to it (no segments: the call's texture uploads, gone before its lists on
 // their own). The pause is from the latest end of a command buffer before it to its start. Every 5 s a line, "gpu holes by
 // list". It needs no other switch.
@@ -711,7 +712,8 @@ struct hl_sent {
     unsigned others, owns, unknown, own_thread; // the call's lists by other threads, by the calling one, with no times; that thread
     double sent, began, closed, cpu, held, queued, encoded, shown; // `began`, `closed`, `cpu`: of the last list of another thread
     double before, own_began, own_closed, own_cpu; // the calling thread's call before; its own last list
-    double in_ours; int in; // how long it was in our functions between the two calls, and in which most (`hl_in`)
+    double after; // the Close of that other thread before it began the list
+    double in_ours[4]; // how long the calling thread was in each of our functions counted between the two calls
     u64 words;
     int cut; // a later piece whose first pass goes on with the pass before the cut (VICTORY_METAL_MERGE_PASSES then cannot join them)
 };
@@ -727,11 +729,12 @@ static struct hl_sent hl_of(const u64 *h, double now, double queued, u64 words)
     s.held = h[6] ? now - (double)h[6] * 1e-9 : 0;
     s.others = h[8] & 0xffff; s.owns = h[8] >> 16 & 0xffff; s.unknown = h[8] >> 32 & 0xffff;
     s.before = h[9] ? now - (double)h[9] * 1e-9 : 0;
-    s.in_ours = (double)(h[10] & ((1ull << 56) - 1)) * 1e-9; s.in = h[10] >> 56 & 3;
+    for (int k = 0; k < 4; k++) s.in_ours[k] = (double)(h[10] >> 16 * k & 0xffff) * 1e-5;
     s.own_thread = (unsigned)h[11];
     s.own_began = h[12] ? now - (double)h[12] * 1e-9 : 0;
     s.own_closed = h[13] ? now - (double)h[13] * 1e-9 : 0;
     s.own_cpu = (double)h[14] * 1e-9;
+    s.after = h[15] ? now - (double)h[15] * 1e-9 : 0;
     return s;
 }
 // Whether it is a piece of the lists of a call.
@@ -739,11 +742,12 @@ static int hl_is_piece(const struct hl_sent *s) { return s->of == HL_TITLE && s-
 enum { HL_LATE, HL_WRITING, HL_CLOSED, HL_NONE, HL_UNKNOWN, HL_OURS, HL_QUEUED, HL_DRAWABLE, HL_ENCODING, HL_DRIVER, HL_PARTS };
 static const char *const hl_name[HL_PARTS] = {"the list not begun", "the list being written", "closed and not sent", "no list of another thread", "before that, its list not known",
                                               "in our call (one let go by a value: since its call)", "waiting to be encoded", "a present's drawable", "encoding", "committed, not begun"};
-// Our functions the calling thread's time between two calls is counted in (`hole_lists::Ours`); no others.
-static const char *const hl_in[4] = {"Close", "PresentX", "the queue's Signal and Wait", "the patched fence waits"};
-// `ours`: of the pause's time in HL_CLOSED and HL_NONE, when the calling thread alone was late, at most this in `hl_in`
-// (the time in them between the two calls, which may lie before the pause).
-struct hl_hole { double ms, part[HL_PARTS], core, held, ours; struct hl_sent s; };
+// `ours`: of the pause's time in HL_CLOSED and HL_NONE, when the calling thread alone was late, at most this in our
+// Close, PresentX, the queue's Signal and Wait and the patched fence waits (`hole_lists::Ours`; no others are counted)
+// (the time in them between the two calls, which may lie before the pause), in all and in each. `between`, `earlier`: of
+// HL_LATE, the time from the writer's Close before to the list's Reset, and the time up to that Close, when it wrote
+// its lists before (or was between those); neither: that Close is not known.
+struct hl_hole { double ms, part[HL_PARTS], core, held, ours, in[4], between, earlier; struct hl_sent s; };
 struct hl_row { u64 n, first, uploads, by_value; double ms, part[HL_PARTS], core; };
 enum { HL_NUMBERS = 64, HL_ROWS = HL_NUMBERS + 2, HL_THREADS = 32, HL_LONGEST = 8, HL_TEXT = 14000 };
 static os_unfair_lock hl_lock = OS_UNFAIR_LOCK_INIT;
@@ -755,7 +759,7 @@ static u64 hl_piece_words[2], hl_piece_segments[2], hl_held_n;
 static double hl_held_ms, hl_cut_ms;
 static u64 hl_cut_n; // pauses before such pieces
 static u64 hl_before_n; // pauses whose list (of another thread) was closed before the calling thread's call before
-static double hl_before_ms, hl_ours_ms[4]; // by `hl_in` most
+static double hl_before_ms, hl_ours_ms, hl_in_ms[4], hl_between_ms, hl_earlier_ms;
 static _Atomic u64 hl_sent_n[5]; // command buffers, pause or not: from a first piece, a later one, of those the ones with `cut`; uploads; pieces joined
 static struct { unsigned id; u64 n; double ms, writing, core; } hl_thread[HL_THREADS];
 static struct hl_hole hl_long[HL_LONGEST];
@@ -778,7 +782,13 @@ static struct hl_hole hl_split(double from, double to, const struct hl_sent *s, 
     const double on = known && s->closed > s->began ? s->cpu / (s->closed - s->began) : 0;
     h.core = h.part[HL_WRITING] * (on < 1 ? on : 1);
     const double alone = h.part[HL_CLOSED] + h.part[HL_NONE];
-    h.ours = s->in_ours * 1e3 < alone ? s->in_ours * 1e3 : alone;
+    for (int k = 0; k < 4; k++) { h.in[k] = s->in_ours[k] * 1e3 < alone ? s->in_ours[k] * 1e3 : alone; h.ours += h.in[k]; }
+    if (h.ours > alone) h.ours = alone;
+    if (s->after > 0) {
+        const double late = h.part[HL_LATE], since = from + late * 1e-3 - s->after; // (the part begins the pause)
+        h.between = since <= 0 ? 0 : since * 1e3 < late ? since * 1e3 : late;
+        h.earlier = late - h.between;
+    }
     if (s->held > 0) {
         const double a = s->held > from ? s->held : from, b = queued < to ? queued : to;
         if (b > a) h.held = (b - a) * 1e3;
@@ -810,14 +820,12 @@ static void hl_say(char *line, double now)
     for (int k = 0; k < HL_PARTS; k++) n += snprintf(line + n, size - (size_t)n, "%s %s %.1f", k ? "," : "", hl_name[k], all.part[k]);
     n += snprintf(line + n, size - (size_t)n, "; the writer had a processor for %.1f of the writing; held behind another queue %llu, %.1f ms; let go by a value %llu",
                   all.core, hl_held_n, hl_held_ms, all.by_value);
-    {
-        double ours = 0;
-        int most = 0;
-        for (int k = 0; k < 4; k++) { ours += hl_ours_ms[k]; if (hl_ours_ms[k] > hl_ours_ms[most]) most = k; }
-        n += snprintf(line + n, size - (size_t)n, "; the other thread's list closed before the calling thread's call before %llu, %.1f ms; of closed and not sent and no list of another thread (%.1f) the "
-                      "calling thread was at most %.1f in our Close, PresentX, the queue's Signal and Wait and the patched fence waits (most in %s); our other functions are not counted, the rest is not surely the title's",
-                      hl_before_n, hl_before_ms, all.part[HL_CLOSED] + all.part[HL_NONE], ours, ours > 0 ? hl_in[most] : "none");
-    }
+    n += snprintf(line + n, size - (size_t)n, "; of the list not begun its writer was between two lists %.1f, before its Close before (its earlier lists, through us too, and what was between them) %.1f, not known %.1f"
+                  "; the other thread's list closed before the calling thread's call before %llu (whole pauses %.1f ms)",
+                  hl_between_ms, hl_earlier_ms, all.part[HL_LATE] - hl_between_ms - hl_earlier_ms, hl_before_n, hl_before_ms);
+    n += snprintf(line + n, size - (size_t)n, "; of closed and not sent and no list of another thread (%.1f) the calling thread was at most %.1f in ours: Close %.1f, PresentX %.1f, the queue's Signal and Wait %.1f, "
+                  "the patched fence waits %.1f; not counted there: the call before itself, Reset and recording of its own lists, the frame's wait, waits for Windows' events, DirectStorage",
+                  all.part[HL_CLOSED] + all.part[HL_NONE], hl_ours_ms, hl_in_ms[0], hl_in_ms[1], hl_in_ms[2], hl_in_ms[3]);
     for (int k = 0; k < 2; k++) {
         const double each = hl_piece[k].n ? 1.0 / (double)hl_piece[k].n : 0;
         n += snprintf(line + n, size - (size_t)n, "; before %s pieces %llu, %.1f ms (encoding %.1f; %.0f words, %.0f segments each)", k ? "later" : "first",
@@ -874,7 +882,8 @@ static void hl_say(char *line, double now)
             n += snprintf(line + n, size - (size_t)n, ", own last (%u) wrote %.1f, on a processor %.1f, closed %.1f before the call", s->own_thread,
                           (s->own_closed - s->own_began) * 1e3, s->own_cpu * 1e3, (s->sent - s->own_closed) * 1e3);
         if (s->of == HL_TITLE) n += snprintf(line + n, size - (size_t)n, ", lists %u of others %u own %u not known", s->others, s->owns, s->unknown);
-        if (h->ours > 0) n += snprintf(line + n, size - (size_t)n, ", at most %.1f in ours, most in %s", h->ours, hl_in[s->in]);
+        if (h->between + h->earlier > 0) n += snprintf(line + n, size - (size_t)n, ", not begun: between two lists %.1f, before %.1f", h->between, h->earlier);
+        if (h->ours > 0) n += snprintf(line + n, size - (size_t)n, ", at most %.1f in ours (%.1f %.1f %.1f %.1f)", h->ours, h->in[0], h->in[1], h->in[2], h->in[3]);
         if (h->held > 0) n += snprintf(line + n, size - (size_t)n, ", held %.1f", h->held);
         if (s->cut) n += snprintf(line + n, size - (size_t)n, ", its first pass goes on with the one before the cut");
     }
@@ -882,7 +891,7 @@ static void hl_say(char *line, double now)
     memset(hl_row, 0, sizeof hl_row); memset(hl_piece, 0, sizeof hl_piece); memset(hl_thread, 0, sizeof hl_thread); memset(hl_long, 0, sizeof hl_long);
     memset(hl_piece_words, 0, sizeof hl_piece_words); memset(hl_piece_segments, 0, sizeof hl_piece_segments);
     hl_held_n = 0; hl_held_ms = 0; hl_cut_n = 0; hl_cut_ms = 0; hl_up_n = 0; hl_up_ms = 0; hl_up_encoding = 0; hl_joined_n = 0; hl_said = now;
-    hl_before_n = 0; hl_before_ms = 0; memset(hl_ours_ms, 0, sizeof hl_ours_ms);
+    hl_before_n = 0; hl_before_ms = 0; hl_ours_ms = 0; memset(hl_in_ms, 0, sizeof hl_in_ms); hl_between_ms = 0; hl_earlier_ms = 0;
 }
 // Notes a pause from `from` to `to`; whether `line` was written. Under hl_lock.
 static int hl_hole(double from, double to, const struct hl_sent *s, double committed, char *line)
@@ -899,7 +908,8 @@ static int hl_hole(double from, double to, const struct hl_sent *s, double commi
     }
     if (h.held > 0) { hl_held_n++; hl_held_ms += h.held; }
     if (s->began > 0 && s->closed < s->before) { hl_before_n++; hl_before_ms += h.ms; }
-    hl_ours_ms[s->in] += h.ours;
+    hl_ours_ms += h.ours; hl_between_ms += h.between; hl_earlier_ms += h.earlier;
+    for (int k = 0; k < 4; k++) hl_in_ms[k] += h.in[k];
     if (s->began > 0) {
         for (int k = 0; k < HL_THREADS; k++) {
             if (hl_thread[k].n && hl_thread[k].id != s->thread) continue;
@@ -9468,7 +9478,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // `bad` names the word where decoding stopped, when it did.
 // `prepared_ago`, `queued_ago`: how many ns before this call the title's submission it is of began (its call to us), and
 // was handed to the thread that calls this; 0: not known (`gap_note`). `hole`: VICTORY_HOLE_LISTS (`hl_of`).
-struct submit_args { u64 stream, words, ok, serial, bad, prepared_ago, queued_ago, hole[15]; };
+struct submit_args { u64 stream, words, ok, serial, bad, prepared_ago, queued_ago, hole[16]; };
 static id<MTLCounterSet> gt_set;
 // VICTORY_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute, render and blit encoder, summed per kind and printed every 5 s with the
