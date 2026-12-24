@@ -41,6 +41,9 @@ pub(crate) mod sleep_zero;
 pub(crate) mod sleep_yield;
 // mac (`VICTORY_PAUSE_WATCH=1` with `VICTORY_DSTORAGE_STATS=1`, log only): who wakes the title's thread that sends its reads.
 pub mod event_watch;
+// mac (`VICTORY_SLEEP_DIRECT=waits`, off by default, log only): the title's waits with a time limit, and how late they end.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod wait_lag;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
@@ -122,6 +125,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if sleep_direct::on() {
         all.push(sleep_direct::module());
+    }
+    // mac (`VICTORY_SLEEP_DIRECT=waits`; log only): the title's waits with
+    // a time limit are counted; without it the imports go to the host.
+    #[cfg(windows)]
+    if wait_lag::on() {
+        all.push(wait_lag::module());
     }
     // mac (`VICTORY_PAUSE_WATCH=1` with `VICTORY_DSTORAGE_STATS=1`; log
     // only): the title's WaitForSingleObject, SetEvent and ReleaseSemaphore

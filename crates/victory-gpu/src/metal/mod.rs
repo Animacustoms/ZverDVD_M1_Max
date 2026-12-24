@@ -34,6 +34,8 @@ pub(crate) mod fence_causes;
 // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): which of those waits the title's own barriers give leave to drop.
 pub(crate) mod barrier_journal;
 pub(crate) mod clear_stats;
+// mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only): which targets the clears with a pass of their own clear.
+pub(crate) mod clear_census;
 pub(crate) mod evict_limits;
 pub(crate) mod evict_watch;
 pub(crate) mod queue_stats;

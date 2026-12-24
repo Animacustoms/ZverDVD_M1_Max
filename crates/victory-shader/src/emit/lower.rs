@@ -6130,6 +6130,7 @@ impl<'a> Lower<'a> {
             (view, (11, 0))
         };
         let handle = self.s.heap_handle(c, view, false, true, props);
+        self.s.page_view_made(handle);
         // Pages written here are marked in the page table's bitmap.
         self.s.view_index.remove(&handle);
         let mut offset = self.s.m.bin(c, Bin::Sub, lo, start);
@@ -6837,11 +6838,20 @@ impl<'a> Lower<'a> {
         self.s
             .heap_handles_made
             .iter()
-            .map(|&(h, index, props)| super::HeapUse {
-                programs: self.s.m.slot_programs(index, self.user_data, &self.s.root_cbvs).unwrap_or_default(),
-                unordered: props & 0x1000 != 0,
-                written: written.contains(&h),
-                texture: (1..=9).contains(&(props & 0xff)),
+            .map(|&(h, index, props, made)| {
+                let programs = self.s.m.slot_programs(index, self.user_data, &self.s.root_cbvs);
+                let stop = match programs {
+                    Some(_) => String::new(),
+                    None if made == super::shader::PAGE_VIEW => made.to_owned(),
+                    None => format!("{made}{}", self.s.m.slot_stop(index, self.user_data, &self.s.root_cbvs)),
+                };
+                super::HeapUse {
+                    programs: programs.unwrap_or_default(),
+                    unordered: props & 0x1000 != 0,
+                    written: written.contains(&h),
+                    texture: (1..=9).contains(&(props & 0xff)),
+                    stop,
+                }
             })
             .collect()
     }

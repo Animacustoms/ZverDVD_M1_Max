@@ -1660,6 +1660,19 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of_keyed(memory as usize, &desc, key?)
 }
 
+/// mac (`VICTORY_FRAME_SEAM`, log only): the Metal texture title texture
+/// `resource` has now, if it has one: none is made, and it is not marked as
+/// used or written ([`texture`] does all three).
+pub(crate) fn known(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc, key) = crate::resource::texture_memory_keyed(resource)?;
+    let class = match pixel(&desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let map = texture_shard(memory as usize).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&(key?, class)).cloned()
+}
+
 /// The memory, description and key of title texture `resource`, the key as
 /// the resource keeps it (`crate::resource::texture_memory_keyed`); timed
 /// every 64th time, as the key's making was, for the heap sync split's line

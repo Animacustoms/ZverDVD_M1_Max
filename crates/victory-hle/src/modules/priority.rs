@@ -571,6 +571,13 @@ pub extern "system" fn GetThreadPriority(thread: *mut c_void) -> i32 {
     host::get_priority(thread)
 }
 
+/// mac (`super::wait_lag`, log only): whether the calling thread is held at
+/// macOS's 41 (`record_fixed`), which Wine does not know of.
+#[cfg(windows)]
+pub(super) fn held_fixed() -> bool {
+    mode().fixed && host::held_fixed()
+}
+
 /// A DirectStorage worker starting: raised under `title_ds` and `ds`, and
 /// under `record_feed` and `record_all` (and said in their line).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -766,6 +773,16 @@ mod host {
 
     fn lifted() -> std::sync::MutexGuard<'static, Vec<Lifted>> {
         LIFTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the calling thread was last given 41 through its port. (Not
+    /// once the title set its priority: it is off the list then. And not
+    /// told with no handle of ours: only an open one keeps the number from
+    /// a thread made after the listed one ended.)
+    pub(super) fn held_fixed() -> bool {
+        // SAFETY: no arguments.
+        let id = unsafe { GetCurrentThreadId() };
+        lifted().iter().any(|t| t.id == id && t.handle != 0 && t.port.as_ref().is_some_and(|(_, fixed)| *fixed))
     }
 
     /// Whether a thread the title asks `asked` for is lifted now: in half B

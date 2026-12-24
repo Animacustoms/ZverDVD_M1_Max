@@ -1550,6 +1550,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
                     word(&mut out, w);
                 }
             }
+            word(&mut out, u.stop.len() as u32);
+            out.extend(u.stop.as_bytes());
         }
     }
     out
@@ -1639,7 +1641,9 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
                 let len = r.word()? as usize;
                 programs.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
             }
-            heap_uses.push(victory_shader::emit::HeapUse { programs, unordered: bits & 1 != 0, written: bits & 2 != 0, texture: bits & 4 != 0 });
+            let len = r.word()? as usize;
+            let stop = String::from_utf8(r.take(len)?.to_vec()).ok()?;
+            heap_uses.push(victory_shader::emit::HeapUse { programs, unordered: bits & 1 != 0, written: bits & 2 != 0, texture: bits & 4 != 0, stop });
         }
     }
     r.0.is_empty().then_some(Ok(HostShader {
@@ -2284,8 +2288,8 @@ mod tests {
         assert_eq!(decode(&plain), Some(Ok(shader())));
         // With them: after their word, and back as they went.
         let uses = vec![
-            victory_shader::emit::HeapUse { programs: vec![vec![1, 0, 0, 64, 2, 0, 5, 10]], unordered: true, written: true, texture: false },
-            victory_shader::emit::HeapUse { programs: Vec::new(), unordered: false, written: false, texture: true },
+            victory_shader::emit::HeapUse { programs: vec![vec![1, 0, 0, 64, 2, 0, 5, 10]], unordered: true, written: true, texture: false, stop: String::new() },
+            victory_shader::emit::HeapUse { programs: Vec::new(), unordered: false, written: false, texture: true, stop: "lanes: a loop's value".to_owned() },
         ];
         let with = HostShader { heap_uses: std::sync::Arc::new(uses), ..shader() };
         let bytes = encode_host(&with);

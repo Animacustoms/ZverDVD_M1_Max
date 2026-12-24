@@ -62,6 +62,13 @@ const NAMES: [&str; WHYS] = [
     "past_barrier",
 ];
 
+impl Why {
+    /// As the lines name it.
+    pub(crate) fn name(self) -> &'static str {
+        NAMES[self as usize]
+    }
+}
+
 /// What is counted besides the flushes, by half.
 #[derive(Clone, Copy)]
 enum Count {

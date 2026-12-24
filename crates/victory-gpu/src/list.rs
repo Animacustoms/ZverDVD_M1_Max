@@ -2397,6 +2397,12 @@ pub(crate) mod metal;
 // mac: what the chains of the light read and write (`VICTORY_LIGHT_SETS`, log only).
 #[cfg(windows)]
 pub(crate) mod light_sets;
+// mac: a chain's dispatches one by one, for its levels (`VICTORY_CHAIN_PLACES`, log only).
+#[cfg(windows)]
+pub(crate) mod chain_places;
+// mac: whether a frame's beginning touches what the end of the one before uses (`VICTORY_FRAME_SEAM`, log only).
+#[cfg(windows)]
+pub(crate) mod frame_seam;
 // mac: a draw's arguments counted and timed by part (`VICTORY_ARGS_STATS=1`, log only).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod arg_stats;
