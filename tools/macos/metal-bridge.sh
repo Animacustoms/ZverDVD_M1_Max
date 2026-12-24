@@ -151,7 +151,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 50
+#define ABI 51
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2293,6 +2293,64 @@ static id<MTLRenderPipelineState> present_pick(id<MTLRenderPipelineState> plain,
     const struct present_four of = { plain, one_pipeline, one_exact_pipeline, sharp_exact_pipeline };
     return present_pick_of(&of, shown, target, overlay, with_overlay);
 }
+// VICTORY_PRESENT_FIT=1 (off by default): the picture keeps its shape in a window of another one (full screen on a
+// 16:10 panel), in the middle, with black bars beside it. After WinMac 6d9fb03 (sces5504) and 4f233e2 (Farhan Akhtar),
+// GPL-3.0; there picture_viewport and set_picture_viewport. Without the switch, and where there is nothing to fill,
+// the passes are as before: no viewport is set, nothing is cleared, and a window of the picture's size reads its texels.
+// picture fit: begin
+struct picture_fit { int bars; double x, y, w, h; };
+// A picture of `pw` x `ph` in a window of `tw` x `th`, in whole pixels. `slack`: as many pixels left over in all, or
+// fewer, are no bars (a window fitted to the picture is cut to whole points): the picture fills the window.
+static struct picture_fit picture_fit(unsigned long tw, unsigned long th, unsigned long pw, unsigned long ph, double slack)
+{
+    const struct picture_fit whole = { 0, 0.0, 0.0, (double)tw, (double)th };
+    if (!tw || !th || !pw || !ph) return whole;
+    const double scale = fmin((double)tw / (double)pw, (double)th / (double)ph);
+    const double w = fmin(fmax(1.0, floor((double)pw * scale + 0.5)), (double)tw), h = fmin(fmax(1.0, floor((double)ph * scale + 0.5)), (double)th);
+    if ((double)tw - w <= slack && (double)th - h <= slack) return whole;
+    return (struct picture_fit){ 1, floor(((double)tw - w) / 2.0), floor(((double)th - h) / 2.0), w, h };
+}
+// picture fit: end
+static int present_fit_test; // (a test's: as with the switch)
+static int present_fit_on(void)
+{
+    static int on = -1; // (the title's thread and the frame generator's ask: both find the same)
+    if (on < 0) {
+        const char *v = getenv("VICTORY_PRESENT_FIT");
+        const int is = v && strcmp(v, "1") == 0;
+        if (is) fprintf(stderr, "victory_metal: VICTORY_PRESENT_FIT=1: the picture keeps its shape in the window, with black bars beside it\n");
+        on = is;
+    }
+    return on || present_fit_test;
+}
+// Where `picture` goes on `target`. (Four pixels are no bars: a window cut to whole points is up to a point too low, 1.8
+// points of its width, and a point is two pixels on a Retina layer.)
+static struct picture_fit present_fit(id<MTLTexture> target, id<MTLTexture> picture)
+{
+    if (!picture || !present_fit_on()) return (struct picture_fit){ 0, 0.0, 0.0, (double)target.width, (double)target.height };
+    const struct picture_fit f = picture_fit(target.width, target.height, picture.width, picture.height, 4.0);
+    static _Atomic u64 said; // (said again when the window or the picture has another size)
+    const u64 now = (u64)target.width << 48 ^ (u64)target.height << 32 ^ (u64)picture.width << 16 ^ (u64)picture.height;
+    if (atomic_exchange(&said, now) != now)
+        fprintf(stderr, "victory_metal: VICTORY_PRESENT_FIT: a picture of %lux%lu in a window of %lux%lu pixels: %s, %.0fx%.0f at %.0f,%.0f\n",
+                (unsigned long)picture.width, (unsigned long)picture.height, (unsigned long)target.width, (unsigned long)target.height,
+                f.bars ? "black bars" : "no bars", f.w, f.h, f.x, f.y);
+    return f;
+}
+// The pass of a window with bars clears it: 0 is black on a PQ layer too.
+static void fit_pass(MTLRenderPassDescriptor *pass, const struct picture_fit *f)
+{
+    if (!f->bars) return;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+}
+// Everything drawn after it, the interface and the counter too, goes to the picture's place.
+static void fit_draws(id<MTLRenderCommandEncoder> e, const struct picture_fit *f)
+{
+    if (!f->bars) return;
+    [e setViewport:(MTLViewport){ f->x, f->y, f->w, f->h, 0, 1 }];
+    [e setScissorRect:(MTLScissorRect){ (NSUInteger)f->x, (NSUInteger)f->y, (NSUInteger)f->w, (NSUInteger)f->h }];
+}
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -3982,8 +4040,12 @@ static void fg_show(int p, int l, double hold)
         }
         id<MTLCommandBuffer> commands = [ready ? fg_queue : queue commandBuffer];
         if (ready && !commands) { atomic_store(&fg_queue_dead, 1); return; } // (before anything is counted)
+        // (By the title's own picture, whichever is shown: the made one goes to the very same place.)
+        const struct picture_fit fit = present_fit(target, ready ? fg_held.own : fg_ring[l]);
+        fit_pass(pass, &fit);
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
         if (!ready) [e waitForFence:fence beforeStages:MTLRenderStageFragment];
+        fit_draws(e, &fit);
         if (ready) fg_draw(e, target, &fg_held, p);
         else {
             const struct fg_pics x = { fg_ring[l], p >= 0 ? fg_ring[p] : nil, fg_gen[l], fg_ohas[l] ? fg_oring[l] : nil,
@@ -3992,7 +4054,7 @@ static void fg_show(int p, int l, double hold)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height);
+            fill_fps_hud(&hud, (float)fit.w, (float)fit.h);
             [e setRenderPipelineState:fps_hud_pipeline];
             [e setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [e setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
@@ -4258,6 +4320,8 @@ static NTSTATUS present(void *p)
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, 1.0);
         }
+        const struct picture_fit fit = present_fit(target, pipeline ? TOBJ(a->texture) : nil);
+        fit_pass(pass, &fit);
         // Encoded and committed under the submit lock: Metal orders a fence's
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
@@ -4302,6 +4366,7 @@ static NTSTATUS present(void *p)
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+        fit_draws(encoder, &fit);
         if (pipeline) {
             // VICTORY_METAL_PRESENT_ONE_PASS=1: the overlay in the picture's own pass.
             int with_overlay = 0;
@@ -4317,7 +4382,7 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height);
+            fill_fps_hud(&hud, (float)fit.w, (float)fit.h);
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
@@ -5958,8 +6023,9 @@ static NTSTATUS hdr_test(void *p)
 // RGB10A2 on a layer in PQ), a depth the same everywhere and the motion `mx`, `my` everywhere (from a point of b to
 // its place in a), what fg_generate makes of them (`out`), and that and `b` as fg_draw shows them with the interface
 // `ui` over them (`shown`, `shown_own`; blue in the low bits). `flags`: rules off. All pictures a word a texel. `ok` 2: as asked;
-// 1: the passes were there and nothing was generated.
-struct fg_frame_test_args { u64 ok, w, h, pq, flags, a, b, ui, out, shown, shown_own; float mx, my; u64 scale; };
+// 1: the passes were there and nothing was generated. `tw` x `th`, if given: a window of that size, as with
+// VICTORY_PRESENT_FIT=1, with the counter over the picture if `hud`.
+struct fg_frame_test_args { u64 ok, w, h, pq, flags, a, b, ui, out, shown, shown_own; float mx, my; u64 scale, tw, th, hud; };
 static void fgt_read(id<MTLTexture> from, u64 to)
 {
     id<MTLBuffer> at = [device newBufferWithLength:from.width * from.height * 4 options:MTLResourceStorageModeShared];
@@ -6019,15 +6085,28 @@ static NTSTATUS fg_frame_test(void *p)
                 fgt_read(fg_gen[1], a->out);
                 const struct fg_pics x = { fg_ring[1], nil, fg_gen[1], a->ui ? fgt_filled(w, h, MTLPixelFormatRGBA8Unorm, (const void *)a->ui) : nil, present_four_for(fg_pq[1]), 1, -1, 0.0, 0.0 };
                 for (int i = 0; i < 2; i++) {
-                    id<MTLTexture> target = pt_texture(w * scale, h * scale, hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm, NULL, 1);
+                    id<MTLTexture> target = pt_texture(a->tw ? a->tw : w * scale, a->th ? a->th : h * scale, hdr_layer ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm, NULL, 1);
                     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                     pass.colorAttachments[0].texture = target;
                     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    present_fit_test = a->tw && a->th;
+                    const struct picture_fit fit = present_fit(target, fg_ring[1]);
+                    present_fit_test = 0;
+                    fit_pass(pass, &fit);
                     pthread_mutex_lock(&submit_lock);
                     id<MTLCommandBuffer> commands = [queue commandBuffer];
                     id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
                     [e waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    fit_draws(e, &fit);
                     fg_draw(e, target, &x, i ? -1 : -2);
+                    if (a->hud && fps_hud_pipeline) {
+                        static struct fps_hud_uniform hud; // (one reading for both pictures; present_tests is held)
+                        if (!i) fill_fps_hud(&hud, (float)fit.w, (float)fit.h);
+                        [e setRenderPipelineState:fps_hud_pipeline];
+                        [e setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                        [e setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
                     [e updateFence:fence afterStages:MTLRenderStageFragment];
                     [e endEncoding];
                     [commands commit];

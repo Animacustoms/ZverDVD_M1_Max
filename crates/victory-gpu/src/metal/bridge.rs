@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 50;
+pub(crate) const ABI: u64 = 51;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -114,6 +114,11 @@ pub(crate) struct FgFrameTestArgs {
     pub(crate) my: f32,
     /// The window's pixels for one of the picture's, each way (0 as 1).
     pub(crate) scale: u64,
+    /// The window's size in place of that, shown in as with
+    /// `VICTORY_PRESENT_FIT=1`; `hud`: the counter over the picture (ABI 51).
+    pub(crate) tw: u64,
+    pub(crate) th: u64,
+    pub(crate) hud: u64,
 }
 
 /// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives
