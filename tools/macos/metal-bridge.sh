@@ -15124,7 +15124,8 @@ static NTSTATUS ledger(void *p)
     struct ledger_args *a = p;
     u64 *w = a->w;
     // Word 0 in: 0 the light call (the device, the task's figures and the ring's counters, no lock of the pools), 1
-    // the whole one, 2 the whole one with the walk of the address space.
+    // the whole one, 2 the whole one with the walk of the address space, 3 the task's figures alone
+    // (VICTORY_MEMORY_COUNT: no counter taken).
     const u64 how = w[LA_CENSUS];
     const int census = how == 2;
     memset(w, 0, sizeof a->w);
@@ -15132,6 +15133,7 @@ static NTSTATUS ledger(void *p)
     @autoreleasepool {
         lg_snap(&w[LA_NOW]);
         w[LA_DEVICE] = w[LA_NOW + LS_DEVICE];
+        if (how == 3) return 0;
         // (The most taken between two presents and the presents counted start again with each call.)
         w[LA_LG + LG_RING_FRAME_MOST] = atomic_exchange(&lg_v[LG_RING_FRAME_MOST], 0);
         w[LA_LG + LG_RING_FRAMES] = atomic_exchange(&lg_v[LG_RING_FRAMES], 0);

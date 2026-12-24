@@ -409,6 +409,11 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     f(g.get_or_insert_with(Mips::default))
 }
 
+/// mac (`VICTORY_MEMORY_COUNT`, once a minute): the handles the title holds.
+pub(crate) fn handed_out() -> usize {
+    with_mips(|m| m.slots.len().saturating_sub(m.free.len()))
+}
+
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);

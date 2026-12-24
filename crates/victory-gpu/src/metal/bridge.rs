@@ -407,6 +407,9 @@ pub(crate) mod ledger_words {
     pub(crate) const LIGHT: u64 = 0;
     pub(crate) const FULL: u64 = 1;
     pub(crate) const WALK: u64 = 2;
+    /// The task's figures alone (`VICTORY_MEMORY_COUNT`): the ring's counters,
+    /// which start again with every other call, are left as they are.
+    pub(crate) const TASK: u64 = 3;
     pub(crate) const DEVICE: usize = 1;
     pub(crate) const WORKING_SET: usize = 2;
     pub(crate) const RESIDENT_SET: usize = 3;

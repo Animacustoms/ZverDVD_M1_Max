@@ -418,6 +418,7 @@ pub(crate) fn evict_unused(frame: u64) {
     if std::env::var_os("VICTORY_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
     }
+    super::memory_count::textures_in_the_map(all_n);
     say_held(frame, all_n, target_n, target_b, live_b, unused_b, cands.len());
     if (unused_b > unused_high || live_b + unused_b > total_high) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
