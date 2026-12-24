@@ -236,7 +236,7 @@ mod host {
             for &slot in &slots {
                 let mut before = 0;
                 if VirtualProtect(slot.cast::<c_void>(), 8, PAGE_READWRITE, &mut before) != 0 {
-                    slot.write_unaligned(get as usize);
+                    slot.write_unaligned(get as *const () as usize);
                     VirtualProtect(slot.cast::<c_void>(), 8, before, &mut before);
                     INSTALLED.store(true, Ordering::Release);
                 }
