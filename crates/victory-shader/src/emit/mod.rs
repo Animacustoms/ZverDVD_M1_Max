@@ -1352,6 +1352,14 @@ pub struct Options {
     /// slots and both barriers. The same values. Off by default, and then
     /// every translation is the one without it. The shader cache keys on it.
     pub halves_site_slots: bool,
+    /// With [`Options::halves_walk`] (mac; from WinMac a8574df, GPL-3.0): a
+    /// scalar that a skipped region moves through other registers and puts
+    /// back, or parks in a VGPR lane and reads back, counts as not changed by
+    /// it, so the skip can be left out (`ir::walk::skip`). Four programs of
+    /// the sun's shadows were refused for that and read across the halves by
+    /// each half alone: dark stripes on lit surfaces. Off by default, and then
+    /// every translation is the one without it. The shader cache keys on it.
+    pub halves_walk_copies: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1737,6 +1745,13 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+/// Mac: whether the translation this thread made last is what it is because of
+/// [`Options::halves_walk_copies`]: a skip was opened (or kept as a group
+/// branch) that is refused without it.
+pub fn walk_copies_used() -> bool {
+    walk::COPIES_USED.get()
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1955,11 +1970,12 @@ fn emit_pruned(
     let _rects = shader::RectVerticesScope::new(options.rect_vertices && !options.mesh_pull);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
+    walk::COPIES_USED.set(false);
     if keep.is_none() {
-        if let Some(exact) = walk::exact(input, options) {
-            return Ok(exact);
-        }
-        if let Some(exact) = lockstep::exact(input, options) {
+        let copies = std::cell::Cell::new(false);
+        let exact = walk::exact(input, options, &copies).or_else(|| lockstep::exact(input, options, &copies));
+        if let Some(exact) = exact {
+            walk::COPIES_USED.set(copies.get());
             return Ok(exact);
         }
     }

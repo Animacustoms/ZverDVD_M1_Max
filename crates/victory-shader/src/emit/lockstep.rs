@@ -120,8 +120,12 @@ pub(crate) struct Plan {
 
 /// `input`'s program translated with single-console-wave regions lowered in
 /// group lockstep, if that makes every cross-half read and intra-wave LDS
-/// access exact; `None` otherwise.
-pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+/// access exact; `None` otherwise. `copies` as [`walk::exact`]'s.
+pub(super) fn exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    copies: &std::cell::Cell<bool>,
+) -> Option<HostShader> {
     let native = input.native;
     if !(options.halves_whole_wave
         && options.halves_walk
@@ -170,7 +174,9 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     for &b in &wanted {
         around[b] = true;
     }
-    let (q, skips) = ir::walk::walked(input.p, &around)?;
+    let restored = options.halves_walk_copies.then_some(&input.st.restored);
+    let (q, skips) = ir::walk::walked_with(input.p, &around, restored, false)?;
+    copies.set(skips.iter().any(|s| s.copies));
     let n = q.blocks.len();
 
     // Identify outermost opened skips: each must have a join and must not
