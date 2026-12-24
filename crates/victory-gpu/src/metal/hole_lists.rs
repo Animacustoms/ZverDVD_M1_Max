@@ -88,7 +88,8 @@ pub(crate) struct Call {
     kind: u32,
     /// When the title called.
     at: Instant,
-    /// When its segments were queued behind their waits.
+    /// About when its segments were queued behind their waits (before the
+    /// uploads of its textures).
     pushed: Instant,
     /// The one of its lists closed last.
     last: Option<Written>,
@@ -104,7 +105,7 @@ pub(crate) fn presented() {
 }
 
 thread_local! {
-    /// The call this thread is in, from when its segments are queued.
+    /// The call this thread is in, from before its textures' uploads.
     static CURRENT: RefCell<Option<Arc<Call>>> = const { RefCell::new(None) };
 }
 
@@ -138,9 +139,12 @@ pub(crate) struct Sent {
     /// Since when a segment of it, of another call, had been held.
     held: Option<Instant>,
     /// Which piece of what went at once it is (from 0; `metal::queue` cuts
-    /// it into command buffers), and its segments.
+    /// it into command buffers), and its segments; none: the uploads of the
+    /// textures the call's lists read, gone before them on their own.
     piece: u32,
     segments: u32,
+    /// Pieces after it that the submit worker joined to it.
+    joined: u32,
 }
 
 /// [`Sent`] of a command buffer, the `piece`th of what went at once, with
@@ -160,10 +164,26 @@ fn sent_in<'a>(now: Option<&Call>, piece: u32, calls: impl Iterator<Item = &'a C
             newest = Some(call);
         }
     }
-    Some(Sent { by: *now.or(newest)?, by_value: now.is_none(), held, piece, segments })
+    Some(Sent { by: *now.or(newest)?, by_value: now.is_none(), held, piece, segments, joined: 0 })
+}
+
+/// When uploads go to the submit worker by themselves, in the calling
+/// thread's call; nothing without the switch.
+pub(crate) fn uploads() -> super::queue::Since {
+    if !on() {
+        return Default::default();
+    }
+    super::queue::Since { prepared: None, queued: Some(Instant::now()), sent: sent(0, std::iter::empty()) }
 }
 
 impl Sent {
+    /// The submit worker joined the piece `next` to this one, which stays
+    /// what the command buffer is known by.
+    pub(crate) fn join(&mut self, next: Option<Sent>) {
+        self.joined += 1;
+        self.segments += next.map_or(0, |n| n.segments);
+    }
+
     /// The bridge's words ([`super::bridge::SubmitArgs`]), at this moment: 0
     /// is what is not known.
     pub(crate) fn words(&self, now: Instant) -> [u64; 8] {
@@ -177,7 +197,7 @@ impl Sent {
             list.map_or(0, |l| ago(l.closed)),
             list.map_or(0, |l| l.cpu_ns),
             self.held.map_or(0, ago),
-            u64::from(self.piece) | u64::from(self.segments) << 32,
+            u64::from(self.piece.min(0xffff)) | u64::from(self.joined.min(0xffff)) << 16 | u64::from(self.segments) << 32,
         ]
     }
 }
@@ -201,17 +221,23 @@ mod tests {
     fn a_command_buffer_is_of_the_call_that_let_it_go() {
         let base = Instant::now();
         let (first, second, third) = (call_at(base, 1, 0, None), call_at(base, 2, 10, None), call_at(base, 3, 20, None));
-        assert_eq!(sent_in(Some(&third), 0, [&third].into_iter()), Some(Sent { by: third, by_value: false, held: None, piece: 0, segments: 1 }));
-        assert_eq!(
-            sent_in(Some(&third), 2, [&second, &first, &third].into_iter()),
-            Some(Sent { by: third, by_value: false, held: Some(at(base, 1)), piece: 2, segments: 3 })
-        );
+        let own = Sent { by: third, by_value: false, held: None, piece: 0, segments: 1, joined: 0 };
+        assert_eq!(sent_in(Some(&third), 0, [&third].into_iter()), Some(own));
+        let mixed = Sent { held: Some(at(base, 1)), piece: 2, segments: 3, ..own };
+        assert_eq!(sent_in(Some(&third), 2, [&second, &first, &third].into_iter()), Some(mixed));
         // Let go by a value that came: of its own calls the last.
         assert_eq!(
             sent_in(None, 0, [&second, &first].into_iter()),
-            Some(Sent { by: second, by_value: true, held: Some(at(base, 1)), piece: 0, segments: 2 })
+            Some(Sent { by: second, by_value: true, held: Some(at(base, 1)), segments: 2, ..own })
         );
         assert_eq!(sent_in(None, 0, std::iter::empty()), None);
+        // Uploads alone: of the call that brought them, with no segment.
+        assert_eq!(sent_in(Some(&third), 0, std::iter::empty()), Some(Sent { segments: 0, ..own }));
+        // Joined by the submit worker: the first piece's, with the segments of all.
+        let mut joined = own;
+        joined.join(Some(mixed));
+        joined.join(None);
+        assert_eq!(joined, Sent { segments: 4, joined: 2, ..own });
     }
 
     #[test]
@@ -219,9 +245,9 @@ mod tests {
         let base = Instant::now();
         let list = Written { thread: 77, began: at(base, 2), closed: at(base, 8), cpu_ns: 5_000_000 };
         let ms = |n: u64| n * 1_000_000;
-        let sent = Sent { by: call_at(base, 5, 10, Some(list)), by_value: true, held: Some(at(base, 11)), piece: 1, segments: 48 };
-        assert_eq!(sent.words(at(base, 12)), [5 | 1 << 40, ms(2), 77, ms(10), ms(4), ms(5), ms(1), 1 | 48 << 32]);
-        let bare = Sent { by: call_at(base, 5, 10, None), by_value: false, held: None, piece: 0, segments: 1 };
+        let sent = Sent { by: call_at(base, 5, 10, Some(list)), by_value: true, held: Some(at(base, 11)), piece: 1, segments: 48, joined: 3 };
+        assert_eq!(sent.words(at(base, 12)), [5 | 1 << 40, ms(2), 77, ms(10), ms(4), ms(5), ms(1), 1 | 3 << 16 | 48 << 32]);
+        let bare = Sent { by: call_at(base, 5, 10, None), by_value: false, held: None, piece: 0, segments: 1, joined: 0 };
         assert_eq!(bare.words(at(base, 10)), [5, 1, 0, 0, 0, 0, 0, 1 << 32]);
     }
 
@@ -244,7 +270,8 @@ mod tests {
     /// processor (call 1) or asleep (call 2), closed 2 ms before its call,
     /// then 1 ms of ours. The line is to say 4 ms of writing each, of it with
     /// a processor 4 for call 1 and next to 0 for call 2, 2 closed, 1 in our
-    /// call; every other command buffer of call 2 is a later piece.
+    /// call. Of call 1 every other command buffer is said to be uploads, of
+    /// call 2 a later piece, and those between to have one joined.
     #[test]
     #[ignore = "a measurement, read by eye"]
     fn known_pauses() {
@@ -277,7 +304,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
                 let (call, _in) = super::call(0, Instant::now(), [written].into_iter());
                 std::thread::sleep(Duration::from_millis(1));
-                work(sent(u32::from(asleep && turns.is_multiple_of(2)), [&call].into_iter()));
+                let every_other = turns.is_multiple_of(2);
+                let mut says = sent(u32::from(asleep && every_other), [&call].into_iter().take(usize::from(asleep || every_other)));
+                if let Some(says) = says.as_mut().filter(|_| asleep && !every_other) {
+                    says.join(Some(*says));
+                }
+                work(says);
             }
             turns += 1;
         }

@@ -229,6 +229,9 @@ enum SubmitJob {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
+        /// mac (`VICTORY_HOLE_LISTS=1`, else nothing): the call that brought
+        /// them ([`super::hole_lists::uploads`]).
+        since: Since,
     },
     Signal {
         fence: usize,
@@ -865,6 +868,13 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(r) = &mut report {
         r.synced();
     }
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): this call and the last of its lists, for the
+    // GPU's pauses; it is this thread's call, the uploads' too, until the pump below has run.
+    let hole_call = super::hole_lists::on().then(|| {
+        let began = EXECUTING.get().unwrap_or_else(std::time::Instant::now);
+        let written = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).filter_map(|s| s.written());
+        super::hole_lists::call(crate::queue::kind(queue as usize), began, written)
+    });
     let viewed = std::time::Instant::now();
     upload_viewed();
     super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
@@ -904,14 +914,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             segment.queue.store(queue as usize, Ordering::Relaxed);
         }
     }
-    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): this call and the last of its lists, for the
-    // GPU's pauses; it is this thread's call until the pump below has run.
-    let _in_call = super::hole_lists::on().then(|| {
-        let began = EXECUTING.get().unwrap_or_else(std::time::Instant::now);
-        let (call, inside) = super::hole_lists::call(crate::queue::kind(queue as usize), began, segments.iter().filter_map(|s| s.written()));
-        segments.iter().for_each(|s| s.send_by(&call));
-        inside
-    });
+    if let Some((call, _)) = &hole_call {
+        segments.iter().for_each(|s| s.send_by(call));
+    }
     let mut s = state();
     for segment in segments {
         let waits = segment.waits.clone();
@@ -972,7 +977,7 @@ fn upload_viewed() {
     if let Taken::Uploads(stream, staging) = background {
         UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !stream.is_empty() {
-            enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging, since: super::hole_lists::uploads() });
         }
     }
     let full = {
@@ -1021,7 +1026,7 @@ fn upload_viewed() {
         && let Some((stream, staging)) = background::take_done()
         && !stream.is_empty()
     {
-        enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging, since: super::hole_lists::uploads() });
     }
     let mut staging = staging;
     let taken = late.as_ref().map(|_| {
@@ -1032,7 +1037,7 @@ fn upload_viewed() {
         (drained, taken)
     });
     if !uploads.is_empty() {
-        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, since: super::hole_lists::uploads() });
     }
     if let Some((drained, taken)) = taken {
         super::mipcard::drained(drained);
@@ -1139,7 +1144,7 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, mut stream, staging, since: _ }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
@@ -1178,6 +1183,10 @@ fn workers() {
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
+                            // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it).
+                            if let Some(sent) = &mut owed.since.sent {
+                                sent.join(next_owed.since.sent);
+                            }
                         }
                     }
                     job
@@ -1239,8 +1248,8 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, staging } => {
-                        let res = m.submit(&mut stream);
+                    SubmitJob::Uploads { seq, mut stream, staging, since } => {
+                        let res = m.submit_words_since(stream.sealed(), since);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
