@@ -230,6 +230,10 @@ fn set(at: Instant, stack: Stack) {
     });
 }
 
+/// (For `super::wait_lag` too.)
+#[cfg(windows)]
+pub(super) use host::title_callers;
+
 #[cfg(windows)]
 mod host {
     use super::*;
@@ -240,7 +244,7 @@ mod host {
 
     /// The callers of this thread that lie in the title's image, nearest
     /// first, as offsets from the image's base; 0 where there are no more.
-    fn title_callers() -> [usize; CALLERS] {
+    pub(in crate::modules) fn title_callers() -> [usize; CALLERS] {
         let mut frames = [std::ptr::null_mut::<c_void>(); 24];
         // SAFETY: a buffer of ours of the length given; no hash asked for.
         let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
