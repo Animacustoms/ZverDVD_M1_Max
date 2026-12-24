@@ -868,11 +868,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(r) = &mut report {
         r.synced();
     }
-    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): this call and the last of its lists, for the
-    // GPU's pauses; it is this thread's call, the uploads' too, until the pump below has run.
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): this call and how its lists were written, for the
+    // GPU's pauses; it is this thread's call, the uploads' too, until the pump below has run. (A list with nothing
+    // in it is left out; the last segment of one says how it was written.)
     let hole_call = super::hole_lists::on().then(|| {
         let began = EXECUTING.get().unwrap_or_else(std::time::Instant::now);
-        let written = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).filter_map(|s| s.written());
+        let written = lists.iter().filter_map(|&list| crate::list::metal::segments(list).last().map(|s| s.written()));
         super::hole_lists::call(crate::queue::kind(queue as usize), began, written)
     });
     let viewed = std::time::Instant::now();
@@ -1048,6 +1049,8 @@ fn upload_viewed() {
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): the calling thread's time here.
+    let _ours = super::hole_lists::inside(super::hole_lists::Ours::Queue);
     if super::queue_stats::on() {
         super::queue_stats::signal(crate::queue::kind(queue as usize));
     }
@@ -1066,6 +1069,8 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
 
 /// A queue's fence `Wait`: the queue's later work waits for the value.
 pub(crate) fn wait(queue: This, fence: This, value: u64) {
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): the calling thread's time here.
+    let _ours = super::hole_lists::inside(super::hole_lists::Ours::Queue);
     let met = crate::fence::value(fence) >= value;
     if super::queue_stats::on() {
         super::queue_stats::wait(crate::queue::kind(queue as usize), !met);

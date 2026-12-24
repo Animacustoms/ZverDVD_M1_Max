@@ -203,7 +203,7 @@ pub(crate) fn waits_from(of: fn(u32) -> u64) {
     let _ = WAITS.set(of);
 }
 
-fn waits(id: u32) -> u64 {
+pub(super) fn waits(id: u32) -> u64 {
     WAITS.get().map_or(0, |of| of(id))
 }
 

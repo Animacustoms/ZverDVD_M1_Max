@@ -3206,6 +3206,8 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): the calling thread's time here.
+    let _ours = crate::metal::hole_lists::inside(crate::metal::hole_lists::Ours::Close);
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Close);
     // mac: the threads that close lists (`VICTORY_METAL_FRAME_THREAD=1`, log only).

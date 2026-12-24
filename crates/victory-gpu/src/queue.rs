@@ -911,6 +911,9 @@ extern "system" fn present(
     // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
     #[cfg(windows)]
     let _time = crate::metal::frame_thread::presenting();
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): and between two of its calls.
+    #[cfg(windows)]
+    let _ours = crate::metal::hole_lists::inside(crate::metal::hole_lists::Ours::Present);
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
     // mac (`VICTORY_THREAD_PRIORITY=record_frame`): the frame's thread is told of; nothing without the switch.
