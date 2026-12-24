@@ -9716,10 +9716,10 @@ static u64 gr_h[GR_MAX], gr_enc[GR_MAX], gr_calls[GR_MAX], gr_pchg[GR_MAX];
 static uint32_t gr_w[GR_MAX], gr_h_px[GR_MAX]; // the size of the first pass counted
 static double gr_ms[GR_MAX], gr_vms[GR_MAX], gr_fms[GR_MAX];
 static int gr_n;
-// How many of each the 5 s lines name (the rest are summed in a line of their own): of the compute pipelines all the
-// table holds, as in the runs of 23 December 5 ms a frame of compute lay in those past the 30 costliest.
+// How many of each the 5 s lines name (the rest are summed in a line of their own): of the compute and of the render pipelines
+// all their tables hold, as in the runs of 23 December 5 ms a frame of compute lay in those past the 30 costliest.
 #define GP_TOP GP_MAX
-#define GR_TOP 30
+#define GR_TOP GR_MAX
 // Four samples an encoder (`GT_AT`): its start and end, and for a render pass (start of its vertex stage, end of its
 // fragment stage) also the end of its vertex stage and the start of its fragment stage, so a pass's time splits
 // into its geometry (vertex, or object and mesh stages as far as the GPU counts them there), the wait between the
