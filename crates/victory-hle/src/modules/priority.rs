@@ -133,6 +133,8 @@
 //!   timeshared) and half B this; the thread that turns them does it through
 //!   the ports alone. A thread the title sets itself has what it asked.
 //!   Without the bridge it is `record_high_read`, and that is said.
+//!   `record_fixed_alone`: the same for the recording threads, and our
+//!   DirectStorage workers stay at 36, as under `record_high`.
 //!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
@@ -190,7 +192,8 @@ const fn mode_of(title: bool, streaming: bool) -> Mode {
 
 /// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle`, `record`,
 /// `record_frame`, `record_feed`, `record_all`, the last two with `_pool`,
-/// `record_high`, `record_high_main`, `record_high_read` or `record_fixed`; anything else is off.
+/// `record_high`, `record_high_main`, `record_high_read`, `record_fixed` or
+/// `record_fixed_alone`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
@@ -209,6 +212,7 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
         Some("record_high_main") => Mode { main: true, ..parse(Some("record_high")) },
         Some("record_high_read") => Mode { reads: true, ..parse(Some("record_high")) },
         Some("record_fixed") => Mode { fixed: true, ..parse(Some("record_high_read")) },
+        Some("record_fixed_alone") => Mode { fixed: true, ..parse(Some("record_high")) },
         _ => Mode::default(),
     }
 }
@@ -320,6 +324,7 @@ fn half_level_words(what: &str, levels: [u32; 2], mut threads: Vec<(u32, [Levels
 fn value_name(mode: Mode) -> &'static str {
     match (mode.frame, mode.feed, mode.pool) {
         _ if mode.main => "record_high_main",
+        _ if mode.fixed && !mode.reads => "record_fixed_alone",
         _ if mode.fixed => "record_fixed",
         _ if mode.reads => "record_high_read",
         _ if mode.high => "record_high",
@@ -953,7 +958,7 @@ mod host {
             if mode().fixed {
                 thread.port = victory_gpu::metal_thread_port().map(|port| (port, false));
                 if thread.port.is_none() {
-                    tracing::warn!(thread = id, "VICTORY_THREAD_PRIORITY=record_fixed: no port of a recording thread (no Metal bridge?); it stays as record_high_read has it");
+                    tracing::warn!(thread = id, "VICTORY_THREAD_PRIORITY=record_fixed: no port of a recording thread (no Metal bridge?); it stays at 40, timeshared");
                 }
                 thread.mac = thread.fix(lifted_now(NORMAL)).or(thread.mac);
             }
@@ -1768,6 +1773,21 @@ mod tests {
         assert_eq!([worker_level(fixed, false), worker_level(fixed, true)], [ABOVE_NORMAL, HIGHEST]);
         assert_eq!((halves_named(fixed, Some("record")), read_halves_named(fixed, Some("read"))), (Some(NORMAL), true));
         assert_eq!(level_words(fixed, vec![(3, Default::default())]), "; recording threads by half (A 40, B 41): 3 A not read B not read");
+    }
+
+    /// `record_fixed_alone` is `record_fixed` for the recording threads and
+    /// `record_high` for the DirectStorage workers, by halves too.
+    #[test]
+    fn record_fixed_alone_leaves_the_workers_where_record_high_has_them() {
+        let (fixed, alone, high) = (parse(Some("record_fixed")), parse(Some("record_fixed_alone")), parse(Some("record_high")));
+        assert_eq!((alone, value_name(alone)), (Mode { reads: false, ..fixed }, "record_fixed_alone"));
+        assert_eq!(alone, Mode { fixed: true, ..high });
+        for lifted in [false, true] {
+            assert_eq!(record_mac(alone, lifted), record_mac(fixed, lifted));
+            assert_eq!(record_level(alone, lifted), record_level(fixed, lifted));
+            assert_eq!((worker_level(alone, lifted), worker_level(high, lifted)), (ABOVE_NORMAL, ABOVE_NORMAL));
+        }
+        assert_eq!((halves_named(alone, Some("record")), read_halves_named(alone, Some("read"))), (Some(NORMAL), false));
     }
 
     /// `record_fixed` as a run has it: a thread at normal that starts
