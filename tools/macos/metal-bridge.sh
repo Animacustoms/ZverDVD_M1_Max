@@ -2279,13 +2279,19 @@ static int present_one_pass(void)
 }
 // The pipeline that shows `shown` on `target`, with the overlay in the same pass (*with_overlay 1) when there is one
 // and the switch is on; `plain` (the usual one) otherwise.
-static id<MTLRenderPipelineState> present_pick(id<MTLRenderPipelineState> plain, id<MTLTexture> shown, id<MTLTexture> target, int overlay, int *with_overlay)
+struct present_four { id<MTLRenderPipelineState> plain, one, one_exact, sharp_exact; };
+static id<MTLRenderPipelineState> present_pick_of(const struct present_four *of, id<MTLTexture> shown, id<MTLTexture> target, int overlay, int *with_overlay)
 {
     *with_overlay = 0;
-    if (!one_pipeline || !shown) return plain;
+    if (!of->one || !shown) return of->plain;
     const int exact = shown.width == target.width && shown.height == target.height;
-    if (overlay) { *with_overlay = 1; return exact ? one_exact_pipeline : one_pipeline; }
-    return exact ? sharp_exact_pipeline : plain;
+    if (overlay) { *with_overlay = 1; return exact ? of->one_exact : of->one; }
+    return exact ? of->sharp_exact : of->plain;
+}
+static id<MTLRenderPipelineState> present_pick(id<MTLRenderPipelineState> plain, id<MTLTexture> shown, id<MTLTexture> target, int overlay, int *with_overlay)
+{
+    const struct present_four of = { plain, one_pipeline, one_exact_pipeline, sharp_exact_pipeline };
+    return present_pick_of(&of, shown, target, overlay, with_overlay);
 }
 struct fps_hud_uniform {
     float rect[4];
@@ -2788,8 +2794,10 @@ static int fg_mvfg(void) { return fg_mode() >= 2; } // a frame made from the tit
 // The title's thread only copies its frame (and UI plane) into a ring of three and
 // goes on; a thread of the FG's own shows the mix, waits half a frame, then the frame,
 // so waiting for the display never holds the title up.
-static id<MTLTexture> fg_ring[3], fg_oring[3];
-static int fg_ohas[3], fg_latest = -1, fg_prevslot = -1;
+// (Of three; of FG_SLOTS with VICTORY_FRAMEGEN_READY, whose slots are taken as they come free: below.)
+#define FG_SLOTS 6
+static id<MTLTexture> fg_ring[FG_SLOTS], fg_oring[FG_SLOTS];
+static int fg_ohas[FG_SLOTS], fg_latest = -1, fg_prevslot = -1;
 static u64 fg_seq;
 static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
@@ -3034,9 +3042,9 @@ static NTSTATUS fg_pace_test(void *p)
 // nogen takes the copies and generates nothing.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
 struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
-static id<MTLTexture> fg_depth[3], fg_motion[3], fg_gen[3], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
+static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
-static struct fg_inputs fg_in[3], fg_pin;
+static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
 static int fg_latest_gen;
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_n_dropped, fg_gpu_ns, fg_gpu_n;
@@ -3595,8 +3603,22 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
     fg_pin = in;
 }
 // The generation's command buffer is its own, so its GPU time is the generation's alone.
+// The frame being given to the generator (fg_submit, under submit_lock): its copy and what is generated to it. The
+// last of them the GPU is done with calls fg_sent_done, on Metal's thread; so does letting go of it (fg_sent_less).
+struct fg_sent;
+static struct fg_sent *fg_sending;
+static void fg_sent_more(struct fg_sent *f);
+static void fg_sent_less(struct fg_sent *f, double end);
+static void fg_grouped(id<MTLCommandBuffer> commands)
+{
+    struct fg_sent *f = fg_sending;
+    if (!f || !commands) return;
+    fg_sent_more(f);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { fg_sent_less(f, done.GPUEndTime); }];
+}
 static void fg_timed(id<MTLCommandBuffer> commands)
 {
+    fg_grouped(commands);
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
             atomic_fetch_add(&fg_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
@@ -3742,6 +3764,101 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
 // waits, and nothing said how long: counted in fg_show, with the waits of FG_DW_LONG_MS (a refresh at 120 Hz) or longer,
 // for the "framegen: shown" line.
 #define FG_DW_LONG_MS 8
+// What fg_show draws of a frame: the title's picture, the frame before it (mixing only), the generated one, the UI over
+// them, and the passes that draw them (taken with the frame, not at the showing: another thread's).
+struct fg_pics { id<MTLTexture> own, before, made, over; struct present_four of; int slot, before_slot; double dt, dt_pace; /* fg_dt and fg_dt_pace at its present */ };
+// VICTORY_FRAMEGEN_READY=1 (off by default). A picture is shown when the GPU is done with it, by a queue of its own.
+// Without it the showing pass goes into the title's queue and waits for the fence, so for all the title sent before
+// it, the next frame's work too; the drawable is held for that long, the layer has three, and with the GPU far enough
+// behind they are not enough for two pictures a frame: the thread waits in nextDrawable, the title's next frame comes
+// first and the generated picture is dropped (24 December: 30 pictures a second from 20 frames).
+// With it the generator's thread is told of a frame by the GPU's end of its copy and its generated picture
+// (fg_sent_done), and only then asks for a drawable; the pass has nothing to wait for: no fence, no submit_lock.
+// Nothing orders the two queues, so a slot counts who has yet to read it (fg_use, fg_mu): the frame sent, the thread
+// that holds it, each picture not yet drawn. The title's thread writes only to a slot with none (and not the latest,
+// which the next generation reads); with none free the frame is left out and counted, and from the eighth in a row on
+// the frames are shown the usual way, so that the picture never stands still.
+static int fg_ready_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN_READY"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
+static struct fg_pics fg_done = { .slot = -1, .before_slot = -1 }, fg_held = { .slot = -1, .before_slot = -1 };
+static int fg_done_new; // fg_done was not taken by the thread yet
+static u64 fg_done_no, fg_sent_no;
+static int fg_use[FG_SLOTS];
+static _Atomic u64 fg_n_full, fg_n_lost; // frames left out with no slot free; frames done that a newer one replaced before they were shown
+static _Atomic int fg_use_most;
+static id<MTLCommandQueue> fg_queue;
+static _Atomic int fg_queue_dead;
+// One reader more (1) or less (-1) of a frame's slots. Under fg_mu.
+static void fg_count(int slot, int before_slot, int by)
+{
+    if (slot >= 0) fg_use[slot] += by;
+    if (before_slot >= 0) fg_use[before_slot] += by;
+}
+// The slot the next frame is written to; -1 with none free.
+static int fg_slot(int l, int p)
+{
+    int w = 0;
+    if (!fg_ready_on()) { while (w == l || w == p) w++; return w; }
+    pthread_mutex_lock(&fg_mu);
+    while (w < FG_SLOTS && (w == l || fg_use[w])) w++;
+    int used = w < FG_SLOTS; // (the one given out now)
+    for (int i = 0; i < FG_SLOTS; i++) used += i == l || fg_use[i];
+    if (used > atomic_load(&fg_use_most)) atomic_store(&fg_use_most, used); // (one thread asks)
+    pthread_mutex_unlock(&fg_mu);
+    return w < FG_SLOTS ? w : -1;
+}
+// The GPU is done with a frame (any thread, perhaps out of order): the newest is the thread's to show.
+static void fg_ready(const struct fg_pics *pics, u64 no)
+{
+    pthread_mutex_lock(&fg_mu);
+    if (no > fg_done_no) {
+        if (fg_done_new) { fg_count(fg_done.slot, fg_done.before_slot, -1); atomic_fetch_add(&fg_n_lost, 1); }
+        fg_done_no = no; fg_done = *pics; fg_done_new = 1;
+        fg_seq++;
+        pthread_cond_signal(&fg_cv);
+    } else fg_count(pics->slot, pics->before_slot, -1);
+    pthread_mutex_unlock(&fg_mu);
+}
+// A frame sent: `left` counts its command buffers the GPU is not done with, and fg_submit itself until it is through.
+struct fg_sent { _Atomic int left; _Atomic u64 end_ns; double at; u64 no; struct fg_pics pics; };
+static void fg_lagged(u64 ns);
+static void fg_sent_done(struct fg_sent *f)
+{
+    const double end = (double)atomic_load(&f->end_ns) * 1e-9;
+    if (end > f->at) fg_lagged((u64)((end - f->at) * 1e9));
+    if (fg_ready_on()) fg_ready(&f->pics, f->no);
+    f->pics = (struct fg_pics){ .slot = -1, .before_slot = -1 }; // (its textures go)
+    free(f);
+}
+static void fg_sent_more(struct fg_sent *f) { atomic_fetch_add(&f->left, 1); }
+static void fg_sent_less(struct fg_sent *f, double end)
+{
+    const u64 ns = end > 0.0 ? (u64)(end * 1e9) : 0;
+    u64 was = atomic_load(&f->end_ns);
+    while (ns > was && !atomic_compare_exchange_weak(&f->end_ns, &was, ns)) {}
+    if (atomic_fetch_sub(&f->left, 1) == 1) fg_sent_done(f);
+}
+// (The generator's thread, under fg_mu.) The newest frame done becomes the one it shows.
+static void fg_take(void)
+{
+    if (!fg_done_new) return;
+    fg_count(fg_held.slot, fg_held.before_slot, -1);
+    fg_held = fg_done;
+    fg_done_new = 0;
+}
+// (Log only, with the switch and without.) From a frame's present to the GPU's end of it, for the "framegen: shown" line.
+static _Atomic u64 fg_lag_n, fg_lag_ns, fg_lag_worst;
+static _Atomic u64 fg_way_n, fg_way_gpu_ns, fg_way_seen_n[2], fg_way_seen_ns[2]; // (fg_way; the title's own pictures, the made ones)
+static void fg_lagged(u64 ns)
+{
+    atomic_fetch_add(&fg_lag_n, 1); atomic_fetch_add(&fg_lag_ns, ns);
+    u64 was = atomic_load(&fg_lag_worst);
+    while (ns > was && !atomic_compare_exchange_weak(&fg_lag_worst, &was, ns)) {}
+}
 static _Atomic u64 fg_dw_n, fg_dw_ns, fg_dw_long, fg_dw_worst;
 static void fg_report(void)
 {
@@ -3768,13 +3885,53 @@ static void fg_report(void)
     const u64 dw_n = atomic_exchange(&fg_dw_n, 0), dw_ns = atomic_exchange(&fg_dw_ns, 0), dw_long = atomic_exchange(&fg_dw_long, 0), dw_worst = atomic_exchange(&fg_dw_worst, 0);
     fprintf(stderr, "; a drawable asked for %llu times, %.2f ms on average, %.1f at worst, %llu of them %d ms or longer", dw_n,
             dw_n ? (double)dw_ns * 1e-6 / (double)dw_n : 0.0, (double)dw_worst * 1e-6, dw_long, FG_DW_LONG_MS);
+    const u64 lag_n = atomic_exchange(&fg_lag_n, 0), lag_ns = atomic_exchange(&fg_lag_ns, 0), lag_worst = atomic_exchange(&fg_lag_worst, 0);
+    fprintf(stderr, "; the GPU done with a frame %.1f ms after its present on average, %.1f at worst (VICTORY_FRAMEGEN_READY %d; since the start %llu frames left out with no slot free, %llu done and never taken, %d slots in use at most)",
+            lag_n ? (double)lag_ns * 1e-6 / (double)lag_n : 0.0, (double)lag_worst * 1e-6, fg_ready_on(), atomic_load(&fg_n_full), atomic_load(&fg_n_lost), atomic_load(&fg_use_most));
+    const u64 way_n = atomic_exchange(&fg_way_n, 0), way_gpu = atomic_exchange(&fg_way_gpu_ns, 0);
+    double seen[2];
+    for (int k = 0; k < 2; k++) { const u64 ns = atomic_exchange(&fg_way_seen_ns[k], 0), of = atomic_exchange(&fg_way_seen_n[k], 0); seen[k] = of ? (double)ns * 1e-6 / (double)of : 0.0; }
+    fprintf(stderr, "; a picture sent is drawn after %.1f ms, and on the display after %.1f (made) and %.1f (the title's own, with its hold)",
+            way_n ? (double)way_gpu * 1e-6 / (double)way_n : 0.0, seen[1], seen[0]);
     fprintf(stderr, "\n");
 }
+// (Log only, both ways.) A picture's way after it is sent: to the GPU's end of its pass, and to the display.
+static void fg_way(id<MTLCommandBuffer> commands, id<CAMetalDrawable> drawable, int made)
+{
+    const double sent = CACurrentMediaTime();
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= sent) return;
+        atomic_fetch_add(&fg_way_n, 1); atomic_fetch_add(&fg_way_gpu_ns, (u64)((done.GPUEndTime - sent) * 1e9));
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        if (shown.presentedTime <= sent) return; // never shown
+        atomic_fetch_add(&fg_way_seen_n[made], 1); atomic_fetch_add(&fg_way_seen_ns[made], (u64)((shown.presentedTime - sent) * 1e9));
+    }];
+}
+// The picture `p` of a frame (-2 the generated one, -1 its own, otherwise the mix with the frame before), the UI over it.
+static void fg_draw(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, const struct fg_pics *x, int p)
+{
+    // VICTORY_METAL_PRESENT_ONE_PASS=1: the overlay in the picture's own pass (not the mix of two pictures').
+    int with_overlay = 0;
+    id<MTLTexture> shown = p == -2 ? x->made : p >= 0 ? x->before : x->own;
+    [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pick_of(&x->of, shown, target, x->over && overlay_pipeline, &with_overlay)];
+    [e setFragmentTexture:shown atIndex:0];
+    if (p >= 0) [e setFragmentTexture:x->own atIndex:1];
+    if (with_overlay) [e setFragmentTexture:x->over atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!with_overlay && x->over && overlay_pipeline) {
+        [e setRenderPipelineState:overlay_pipeline];
+        [e setFragmentTexture:x->over atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+}
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
-// `l`, the UI and the pill over it. `hold` (s, VICTORY_FRAMEGEN_PACE): the least time the picture before it stays.
+// `l`, the UI and the pill over it (with VICTORY_FRAMEGEN_READY, of the frame the thread holds: fg_held). `hold` (s,
+// VICTORY_FRAMEGEN_PACE): the least time the picture before it stays.
 static void fg_show(int p, int l, double hold)
 {
     @autoreleasepool {
+        const int ready = fg_ready_on();
         const u64 asked = now_ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         const u64 waited = now_ns() - asked;
@@ -3782,28 +3939,34 @@ static void fg_show(int p, int l, double hold)
         if (waited >= (u64)FG_DW_LONG_MS * 1000000ull) atomic_fetch_add(&fg_dw_long, 1);
         if (waited > atomic_load(&fg_dw_worst)) atomic_store(&fg_dw_worst, waited); // (one thread shows)
         if (!drawable) return;
+        if (ready && (!fg_queue || atomic_load(&fg_queue_dead))) {
+            // (After an error, one every two seconds at most.)
+            static u64 made_at;
+            if (!made_at || asked - made_at > 2000000000ull) {
+                made_at = asked;
+                atomic_store(&fg_queue_dead, 0);
+                fg_queue = [device newCommandQueue];
+            }
+            if (!fg_queue) return;
+        }
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        pthread_mutex_lock(&submit_lock);
-        recover_queue_locked();
-        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        if (!ready) {
+            pthread_mutex_lock(&submit_lock);
+            recover_queue_locked();
+        }
+        id<MTLCommandBuffer> commands = [ready ? fg_queue : queue commandBuffer];
+        if (ready && !commands) { atomic_store(&fg_queue_dead, 1); return; } // (before anything is counted)
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
-        [e waitForFence:fence beforeStages:MTLRenderStageFragment];
-        // VICTORY_METAL_PRESENT_ONE_PASS=1: the overlay in the picture's own pass (not the mix of two pictures').
-        int with_overlay = 0;
-        id<MTLTexture> fg_shown = p == -2 ? fg_gen[l] : fg_ring[p >= 0 ? p : l];
-        [e setRenderPipelineState:p >= 0 ? blend_pipeline : present_pick(present_pipeline, fg_shown, target, fg_ohas[l] && overlay_pipeline, &with_overlay)];
-        [e setFragmentTexture:fg_shown atIndex:0];
-        if (p >= 0) [e setFragmentTexture:fg_ring[l] atIndex:1];
-        if (with_overlay) [e setFragmentTexture:fg_oring[l] atIndex:1];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        if (!with_overlay && fg_ohas[l] && overlay_pipeline) {
-            [e setRenderPipelineState:overlay_pipeline];
-            [e setFragmentTexture:fg_oring[l] atIndex:0];
-            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (!ready) [e waitForFence:fence beforeStages:MTLRenderStageFragment];
+        if (ready) fg_draw(e, target, &fg_held, p);
+        else {
+            const struct fg_pics x = { fg_ring[l], p >= 0 ? fg_ring[p] : nil, fg_gen[l], fg_ohas[l] ? fg_oring[l] : nil,
+                                       { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, l, p, 0.0, 0.0 };
+            fg_draw(e, target, &x, p);
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
@@ -3813,28 +3976,49 @@ static void fg_show(int p, int l, double hold)
             [e setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
-        [e updateFence:fence afterStages:MTLRenderStageFragment];
+        if (!ready) [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
         pg_watch(drawable, p == -2 ? 1 : p >= 0 ? 2 : 0);
         if (fg_mvfg()) {
             int generated = p == -2;
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) { fg_presented(generated, shown.presentedTime); }];
         }
+        if (ready) {
+            const int slot = fg_held.slot, before_slot = fg_held.before_slot;
+            pthread_mutex_lock(&fg_mu);
+            fg_count(slot, before_slot, 1);
+            pthread_mutex_unlock(&fg_mu);
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                pthread_mutex_lock(&fg_mu);
+                fg_count(slot, before_slot, -1);
+                pthread_mutex_unlock(&fg_mu);
+                if (done.status != MTLCommandBufferStatusError) return;
+                atomic_store(&fg_queue_dead, 1); // the next picture gets a new queue
+                static _Atomic u64 said;
+                if (atomic_fetch_add(&said, 1) < 4)
+                    fprintf(stderr, "victory_metal: framegen: a picture's command buffer failed: code %ld, %s\n", (long)done.error.code,
+                            done.error.localizedDescription.UTF8String ?: "?");
+            }];
+        }
+        fg_way(commands, drawable, p != -1);
         if (hold > 0.0) [commands presentDrawable:drawable afterMinimumDuration:hold];
         else [commands presentDrawable:drawable];
         [commands commit];
-        pthread_mutex_unlock(&submit_lock);
+        if (!ready) pthread_mutex_unlock(&submit_lock);
     }
 }
 static void *fg_thread(void *unused)
 {
     (void)unused;
+    // (The GPU's end of a frame wakes it, with the title's threads on every core.)
+    if (fg_ready_on()) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     u64 seen = 0;
     int behind = 0; // VICTORY_FRAMEGEN_PACE: the frame before was shown late, the next one having come first
     for (;;) {
         pthread_mutex_lock(&fg_mu);
         while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
         seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_dt, dt_pace = fg_dt_pace;
+        if (fg_ready_on()) { fg_take(); dt = fg_held.dt; dt_pace = fg_held.dt_pace; l = 0; p = fg_held.before ? 0 : -1; g = fg_held.made != nil; } // (fg_show looks at fg_held)
         pthread_mutex_unlock(&fg_mu);
         const double pace = fg_mvfg() ? fg_pace() : 0.0;
         // VICTORY_FRAMEGEN_PACE: the picture generated to a frame that came before the pair before it was shown is
@@ -3845,7 +4029,10 @@ static void *fg_thread(void *unused)
             fg_show(fg_mvfg() ? -2 : p, l, 0.0);
             // Half a frame on screen, unless the next frame is already here.
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
-            u64 ns = (u64)until.tv_nsec + (u64)(dt * 0.5e9);
+            // (VICTORY_FRAMEGEN_READY with a hold: as long as the hold alone. Drawn at once, a frame sent after half its
+            // time is at the refresh meant or just past it, by turns; half a refresh sooner it waits there for the hold.)
+            const double held = fg_ready_on() && pace > 0.0 ? fg_hold(dt_pace, fg_refresh(), pace) : 0.0;
+            u64 ns = (u64)until.tv_nsec + (u64)((held > 0.0 ? held : dt * 0.5) * 1e9);
             until.tv_sec += (time_t)(ns / 1000000000ull); until.tv_nsec = (long)(ns % 1000000000ull);
             pthread_mutex_lock(&fg_mu);
             while (fg_seq == seen && pthread_cond_timedwait(&fg_cv, &fg_mu, &until) == 0) {}
@@ -3864,7 +4051,8 @@ static void *fg_thread(void *unused)
 }
 static void fg_start(void) { pthread_t th; pthread_create(&th, NULL, fg_thread, NULL); pthread_detach(th); }
 // The title's present with VICTORY_FRAMEGEN=1: copy, hand over, return.
-static void fg_submit(struct present_args *a)
+// NO: the frame is not taken (no slot free for eight in a row): the caller shows it.
+static BOOL fg_submit(struct present_args *a)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, fg_start);
@@ -3873,7 +4061,31 @@ static void fg_submit(struct present_args *a)
     pthread_mutex_lock(&fg_mu);
     int l = fg_latest, p = fg_prevslot;
     pthread_mutex_unlock(&fg_mu);
-    int w = 0; while (w == l || w == p) w++;
+    const int w = fg_slot(l, p);
+    static int full; // (one thread presents)
+    if (w >= 0) full = 0;
+    else {
+        // (Nothing is generated from here to the next frame: its motion is from this one, whose own inputs go too.)
+        atomic_fetch_add(&fg_n_full, 1);
+        pthread_mutex_lock(&submit_lock);
+        memset(&fg_pin, 0, sizeof fg_pin);
+        pthread_mutex_unlock(&submit_lock);
+        pthread_mutex_lock(&fg_mu);
+        fg_latest = fg_prevslot = -1;
+        pthread_mutex_unlock(&fg_mu);
+        if (++full >= 8) {
+            static int said;
+            if (!said) {
+                said = 1;
+                fprintf(stderr, "victory_metal: framegen: no slot free for the eighth frame in a row; the title's frames are shown the usual way until one is\n");
+            }
+            return NO;
+        }
+        CGSize sz = layer.drawableSize;
+        a->width = (u64)sz.width; a->height = (u64)sz.height;
+        a->ok = 1;
+        return YES;
+    }
     pthread_mutex_lock(&submit_lock);
     fg_ring[w] = fg_fit(fg_ring[w], cur);
     if (ov) fg_oring[w] = fg_fit(fg_oring[w], ov);
@@ -3899,6 +4111,11 @@ static void fg_submit(struct present_args *a)
     [b updateFence:fence];
     if (rr_frag_level() >= 3) [b updateFence:gfence];
     [b endEncoding];
+    struct fg_sent *const sent = calloc(1, sizeof *sent);
+    atomic_store(&sent->left, 1);
+    sent->at = CACurrentMediaTime();
+    fg_sending = sent;
+    fg_grouped(commands);
     [commands commit];
     if (fg_mvfg()) {
         atomic_fetch_add(&fg_n_real, 1);
@@ -3934,7 +4151,18 @@ static void fg_submit(struct present_args *a)
             }
         }
     }
+    fg_sending = NULL;
+    const int mix = !fg_mvfg() && l >= 0 && !fresh;
+    sent->pics = (struct fg_pics){ fg_ring[w], mix ? fg_ring[l] : nil, gen ? fg_gen[w] : nil, ov ? fg_oring[w] : nil,
+                                   { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, w, mix ? l : -1, fg_dt, fg_dt_pace };
+    sent->no = ++fg_sent_no;
     pthread_mutex_unlock(&submit_lock);
+    if (fg_ready_on()) {
+        pthread_mutex_lock(&fg_mu);
+        fg_count(w, mix ? l : -1, 1);
+        pthread_mutex_unlock(&fg_mu);
+    }
+    fg_sent_less(sent, 0.0); // (its own hold; the GPU may be through already)
     if (shot_commands) {
         [shot_commands waitUntilCompleted];
         shot_frame = a->frame;
@@ -3943,12 +4171,13 @@ static void fg_submit(struct present_args *a)
         fprintf(stderr, "victory_metal: shot frame %llu: %d images of the frame generator in %s\n", a->frame, nshots, shot_dir());
     }
     pthread_mutex_lock(&fg_mu);
-    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen; fg_seq++;
-    pthread_cond_signal(&fg_cv);
+    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen;
+    if (!fg_ready_on()) { fg_seq++; pthread_cond_signal(&fg_cv); }
     pthread_mutex_unlock(&fg_mu);
     CGSize sz = layer.drawableSize;
     a->width = (u64)sz.width; a->height = (u64)sz.height;
     a->ok = 1;
+    return YES;
 }
 
 static NTSTATUS present(void *p)
@@ -3975,8 +4204,7 @@ static NTSTATUS present(void *p)
         }
         u64 start = now_ns();
         if (a->refit) fit_layer();
-        if (fg_on() && a->texture && make_present_pipeline(0) && blend_pipeline) {
-            fg_submit(a);
+        if (fg_on() && a->texture && make_present_pipeline(0) && blend_pipeline && fg_submit(a)) {
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
             return 0;
