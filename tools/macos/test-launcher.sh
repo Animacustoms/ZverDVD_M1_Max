@@ -81,6 +81,7 @@ run "zverdvd_eco: its line in place of the main list's" 0 "VICTORY_KEPT_MIPS_MB=
 run "zverdvd_eco: the main list under it" 0 "VICTORY_MIPS_ON_CARD=1" "NOT STARTED"
 run "zverdvd_eco: a switch from outside wins" 0 "VICTORY_LOD_SCALE=0.9" "VICTORY_LOD_SCALE=0.7" VICTORY_LOD_SCALE=0.9
 run "zverdvd_eco: a share of the 1080p output" 0 "VICTORY_FFX_SCALE=0.533334" ""
+run "zverdvd_eco: the recording threads as it ran" 0 "VICTORY_THREAD_PRIORITY=record_high" "VICTORY_THREAD_PRIORITY=record_fixed"
 run "zverdvd_eco: half of the crowd" 0 "VICTORY_CROWD_DENSITY=0.5" ""
 run "zverdvd_eco: half of the traffic" 0 "VICTORY_TRAFFIC_DENSITY=0.5" ""
 run "zverdvd_eco: half of the 720p output" 0 "VICTORY_FFX_SCALE=0.5" "VICTORY_FFX_SCALE=0.53" VICTORY_OUTPUT=1280x720
