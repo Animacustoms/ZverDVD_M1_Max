@@ -1151,13 +1151,12 @@ fn next_job(
         other => other,
     };
     let mut taken = take();
-    // mac (`VICTORY_HOLE_LISTS=1` with the halves of `VICTORY_METAL_AB=first_piece`, log only): a pause that ends
-    // with it, or with uploads alone, is of this half.
-    if let Some(taken) = taken.as_ref().filter(|taken| taken.half() != 0)
-        && let SubmitJob::Batch { owed: Owed { since, .. }, .. } | SubmitJob::Uploads { since, .. } = &mut job
+    // mac (`VICTORY_HOLE_LISTS=1` with the halves of a switch of the runtime's, log only): a pause that ends with it,
+    // or with uploads alone, is of the half of this frame.
+    if let SubmitJob::Batch { owed: Owed { since, .. }, .. } | SubmitJob::Uploads { since, .. } = &mut job
         && let Some(sent) = &mut since.sent
     {
-        sent.half = taken.half();
+        sent.half = crate::ab_frames::half();
     }
     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
         && !words.is_empty()

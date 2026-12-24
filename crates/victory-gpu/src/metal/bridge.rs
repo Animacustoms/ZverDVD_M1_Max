@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 48;
+pub(crate) const ABI: u64 = 49;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -755,8 +755,8 @@ pub(crate) struct SubmitArgs {
     /// queued for the thread that makes it; 0: not known.
     pub(crate) prepared_ago: u64,
     pub(crate) queued_ago: u64,
-    /// mac (`VICTORY_HOLE_LISTS=1`; ABI 48): `hole_lists::Sent::words`, all
-    /// 0 without it.
+    /// mac (`VICTORY_HOLE_LISTS=1`; ABI 48, the pair of halves ABI 49):
+    /// `hole_lists::Sent::words`, all 0 without it.
     pub(crate) hole: [u64; super::hole_lists::WORDS],
 }
 

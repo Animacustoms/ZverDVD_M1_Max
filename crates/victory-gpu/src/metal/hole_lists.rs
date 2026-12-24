@@ -240,8 +240,8 @@ pub(crate) struct Sent {
     segments: u32,
     /// Pieces after it that the submit worker joined to it.
     joined: u32,
-    /// The half of `VICTORY_METAL_AB=first_piece` the submit worker took it
-    /// in ([`super::first_piece::Taken::half`]; 0: no halves).
+    /// The half, or pair of halves, the submit worker took it in
+    /// ([`crate::ab_frames::half`]; 0: no halves).
     pub(crate) half: u32,
 }
 

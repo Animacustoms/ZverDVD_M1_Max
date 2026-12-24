@@ -457,7 +457,7 @@ pub(crate) fn pair(frame: u64) -> Option<usize> {
 }
 
 /// The names `VICTORY_METAL_AB2` may have.
-const SECOND_NAMES: [&str; 1] = ["once"];
+const SECOND_NAMES: [&str; 2] = ["once", "first_piece"];
 
 /// And those the bridge turns by itself, by its presents (`ab2_on` in
 /// tools/macos/metal-bridge.sh); nothing here goes by them.
@@ -511,7 +511,7 @@ mod pair_tests {
 
     #[test]
     fn the_second_halves_go_by_their_own_names() {
-        assert_eq!(second_named(Some(" once ")), Some("once"));
+        assert_eq!([" once ", "first_piece"].map(|name| second_named(Some(name))), [Some("once"), Some("first_piece")]);
         // (The bridge's own halves are none of the runtime's.)
         for other in [None, Some(""), Some("record"), Some("ones"), Some("pull_title")] {
             assert_eq!(second_named(other), None, "{other:?}");

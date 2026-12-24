@@ -22,8 +22,9 @@
 //! The commands and their order are the same with it and without; only where
 //! one command buffer ends and the next begins changes. With
 //! `VICTORY_METAL_AB=first_piece` it is on in every other 64 frames
-//! (`crate::frame::half_b`), by the frame in which a piece was taken. Every
-//! 5 s a line says what it did.
+//! (`crate::frame::half_b`), by the frame in which a piece was taken; with
+//! `VICTORY_METAL_AB2=first_piece` in every other 32, beside another switch's
+//! halves. Every 5 s a line says what it did.
 //!
 //! The GPU's present of a frame has no serial here: while it alone runs, the
 //! GPU counts as having nothing to run. And the end of a command buffer is
@@ -42,13 +43,17 @@ enum How {
     On,
     /// In half B of `VICTORY_METAL_AB=first_piece`.
     Halves,
+    /// In half B of `VICTORY_METAL_AB2=first_piece`, the run's second switch.
+    Second,
 }
 
-fn how(on: bool, ab: Option<&str>) -> How {
-    match (on, ab.map(str::trim)) {
-        (false, _) => How::Off,
-        (true, Some("first_piece")) => How::Halves,
-        (true, _) => How::On,
+fn how(on: bool, ab: Option<&str>, ab2: Option<&str>) -> How {
+    let names = |ab: Option<&str>| ab.is_some_and(|ab| ab.trim() == "first_piece");
+    match on {
+        false => How::Off,
+        true if names(ab) => How::Halves,
+        true if names(ab2) => How::Second,
+        true => How::On,
     }
 }
 
@@ -89,7 +94,6 @@ pub(super) struct Worker {
 pub(super) struct Taken {
     /// Half B, or the switch without halves.
     acts: bool,
-    half: u32,
     idle: bool,
     alone: bool,
     joined: bool,
@@ -98,16 +102,19 @@ pub(super) struct Taken {
 
 impl Worker {
     pub(super) fn new() -> Worker {
-        let ab = std::env::var("VICTORY_METAL_AB").ok();
-        let how = how(crate::switch::on("VICTORY_METAL_FIRST_PIECE"), ab.as_deref());
+        let [ab, ab2] = ["VICTORY_METAL_AB", "VICTORY_METAL_AB2"].map(|name| std::env::var(name).ok());
+        let how = how(crate::switch::on("VICTORY_METAL_FIRST_PIECE"), ab.as_deref(), ab2.as_deref());
         match how {
-            How::Off if ab.is_some_and(|ab| ab.trim() == "first_piece") => {
-                tracing::warn!("VICTORY_METAL_AB=first_piece does nothing: its switch (VICTORY_METAL_FIRST_PIECE=1) is off");
+            How::Off if [ab, ab2].iter().flatten().any(|ab| ab.trim() == "first_piece") => {
+                tracing::warn!("the halves of first_piece do nothing: its switch (VICTORY_METAL_FIRST_PIECE=1) is off");
             }
             How::Off => {}
             How::On => tracing::info!("VICTORY_METAL_FIRST_PIECE=1: a piece taken while the GPU has nothing to run is sent alone"),
             How::Halves => {
                 tracing::info!("VICTORY_METAL_FIRST_PIECE=1, VICTORY_METAL_AB=first_piece: so in every other 64 frames (half B)");
+            }
+            How::Second => {
+                tracing::info!("VICTORY_METAL_FIRST_PIECE=1, VICTORY_METAL_AB2=first_piece: so in every other 32 frames (half B of the second halves)");
             }
         }
         Worker::with(how)
@@ -135,17 +142,13 @@ impl Worker {
     }
 
     fn take_in(&self, frame: impl FnOnce() -> u64, completed: u64) -> Option<Taken> {
-        let (acts, half) = match self.how {
+        let acts = match self.how {
             How::Off => return None,
-            How::On => (true, 0),
-            How::Halves => {
-                // (Read once: the half it acts by is the one it is counted to.)
-                let frame = frame();
-                let b = crate::frame::half_b(frame);
-                (b, if frame % crate::frame::HALF_FRAMES < crate::frame::TURN_FRAMES { 3 } else { 1 + u32::from(b) })
-            }
+            How::On => true,
+            How::Halves => crate::frame::half_b(frame()),
+            How::Second => crate::frame::second_half_b(frame()),
         };
-        Some(Taken { acts, half, idle: completed >= self.last_work, alone: false, joined: false, passes: 0 })
+        Some(Taken { acts, idle: completed >= self.last_work, alone: false, joined: false, passes: 0 })
     }
 
     /// The piece taken as `taken` went as serial `serial` (`None`: it did
@@ -178,8 +181,13 @@ impl Worker {
         }
         self.said = Some((now, frame));
         let counts = std::mem::take(&mut self.counts);
-        let halves = self.how == How::Halves;
-        let frames = if halves { crate::list::metal::frames_by_half(from, frame) } else { [0, frame.saturating_sub(from)] };
+        let all = frame.saturating_sub(from);
+        let (halves, in_b) = match self.how {
+            How::Halves => (true, crate::list::metal::frames_by_half(from, frame)[1]),
+            How::Second => (true, crate::frame::second_half_frames(from, frame)),
+            _ => (false, all),
+        };
+        let frames = [all - in_b, in_b];
         let parts: Vec<String> = (usize::from(!halves)..2)
             .map(|half| format!("{}{}", ["A (without) ", "B (with) "][half].repeat(usize::from(halves)), text(&counts[half], frames[half])))
             .collect();
@@ -202,13 +210,6 @@ fn text(counts: &[u64; COUNTS], frames: u64) -> String {
 }
 
 impl Taken {
-    /// The half it was taken in, for the pauses' line (`hole_lists`): 1 A, 2
-    /// B, 3 one of the first frames after a turn (either half, counted to
-    /// none there), 0 without halves.
-    pub(super) fn half(&self) -> u32 {
-        self.half
-    }
-
     /// Whether the piece, `words` so far, goes without `next`, which would
     /// be joined to it.
     pub(super) fn goes_alone(&mut self, words: &[u64], next: &[u64]) -> bool {
@@ -313,13 +314,14 @@ mod tests {
 
     #[test]
     fn the_switch_and_its_halves() {
-        assert_eq!([how(false, Some("first_piece")), how(false, None)], [How::Off; 2]);
-        assert_eq!([how(true, None), how(true, Some("title")), how(true, Some(" first_piece "))], [How::On, How::On, How::Halves]);
-        let taken = |how, frame| Worker::with(how).take_in(|| frame, 0).map(|taken| (taken.acts, taken.half()));
-        assert_eq!([taken(How::Off, 70), taken(How::On, 5)], [None, Some((true, 0))]);
-        // The first three frames after a turn act as their half does and count to none.
-        let halves = [2, 3, 63, 64, 66, 67, 127, 128].map(|frame| taken(How::Halves, frame).unwrap());
-        assert_eq!(halves, [(false, 3), (false, 1), (false, 1), (true, 3), (true, 3), (true, 2), (true, 2), (false, 3)]);
+        let own = Some(" first_piece ");
+        assert_eq!([how(false, own, own), how(false, None, None)], [How::Off; 2]);
+        assert_eq!([how(true, None, None), how(true, Some("title"), Some("once")), how(true, own, None)], [How::On, How::On, How::Halves]);
+        assert_eq!([how(true, Some("sync_ahead"), own), how(true, own, own)], [How::Second, How::Halves]);
+        let acts = |how, frame| Worker::with(how).take_in(|| frame, 0).map(|taken| taken.acts);
+        assert_eq!([acts(How::Off, 70), acts(How::On, 5)], [None, Some(true)]);
+        assert_eq!([31, 63, 64, 127, 128].map(|frame| acts(How::Halves, frame).unwrap()), [false, false, true, true, false]);
+        assert_eq!([31, 32, 63, 64, 96].map(|frame| acts(How::Second, frame).unwrap()), [false, true, true, false, true]);
     }
 
     /// Alone while the GPU has run all but uploads, joined while it is busy

@@ -1,6 +1,6 @@
 //! mac: the frames' times by half of a run whose `VICTORY_METAL_AB` names a
 //! switch of the runtime's (`skip_ready`, `delay`, `view_nolock`,
-//! `close_slots`, `w_cheap`, `buf_nowatch`, `tex_early`, `mips_outside`, `typed`, `steps`, `first_piece`, and `victory_hle`'s `idle`, `title`, `record`, `yield` and `read`): a line
+//! `close_slots`, `w_cheap`, `buf_nowatch`, `tex_early`, `mips_outside`, `typed`, `steps`, `first_piece`, `sync_ahead`, and `victory_hle`'s `idle`, `title`, `record`, `yield` and `read`): a line
 //! every 5 s with each half's frames, their time from one present to the
 //! next, the frames of over 100 ms and the longest. A mean alone does not
 //! say what a switch does to the slow frames.
@@ -17,10 +17,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The names whose halves are the runtime's.
-const NAMES: [&str; 16] = [
+const NAMES: [&str; 17] = [
     "skip_ready", "delay", "view_nolock", "close_slots", "w_cheap", "buf_nowatch", "tex_early", "mips_outside", "typed", "idle", "title", "record", "yield",
     "read",
-    "steps", "first_piece",
+    "steps", "first_piece", "sync_ahead",
 ];
 
 /// A frame longer than this is a slow one.
@@ -32,9 +32,28 @@ fn named(ab: Option<&str>) -> Option<&'static str> {
 }
 
 /// The run's name of them, if it has one (read once).
-fn name() -> Option<&'static str> {
+pub(crate) fn name() -> Option<&'static str> {
     static NAME: OnceLock<Option<&'static str>> = OnceLock::new();
     *NAME.get_or_init(|| named(std::env::var("VICTORY_METAL_AB").ok().as_deref()))
+}
+
+/// What the bridge counts a pause of this frame to (`metal::hole_lists`):
+/// 0 without halves, 1 in the first frames after a turn (counted to none),
+/// else 2 and the place in [`crate::frame::PAIRS`]; without
+/// `VICTORY_METAL_AB2` 2 is half A and 4 half B.
+pub(crate) fn half() -> u32 {
+    half_of(name().is_some(), crate::frame::second_halves().is_some(), crate::frame::current())
+}
+
+fn half_of(first: bool, second: bool, frame: u64) -> u32 {
+    use crate::frame::{HALF_FRAMES, SECOND_HALF_FRAMES, TURN_FRAMES, half_b, second_half_b};
+    if !first && !second {
+        return 0;
+    }
+    if frame % if second { SECOND_HALF_FRAMES } else { HALF_FRAMES } < TURN_FRAMES {
+        return 1;
+    }
+    2 + (u32::from(first && half_b(frame)) << 1 | u32::from(second && second_half_b(frame)))
 }
 
 /// A half's frames since the last line.
@@ -162,8 +181,21 @@ mod tests {
         assert_eq!(named(Some("read")), Some("read"));
         assert_eq!(named(Some("steps")), Some("steps"));
         assert_eq!(named(Some("first_piece")), Some("first_piece"));
+        assert_eq!(named(Some("sync_ahead")), Some("sync_ahead"));
         for other in [None, Some(""), Some("pad"), Some("sort"), Some("delays")] {
             assert_eq!(named(other), None, "{other:?}");
+        }
+    }
+
+    /// The bridge's number of a pair is 2 and its place in `PAIRS`; the first
+    /// three frames after any turn are 1.
+    #[test]
+    fn a_pause_is_of_a_half_or_of_a_pair_of_halves() {
+        assert_eq!([0, 70].map(|frame| half_of(false, false, frame)), [0, 0]);
+        assert_eq!([2, 3, 34, 63, 64, 66, 67, 127, 128].map(|frame| half_of(true, false, frame)), [1, 2, 2, 2, 1, 1, 4, 4, 1]);
+        assert_eq!([2, 3, 34, 35, 66, 67, 98, 99, 128].map(|frame| half_of(true, true, frame)), [1, 2, 1, 3, 1, 4, 1, 5, 1]);
+        for frame in 256..512 {
+            assert_eq!(half_of(true, true, frame), crate::frame::pair(frame).map_or(1, |at| 2 + at as u32), "{frame}");
         }
     }
 
