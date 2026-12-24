@@ -1469,6 +1469,90 @@ fn the_pull_repeats_lines_at_the_titles_numbers() {
     println!("{frames} frames; submitting {:.3} ms a frame", submitting.as_secs_f64() * 1e3 / f64::from(frames));
 }
 
+/// What `submit` costs the thread that calls it, for a frame of 14 command
+/// buffers sealed beforehand: in each two passes of 64 pulled draws of two
+/// compute forms, two passes of 96 plain draws (every eighth changes the
+/// pipeline, each its arguments, and in turn the raster state), and between
+/// the passes dispatches of two pipelines, fills and barriers. The bridge
+/// encodes and commits within the call; the wait for the GPU is outside it.
+/// Most of the time is Metal's own. To compare builds of the bridge.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "a measurement of some seconds, read by eye; alone, with --nocapture"]
+fn submit_cost_of_a_frame() {
+    const FRAMES: usize = 120;
+    const FIRST: usize = 20;
+    const BUFFERS: usize = 14;
+    const TRIANGLES: u64 = 3;
+    let m = metal().expect("the bridge");
+    let b = Bench::new(m);
+    let renders = [b.render, render_of(m, &b.plain[0].vertex, &test_programs::pixel())];
+    let counting = || {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
+    let counts = [counting(), counting()];
+    assert!(renders[0] != renders[1] && counts[0].handle != counts[1].handle, "pipelines of their own");
+    let marks = m.new_buffer(1 << 16).expect("a buffer");
+    let mut streams: Vec<Stream> = (0..BUFFERS)
+        .map(|c| {
+            let mut s = Stream::default();
+            for p in 0..2usize {
+                let base = (c * 2 + p) * 64;
+                let draws: Vec<Draw> = (0..64).map(|i| Draw { pipe: i / 8 % 2, ..d([4, 0, 12][i % 3]) }).collect();
+                b.record_from(&mut s, &draws, 0, true, base, p == 0);
+                for i in 0..12usize {
+                    let count = &counts[i / 3 % 2];
+                    s.dispatch(count.handle, count.threads, (0, 0), &(marks.gpu + 256 * i as u64).to_le_bytes(), [1, 1, 1]);
+                    if i % 3 == 2 {
+                        s.barrier();
+                    }
+                }
+                s.fill(marks.handle, 32768 + 256 * p as u64, 256, 0);
+                s.barrier();
+                let attachment = Attachment { texture: b.target.handle, load: 0, ..Default::default() };
+                s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+                s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, SIDE, SIDE]]);
+                for i in 0..96usize {
+                    if i % 8 == 0 {
+                        s.render_pipeline(renders[i / 8 % 2], 0);
+                        s.raster((i / 16 % 2) as u64, 0, 0, [0.0; 3], 0);
+                    }
+                    s.args(super::stream::RenderStage::Vertex, (0, 0), &(b.ring.gpu + 4096 * i as u64).to_le_bytes());
+                    s.args(super::stream::RenderStage::Fragment, (0, 0), &[i as u8; 16]);
+                    s.draw(TRIANGLES, 0, 3, 1, 0);
+                }
+                s.end_pass();
+                s.barrier();
+            }
+            s
+        })
+        .collect();
+    let commands: usize = streams.iter().map(Stream::commands).sum();
+    let mut times = Vec::with_capacity(FRAMES);
+    for _ in 0..FRAMES {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let (mut last, mut spent) = (0, Duration::ZERO);
+        for s in &mut streams {
+            let words = s.sealed();
+            let began = std::time::Instant::now();
+            let sent = m.submit_words(words);
+            spent += began.elapsed();
+            last = sent.unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        }
+        assert!(m.wait(last, Duration::from_secs(20)) >= last, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        times.push(spent.as_secs_f64() * 1e3);
+    }
+    let mut times = times.split_off(FIRST);
+    times.sort_by(f64::total_cmp);
+    println!("submit_cost_of_a_frame: least {:.4} median {:.4} ms a frame of {BUFFERS} submits, {commands} commands", times[0], times[times.len() / 2]);
+}
+
 /// `VICTORY_METAL_PULL_REPEATS`: pulled draws that prepare what the frame has
 /// already, told by what they repeat (the same draw, the same in another
 /// compute form, the same user data with other root views) and by what the
