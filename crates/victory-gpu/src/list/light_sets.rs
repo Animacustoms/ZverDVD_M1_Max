@@ -83,10 +83,11 @@ fn parse(value: Option<&str>) -> [Option<String>; 2] {
 
 /// Whether the switch names a program (the translations then list their
 /// heap resources: `crate::shader_cache`).
-/// (And `VICTORY_CHAIN_PLACES`, which reads its dispatches by the same
-/// translations: `super::chain_places`.)
+/// (And `VICTORY_CHAIN_PLACES` and `VICTORY_FRAME_SEAM`, which read their
+/// dispatches by the same translations: `super::chain_places`,
+/// `super::frame_seam`.)
 pub(crate) fn on() -> bool {
-    sets_on() || super::chain_places::on()
+    sets_on() || super::chain_places::on() || super::frame_seam::on()
 }
 
 /// Whether the switch itself names a program.
@@ -163,6 +164,19 @@ impl Dispatch {
     /// Of program `hash`, with nothing read yet.
     pub(super) fn of(hash: &str) -> Dispatch {
         Dispatch { hash: hash.to_owned(), ..Dispatch::default() }
+    }
+
+    /// The same, named as a draw's stage.
+    pub(super) fn of_draw(mut self) -> Dispatch {
+        if !self.hash.starts_with("draw ") {
+            self.hash.insert_str(0, "draw ");
+        }
+        self
+    }
+
+    /// Whether it is of the same name and touches the same.
+    pub(super) fn same(&self, other: &Dispatch) -> bool {
+        self.hash == other.hash && self.ranges == other.ranges
     }
 
     /// Work that is no program's (`what`): title resources (textures, 0: none)
@@ -300,6 +314,8 @@ pub(crate) struct Chain {
     other_open: bool,
     /// The pieces were given to a submission already.
     given: bool,
+    /// `VICTORY_FRAME_SEAM`'s pieces of the list, told the same passes, copies and clears.
+    pub(super) seam: super::frame_seam::Seam,
 }
 
 /// A piece of a list's work in a sampled frame.
@@ -651,6 +667,7 @@ impl Chain {
     /// W's passes, copies and clears (`what`), in a sampled frame: their
     /// title resources (textures) and title memory ranges written and read.
     pub(super) fn wrote(&mut self, what: &'static str, textures: &[(u64, Access)], memory: &[(u64, u64, Access)]) {
+        self.seam.wrote(what, textures, memory);
         if !sets_on() || !crate::frame::current().is_multiple_of(8) {
             return;
         }

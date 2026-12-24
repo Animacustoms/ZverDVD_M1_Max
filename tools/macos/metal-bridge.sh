@@ -805,6 +805,9 @@ static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 static int ab_by_frames(void);
 static void present_half(void);
+static u64 sm_commit(int present, u64 frame);
+static void sm_bare(u64 frame);
+static void sm_done(u64 of, int present, id<MTLCommandBuffer> done);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
 static _Atomic u64 cp_presents[2];
 // Bytes a texel of the formats attachments have (MTLPixelFormat's numbers); `stencil`: the stencil plane alone.
@@ -3685,6 +3688,7 @@ static NTSTATUS present(void *p)
             atomic_fetch_add(&pull_presents, 1);
             pthread_mutex_lock(&submit_lock);
             present_half();
+            sm_bare(a->frame);
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
@@ -3785,7 +3789,9 @@ static NTSTATUS present(void *p)
         [encoder endEncoding];
         // (`gap_note`: the call, the drawable, and the commit.)
         const double present_at = (double)start * 1e-9, present_shown = (double)(asked + a->waited_ns) * 1e-9, present_committed = tl_now();
+        const u64 sm_of = sm_commit(1, a->frame);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            sm_done(sm_of, 1, done);
             // The present's own GPU time, and its place in the busy and idle sums (VICTORY_METAL_CPU_TIMES=1).
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
@@ -9502,6 +9508,108 @@ static void cp_frame(int half)
         if (took > atomic_load(&cp_frames[h][CPF_WORST])) atomic_store(&cp_frames[h][CPF_WORST], took);
     }
 }
+// VICTORY_FRAME_SEAM=<n> (log only, off by default): at each present, how much time the GPU would have to begin the
+// next frame in before it ended this one. `slack`: from the commit of the next frame's first command buffer to the
+// GPU's end of the present's (over 0: the next frame's work was there while this one's ran); `title`: the same to the
+// end of the frame's last command buffer of the title's before the present; `gap`: from the present's end to the GPU's
+// start of the next frame's first. The command buffers are the submissions' (`execute`) and the present's; frames
+// shown by the frame generation's own presents are not told. Every 5 s one line with every present of it in order.
+enum { SM_RING = 1024 };
+struct sm_frame { u64 no, frame; double committed, started, title_end, end; int open, done, bare; }; // `open`: command buffers not completed; `bare`: a test's present, with none of its own
+static struct sm_frame sm_ring[SM_RING];
+static u64 sm_no, sm_said; // the frame under way; the first not said yet
+static os_unfair_lock sm_lock = OS_UNFAIR_LOCK_INIT;
+static int sm_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_FRAME_SEAM"); on = v && atoi(v) > 0; }
+    return on;
+}
+// Under the submit lock, at a commit: of the submission's command buffer, or (`present`) of the present's, which ends
+// the frame `frame`. The frame it counts for, plus one (0: the switch is off).
+static u64 sm_commit(int present, u64 frame)
+{
+    if (!sm_on()) return 0;
+    os_unfair_lock_lock(&sm_lock);
+    struct sm_frame *f = &sm_ring[sm_no % SM_RING];
+    const u64 of = sm_no + 1;
+    if (!present && !f->committed) f->committed = tl_now();
+    f->open++;
+    if (present) {
+        f->frame = frame;
+        f->done = 1;
+        sm_no++;
+        memset(&sm_ring[sm_no % SM_RING], 0, sizeof sm_ring[0]);
+        sm_ring[sm_no % SM_RING].no = sm_no;
+    }
+    os_unfair_lock_unlock(&sm_lock);
+    return of;
+}
+static void sm_say(void);
+// A present with no command buffer (a test's, which has no window): the frame ends with its last submission.
+static void sm_bare(u64 frame)
+{
+    const u64 of = sm_commit(1, frame);
+    if (!of) return;
+    os_unfair_lock_lock(&sm_lock);
+    struct sm_frame *f = &sm_ring[(of - 1) % SM_RING];
+    f->open--;
+    f->bare = 1;
+    os_unfair_lock_unlock(&sm_lock);
+    sm_say();
+}
+// A completed command buffer of the frame `of` (from `sm_commit`).
+static void sm_done(u64 of, int present, id<MTLCommandBuffer> done)
+{
+    if (!of) return;
+    os_unfair_lock_lock(&sm_lock);
+    struct sm_frame *f = &sm_ring[(of - 1) % SM_RING];
+    if (f->no == of - 1) {
+        f->open--;
+        if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
+            if (present) f->end = done.GPUEndTime;
+            else {
+                if (!f->started || done.GPUStartTime < f->started) f->started = done.GPUStartTime;
+                if (done.GPUEndTime > f->title_end) f->title_end = done.GPUEndTime;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&sm_lock);
+    if (present) sm_say();
+}
+// The line, once 5 s have gone: the presents whose next frame has its first command buffer done with.
+static void sm_say(void)
+{
+    static double last;
+    const double now = tl_now();
+    os_unfair_lock_lock(&sm_lock);
+    if (!last) last = now;
+    if (now - last < 5.0) { os_unfair_lock_unlock(&sm_lock); return; }
+    last = now;
+    if (sm_no >= SM_RING && sm_said < sm_no - SM_RING + 1) sm_said = sm_no - SM_RING + 1;
+    static char line[SM_RING * 48 + 256];
+    size_t at = 0;
+    unsigned told = 0, over = 0, title_over = 0;
+    double sum = 0, title_sum = 0;
+    line[0] = 0;
+    for (; sm_said + 1 < sm_no; sm_said++) {
+        const struct sm_frame *f = &sm_ring[sm_said % SM_RING], *g = &sm_ring[(sm_said + 1) % SM_RING];
+        if (f->open || g->open) break;
+        const double end = f->bare ? f->title_end : f->end;
+        if (!f->done || !end || !f->title_end || !g->committed || !g->started) continue;
+        const double slack = (end - g->committed) * 1e3, title = (f->title_end - g->committed) * 1e3;
+        const int n = snprintf(line + at, sizeof line - at, "%s%llu:%.2f:%.2f:%.2f", told ? "," : "", f->frame, slack, title, (g->started - end) * 1e3);
+        if (n < 0 || (size_t)n >= sizeof line - at) { line[at] = 0; break; }
+        at += (size_t)n;
+        told++;
+        if (slack > 0) { over++; sum += slack; }
+        if (title > 0) { title_over++; title_sum += title; }
+    }
+    if (told)
+        fprintf(stderr, "victory_metal: frame seam times (5 s): presents=%u over=%u over_mean=%.2f title_over=%u title_over_mean=%.2f frame:slack:title:gap=%s\n",
+                told, over, over ? sum / over : 0.0, title_over, title_over ? title_sum / title_over : 0.0, line);
+    os_unfair_lock_unlock(&sm_lock);
+}
 // A present (under the submit lock): the frame it ends counted for its half, and the half turned where the halves
 // are blocks of presents (`ab_by_frames`).
 static void present_half(void)
@@ -13049,6 +13157,7 @@ static NTSTATUS submit(void *p)
         int gt_count = gt_n, gt_missed = gt_untimed;
         double tl_commit = tl_on() ? tl_now() : 0;
         const double sent_committed = tl_now();
+        const u64 sm_of = sm_commit(0, 0);
         unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
         for (int q = 0; tl_commit > 0 && gt_copy && q < gt_count; q++) {
             if (gt_copy[q].kind == 0) { tl_nec++; tl_nd += gt_copy[q].calls; }
@@ -13160,6 +13269,7 @@ static NTSTATUS submit(void *p)
                 os_unfair_lock_unlock(&tl_lock);
             }
             if (rs_on()) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
+            sm_done(sm_of, 0, done);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}

@@ -395,6 +395,10 @@ pub(crate) fn present(
     }
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
+    // mac (`VICTORY_FRAME_SEAM`, log only; one load without it): a frame ends here, and the next one begins.
+    if crate::list::frame_seam::on() {
+        crate::list::frame_seam::presented(frame, texture.as_deref());
+    }
     // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
     crate::barrier_classes::presented();
     // mac (`VICTORY_METAL_AB=bias2`): the sampler slots of the second bias follow the half.
@@ -860,6 +864,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             if let Some(log) = crate::list::metal::light_log(list) {
                 crate::list::light_sets::executed(log, queue as usize);
             }
+        }
+        // mac (`VICTORY_FRAME_SEAM`, log only): and for the seam of two frames.
+        if crate::list::frame_seam::on() {
+            lists.iter().filter_map(|&list| crate::list::metal::seam_log(list)).for_each(|log| crate::list::frame_seam::executed(&log));
         }
     }
     let segments: Vec<Arc<Segment>> = lists.iter().flat_map(|&list| crate::list::metal::segments(list)).collect();

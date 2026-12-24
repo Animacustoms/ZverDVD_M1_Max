@@ -2465,6 +2465,17 @@ impl MetalHeap {
         if e.gpu != 0 && bytes != 0 { SlotResource::Buffer(e.gpu, bytes) } else { SlotResource::Unknown }
     }
 
+    /// mac (`VICTORY_FRAME_SEAM`, log only): `f` of the texture slot `index`
+    /// holds, if it holds one, under the slot's lock (its title resource may
+    /// be gone by now, the texture is the slot's own).
+    pub(crate) fn slot_texture<R>(&self, index: u32, f: impl FnOnce(&crate::metal::texture::MetalTexture) -> R) -> Option<R> {
+        if index >= self.count {
+            return None;
+        }
+        let stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        stripe.get(&index).map(|t| f(t))
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;

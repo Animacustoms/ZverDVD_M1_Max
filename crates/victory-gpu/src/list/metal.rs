@@ -675,6 +675,15 @@ pub(crate) fn light_log(this: This) -> Option<super::light_sets::Log> {
     r.as_mut().and_then(|r| r.light.take_log())
 }
 
+/// mac (`VICTORY_FRAME_SEAM`, log only): what the list holds for the seam of
+/// two frames, for the submission.
+pub(crate) fn seam_log(this: This) -> Option<super::frame_seam::Log> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|r| r.light.seam.log())
+}
+
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     // SAFETY: the queue passes lists the title submits.
     let list = unsafe { &*this.cast::<List>() };
@@ -767,6 +776,8 @@ impl Recording {
             }
         }
         let bytes: Vec<u8> = asked.constants.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // mac (`VICTORY_FRAME_SEAM`, log only; one load without it): the frame's end begins here.
+        self.light.seam.upscaled(&[asked.color, asked.depth, asked.motion, asked.exposure].map(|t| t as usize as u64), asked.output as usize as u64);
         self.current.stream.upscale(handles, &bytes);
         // mac (`VICTORY_WIRE_OVERLAY`): the wires kept so far are drawn over the output right after this
         // upscale, in submission order (`metal::queue`), so before any pass recorded after it in this
@@ -1777,7 +1788,11 @@ impl Recording {
             if super::light_sets::on() { self.light.dispatch(compute, shader.hash.as_str(), &mut self.current.stream) } else { None };
         // mac (`VICTORY_CHAIN_PLACES`, log only; one load without it): read by the same hand, for that one too or alone.
         let (for_light, for_places) = (light.is_some(), self.chain_places.wants(compute, shader.hash.as_str()));
-        if for_places && light.is_none() {
+        // mac (`VICTORY_FRAME_SEAM`, log only; one load without it): and for the seam of two frames.
+        let for_seam = self.light.seam.wants(compute);
+        // (Where the textures of its slots are, looked up now: at the submission their resources may be gone.)
+        let mut seam_places = Vec::new();
+        if (for_places || for_seam) && light.is_none() {
             light = Some(super::light_sets::Dispatch::of(shader.hash.as_str()));
         }
         // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
@@ -2058,7 +2073,11 @@ impl Recording {
                     let index = ((at - start) / step) as u32;
                     if let Some(d) = &mut light {
                         use super::light_sets::Access;
-                        d.slot(twin.slot_resource(index), if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
+                        let held = twin.slot_resource(index);
+                        d.slot(held, if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
+                        if for_seam {
+                            super::frame_seam::slot(twin, index, held, &mut seam_places);
+                        }
                     }
                     let dirty = twin.needs_mirror(index, at);
                     if let Some(probe) = &mut probe {
@@ -2126,11 +2145,24 @@ impl Recording {
                     }
                     _ => None,
                 },
-                &mut |index| heap.map_or(crate::descriptor::metal::SlotResource::Unknown, |h| h.slot_resource(index)),
+                &mut |index| {
+                    let Some(heap) = heap else { return crate::descriptor::metal::SlotResource::Unknown };
+                    let held = heap.slot_resource(index);
+                    if for_seam {
+                        super::frame_seam::slot(heap, index, held, &mut seam_places);
+                    }
+                    held
+                },
             );
-            if for_places {
+            if for_places || for_seam {
+                let memory = [binding.memory.is_some(), binding.memory_dirty.is_some()];
                 let d = self.with_root_views(d.clone(), translated, roots_i);
-                self.chain_places.read(d, [binding.memory.is_some(), binding.memory_dirty.is_some()]);
+                if for_seam {
+                    self.light.seam.read(if compute { d.clone() } else { d.clone().of_draw() }, memory, seam_places);
+                }
+                if for_places {
+                    self.chain_places.read(d, memory);
+                }
             }
             if for_light {
                 self.light.done(d);
@@ -2256,6 +2288,13 @@ impl Recording {
             let targets: Vec<(u64, Access)> =
                 self.colors.iter().flatten().map(|r| r.resource).chain(self.depth.map(|r| r.resource)).map(|r| (r as usize as u64, Access::Written)).collect();
             self.light.wrote("pass", &targets, &[]);
+            // mac (`VICTORY_FRAME_SEAM`, log only): and the draw's vertex and index buffers, read.
+            if super::frame_seam::on() {
+                let vertex = self.vertex.iter().flatten().map(|v| (v.address, u64::from(v.size)));
+                let buffers: Vec<(u64, u64, Access)> =
+                    vertex.chain(self.index.map(|(va, size, _)| (va, u64::from(size)))).filter(|&(va, size)| va != 0 && size != 0).map(|(va, size)| (va, size, Access::Read)).collect();
+                self.light.seam.wrote("draw buffers", &[], &buffers);
+            }
         }
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
@@ -4109,9 +4148,10 @@ impl Recording {
             self.init_probe_rays(p);
             self.fence_dispatch(p);
             // mac (`VICTORY_CHAIN_PLACES`, `VICTORY_FRAME_SEAM`, log only): and what an indirect one reads besides.
-            if super::chain_places::on() {
+            if super::chain_places::on() || super::frame_seam::on() {
                 let reads = read.map(|(va, len)| (self.translate_cached(va, len).filter(|p| p.left as u64 >= len).map(|p| p.gpu), len));
                 let reads = &reads[..if count_va.is_some() { 2 } else { 1 }];
+                self.light.seam.indirect(reads);
                 self.chain_places.placed(self.done.len(), self.current.stream.words(), Some(reads));
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
