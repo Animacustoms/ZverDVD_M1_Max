@@ -158,9 +158,9 @@ fn part() -> usize {
         }
         let Ok(_part) = PART.try_lock() else { return 0 };
         let told = reports::take_most(start, PART_SLOTS);
-        #[cfg(test)]
-        tests::taken();
         let taken = told.iter().map(|&(_, n)| n as usize).sum();
+        #[cfg(test)]
+        tests::taken(taken);
         let (ranges, _) = super::mapped_ranges(told, start, u64::from(step), heap.desc.count);
         twin.sync_ranges(&ranges, start, u64::from(step));
         count(C::Parts, u64::from(taken != 0));

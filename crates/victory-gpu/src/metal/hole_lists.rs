@@ -432,7 +432,11 @@ mod tests {
         };
         let (bytes, mut turns) = (32u64 << 20, 0u32);
         let buffer = m.new_buffer(bytes as usize).expect("a buffer");
-        let work = |sent| {
+        // (In a run with halves the turns are of each pair in order; no frame passes here.)
+        let work = |mut sent: Option<Sent>, turn: u32| {
+            if let Some(sent) = sent.as_mut().filter(|_| crate::ab_frames::half() != 0) {
+                sent.half = 2 + turn % 4;
+            }
             let mut s = crate::metal::Stream::default();
             s.fill(buffer.handle, 0, bytes, 7);
             let since = crate::metal::queue::Since { prepared: None, queued: Some(Instant::now()), sent };
@@ -473,7 +477,7 @@ mod tests {
                 if let Some(says) = says.as_mut().filter(|_| asleep && !every_other) {
                     says.join(Some(*says));
                 }
-                work(says);
+                work(says, turns);
             }
             let early = std::thread::scope(|s| s.spawn(|| began().map(Began::closed)).join()).expect("the other thread");
             for lists in [[None, began().map(Began::closed)], [early, None]] {
@@ -483,7 +487,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let (call, _in) = super::call(0, Instant::now(), lists.into_iter().flatten().map(Some));
-                work(sent(0, [&call].into_iter()));
+                work(sent(0, [&call].into_iter()), turns);
             }
             turns += 1;
         }

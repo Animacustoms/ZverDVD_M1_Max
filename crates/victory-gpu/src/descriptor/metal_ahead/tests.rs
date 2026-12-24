@@ -13,13 +13,19 @@ use super::*;
 pub(super) static ON: AtomicBool = AtomicBool::new(false);
 
 type Stop = Box<dyn FnOnce() + Send>;
-/// What a test does in the next part, between its marks and its slots.
+/// What a test does in the next part, between its marks and its slots. (With
+/// `STALLS_TEST` on, every fourth part that took slots stands there
+/// for a while.)
 static TAKEN: Mutex<Option<Stop>> = Mutex::new(None);
 
-pub(super) fn taken() {
+pub(super) fn taken(slots: usize) {
     let stop = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(stop) = stop {
         stop();
+    }
+    static PARTS: AtomicU32 = AtomicU32::new(0);
+    if slots != 0 && metal::STALLS_TEST.load(Ordering::Relaxed) && PARTS.fetch_add(1, Ordering::Relaxed).is_multiple_of(4) {
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -150,7 +156,8 @@ fn a_submission_waits_for_the_slots_whose_marks_a_part_took() {
 }
 
 /// The title stores records while parts are made and submissions come: at
-/// each submission every slot is made from the record it holds.
+/// each submission every slot is made from the record it holds, and names
+/// that record's memory.
 #[test]
 fn every_slot_told_before_a_submission_is_made_at_it() {
     on_a_told_heap("every_slot_told_before_a_submission_is_made_at_it", |start, twin| {
@@ -159,6 +166,8 @@ fn every_slot_told_before_a_submission_is_made_at_it() {
         metal::STALLS_TEST.store(true, Ordering::Relaxed);
         let stop = AtomicBool::new(false);
         let (mut by_parts, mut wrong) = (0, Vec::new());
+        let gpu = crate::metal::memory::translate(data, 256).expect("wrapped").gpu;
+        let mut named = [None; SLOTS as usize];
         std::thread::scope(|s| {
             let ahead = s.spawn(|| {
                 let mut slots = 0;
@@ -173,10 +182,18 @@ fn every_slot_told_before_a_submission_is_made_at_it() {
                     if slot % 7 == 0 {
                         store(start, slot, data + u64::from((slot + round + 1) % 255) * 256);
                     }
-                    store(start, slot, data + u64::from((slot + round) % 255) * 256);
+                    let at = u64::from((slot + round) % 255) * 256;
+                    store(start, slot, data + at);
+                    named[slot as usize] = Some(gpu + at);
                 }
                 sync_heaps();
-                wrong.extend((0..SLOTS).filter(|&slot| twin.needs_mirror(slot, start + u64::from(slot) * 32)).map(|slot| (round, slot)));
+                // (All the records there are were told before this sync: no part writes a slot now.)
+                let made = |slot: &u32| {
+                    let entry = twin.entry_at(*slot);
+                    !twin.needs_mirror(*slot, start + u64::from(*slot) * 32)
+                        && named[*slot as usize].is_none_or(|gpu| (entry.gpu, entry.metadata) == (gpu, 256))
+                };
+                wrong.extend((0..SLOTS).filter(|slot| !made(slot)).map(|slot| (round, slot)));
             }
             stop.store(true, Ordering::Relaxed);
             by_parts = ahead.join().unwrap();
