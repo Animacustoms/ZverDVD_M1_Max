@@ -594,28 +594,30 @@ impl Metal {
         (desc.ok != 0).then_some(desc.handle)
     }
 
-    /// Encodes `stream` into one command buffer and commits it; the serial
-    /// [`Metal::completed`] reaches when the GPU has finished it, or the
-    /// word where decoding stopped.
+    /// [`Metal::submit_words_since`] of a test's own stream.
+    #[cfg(test)]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
         self.submit_words(words)
     }
 
-    /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
-    /// which nothing recorded into since.
+    /// The same of a stream sealed already.
+    #[cfg(test)]
+    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        self.submit_words_since(words, Default::default())
+    }
+
+    /// Encodes `words`, a sealed stream ([`Stream::sealed`]) which nothing
+    /// recorded into since, into one command buffer and commits it; the serial
+    /// [`Metal::completed`] reaches when the GPU has finished it, or the
+    /// word where decoding stopped. `since`: when the title's submission
+    /// began and when it was queued, where known (log only, the bridge's "gpu
+    /// holes").
     ///
     /// mac (`VICTORY_METAL_RT_LAZY_USAGE`): heap slots naming textures
     /// promoted since the last submission are rewritten first
     /// (`texture::repoint_promoted`), and no promotion runs between that and
     /// the submission (`texture::PROMOTING`).
-    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        self.submit_words_since(words, Default::default())
-    }
-
-    /// [`Metal::submit_words`] of work of the title's: when its submission
-    /// began and when it was queued, where known (log only, the bridge's "gpu
-    /// holes").
     pub(crate) fn submit_words_since(&self, words: &[u64], since: queue::Since) -> Result<u64, u64> {
         let _promoting = loop {
             if texture::repoints_waiting() {
