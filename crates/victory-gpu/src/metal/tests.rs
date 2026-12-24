@@ -3481,6 +3481,53 @@ fn the_overlay_in_the_pictures_pass_and_the_packing_by_bits_give_the_same_pictur
     assert!(same.pack_ppm <= 4_000, "the two packings unpack {} millionths apart", same.pack_ppm);
 }
 
+/// mac (`VICTORY_METAL_UPSCALER_CLAMP=1`): of the 65,536 half floats, those
+/// below zero, the infinities and what is no number come out of the pass
+/// before the upscaler as 0, in each of the three colours; every other one,
+/// the smallest and the brightest among them, keeps its bits, and the fourth
+/// channel is left alone. The counting pass gives the same picture and the
+/// counts made here. Its texture is made once for a size, however many
+/// passes run (WinMac's first version kept one a frame).
+#[test]
+fn what_is_below_zero_is_made_zero_before_the_upscaler_and_the_rest_keeps_its_bits() {
+    let Some(m) = bridge("what_is_below_zero_is_made_zero_before_the_upscaler_and_the_rest_keeps_its_bits") else { return };
+    let kept = |b: u16| if b < 0x7c00 { b } else { 0 };
+    let odd = |b: u16| b & 0x7fff >= 0x7c00;
+    let below = |b: u16| b > 0x8000 && !odd(b);
+    // The first size holds every half float once in each colour; the second is the title's render size, the third
+    // is no multiple of the groups of 8.
+    for [w, h] in [[256usize, 256usize], [1280, 720], [333, 77]] {
+        let picture: Vec<[u16; 4]> = (0..w * h)
+            .map(|i| {
+                let v = i as u16;
+                // (The fourth: any number, no NaN: a texture may give one back with other bits.)
+                [v, v.wrapping_mul(40_503), v.wrapping_add(21_845), v.wrapping_mul(25_173) & 0xbfff]
+            })
+            .collect();
+        let mut out = vec![[0xffffu16; 4]; w * h];
+        let mut a = bridge::UpClampTestArgs {
+            w: w as u64,
+            h: h as u64,
+            input: picture.as_ptr() as u64,
+            out: out.as_mut_ptr() as u64,
+            turns: 40,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; both pictures are of the size it names and outlive the call.
+        unsafe { m.bridge.call(Call::UpClampTest, &mut a) };
+        println!("{w}x{h}: {a:?}");
+        assert_eq!(a.ok, 1, "{w}x{h}: the passes did not build or did not run");
+        let wrong = picture.iter().zip(&out).position(|(p, o)| *o != [kept(p[0]), kept(p[1]), kept(p[2]), p[3]]);
+        assert_eq!(wrong.map(|i| (i, picture[i], out[i])), None, "{w}x{h}: the first point that is not as it should be");
+        assert_eq!(a.differ, 0, "{w}x{h}: the counting pass's picture is another");
+        let points = |f: &dyn Fn(u16) -> bool| picture.iter().filter(|p| p[..3].iter().any(|&b| f(b))).count() as u64;
+        assert_eq!((a.below, a.odd), (points(&below), points(&odd)), "{w}x{h}: the counts");
+        let lowest = picture.iter().flat_map(|p| &p[..3]).filter(|&&b| below(b)).map(|b| b & 0x7fff).max();
+        assert_eq!(Some(a.lowest), lowest.map(u64::from), "{w}x{h}: the lowest value's bits");
+        assert_eq!(a.made, 1, "{w}x{h}: one texture for {} passes", a.turns + 2);
+    }
+}
+
 /// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
 /// picture is held for whole refreshes of the display, the number nearest to
 /// the switch's share of half the title's frame time (not the most that fit

@@ -26,6 +26,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.
 
+- **New (24 December):** `VICTORY_METAL_UPSCALER_CLAMP=1`: against green and magenta fringes at edges in dark scenes. Colour below zero is made 0 before the upscaler reads it. `VICTORY_METAL_UPSCALER_CLAMP_COUNT=1` counts such points, without the fix too. From WinMac 72c1ccb (GPL-3.0; by Julian and dartersfloss).
 - **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
 - **New:** `VICTORY_HAIR_TABLES=1`: hair that flashes in another colour when characters come and go. The colour rows are read when their copy is recorded, not when the GPU makes it. From vodka-macos 31c12b6, 2d2073b and 67ab19f (GPL-3.0).
 - **New:** `VICTORY_ROAD_NORMAL_BIAS=<n>`: rings that a headlight draws on the concrete road of the bridges. The road's normal maps are read `n` levels softer (1 to begin with). After vodka-macos 1951ae2 and 31f7b40 (GPL-3.0). One program is translated again.
