@@ -151,7 +151,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 51
+#define ABI 53
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3080,14 +3080,44 @@ static double fg_hold(double dt, double step, double share)
     u64 n = fg_hold_steps(dt, step, share);
     return n ? ((double)n - 0.5) * step : 0.0;
 }
-// Tests: fg_hold_steps and fg_hold of `dt`, `step`, `share`; the middle one of `d`.
-struct fg_pace_test_args { double dt, step, share, hold; u64 steps; double d[3], mid; };
+// The title's frame time (s) at and under which nothing is generated: doubled, the pictures would come nearer to each
+// other than the display shows them. 2.4 refreshes: 20 ms at 120 Hz (50 frames a second of the title's), 40 at 60 Hz,
+// which was the one number for every display. `most` (VICTORY_FRAMEGEN_MAX): pictures a second to count with in place
+// of the display's refreshes, if fewer; 0: the display's.
+static double fg_least(double step, double most)
+{
+    const double shows = step > 0.0 ? 1.0 / step : 60.0;
+    return 2.4 / (most > 0.0 && most < shows ? most : shows);
+}
+// Whether the title's frames are too short for it, `was` the answer for the frame before: once they are, they must be
+// a tenth longer than the limit before anything is generated again, so that a frame time at the limit does not turn
+// the generator on and off.
+static int fg_short(double dt, double least, int was) { return dt <= (was ? least * 1.1 : least); }
+static double fg_limit(void)
+{
+    static double least = 0.0;
+    if (least > 0.0) return least;
+    if (fg_mode() == 3) return least = 0.04; // (MetalFX's generator: as it was, not tried under it)
+    const char *v = getenv("VICTORY_FRAMEGEN_MAX");
+    const double most = v ? atof(v) : 0.0;
+    const int taken = most >= 24.0 && most <= 480.0;
+    if (v && !taken) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_MAX=%s is not a number from 24 to 480: not taken\n", v);
+    least = fg_least(fg_refresh(), taken ? most : 0.0);
+    fprintf(stderr, "victory_metal: framegen: nothing is generated while the title's frames are %.1f ms or shorter (the display's refresh %.2f ms%s)\n",
+            least * 1e3, fg_refresh() * 1e3, taken ? ", VICTORY_FRAMEGEN_MAX" : "");
+    return least;
+}
+// Tests: fg_hold_steps and fg_hold of `dt`, `step`, `share`; the middle one of `d`; fg_least of `step` and `most`, and
+// fg_short of `dt` under it after `was`.
+struct fg_pace_test_args { double dt, step, share, hold; u64 steps; double d[3], mid, most, least; u64 was, brief; };
 static NTSTATUS fg_pace_test(void *p)
 {
     struct fg_pace_test_args *a = p;
     a->steps = fg_hold_steps(a->dt, a->step, a->share);
     a->hold = fg_hold(a->dt, a->step, a->share);
     a->mid = fg_mid3(a->d[0], a->d[1], a->d[2]);
+    a->least = fg_least(a->step, a->most);
+    a->brief = (u64)fg_short(a->dt, a->least, a->was != 0);
     return 0;
 }
 // VICTORY_FRAMEGEN=mvfg. The generator is vodka-macos's (mathiash98/vodka-macos e64c6ae, GPL-3.0-or-later,
@@ -3945,10 +3975,10 @@ static void fg_report(void)
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
+            "inputs, %llu shorter than %.0f ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
-            atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
+            fg_limit() * 1e3, atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
     os_unfair_lock_lock(&fg_pace_lock);
     double off = fg_off_n ? fg_off_sum / (double)fg_off_n : 0.0, worst = fg_off_worst, pair = fg_off_n ? fg_pair_sum / (double)fg_off_n : 0.0;
@@ -4211,8 +4241,10 @@ static BOOL fg_submit(struct present_args *a)
     if (fg_mvfg()) {
         atomic_fetch_add(&fg_n_real, 1);
         BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
+        static int brief; // (one thread presents)
+        brief = fg_short(fg_dt, fg_limit(), brief);
         if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
-        else if (fg_dt <= 0.04) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
+        else if (brief) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
         else if (fg_nogen()) { atomic_fetch_add(&fg_n_wait, 1); fg_mfx_last = -1; }
         else if (fg_mode() == 3) {
             // MetalFX keeps a history: a frame it was not given the one before of starts it anew, and is not shown.
@@ -8415,6 +8447,9 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
     }
 }
 
+static int up_clamp_on(void);
+static int up_clamp_counts(void);
+static id<MTLComputePipelineState> up_clamp_pipeline(int count);
 // The upscaler for these textures and constants (c: K_UPSCALE's) and the picture it writes (*scratch), or nil while
 // it is being made or after MetalFX refused it. A size or a format that changes asks for a new one, made on another
 // thread; what it was made for, or that it was not, is said once for each.
@@ -8446,6 +8481,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     uint32_t rw = c[0], rh = c[1];
     int content = up_content;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (up_clamp_on() || up_clamp_counts()) up_clamp_pipeline(0); // (built here, not in the first upscaled frame)
         uint64_t t0 = mach_absolute_time();
         id<MTLFXTemporalScaler> s = nil;
         id<MTLTexture> picture = nil;
@@ -8564,6 +8600,188 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     });
     *scratch = nil;
     return nil;
+}
+
+// VICTORY_METAL_UPSCALER_CLAMP=1: what is below zero or not a number in the title's colour is made 0 before MetalFX's
+// temporal upscaler reads it: one pass at the render size, into a texture of our own. A very dark half float can be
+// rounded to just below zero, and the upscaler's history makes green and magenta fringes at edges of it in dark scenes.
+// From WinMac 72c1ccb (with 97d3794, 722b6dd, 29ce1ba and 7a35ca2, by Julian and dartersfloss; GPL-3.0). Ours differs in
+// this: the test is on the number's bits, since the compiler's fast math may take a test for infinity or no number
+// away; and the texture is made once for a size and held until the GPU is past it when that changes (`retire`).
+// Half floats alone (RGBA16Float): a format without a sign has nothing below zero, and none is said to be clamped.
+// VICTORY_METAL_UPSCALER_CLAMP_COUNT=1 (a diagnostic, with the switch or without it): the pass counts the points as well,
+// said every 5 s. Without the switch the upscaler reads the title's own colour as before, and the pass only counts.
+static const char *UP_CLAMP_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "static bool3 kept(ushort3 b) { return b < ushort3(0x7c00); }\n" // (no sign, and neither infinity nor no number)
+    "kernel void up_clamp(texture2d<half, access::read> src [[texture(0)]], texture2d<half, access::write> dst [[texture(1)]],\n"
+    "                     uint2 p [[thread_position_in_grid]]) {\n"
+    "    ushort4 b = as_type<ushort4>(src.read(p));\n"
+    "    b.rgb = select(ushort3(0), b.rgb, kept(b.rgb));\n"
+    "    dst.write(as_type<half4>(b), p);\n"
+    "}\n"
+    // n: points with a channel below zero; with one that is infinite or no number; the bits of the lowest channel
+    // without their sign; passes.
+    "kernel void up_clamp_count(texture2d<half, access::read> src [[texture(0)]], texture2d<half, access::write> dst [[texture(1)]],\n"
+    "                           device atomic_uint *n [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    ushort4 b = as_type<ushort4>(src.read(p));\n"
+    "    ushort3 size = b.rgb & ushort3(0x7fff);\n"
+    "    bool3 odd = size >= ushort3(0x7c00);\n"
+    "    ushort3 low = select(ushort3(0), size, b.rgb > ushort3(0x8000) && !odd);\n" // (0x8000 is a zero with a sign: not below it)
+    "    ushort lowest = max(low.r, max(low.g, low.b));\n"
+    "    if (lowest) {\n"
+    "        atomic_fetch_add_explicit(&n[0], 1u, memory_order_relaxed);\n"
+    "        atomic_fetch_max_explicit(&n[2], uint(lowest), memory_order_relaxed);\n"
+    "    }\n"
+    "    if (any(odd)) atomic_fetch_add_explicit(&n[1], 1u, memory_order_relaxed);\n"
+    "    if (all(p == uint2(0))) atomic_fetch_add_explicit(&n[3], 1u, memory_order_relaxed);\n"
+    "    b.rgb = select(ushort3(0), b.rgb, kept(b.rgb));\n"
+    "    dst.write(as_type<half4>(b), p);\n"
+    "}\n";
+static id<MTLTexture> up_clamp_picture; // (it and the counts: the encoding of K_UPSCALE alone, as up_last; or the test)
+static u64 up_clamp_ledger, up_clamp_made;
+static int up_clamp_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_UPSCALER_CLAMP"); on = v && strcmp(v, "1") == 0; } return on; }
+static int up_clamp_counts(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_UPSCALER_CLAMP_COUNT"); on = v && strcmp(v, "1") == 0; } return on; }
+static id<MTLComputePipelineState> up_clamp_pipeline(int count)
+{
+    static id<MTLComputePipelineState> made[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UP_CLAMP_SOURCE] options:nil error:&e];
+        static NSString *names[2] = {@"up_clamp", @"up_clamp_count"};
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's clamp %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return made[count];
+}
+// The pass over the whole of `color` in `e` (counting into `counts`, if any), and the picture it writes; nil, with
+// nothing encoded, where there is nothing to clamp or no pass. What wrote `color` is waited for by the caller.
+static id<MTLTexture> up_clamped(id<MTLComputeCommandEncoder> e, id<MTLTexture> color, id<MTLBuffer> counts)
+{
+    id<MTLComputePipelineState> cp = up_clamp_pipeline(counts != nil);
+    if (!cp || color.pixelFormat != MTLPixelFormatRGBA16Float || color.textureType != MTLTextureType2D) return nil;
+    if (!up_clamp_picture || up_clamp_picture.width != color.width || up_clamp_picture.height != color.height) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:color.width height:color.height mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        d.storageMode = MTLStorageModePrivate;
+        retire(up_clamp_picture);
+        if (up_clamp_ledger) { atomic_fetch_sub(&lg_v[LG_UPSCALE], up_clamp_ledger); up_clamp_ledger = 0; }
+        up_clamp_picture = [device newTextureWithDescriptor:d];
+        if (!up_clamp_picture) return nil;
+        up_clamp_made++;
+        if (lg_on()) { up_clamp_ledger = up_clamp_picture.allocatedSize; atomic_fetch_add(&lg_v[LG_UPSCALE], up_clamp_ledger); }
+    }
+    [e setComputePipelineState:cp];
+    [e setTexture:color atIndex:0];
+    [e setTexture:up_clamp_picture atIndex:1];
+    if (counts) [e setBuffer:counts offset:0 atIndex:0];
+    [e dispatchThreads:MTLSizeMake(color.width, color.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; // (none past the edge: they would be counted)
+    return up_clamp_picture;
+}
+static double up_half(uint32_t b) // (a finite half float without its sign)
+{
+    const int e = (int)(b >> 10 & 31);
+    return e ? ldexp(1024 + (b & 1023), e - 25) : ldexp(b & 1023, -24);
+}
+// Every 5 s what the GPU has counted since the line before (the command buffers in flight are in the next one; the
+// lowest value starts anew with each line, so one of theirs may be missed or said twice).
+static id<MTLBuffer> up_clamp_counter(id<MTLTexture> color, id<MTLTexture> out)
+{
+    static id<MTLBuffer> counts;
+    static u64 said_at;
+    static uint32_t was[4];
+    if (!up_clamp_counts()) return nil;
+    if (!counts) {
+        counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (counts) memset(counts.contents, 0, 16);
+        said_at = now_ns();
+        return counts;
+    }
+    const u64 t = now_ns();
+    if (t - said_at >= 5000000000ull) {
+        uint32_t *n = counts.contents;
+        const uint32_t v[4] = { n[0], n[1], n[2], n[3] };
+        fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALER_CLAMP_COUNT=1: the upscaler's colour %lux%lu for an output of %lux%lu, %u frames: "
+                        "points below zero %u, infinite or no number %u; the lowest value %.3g (%s)\n",
+                (unsigned long)color.width, (unsigned long)color.height, (unsigned long)out.width, (unsigned long)out.height, v[3] - was[3], v[0] - was[0], v[1] - was[1], 0.0 - up_half(v[2]), up_clamp_on() ? "made 0" : "left as they are: VICTORY_METAL_UPSCALER_CLAMP is off");
+        memcpy(was, v, sizeof was);
+        n[2] = 0;
+        said_at = t;
+    }
+    return counts;
+}
+static void up_clamp_say(id<MTLTexture> color, int done)
+{
+    static int said = -1;
+    if (said == done) return;
+    said = done;
+    if (done) fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALER_CLAMP=%d: the upscaler's colour, %lux%lu of format %lu, goes through the pass; the upscaler reads %s\n",
+                      up_clamp_on(), (unsigned long)color.width, (unsigned long)color.height, (unsigned long)color.pixelFormat,
+                      up_clamp_on() ? "the clamped picture" : "the title's own (the pass only counts)");
+    else fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALER_CLAMP: not applied: the upscaler's colour is of format %lu, not RGBA16Float (115), or the pass did not build\n",
+                 (unsigned long)color.pixelFormat);
+}
+
+// up_clamp_test (tests; ABI 52): the pass over `w` x `h` half floats (4 a point) from `in`, its picture to `out`; by the
+// counting pass too, whose picture is compared (`differ`: bytes) and whose counts are given (`below`, `odd`, `lowest`).
+// `made`: the textures made for `turns` passes in a row, each in its own command buffer; `ns`: one of them, the least
+// time on the GPU.
+struct up_clamp_test_args { u64 ok, w, h, in, out, turns, differ, below, odd, lowest, made, ns; };
+static NTSTATUS up_clamp_test(void *p)
+{
+    struct up_clamp_test_args *a = p;
+    a->ok = 0;
+    pthread_mutex_lock(&present_tests);
+    @autoreleasepool {
+        const NSUInteger row = a->w * 8, all = row * a->h;
+        id<MTLTexture> color = pt_texture(a->w, a->h, MTLPixelFormatRGBA16Float, NULL, 0);
+        id<MTLBuffer> counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> back[2] = { [device newBufferWithLength:all options:MTLResourceStorageModeShared], [device newBufferWithLength:all options:MTLResourceStorageModeShared] };
+        if (color && counts && back[0] && back[1]) {
+            memset(counts.contents, 0, 16);
+            [color replaceRegion:MTLRegionMake2D(0, 0, a->w, a->h) mipmapLevel:0 withBytes:(const void *)a->in bytesPerRow:row];
+            const u64 made = up_clamp_made;
+            int good = 1;
+            a->ns = ~0ull;
+            for (u64 i = 0; i < a->turns + 2 && good; i++) {
+                // (The timed ones first, then one of each kind whose picture is read.)
+                const int last = i >= a->turns, counting = i == a->turns + 1;
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+                id<MTLTexture> done = up_clamped(e, color, counting ? counts : nil);
+                [e endEncoding];
+                if (last && done) {
+                    id<MTLBlitCommandEncoder> b = [commands blitCommandEncoder];
+                    [b copyFromTexture:done sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(a->w, a->h, 1)
+                              toBuffer:back[counting] destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:all];
+                    [b endEncoding];
+                }
+                [commands commit];
+                [commands waitUntilCompleted];
+                good = done != nil && !commands.error;
+                const double s = commands.GPUEndTime - commands.GPUStartTime;
+                if (!last && s > 0 && s * 1e9 < (double)a->ns) a->ns = (u64)(s * 1e9);
+            }
+            if (good) {
+                memcpy((void *)a->out, back[0].contents, all);
+                const uint8_t *x = back[0].contents, *y = back[1].contents;
+                a->differ = 0;
+                for (NSUInteger i = 0; i < all; i++) a->differ += x[i] != y[i];
+                const uint32_t *n = counts.contents;
+                a->below = n[0]; a->odd = n[1]; a->lowest = n[2];
+                a->made = up_clamp_made - made;
+                a->ok = n[3] == 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&present_tests);
+    return 0;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
@@ -13818,10 +14036,22 @@ static NTSTATUS submit(void *p)
                 union { uint32_t u; float f; } uf[11];
                 for (int i = 0; i < 11; i++) uf[i].u = uc[i];
                 if (us) {
+                    id<MTLTexture> uread = ucolor;
+                    if (up_clamp_on() || up_clamp_counts()) {
+                        want_conc = 0;
+                        compute_cause = ENC_CLEAR_UAV;
+                        COMPUTE
+                        // (The title's own dispatches before it in this encoder may have written the colour.)
+                        if (compute_dirty) BR_BAR(BR_BY_UPSCALE, [compute memoryBarrierWithScope:MTLBarrierScopeTextures]);
+                        id<MTLTexture> clamped = up_clamped(compute, ucolor, up_clamp_counter(ucolor, uout));
+                        RESET_COMPUTE_CACHE();
+                        up_clamp_say(ucolor, clamped != nil);
+                        if (clamped && up_clamp_on()) uread = clamped;
+                    }
                     // MetalFX encodes into the command buffer with encoders of its own: ours end first, and it waits
                     // for and updates the fence they share.
                     END_COMPUTE END_BLIT END_RENDER
-                    us.colorTexture = ucolor;
+                    us.colorTexture = uread;
                     us.depthTexture = udepth;
                     us.motionTexture = umotion;
                     us.outputTexture = uscratch;
@@ -15021,6 +15251,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     hdr_test,
     thread_level,
     fg_frame_test,
+    up_clamp_test,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \

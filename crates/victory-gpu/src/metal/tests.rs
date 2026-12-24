@@ -3481,6 +3481,53 @@ fn the_overlay_in_the_pictures_pass_and_the_packing_by_bits_give_the_same_pictur
     assert!(same.pack_ppm <= 4_000, "the two packings unpack {} millionths apart", same.pack_ppm);
 }
 
+/// mac (`VICTORY_METAL_UPSCALER_CLAMP=1`): of the 65,536 half floats, those
+/// below zero, the infinities and what is no number come out of the pass
+/// before the upscaler as 0, in each of the three colours; every other one,
+/// the smallest and the brightest among them, keeps its bits, and the fourth
+/// channel is left alone. The counting pass gives the same picture and the
+/// counts made here. Its texture is made once for a size, however many
+/// passes run (WinMac's first version kept one a frame).
+#[test]
+fn what_is_below_zero_is_made_zero_before_the_upscaler_and_the_rest_keeps_its_bits() {
+    let Some(m) = bridge("what_is_below_zero_is_made_zero_before_the_upscaler_and_the_rest_keeps_its_bits") else { return };
+    let kept = |b: u16| if b < 0x7c00 { b } else { 0 };
+    let odd = |b: u16| b & 0x7fff >= 0x7c00;
+    let below = |b: u16| b > 0x8000 && !odd(b);
+    // The first size holds every half float once in each colour; the second is the title's render size, the third
+    // is no multiple of the groups of 8.
+    for [w, h] in [[256usize, 256usize], [1280, 720], [333, 77]] {
+        let picture: Vec<[u16; 4]> = (0..w * h)
+            .map(|i| {
+                let v = i as u16;
+                // (The fourth: any number, no NaN: a texture may give one back with other bits.)
+                [v, v.wrapping_mul(40_503), v.wrapping_add(21_845), v.wrapping_mul(25_173) & 0xbfff]
+            })
+            .collect();
+        let mut out = vec![[0xffffu16; 4]; w * h];
+        let mut a = bridge::UpClampTestArgs {
+            w: w as u64,
+            h: h as u64,
+            input: picture.as_ptr() as u64,
+            out: out.as_mut_ptr() as u64,
+            turns: 40,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; both pictures are of the size it names and outlive the call.
+        unsafe { m.bridge.call(Call::UpClampTest, &mut a) };
+        println!("{w}x{h}: {a:?}");
+        assert_eq!(a.ok, 1, "{w}x{h}: the passes did not build or did not run");
+        let wrong = picture.iter().zip(&out).position(|(p, o)| *o != [kept(p[0]), kept(p[1]), kept(p[2]), p[3]]);
+        assert_eq!(wrong.map(|i| (i, picture[i], out[i])), None, "{w}x{h}: the first point that is not as it should be");
+        assert_eq!(a.differ, 0, "{w}x{h}: the counting pass's picture is another");
+        let points = |f: &dyn Fn(u16) -> bool| picture.iter().filter(|p| p[..3].iter().any(|&b| f(b))).count() as u64;
+        assert_eq!((a.below, a.odd), (points(&below), points(&odd)), "{w}x{h}: the counts");
+        let lowest = picture.iter().flat_map(|p| &p[..3]).filter(|&&b| below(b)).map(|b| b & 0x7fff).max();
+        assert_eq!(Some(a.lowest), lowest.map(u64::from), "{w}x{h}: the lowest value's bits");
+        assert_eq!(a.made, 1, "{w}x{h}: one texture for {} passes", a.turns + 2);
+    }
+}
+
 /// mac (`VICTORY_FRAMEGEN_PACE`, the bridge's `fg_hold`): a generated
 /// picture is held for whole refreshes of the display, the number nearest to
 /// the switch's share of half the title's frame time (not the most that fit
@@ -3527,6 +3574,41 @@ fn a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame
     assert_eq!(mid([0.180, 0.056, 0.055]), 0.056);
     assert_eq!(mid([0.055, 0.070, 0.071]), 0.070, "a change that stays is taken with its second frame");
     assert_eq!(mid([0.05, 0.05, 0.05]), 0.05);
+}
+
+/// mac (`VICTORY_FRAMEGEN=mvfg`, `VICTORY_FRAMEGEN_MAX`): nothing is
+/// generated to frames of 2.4 refreshes of the display or shorter, so 30
+/// frames a second of the title's are doubled at 120 Hz (the one limit of 40
+/// ms for every display left them alone: whole windows of the owner's drive
+/// of 24 December), and once they were too short they must be a tenth longer
+/// than that before it begins again.
+#[test]
+fn frames_are_generated_as_far_as_the_display_can_show_them() {
+    let Some(m) = bridge("frames_are_generated_as_far_as_the_display_can_show_them") else { return };
+    let ask = |fps: f64, hz: f64, most: f64, was: bool| {
+        let mut a = bridge::FgPaceTestArgs { dt: 1.0 / fps, step: 1.0 / hz, most, was: u64::from(was), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+        ((a.least * 1e6).round() as u64, a.brief != 0)
+    };
+    for fps in [15.0, 24.0, 27.0, 30.0, 33.0, 40.0, 45.0] {
+        assert_eq!(ask(fps, 120.0, 0.0, false), (20_000, false), "{fps} at 120 Hz");
+        assert_eq!(ask(fps, 120.0, 0.0, true), (20_000, false), "{fps} at 120 Hz, after shorter ones");
+    }
+    assert_eq!(ask(51.0, 120.0, 0.0, false), (20_000, true));
+    // At 60 Hz and with 60 pictures a second asked for: 40 ms, as before.
+    assert_eq!(ask(24.0, 60.0, 0.0, false), (40_000, false));
+    assert_eq!(ask(30.0, 60.0, 0.0, false), (40_000, true));
+    assert_eq!(ask(30.0, 120.0, 60.0, false), (40_000, true));
+    assert_eq!(ask(30.0, 60.0, 240.0, false), (40_000, true), "no more than the display shows");
+    // Between the limit and a tenth over it (45.5 and 50 frames a second) what was stays.
+    assert_eq!(ask(48.0, 120.0, 0.0, false), (20_000, false));
+    assert_eq!(ask(48.0, 120.0, 0.0, true), (20_000, true));
+    // No refresh known: as 60 Hz.
+    let mut a = bridge::FgPaceTestArgs { dt: 0.05, ..Default::default() };
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+    assert_eq!(((a.least * 1e6).round() as u64, a.brief), (40_000, 0));
 }
 
 /// The frame the generator makes, and that and the newer one as shown.

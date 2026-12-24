@@ -4,6 +4,10 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Frame generation up to 50 frames a second (24 December 2026)
+
+- **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
+
 ## In the Max profile since 0.4.0
 
 - **`VICTORY_METAL_PULL_ONCE=1`**: a pulled mesh program writes each primitive once. The geometry kernels took 5.95 → 5.49 ms of GPU time a frame, one run of 23 December against four earlier ones, taken together with `VICTORY_SHADER_CLEAN=1` (not in the profile); the average fps did not change.
@@ -26,6 +30,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.
 
+- **New (24 December):** `VICTORY_METAL_UPSCALER_CLAMP=1`: against green and magenta fringes at edges in dark scenes. Colour below zero is made 0 before the upscaler reads it. `VICTORY_METAL_UPSCALER_CLAMP_COUNT=1` counts such points, without the fix too. From WinMac 72c1ccb (GPL-3.0; by Julian and dartersfloss).
 - **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
 - **New:** `VICTORY_HAIR_TABLES=1`: hair that flashes in another colour when characters come and go. The colour rows are read when their copy is recorded, not when the GPU makes it. From vodka-macos 31c12b6, 2d2073b and 67ab19f (GPL-3.0).
 - **New:** `VICTORY_PRESENT_FIT=1`: the picture is no longer stretched in full screen: it keeps its shape, with black bars beside it. With the frame generator and HDR too. After WinMac 6d9fb03 and 4f233e2 (GPL-3.0).

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 51;
+pub(crate) const ABI: u64 = 53;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -86,6 +86,33 @@ pub(crate) enum Call {
     ThreadLevel = 39,
     #[cfg(test)]
     FgFrameTest = 40,
+    #[cfg(test)]
+    UpClampTest = 41,
+}
+
+/// `up_clamp_test` (tests; `VICTORY_METAL_UPSCALER_CLAMP`, ABI 52): the pass
+/// before the upscaler over a picture of `w` x `h` points of four half
+/// floats from `input`, to `out`. The counting pass's picture differs from
+/// that in `differ` bytes, and it counted `below` points with a channel
+/// below zero, `odd` with one infinite or no number, and `lowest`, the bits
+/// of the lowest channel without their sign. `turns` passes in a row are
+/// timed: `ns`, the least of them on the GPU. `made`: the textures made.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct UpClampTestArgs {
+    pub(crate) ok: u64,
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) input: u64,
+    pub(crate) out: u64,
+    pub(crate) turns: u64,
+    pub(crate) differ: u64,
+    pub(crate) below: u64,
+    pub(crate) odd: u64,
+    pub(crate) lowest: u64,
+    pub(crate) made: u64,
+    pub(crate) ns: u64,
 }
 
 /// `fg_frame_test` (tests; `VICTORY_FRAMEGEN=mvfg`, ABI 50): the frame made
@@ -307,7 +334,10 @@ pub(crate) struct PgTestArgs {
 /// (`steps`) a generated picture is held for and the least time asked of the
 /// display for it (`hold`, s), for a title's frame time `dt`, a display
 /// refreshed every `step` seconds and the switch's `share`; and the middle
-/// one (`mid`) of the three times `d`.
+/// one (`mid`) of the three times `d`. And (`VICTORY_FRAMEGEN_MAX`, ABI 52)
+/// the frame time at and under which nothing is generated on that display
+/// (`least`, s) with `most` pictures a second at most (0: the display's),
+/// and whether `dt` is too short (`brief`) after a frame that was (`was`).
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -319,6 +349,10 @@ pub(crate) struct FgPaceTestArgs {
     pub(crate) steps: u64,
     pub(crate) d: [f64; 3],
     pub(crate) mid: f64,
+    pub(crate) most: f64,
+    pub(crate) least: f64,
+    pub(crate) was: u64,
+    pub(crate) brief: u64,
 }
 
 /// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
