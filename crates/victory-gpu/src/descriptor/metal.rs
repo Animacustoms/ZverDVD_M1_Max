@@ -8356,6 +8356,64 @@ mod tests {
         }
     }
 
+    /// What a slot written again costs the CPU, with the process's switches:
+    /// 4,096 buffer views of one wrap, their records changed whole between
+    /// two sets, 40 syncs a sample. Nothing is submitted. Prints the
+    /// samples' least and median, to compare builds of one source; the slots
+    /// are checked against what the records say.
+    /// `cargo test --release -p victory-gpu --lib recording_cost -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_slots() {
+        let name = "recording_cost_of_slots";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 4096;
+        const SYNCS: u32 = 40;
+        const LEN: usize = 1 << 20;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, first, second) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, LEN);
+        // (The second set: the same views from the other end, so every slot changes.)
+        let offset = |set: u64, slot: u64| 64 * if set == 0 { slot } else { 2 * u64::from(SLOTS) - 1 - slot };
+        for (set, records) in [(0, first), (1, second)] {
+            for slot in 0..u64::from(SLOTS) {
+                let [i, generation] = super::super::inline::words(&View::Constant(data + offset(set, slot), 64), false).expect("named whole");
+                // SAFETY: inside `records`, 16 bytes a record.
+                unsafe { ((records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+            }
+        }
+        let heap = MetalHeap::new(false, SLOTS).expect("a view heap");
+        let gpu = crate::metal::memory::translate(data, 1).expect("wrapped").gpu;
+        let mut samples = Vec::new();
+        for sample in 0..25 {
+            let began = std::time::Instant::now();
+            for k in 0..SYNCS {
+                heap.sync_ranges(&[(0, SLOTS)], if k % 2 == 0 { first } else { second }, 16);
+            }
+            // (The first few warm it up.)
+            if sample >= 5 {
+                samples.push(began.elapsed().as_nanos() as f64 / f64::from(SYNCS * SLOTS));
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        for slot in 0..u64::from(SLOTS) {
+            // SAFETY: inside the heap's entries.
+            let entry = unsafe { heap.entries.add(slot as usize).read() };
+            assert_eq!((entry.gpu, entry.metadata), (gpu + offset(1, slot), 64), "{name}: slot {slot}");
+        }
+        println!("{name}: least {:.2} median {:.2} ns a slot", samples[0], samples[samples.len() / 2]);
+        drop(heap);
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, first, second] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     /// mac (`VICTORY_HEAP_SYNC_STATS=1`): a heap sync makes the same slots with
     /// its counts of view records made lately and its timings of every 64th
     /// slot as without; with it it has counted and timed, without it not.

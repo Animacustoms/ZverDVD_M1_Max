@@ -5528,6 +5528,68 @@ mod tests {
         }
     }
 
+    /// What a dispatch with two root views costs the CPU to record, with the
+    /// process's switches: the four words of user data the recorder works
+    /// out for them, the arguments, the dispatch and a barrier into the
+    /// stream, 5,000 a sample at changing addresses of two wraps. Nothing is
+    /// submitted. Prints the samples' least and median, to compare builds of
+    /// one source, and a hash of the offsets worked out, the same in each.
+    /// `cargo test --release -p victory-gpu --lib recording_cost -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_root_arguments() {
+        use std::hash::Hasher;
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        let name = "recording_cost_of_root_arguments";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const DISPATCHES: u64 = 5000;
+        let buffers = [(); 2].map(|_| test_buffer(1 << 16));
+        let [from, to] = buffers.map(|b| buffer_bytes(b).expect("buffer memory"));
+        for (at, len) in [from, to] {
+            crate::metal::memory::wrap(at as usize, len as usize);
+        }
+        let mut r = Recording::default();
+        let heaps = r.heap_handles();
+        let mut arguments: Vec<u8> = Vec::new();
+        let mut samples = Vec::new();
+        let mut offsets = std::hash::DefaultHasher::new();
+        for sample in 0..25u32 {
+            let mut s = Stream::default();
+            let began = std::time::Instant::now();
+            for k in 0..DISPATCHES {
+                let place = k * 7 % 4096 * 16;
+                r.roots[1].clear();
+                r.roots[1].extend([Root::View(from.0 as u64 + place), Root::View(to.0 as u64 + (place ^ 0x800))]);
+                arguments.clear();
+                for (slot, dword) in [(0, ROOT_SRV_VIEW), (0, ROOT_VIEW_OFFSET), (1, ROOT_UAV_VIEW), (1, ROOT_VIEW_OFFSET)] {
+                    let value = r.user_value(true, slot, RootType::Descriptor, dword).expect("a value");
+                    arguments.extend_from_slice(&value.to_le_bytes());
+                    if sample == 0 && dword == ROOT_VIEW_OFFSET {
+                        offsets.write_u32(value);
+                    }
+                }
+                // (No pipeline: the stream is not submitted.)
+                s.dispatch(1, [8, 8, 1], heaps, &arguments, [1, 1, 1]);
+                s.barrier();
+            }
+            let took = began.elapsed();
+            assert!(!std::hint::black_box(&s).is_empty());
+            r.pending_twin_uses.clear();
+            // (The first few warm it up.)
+            if sample >= 5 {
+                samples.push(took.as_nanos() as f64 / DISPATCHES as f64);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{name}: least {:.2} median {:.2} ns a dispatch; offsets {:016x}", samples[0], samples[samples.len() / 2], offsets.finish());
+        for (at, _) in [from, to] {
+            crate::metal::memory::unwrap(at as usize, 0);
+        }
+    }
+
     #[cfg(victory_dxc_metal)]
     const ROOT_VIEW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-root-view.dxil"));
 
