@@ -758,6 +758,30 @@ pub(crate) fn tests_covered(start: u64, len: u64) -> bool {
     pages(start, len).any(|(page, _)| o.covered_at(page << PAGE_SHIFT))
 }
 
+/// What the tables know of the page of `address`, for a failed test to say:
+/// whether it is below [`TOP`], its region's block, the blocks taken of
+/// `CAPACITY` (none is given back), its cover and its owner. Looks only.
+#[cfg(test)]
+pub(crate) fn tests_page_says(address: u64) -> String {
+    let o = owners();
+    let page = address >> PAGE_SHIFT;
+    let below = if address < TOP { "below" } else { "NOT below" };
+    let block = o.level1.get((page >> 12) as usize).copied().unwrap_or(0);
+    let held = if block == 0 {
+        "its region has no block".to_string()
+    } else {
+        let entry = block as usize * BLOCK + (page as usize & (BLOCK - 1));
+        let word = o.owner(entry);
+        let covers = o.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
+        format!("block {block}, covered {covers} times, owner id + 1 {} with {} bytes", word & 0xffff_ffff, word >> 32)
+    };
+    format!(
+        "address {address:#x} ({below} 2^40), {held}; blocks taken {} of {CAPACITY}, wrap ids {} of {IDS}",
+        o.blocks.len(),
+        o.ids.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
