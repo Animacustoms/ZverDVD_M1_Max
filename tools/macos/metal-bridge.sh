@@ -2592,6 +2592,16 @@ static id<MTLRenderPipelineState> present_for(int pq)
     }
     return present_pipeline;
 }
+// The four for a picture of the frame generator's: on a PQ layer never those `present_for` puts, which the title's
+// thread changes with its own picture while the generator's shows another.
+static struct present_four present_four_for(int pq)
+{
+    if (hdr_layer) {
+        id<MTLRenderPipelineState> __strong *of = hdr_passes[pq && hdr_passes[1][0]];
+        return (struct present_four){ of[0], of[1], of[2], of[3] };
+    }
+    return (struct present_four){ present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline };
+}
 // `pq`: the picture is the title's HDR10 plane.
 static id<MTLRenderPipelineState> make_present_pipeline(int pq)
 {
@@ -2797,7 +2807,7 @@ static int fg_mvfg(void) { return fg_mode() >= 2; } // a frame made from the tit
 // (Of three; of FG_SLOTS with VICTORY_FRAMEGEN_READY, whose slots are taken as they come free: below.)
 #define FG_SLOTS 6
 static id<MTLTexture> fg_ring[FG_SLOTS], fg_oring[FG_SLOTS];
-static int fg_ohas[FG_SLOTS], fg_latest = -1, fg_prevslot = -1;
+static int fg_ohas[FG_SLOTS], fg_pq[FG_SLOTS] /* the title's HDR10 plane */, fg_latest = -1, fg_prevslot = -1;
 static u64 fg_seq;
 static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
@@ -3073,6 +3083,7 @@ static const char *MVFG_SOURCE =
     "#define F_NOCORE 64u\n"
     "#define F_NOBOTH 128u\n"
     "#define F_MVFLIP 256u\n"
+    "#define F_PQ 512u\n"
     "#define F_NOFRINGE 0x80000000u\n"
     "typedef texture2d<float> T;\n"
     "constexpr sampler linearClamp(filter::linear, mip_filter::none, address::clamp_to_edge);\n"
@@ -3638,11 +3649,12 @@ static BOOL fg_generate(int a, int b)
     const struct fg_inputs *ia = &fg_in[a], *ib = &fg_in[b];
     MTLPixelFormat pf = pb.pixelFormat;
     uint32_t flags = fg_switches() | (ib->inverted ? 1u : 0u);
-    if (pf == MTLPixelFormatRGBA16Float) flags |= 2u;
-    else if (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGB10A2Unorm) {
+    if (fg_pq[b]) flags |= 512u;
+    if (pf == MTLPixelFormatRGBA16Float && !fg_pq[b]) flags |= 2u; // (light: made PQ and back; a picture in PQ is not that)
+    else if (pf == MTLPixelFormatRGBA16Float || (pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGB10A2Unorm)) {
         static atomic_int said;
         if (!atomic_exchange(&said, 1))
-            fprintf(stderr, "victory_metal: framegen: no generation for a picture of format %lu; the title's frames are shown as they are\n", (unsigned long)pf);
+            fprintf(stderr, "victory_metal: framegen: no generation for a picture of format %lu%s; the title's frames are shown as they are\n", (unsigned long)pf, fg_pq[b] ? " in PQ" : "");
         return NO;
     }
     if (!fg_pipelines()) return NO;
@@ -3965,7 +3977,7 @@ static void fg_show(int p, int l, double hold)
         if (ready) fg_draw(e, target, &fg_held, p);
         else {
             const struct fg_pics x = { fg_ring[l], p >= 0 ? fg_ring[p] : nil, fg_gen[l], fg_ohas[l] ? fg_oring[l] : nil,
-                                       { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, l, p, 0.0, 0.0 };
+                                       present_four_for(fg_pq[l]), l, p, 0.0, 0.0 };
             fg_draw(e, target, &x, p);
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
@@ -4090,7 +4102,14 @@ static BOOL fg_submit(struct present_args *a)
     fg_ring[w] = fg_fit(fg_ring[w], cur);
     if (ov) fg_oring[w] = fg_fit(fg_oring[w], ov);
     fg_ohas[w] = ov != nil;
-    BOOL fresh = l >= 0 && (fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
+    fg_pq[w] = hdr_layer && a->pq;
+    static int pq_said; // (under submit_lock)
+    if (fg_pq[w] && !pq_said) {
+        pq_said = 1;
+        fprintf(stderr, "victory_metal: framegen: the picture is the title's HDR10 plane, format %lu\n", (unsigned long)cur.pixelFormat);
+    }
+    // (A picture of the other kind is no neighbour of this one, of the same size and format too.)
+    BOOL fresh = l >= 0 && (fg_pq[l] != fg_pq[w] || fg_ring[l].width != cur.width || fg_ring[l].height != cur.height || fg_ring[l].pixelFormat != cur.pixelFormat);
     int gen = 0;
     struct shot_item shots[5]; int nshots = 0;
     id<MTLCommandBuffer> shot_commands = nil;
@@ -4154,7 +4173,7 @@ static BOOL fg_submit(struct present_args *a)
     fg_sending = NULL;
     const int mix = !fg_mvfg() && l >= 0 && !fresh;
     sent->pics = (struct fg_pics){ fg_ring[w], mix ? fg_ring[l] : nil, gen ? fg_gen[w] : nil, ov ? fg_oring[w] : nil,
-                                   { present_pipeline, one_pipeline, one_exact_pipeline, sharp_exact_pipeline }, w, mix ? l : -1, fg_dt, fg_dt_pace };
+                                   present_four_for(fg_pq[w]), w, mix ? l : -1, fg_dt, fg_dt_pace };
     sent->no = ++fg_sent_no;
     pthread_mutex_unlock(&submit_lock);
     if (fg_ready_on()) {
@@ -4204,7 +4223,7 @@ static NTSTATUS present(void *p)
         }
         u64 start = now_ns();
         if (a->refit) fit_layer();
-        if (fg_on() && a->texture && make_present_pipeline(0) && blend_pipeline && fg_submit(a)) {
+        if (fg_on() && a->texture && make_present_pipeline(a->pq != 0) && blend_pipeline && fg_submit(a)) {
             a->waited_ns = 0;
             a->cpu_ns = now_ns() - start;
             return 0;
