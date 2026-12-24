@@ -4,6 +4,10 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Frame generation up to 50 frames a second (24 December 2026)
+
+- **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
+
 ## In the Max profile since 0.4.0
 
 - **`VICTORY_METAL_PULL_ONCE=1`**: a pulled mesh program writes each primitive once. The geometry kernels took 5.95 → 5.49 ms of GPU time a frame, one run of 23 December against four earlier ones, taken together with `VICTORY_SHADER_CLEAN=1` (not in the profile); the average fps did not change.

@@ -3022,14 +3022,44 @@ static double fg_hold(double dt, double step, double share)
     u64 n = fg_hold_steps(dt, step, share);
     return n ? ((double)n - 0.5) * step : 0.0;
 }
-// Tests: fg_hold_steps and fg_hold of `dt`, `step`, `share`; the middle one of `d`.
-struct fg_pace_test_args { double dt, step, share, hold; u64 steps; double d[3], mid; };
+// The title's frame time (s) at and under which nothing is generated: doubled, the pictures would come nearer to each
+// other than the display shows them. 2.4 refreshes: 20 ms at 120 Hz (50 frames a second of the title's), 40 at 60 Hz,
+// which was the one number for every display. `most` (VICTORY_FRAMEGEN_MAX): pictures a second to count with in place
+// of the display's refreshes, if fewer; 0: the display's.
+static double fg_least(double step, double most)
+{
+    const double shows = step > 0.0 ? 1.0 / step : 60.0;
+    return 2.4 / (most > 0.0 && most < shows ? most : shows);
+}
+// Whether the title's frames are too short for it, `was` the answer for the frame before: once they are, they must be
+// a tenth longer than the limit before anything is generated again, so that a frame time at the limit does not turn
+// the generator on and off.
+static int fg_short(double dt, double least, int was) { return dt <= (was ? least * 1.1 : least); }
+static double fg_limit(void)
+{
+    static double least = 0.0;
+    if (least > 0.0) return least;
+    if (fg_mode() == 3) return least = 0.04; // (MetalFX's generator: as it was, not tried under it)
+    const char *v = getenv("VICTORY_FRAMEGEN_MAX");
+    const double most = v ? atof(v) : 0.0;
+    const int taken = most >= 24.0 && most <= 480.0;
+    if (v && !taken) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_MAX=%s is not a number from 24 to 480: not taken\n", v);
+    least = fg_least(fg_refresh(), taken ? most : 0.0);
+    fprintf(stderr, "victory_metal: framegen: nothing is generated while the title's frames are %.1f ms or shorter (the display's refresh %.2f ms%s)\n",
+            least * 1e3, fg_refresh() * 1e3, taken ? ", VICTORY_FRAMEGEN_MAX" : "");
+    return least;
+}
+// Tests: fg_hold_steps and fg_hold of `dt`, `step`, `share`; the middle one of `d`; fg_least of `step` and `most`, and
+// fg_short of `dt` under it after `was`.
+struct fg_pace_test_args { double dt, step, share, hold; u64 steps; double d[3], mid, most, least; u64 was, brief; };
 static NTSTATUS fg_pace_test(void *p)
 {
     struct fg_pace_test_args *a = p;
     a->steps = fg_hold_steps(a->dt, a->step, a->share);
     a->hold = fg_hold(a->dt, a->step, a->share);
     a->mid = fg_mid3(a->d[0], a->d[1], a->d[2]);
+    a->least = fg_least(a->step, a->most);
+    a->brief = (u64)fg_short(a->dt, a->least, a->was != 0);
     return 0;
 }
 // VICTORY_FRAMEGEN=mvfg. The generator is vodka-macos's (mathiash98/vodka-macos e64c6ae, GPL-3.0-or-later,
@@ -3887,10 +3917,10 @@ static void fg_report(void)
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
+            "inputs, %llu shorter than %.0f ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
-            atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
+            fg_limit() * 1e3, atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
     os_unfair_lock_lock(&fg_pace_lock);
     double off = fg_off_n ? fg_off_sum / (double)fg_off_n : 0.0, worst = fg_off_worst, pair = fg_off_n ? fg_pair_sum / (double)fg_off_n : 0.0;
@@ -4149,8 +4179,10 @@ static BOOL fg_submit(struct present_args *a)
     if (fg_mvfg()) {
         atomic_fetch_add(&fg_n_real, 1);
         BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
+        static int brief; // (one thread presents)
+        brief = fg_short(fg_dt, fg_limit(), brief);
         if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
-        else if (fg_dt <= 0.04) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
+        else if (brief) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
         else if (fg_nogen()) { atomic_fetch_add(&fg_n_wait, 1); fg_mfx_last = -1; }
         else if (fg_mode() == 3) {
             // MetalFX keeps a history: a frame it was not given the one before of starts it anew, and is not shown.

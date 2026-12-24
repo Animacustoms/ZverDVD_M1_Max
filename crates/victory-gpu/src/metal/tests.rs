@@ -3576,6 +3576,41 @@ fn a_generated_picture_is_held_for_the_whole_refreshes_nearest_to_half_the_frame
     assert_eq!(mid([0.05, 0.05, 0.05]), 0.05);
 }
 
+/// mac (`VICTORY_FRAMEGEN=mvfg`, `VICTORY_FRAMEGEN_MAX`): nothing is
+/// generated to frames of 2.4 refreshes of the display or shorter, so 30
+/// frames a second of the title's are doubled at 120 Hz (the one limit of 40
+/// ms for every display left them alone: whole windows of the owner's drive
+/// of 24 December), and once they were too short they must be a tenth longer
+/// than that before it begins again.
+#[test]
+fn frames_are_generated_as_far_as_the_display_can_show_them() {
+    let Some(m) = bridge("frames_are_generated_as_far_as_the_display_can_show_them") else { return };
+    let ask = |fps: f64, hz: f64, most: f64, was: bool| {
+        let mut a = bridge::FgPaceTestArgs { dt: 1.0 / fps, step: 1.0 / hz, most, was: u64::from(was), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+        ((a.least * 1e6).round() as u64, a.brief != 0)
+    };
+    for fps in [15.0, 24.0, 27.0, 30.0, 33.0, 40.0, 45.0] {
+        assert_eq!(ask(fps, 120.0, 0.0, false), (20_000, false), "{fps} at 120 Hz");
+        assert_eq!(ask(fps, 120.0, 0.0, true), (20_000, false), "{fps} at 120 Hz, after shorter ones");
+    }
+    assert_eq!(ask(51.0, 120.0, 0.0, false), (20_000, true));
+    // At 60 Hz and with 60 pictures a second asked for: 40 ms, as before.
+    assert_eq!(ask(24.0, 60.0, 0.0, false), (40_000, false));
+    assert_eq!(ask(30.0, 60.0, 0.0, false), (40_000, true));
+    assert_eq!(ask(30.0, 120.0, 60.0, false), (40_000, true));
+    assert_eq!(ask(30.0, 60.0, 240.0, false), (40_000, true), "no more than the display shows");
+    // Between the limit and a tenth over it (45.5 and 50 frames a second) what was stays.
+    assert_eq!(ask(48.0, 120.0, 0.0, false), (20_000, false));
+    assert_eq!(ask(48.0, 120.0, 0.0, true), (20_000, true));
+    // No refresh known: as 60 Hz.
+    let mut a = bridge::FgPaceTestArgs { dt: 0.05, ..Default::default() };
+    // SAFETY: the entry's struct.
+    unsafe { m.bridge.call(Call::FgPaceTest, &mut a) };
+    assert_eq!(((a.least * 1e6).round() as u64, a.brief), (40_000, 0));
+}
+
 /// The frame the generator makes, and that and the newer one as shown.
 struct FgFrame {
     made: Vec<u32>,

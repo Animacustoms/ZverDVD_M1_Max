@@ -329,7 +329,10 @@ pub(crate) struct PgTestArgs {
 /// (`steps`) a generated picture is held for and the least time asked of the
 /// display for it (`hold`, s), for a title's frame time `dt`, a display
 /// refreshed every `step` seconds and the switch's `share`; and the middle
-/// one (`mid`) of the three times `d`.
+/// one (`mid`) of the three times `d`. And (`VICTORY_FRAMEGEN_MAX`, ABI 52)
+/// the frame time at and under which nothing is generated on that display
+/// (`least`, s) with `most` pictures a second at most (0: the display's),
+/// and whether `dt` is too short (`brief`) after a frame that was (`was`).
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -341,6 +344,10 @@ pub(crate) struct FgPaceTestArgs {
     pub(crate) steps: u64,
     pub(crate) d: [f64; 3],
     pub(crate) mid: f64,
+    pub(crate) most: f64,
+    pub(crate) least: f64,
+    pub(crate) was: u64,
+    pub(crate) brief: u64,
 }
 
 /// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
