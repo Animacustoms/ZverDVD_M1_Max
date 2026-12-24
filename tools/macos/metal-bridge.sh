@@ -151,7 +151,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 46
+#define ABI 47
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -687,6 +687,196 @@ static void gap_note(id<MTLCommandBuffer> done, double prepared, double queued, 
         }
         if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
     }
+}
+// VICTORY_HOLE_LISTS=1 (off by default, log only; ABI 47): each pause of the GPU over 1 ms by what stands behind it. The
+// layer says of a command buffer (hole_lists.rs) which ExecuteCommandLists of the frame sent it, the list of that call
+// closed last (its thread, when it was begun and closed, its processor time), since when work of it had been held behind
+// another queue, and which piece of the submission it is. The pause is from the latest end of a command buffer before it
+// to its start. Every 5 s a line, "gpu holes by list". It needs no other switch.
+static int hl_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_HOLE_LISTS"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
+enum { HL_OWN, HL_TITLE, HL_PRESENT };
+// (Times in s, as `tl_now` has them; 0: not known.)
+struct hl_sent {
+    int of, by_value;
+    unsigned number, queue, thread, piece, segments;
+    double sent, began, closed, cpu, held, queued, encoded, shown;
+    u64 words;
+    int cut; // a later piece whose first pass goes on with the pass before the cut (VICTORY_METAL_MERGE_PASSES then cannot join them)
+};
+// Of a submission's `hole` words, at `now`.
+static struct hl_sent hl_of(const u64 *h, double now, double queued, u64 words)
+{
+    struct hl_sent s = {.of = h[0] ? HL_TITLE : HL_OWN, .by_value = h[0] >> 40 & 1, .number = (unsigned)h[0], .queue = h[0] >> 32 & 0xff,
+                        .thread = (unsigned)h[2], .piece = (unsigned)h[7], .segments = (unsigned)(h[7] >> 32), .cpu = (double)h[5] * 1e-9,
+                        .queued = queued, .encoded = now, .words = words};
+    s.sent = h[1] ? now - (double)h[1] * 1e-9 : 0;
+    s.began = h[3] ? now - (double)h[3] * 1e-9 : 0;
+    s.closed = h[4] ? now - (double)h[4] * 1e-9 : 0;
+    s.held = h[6] ? now - (double)h[6] * 1e-9 : 0;
+    return s;
+}
+enum { HL_LATE, HL_WRITING, HL_CLOSED, HL_UNKNOWN, HL_OURS, HL_QUEUED, HL_DRAWABLE, HL_ENCODING, HL_DRIVER, HL_PARTS };
+static const char *const hl_name[HL_PARTS] = {"the list not begun", "the list being written", "closed and not sent", "before that, its list not known",
+                                              "in our call", "waiting to be encoded", "a present's drawable", "encoding", "committed, not begun"};
+struct hl_hole { double ms, part[HL_PARTS], core, held; struct hl_sent s; };
+struct hl_row { u64 n, first, by_value; double ms, part[HL_PARTS], core; };
+enum { HL_NUMBERS = 64, HL_ROWS = HL_NUMBERS + 2, HL_THREADS = 32, HL_LONGEST = 8, HL_TEXT = 9000 };
+static os_unfair_lock hl_lock = OS_UNFAIR_LOCK_INIT;
+static double hl_last_end, hl_said;
+static struct hl_row hl_row[HL_ROWS], hl_piece[2]; // by the call's number (0 presents, the last our own work); first pieces and later ones
+static u64 hl_piece_words[2], hl_piece_segments[2], hl_held_n;
+static double hl_held_ms, hl_cut_ms;
+static u64 hl_cut_n; // pauses before such pieces
+static _Atomic u64 hl_sent_n[3]; // first pieces, later ones, and of those the ones with `cut`, pause or not
+static struct { unsigned id; u64 n; double ms, writing, core; } hl_thread[HL_THREADS];
+static struct hl_hole hl_long[HL_LONGEST];
+// The pause from `from` to `to` before a command buffer sent as `s` says and committed at `committed`, in parts.
+static struct hl_hole hl_split(double from, double to, const struct hl_sent *s, double committed)
+{
+    struct hl_hole h = {.ms = (to - from) * 1e3, .s = *s};
+    const double encoded = s->encoded, queued = s->queued > 0 && s->queued < encoded ? s->queued : encoded;
+    const double sent = s->sent > 0 && s->sent < queued ? s->sent : queued;
+    const int known = s->began > 0 && s->closed >= s->began;
+    const double ends[HL_PARTS] = {known ? s->began : from, known ? s->closed : from, known ? sent : from, sent, queued, encoded,
+                                   s->shown > encoded ? s->shown : encoded, committed, to};
+    double at = from;
+    for (int k = 0; k < HL_PARTS; k++) {
+        // (A list is behind the pause only up to its call.)
+        double end = ends[k] < to ? ends[k] : to;
+        if (k < HL_CLOSED && end > sent) end = sent;
+        if (end > at) { h.part[k] = (end - at) * 1e3; at = end; }
+    }
+    const double on = known && s->closed > s->began ? s->cpu / (s->closed - s->began) : 0;
+    h.core = h.part[HL_WRITING] * (on < 1 ? on : 1);
+    if (s->held > 0) {
+        const double a = s->held > from ? s->held : from, b = queued < to ? queued : to;
+        if (b > a) h.held = (b - a) * 1e3;
+    }
+    return h;
+}
+static void hl_add(struct hl_row *r, const struct hl_hole *h)
+{
+    r->n++; r->ms += h->ms; r->core += h->core;
+    r->first += h->s.piece == 0; r->by_value += h->s.by_value != 0;
+    for (int k = 0; k < HL_PARTS; k++) r->part[k] += h->part[k];
+}
+static int hl_parts(char *line, size_t size, const double *part)
+{
+    int n = 0;
+    for (int k = 0; k < HL_PARTS; k++) n += snprintf(line + n, size - (size_t)n, "%s%.1f", k ? " " : "", part[k]);
+    return n;
+}
+// The window's line, and the sums begin anew; under hl_lock. `line` holds HL_TEXT bytes: every part below is bounded.
+static void hl_say(char *line, double now)
+{
+    const size_t size = HL_TEXT;
+    struct hl_row all = {0};
+    for (int k = 0; k < HL_ROWS; k++) {
+        all.n += hl_row[k].n; all.ms += hl_row[k].ms; all.core += hl_row[k].core; all.by_value += hl_row[k].by_value;
+        for (int q = 0; q < HL_PARTS; q++) all.part[q] += hl_row[k].part[q];
+    }
+    int n = snprintf(line, size, "victory_metal: gpu holes by list (%.1f s): %llu over 1 ms, %.1f ms; parts (ms):", now - hl_said, all.n, all.ms);
+    for (int k = 0; k < HL_PARTS; k++) n += snprintf(line + n, size - (size_t)n, "%s %s %.1f", k ? "," : "", hl_name[k], all.part[k]);
+    n += snprintf(line + n, size - (size_t)n, "; the writer had a processor for %.1f of the writing; held behind another queue %llu, %.1f ms; let go by a value %llu",
+                  all.core, hl_held_n, hl_held_ms, all.by_value);
+    for (int k = 0; k < 2; k++) {
+        const double each = hl_piece[k].n ? 1.0 / (double)hl_piece[k].n : 0;
+        n += snprintf(line + n, size - (size_t)n, "; before %s pieces %llu, %.1f ms (encoding %.1f; %.0f words, %.0f segments each)", k ? "later" : "first",
+                      hl_piece[k].n, hl_piece[k].ms, hl_piece[k].part[HL_ENCODING], (double)hl_piece_words[k] * each, (double)hl_piece_segments[k] * each);
+    }
+    {
+        const u64 first = atomic_exchange(&hl_sent_n[0], 0), later = atomic_exchange(&hl_sent_n[1], 0), cut = atomic_exchange(&hl_sent_n[2], 0);
+        n += snprintf(line + n, size - (size_t)n, "; pieces sent: first %llu, later %llu, of these begun with a pass that goes on with the one before the cut %llu (pauses before them %llu, %.1f ms)",
+                      first, later, cut, hl_cut_n, hl_cut_ms);
+    }
+    n += snprintf(line + n, size - (size_t)n, "; by the call of the frame, most first (number ms/holes, first pieces: the parts in that order, processor):");
+    for (int t = 0; t < 12; t++) {
+        int most = -1;
+        for (int k = 0; k < HL_ROWS; k++) if (hl_row[k].n && (most < 0 || hl_row[k].ms > hl_row[most].ms)) most = k;
+        if (most < 0) break;
+        const struct hl_row *r = &hl_row[most];
+        char name[24];
+        if (most == 0) snprintf(name, sizeof name, "present");
+        else if (most == HL_ROWS - 1) snprintf(name, sizeof name, "ours");
+        else snprintf(name, sizeof name, "#%d%s", most, most == HL_NUMBERS ? "+" : "");
+        n += snprintf(line + n, size - (size_t)n, "%s %s %.1f/%llu, %llu: ", t ? ";" : "", name, r->ms, r->n, r->first);
+        n += hl_parts(line + n, size - (size_t)n, r->part);
+        n += snprintf(line + n, size - (size_t)n, ", %.1f", r->core);
+        hl_row[most].n = 0;
+    }
+    n += snprintf(line + n, size - (size_t)n, "; by the thread of the last list (ms/holes, writing, processor):");
+    for (int t = 0; t < 8; t++) {
+        int most = -1;
+        for (int k = 0; k < HL_THREADS; k++) if (hl_thread[k].n && (most < 0 || hl_thread[k].ms > hl_thread[most].ms)) most = k;
+        if (most < 0) break;
+        n += snprintf(line + n, size - (size_t)n, "%s %u %.1f/%llu %.1f %.1f", t ? "," : "", hl_thread[most].id, hl_thread[most].ms, hl_thread[most].n,
+                      hl_thread[most].writing, hl_thread[most].core);
+        hl_thread[most].n = 0;
+    }
+    n += snprintf(line + n, size - (size_t)n, "; the longest:");
+    for (int t = 0; t < HL_LONGEST && hl_long[t].ms > 0; t++) {
+        const struct hl_hole *h = &hl_long[t];
+        const struct hl_sent *s = &h->s;
+        n += snprintf(line + n, size - (size_t)n, "%s %.1f ms ", t ? ";" : "", h->ms);
+        if (s->of == HL_TITLE) n += snprintf(line + n, size - (size_t)n, "#%u queue %u piece %u (%u segments, %llu words)", s->number, s->queue, s->piece, s->segments, s->words);
+        else n += snprintf(line + n, size - (size_t)n, "%s", s->of == HL_PRESENT ? "present" : "ours");
+        n += snprintf(line + n, size - (size_t)n, " (");
+        n += hl_parts(line + n, size - (size_t)n, h->part);
+        n += snprintf(line + n, size - (size_t)n, ")");
+        if (s->began > 0)
+            n += snprintf(line + n, size - (size_t)n, " thread %u wrote %.1f ms, on a processor %.1f, closed %.1f before the call", s->thread,
+                          (s->closed - s->began) * 1e3, s->cpu * 1e3, (s->sent - s->closed) * 1e3);
+        if (h->held > 0) n += snprintf(line + n, size - (size_t)n, ", held %.1f", h->held);
+        if (s->cut) n += snprintf(line + n, size - (size_t)n, ", its first pass goes on with the one before the cut");
+    }
+    snprintf(line + n, size - (size_t)n, "\n");
+    memset(hl_row, 0, sizeof hl_row); memset(hl_piece, 0, sizeof hl_piece); memset(hl_thread, 0, sizeof hl_thread); memset(hl_long, 0, sizeof hl_long);
+    memset(hl_piece_words, 0, sizeof hl_piece_words); memset(hl_piece_segments, 0, sizeof hl_piece_segments);
+    hl_held_n = 0; hl_held_ms = 0; hl_cut_n = 0; hl_cut_ms = 0; hl_said = now;
+}
+// Notes a pause from `from` to `to`; whether `line` was written. Under hl_lock.
+static int hl_hole(double from, double to, const struct hl_sent *s, double committed, char *line)
+{
+    const struct hl_hole h = hl_split(from, to, s, committed);
+    hl_add(&hl_row[s->of == HL_PRESENT ? 0 : s->of == HL_OWN ? HL_ROWS - 1 : s->number < HL_NUMBERS ? s->number : HL_NUMBERS], &h);
+    if (s->of == HL_TITLE) {
+        const int later = s->piece > 0;
+        hl_add(&hl_piece[later], &h);
+        if (s->cut) { hl_cut_n++; hl_cut_ms += h.ms; }
+        hl_piece_words[later] += s->words; hl_piece_segments[later] += s->segments;
+    }
+    if (h.held > 0) { hl_held_n++; hl_held_ms += h.held; }
+    if (s->began > 0) {
+        for (int k = 0; k < HL_THREADS; k++) {
+            if (hl_thread[k].n && hl_thread[k].id != s->thread) continue;
+            hl_thread[k].id = s->thread; hl_thread[k].n++; hl_thread[k].ms += h.ms;
+            hl_thread[k].writing += h.part[HL_WRITING]; hl_thread[k].core += h.core;
+            break;
+        }
+    }
+    int t = HL_LONGEST;
+    while (t > 0 && h.ms > hl_long[t - 1].ms) t--;
+    if (t < HL_LONGEST) { memmove(hl_long + t + 1, hl_long + t, sizeof *hl_long * (size_t)(HL_LONGEST - 1 - t)); hl_long[t] = h; }
+    if (hl_said <= 0) hl_said = to;
+    if (to - hl_said < 5.0) return 0;
+    hl_say(line, to);
+    return 1;
+}
+static void hl_note(id<MTLCommandBuffer> done, const struct hl_sent *s, double committed)
+{
+    if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
+    static char line[HL_TEXT];
+    os_unfair_lock_lock(&hl_lock);
+    const double gap = hl_last_end > 0 ? done.GPUStartTime - hl_last_end : 0;
+    char *said = gap > 0.001 && gap < 1.0 && hl_hole(hl_last_end, done.GPUStartTime, s, committed, line) ? strdup(line) : NULL;
+    if (done.GPUEndTime > hl_last_end) hl_last_end = done.GPUEndTime;
+    os_unfair_lock_unlock(&hl_lock);
+    if (said) { fputs(said, stderr); free(said); }
 }
 // Barriers the title asked for inside compute encoders: sent / left out (VICTORY_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
@@ -3809,6 +3999,10 @@ static NTSTATUS present(void *p)
             if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 atomic_fetch_add(&present_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (rs_on()) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
+            if (hl_on()) {
+                const struct hl_sent hl = {.of = HL_PRESENT, .encoded = present_at, .shown = present_shown};
+                hl_note(done, &hl, present_committed);
+            }
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
                 note_revoked(done);
@@ -9224,8 +9418,8 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 // `prepared_ago`, `queued_ago`: how many ns before this call the title's submission it is of began (its call to us), and
-// was handed to the thread that calls this; 0: not known (`gap_note`).
-struct submit_args { u64 stream, words, ok, serial, bad, prepared_ago, queued_ago; };
+// was handed to the thread that calls this; 0: not known (`gap_note`). `hole`: VICTORY_HOLE_LISTS (`hl_of`).
+struct submit_args { u64 stream, words, ok, serial, bad, prepared_ago, queued_ago, hole[8]; };
 static id<MTLCounterSet> gt_set;
 // VICTORY_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute, render and blit encoder, summed per kind and printed every 5 s with the
@@ -10849,6 +11043,9 @@ static NTSTATUS submit(void *p)
     const double sent_encoded = tl_now();
     const double sent_queued = a->queued_ago ? sent_encoded - (double)a->queued_ago * 1e-9 : 0;
     const double sent_prepared = a->prepared_ago ? sent_encoded - (double)a->prepared_ago * 1e-9 : 0;
+    // (VICTORY_HOLE_LISTS=1; one load without it. `hl_passes`: whether a pass was begun in this command buffer.)
+    int hl_passes = 0;
+    struct hl_sent sent_hl = hl_on() ? hl_of(a->hole, sent_encoded, sent_queued, a->words) : (struct hl_sent){0};
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -11885,6 +12082,7 @@ static NTSTATUS submit(void *p)
                     memcpy(bpx_prev, o, sizeof bpx_prev); bpx_have = 1;
                     bpx_between = 0; bpx_open = 1;
                 }
+                if (!hl_passes++ && bpx_cont && sent_hl.of == HL_TITLE && sent_hl.piece) sent_hl.cut = 1;
                 if (len != 53) { ok = 0; break; }
                 // VICTORY_METAL_MERGE_PASSES: the pass continues the open one (`mp_continues` at its K_END_PASS):
                 // the encoder stays. Nothing below opens a compute encoder for such a pass (it has no indirect
@@ -13369,6 +13567,10 @@ static NTSTATUS submit(void *p)
         int gt_count = gt_n, gt_missed = gt_untimed;
         double tl_commit = tl_on() ? tl_now() : 0;
         const double sent_committed = tl_now();
+        if (sent_hl.of == HL_TITLE) {
+            atomic_fetch_add(&hl_sent_n[sent_hl.piece > 0], 1);
+            if (sent_hl.cut) atomic_fetch_add(&hl_sent_n[2], 1);
+        }
         const u64 sm_of = sm_commit(0, 0);
         unsigned tl_nec = 0, tl_nd = 0, tl_ner = 0, tl_ndraw = 0;
         for (int q = 0; tl_commit > 0 && gt_copy && q < gt_count; q++) {
@@ -13488,6 +13690,7 @@ static NTSTATUS submit(void *p)
                 os_unfair_lock_unlock(&tl_lock);
             }
             if (rs_on()) gap_note(done, sent_prepared, sent_queued, sent_encoded, 0, sent_committed, cp_of);
+            if (hl_on()) hl_note(done, &sent_hl, sent_committed);
             sm_done(sm_of, 0, done);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);

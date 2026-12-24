@@ -13,6 +13,7 @@ pub(crate) mod discards;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod frame_thread;
+pub(crate) mod hole_lists;
 pub(crate) mod lazy_sections;
 pub(crate) mod ledger;
 pub(crate) mod memory;
@@ -627,6 +628,10 @@ impl Metal {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         let ago = |at: Option<std::time::Instant>| at.map_or(0, |at| (at.elapsed().as_nanos() as u64).max(1));
         (a.prepared_ago, a.queued_ago) = (ago(since.prepared), ago(since.queued));
+        // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it).
+        if let Some(sent) = &since.sent {
+            a.hole = sent.words(std::time::Instant::now());
+        }
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };

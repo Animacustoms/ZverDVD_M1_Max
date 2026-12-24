@@ -197,9 +197,28 @@ pub(crate) struct Segment {
     pub(crate) journal: Vec<crate::metal::barrier_journal::Event>,
     pub(crate) call: std::sync::atomic::AtomicU64,
     pub(crate) queue: std::sync::atomic::AtomicUsize,
+    /// mac (`VICTORY_HOLE_LISTS=1`, log only; empty without it): how its
+    /// list was written (with the list's last segment), and the call that
+    /// submitted it last.
+    written: Option<crate::metal::hole_lists::Written>,
+    sent_by: std::sync::Mutex<Option<Arc<crate::metal::hole_lists::Call>>>,
 }
 
 impl Segment {
+    /// `VICTORY_HOLE_LISTS=1`: [`Segment::written`]'s field.
+    pub(crate) fn written(&self) -> Option<crate::metal::hole_lists::Written> {
+        self.written
+    }
+
+    /// `VICTORY_HOLE_LISTS=1`: the call that submitted it last.
+    pub(crate) fn sent_by(&self) -> Option<Arc<crate::metal::hole_lists::Call>> {
+        self.sent_by.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn send_by(&self, call: &Arc<crate::metal::hole_lists::Call>) {
+        *self.sent_by.lock().unwrap_or_else(|e| e.into_inner()) = Some(call.clone());
+    }
+
     /// Expands any recorded rectangle-list input-layout vertex buffers and fills
     /// any unwrapped buffer-to-texture staging uploads from live title memory
     /// before submission.
@@ -467,6 +486,9 @@ pub(crate) struct Recording {
     /// mac (`VICTORY_METAL_CORE_WAIT=1`): the thread's processor time (ns)
     /// at the Reset, for its processor time inside the list at its Close.
     reset_cpu: Option<u64>,
+    /// mac (`VICTORY_HOLE_LISTS=1`): the list's Reset, by the clock and in
+    /// its thread's processor time.
+    began: Option<crate::metal::hole_lists::Began>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -3159,6 +3181,13 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
             r.chain_places.list_closed();
         }
         r.close_with(uploads);
+        // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it): the list is written now, and its last
+        // segment, which nothing else holds yet, says how.
+        if let Some(began) = r.began.take()
+            && let Some(last) = r.done.last_mut().and_then(Arc::get_mut)
+        {
+            last.written = Some(began.closed());
+        }
     });
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time inside the list.
     if let Some(at_reset) = reset_cpu {
@@ -3199,6 +3228,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     crate::title_recording();
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
     let reset_cpu = crate::metal::frame_thread::recording_processor();
+    // mac (`VICTORY_HOLE_LISTS=1`, log only): and for the GPU's pauses.
+    let began = crate::metal::hole_lists::began();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         // mac (`VICTORY_ARGS_LEAN`): and the lean calls' buffers.
@@ -3207,7 +3238,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let stage_args = std::mem::take(&mut r.stage_args);
         // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
         let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, lean_values, lean_places, plan_changed, ..Recording::new_list() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, began, lean_values, lean_places, plan_changed, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).

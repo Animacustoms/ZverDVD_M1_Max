@@ -48,6 +48,9 @@ struct Owed {
 pub(crate) struct Since {
     pub(crate) prepared: Option<std::time::Instant>,
     pub(crate) queued: Option<std::time::Instant>,
+    /// mac (`VICTORY_HOLE_LISTS=1`, else `None`): the call and the list
+    /// behind it.
+    pub(crate) sent: Option<super::hole_lists::Sent>,
 }
 
 thread_local! {
@@ -401,6 +404,8 @@ pub(crate) fn present(
     }
     // mac: the title's barrier groups by class (log only, `VICTORY_METAL_BARRIER_RUNS=1`).
     crate::barrier_classes::presented();
+    // mac (`VICTORY_HOLE_LISTS=1`, log only): the frame's calls are counted anew.
+    super::hole_lists::presented();
     // mac (`VICTORY_METAL_AB=bias2`): the sampler slots of the second bias follow the half.
     crate::descriptor::sampler_bias_turned();
     // mac: where the samplers with a second LOD bias are (log only).
@@ -575,7 +580,8 @@ fn pump(s: &mut State) {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    // (`piece`: which of the pieces that go at once, for `super::hole_lists` alone.)
+    let submit_chunk = |piece: u32, items: Vec<(Arc<Segment>, bool)>| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -707,7 +713,14 @@ fn pump(s: &mut State) {
         if super::queue_stats::on() {
             super::queue_stats::command_buffer();
         }
-        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()) };
+        // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it).
+        let sent = if super::hole_lists::on() {
+            let calls: Vec<_> = o.segments.iter().filter_map(|s| s.sent_by()).collect();
+            super::hole_lists::sent(piece, calls.iter())
+        } else {
+            None
+        };
+        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()), sent };
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -722,11 +735,13 @@ fn pump(s: &mut State) {
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
+        let mut piece = 0u32;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(piece, std::mem::take(&mut chunk));
+                piece += 1;
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -738,7 +753,7 @@ fn pump(s: &mut State) {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(piece, chunk);
         }
     };
     let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
@@ -889,6 +904,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             segment.queue.store(queue as usize, Ordering::Relaxed);
         }
     }
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): this call and the last of its lists, for the
+    // GPU's pauses; it is this thread's call until the pump below has run.
+    let _in_call = super::hole_lists::on().then(|| {
+        let began = EXECUTING.get().unwrap_or_else(std::time::Instant::now);
+        let (call, inside) = super::hole_lists::call(crate::queue::kind(queue as usize), began, segments.iter().filter_map(|s| s.written()));
+        segments.iter().for_each(|s| s.send_by(&call));
+        inside
+    });
     let mut s = state();
     for segment in segments {
         let waits = segment.waits.clone();
