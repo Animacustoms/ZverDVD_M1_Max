@@ -9464,6 +9464,25 @@ mod tests {
         assert!(gone(Mode::Sweep(1)) >= ids.len());
         let waiting = tests_state(wrap_id, id).1.len();
         assert!(ids.iter().all(|id| tests_state(wrap_id, *id).1.contains(id)));
+        // (Not before the next sweep has looked for them once more; one that a slot names then stays, and is told of.)
+        typed_sweep::bury_some(1000);
+        assert_eq!(tests_state(wrap_id, id).1.len(), waiting, "{name}: buried with no second look");
+        // SAFETY: inside the heap's entries; no other thread writes them.
+        unsafe { write_entry(h.entries.add(6), Entry { gpu: 0, view: ids[0], metadata: 0 }) };
+        let told = sweep(Mode::Sweep(1), Some(wrap_id));
+        assert_eq!((told.gone, told.still, told.kept), (0, 1, 1), "{name}: a slot that names one is not told of");
+        typed_sweep::bury_some(1000);
+        assert_eq!(tests_state(wrap_id, id).1, vec![ids[0]], "{name}: buried though a slot names it, or the others not");
+        clear(6);
+        for k in 0..4 {
+            rig.record(4, rig.data + 0x3000 + 0x100 * k, false, RGBA32_FLOAT, 4, 32);
+            make(4);
+        }
+        clear(4);
+        assert_eq!(gone(Mode::Sweep(1)), 4);
+        assert_eq!(gone(Mode::Sweep(1)), 0);
+        let waiting = tests_state(wrap_id, id).1.len();
+        assert_eq!(waiting, 5);
         typed_sweep::bury_some(2);
         assert_eq!(tests_state(wrap_id, id).1.len(), waiting - 2);
         typed_sweep::bury_some(1000);
@@ -9530,6 +9549,266 @@ mod tests {
         }
     }
 
+    /// Reads typed views through a heap's slots on the GPU (typed-test.hlsl).
+    #[cfg(victory_dxc_metal)]
+    struct TexelReader {
+        pipeline: crate::metal::ComputePipeline,
+        data: u64,
+        uav: u64,
+        out: u64,
+        slots: u32,
+    }
+
+    #[cfg(victory_dxc_metal)]
+    impl TexelReader {
+        /// For views of `data`; slots `slots` and the next of `heap` are the shader's own. None (said) without the
+        /// shader converter.
+        fn new(name: &str, data: u64, heap: &MetalHeap, slots: u32) -> Option<Self> {
+            use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+            let layout = RootLayout {
+                params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+                samplers: Vec::new(),
+                flags: RootLayout::flags_for(true),
+            };
+            let container = with_root_signature(TYPED, &layout.serialize()).expect("container");
+            let m = crate::metal::metal()?;
+            let pipeline = match m.compute_pipeline(&container) {
+                Ok(p) => p,
+                Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return None;
+                }
+                Err(e) => panic!("pipeline: {e}"),
+            };
+            // SAFETY: fresh allocations of ours.
+            let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let (uav, out) = (alloc(), alloc());
+            for at in [uav, out] {
+                crate::metal::memory::wrap(at as usize, 1 << 16);
+            }
+            for at in [data, uav, out] {
+                pages::name_buffer(at, 1 << 16);
+            }
+            let mut uav_desc = [0u32; 10];
+            (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
+            heap.set(slots, buffer_view(uav, 1 << 16, Some(&uav_desc), true, &mut SlotMeta::default()), false, None);
+            heap.set(slots + 1, buffer(out, 1 << 16, &mut SlotMeta::default()), false, None);
+            Some(Self { pipeline, data, uav, out, slots })
+        }
+
+        /// The first 16 texels, four floats each, of the view slot `slot` names.
+        fn read(&self, heap: &MetalHeap, slot: u32) -> &[f32] {
+            let m = crate::metal::metal().expect("asked");
+            let arguments: Vec<u8> = [slot, self.slots, self.slots + 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            // SAFETY: the output's first words; no work of ours is at the GPU.
+            unsafe { std::ptr::write_bytes(self.out as *mut u8, 0xff, 256) };
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(self.pipeline.handle, self.pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            // SAFETY: the same words; the GPU is done.
+            unsafe { std::slice::from_raw_parts(self.out as *const f32, 64) }
+        }
+
+        fn end(self) {
+            for at in [self.data, self.uav, self.out] {
+                pages::buffer_released(at, 1 << 16);
+            }
+            for at in [self.uav, self.out] {
+                crate::metal::memory::unwrap(at as usize, 0);
+                // SAFETY: ours, no longer used.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+            crate::metal::metal().expect("asked").release(self.pipeline.handle);
+        }
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP=1`), with real releases: six threads
+    /// write their slots again and again from 1,900 records, while on this
+    /// one a sweep, burials of 64 and the releases go round. Eight slots of
+    /// each thread are written once and stay. All the time each slot names a
+    /// view of the table, that of the record it was written from; what is
+    /// buried is named by no slot and is not in the table. At the end: as many
+    /// buried as went, in the table what the slots name and no more, and the
+    /// GPU reads through every slot the bytes of its own record.
+    #[test]
+    fn typed_views_are_released_beside_threads_that_write_slots() {
+        use std::collections::{HashMap, HashSet};
+        use typed_sweep::{Mode, sweep, tests_ready, tests_table};
+        let name = "typed_views_are_released_beside_threads_that_write_slots";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        const THREADS: u32 = 6;
+        const SLOTS: u32 = 32;
+        const STEADY: u32 = 8;
+        const RECORDS: u64 = 1900;
+        const RGBA8: u32 = 28;
+        // Texel i: bytes (i, i / 256, 7, 255). Record k: 64 texels from 4k on.
+        for i in 0..8192u64 {
+            // SAFETY: inside `data`'s first half.
+            unsafe { ((rig.data + i * 4) as *mut [u8; 4]).write([i as u8, (i >> 8) as u8, 7, 255]) };
+        }
+        let start = crate::metal::memory::translate(rig.data, 1).expect("wrapped").offset;
+        for k in 0..RECORDS {
+            rig.record(k, rig.data, false, RGBA8, 4 * k as u32, 64);
+        }
+        // (Each thread's slots are of a stripe of their own, 256 slots each; the last 256 are the shader's.)
+        let heap = MetalHeap::new(false, 256 * (THREADS + 1)).expect("a view heap");
+        // What each of `slots` was written from against the table; `said` tells when.
+        let look = |slots: &HashMap<u32, u64>, said: &str| {
+            let table: HashMap<u64, usize> = tests_table(wrap_id).into_iter().map(|(id, key, _)| (id, key.1 as usize)).collect();
+            for (slot, record) in slots {
+                let id = heap.entry_at(*slot).view;
+                assert_eq!(table.get(&id).copied(), Some(start as usize + 16 * *record as usize), "{name}: {said}: slot {slot}, record {record}");
+            }
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut gone, mut buried, mut released, mut most) = (0usize, 0usize, 0usize, 0usize);
+        let mut beside = 0;
+        let began = std::time::Instant::now();
+        // One sweep, then up to `frames` frames' burials, each released at once: no work at the GPU reads them.
+        let mut round = |frames: usize| {
+            let told = sweep(Mode::Sweep(1), Some(wrap_id));
+            assert_eq!(told.still, 0, "{name}: slots name views that left the table");
+            (gone, most) = (gone + told.gone, most.max(told.views));
+            for _ in 0..frames {
+                let before = tests_ready(wrap_id);
+                typed_sweep::bury_some(64);
+                let after: HashSet<u64> = tests_ready(wrap_id).into_iter().map(|(_, id)| id).collect();
+                let went: Vec<_> = before.into_iter().filter(|(_, id)| !after.contains(id)).collect();
+                let handles: HashSet<_> = went.iter().map(|(view, _)| *view).collect();
+                assert!(tests_table(wrap_id).iter().all(|(_, _, view)| !handles.contains(view)), "{name}: buried and in the table");
+                let named: HashSet<u64> = (0..256 * THREADS).map(|slot| heap.entry_at(slot).view).collect();
+                assert!(went.iter().all(|(_, id)| !named.contains(id)), "{name}: buried and named by a slot");
+                buried += went.len();
+                released += crate::metal::memory::tests_release_buried(&handles);
+            }
+            told.gone
+        };
+        let written: HashMap<u32, u64> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (heap, done, look, records) = (&heap, &done, &look, rig.records);
+                    scope.spawn(move || {
+                        let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ (u64::from(t) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        let write = |slots: &[(u32, u64)]| {
+                            let mut changed: Vec<(u32, u64)> = slots.iter().map(|(slot, k)| (*slot, records + k * 16)).collect();
+                            // (None put off, whatever the process's switch says: each is written here.)
+                            heap.sync_indices_with(&mut changed, false);
+                        };
+                        let steady: Vec<(u32, u64)> = (0..STEADY).map(|s| (256 * t + SLOTS + s, u64::from(40 * t + s))).collect();
+                        write(&steady);
+                        let mut written: HashMap<u32, u64> = steady.into_iter().collect();
+                        while !done.load(Ordering::Acquire) {
+                            let slots: Vec<(u32, u64)> = (0..SLOTS)
+                                .map(|s| {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    (256 * t + s, seed % RECORDS)
+                                })
+                                .collect();
+                            write(&slots);
+                            written.extend(slots);
+                            look(&written, "beside the sweeps");
+                        }
+                        written
+                    })
+                })
+                .collect();
+            // (A thread that fails leaves the rest to end: it is told at the join.)
+            for n in 0..120 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                round(if n % 3 == 0 { 0 } else { 40 });
+                beside = n + 1;
+                if began.elapsed() > std::time::Duration::from_secs(20) || threads.iter().any(|t| t.is_finished()) {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Release);
+            threads.into_iter().flat_map(|t| t.join().expect("a thread that writes slots")).collect()
+        });
+        // The threads are done: all that no slot names goes, is looked for once more and buried.
+        let ended = std::time::Instant::now();
+        while round(64) != 0 || !typed_sweep::tests_state(wrap_id, 0).1.is_empty() {
+            assert!(ended.elapsed() < std::time::Duration::from_secs(20), "{name}: views wait still");
+        }
+        look(&written, "at the end");
+        let named: HashSet<u64> = written.keys().map(|slot| heap.entry_at(*slot).view).collect();
+        let there: HashSet<u64> = tests_table(wrap_id).into_iter().map(|(id, _, _)| id).collect();
+        assert!(named == there, "{name}: {} views are named, {} are in the table", named.len(), there.len());
+        assert!(gone > 1000, "{name}: only {gone} went in {beside} sweeps: that tells little");
+        assert_eq!(buried, gone, "{name}: buried another number than went");
+        assert!(released <= buried);
+        println!("{name}: {gone} views went in {beside} sweeps beside the threads and after them, {buried} buried, {released} released here; {most} in the table at the most, {} at the end", there.len());
+        #[cfg(victory_dxc_metal)]
+        if let Some(reader) = TexelReader::new(name, rig.data, &heap, 256 * THREADS) {
+            let errors = crate::metal::metal().expect("asked").errors();
+            for (slot, record) in &written {
+                let floats = reader.read(&heap, *slot);
+                for k in 0..16 {
+                    let i = 4 * *record as usize + k;
+                    let want = [(i & 255) as f32 / 255.0, (i >> 8) as f32 / 255.0, 7.0 / 255.0, 1.0];
+                    for (j, w) in want.iter().enumerate() {
+                        assert!((floats[k * 4 + j] - w).abs() < 1e-3, "{name}: slot {slot}, record {record}, texel {k}, channel {j}: {} for {w}", floats[k * 4 + j]);
+                    }
+                }
+            }
+            assert_eq!(crate::metal::metal().expect("asked").errors(), errors);
+            println!("{name}: the GPU read its own record's bytes through each of {} slots", written.len());
+            drop(heap);
+            reader.end();
+        }
+    }
+
+    /// mac: with `VICTORY_TYPED_VIEW_SWEEP=<frames>` on for the process, and
+    /// then alone: the sweeps the switch itself begins, by the frame's own
+    /// call, over every wrap there is, so the other tests' too. Slots are
+    /// written frame after frame; each names a view that is there, and in the
+    /// end those that no slot names have gone and been buried.
+    #[test]
+    fn typed_views_go_frame_by_frame_with_the_switch_on() {
+        let name = "typed_views_go_frame_by_frame_with_the_switch_on";
+        let typed_sweep::Mode::Sweep(every) = typed_sweep::mode() else {
+            println!("SKIPPED {name}: VICTORY_TYPED_VIEW_SWEEP is no number of frames for the process");
+            return;
+        };
+        let Some(rig) = TypedRig::new(name) else { return };
+        let wrap_id = crate::metal::memory::translate(rig.data, 1).expect("wrapped").wrap_id;
+        const RECORDS: u64 = 1000;
+        for k in 0..RECORDS {
+            rig.record(k, rig.data, false, 28, 4 * k as u32, 64);
+        }
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        // (A slot never written names a stand-in.)
+        heap.sync_ranges(&[(0, 8)], rig.records, 16);
+        let there = |said: &str| {
+            let table: std::collections::HashSet<u64> = typed_sweep::tests_table(wrap_id).into_iter().map(|(id, _, _)| id).collect();
+            let named: std::collections::HashSet<u64> = (0..8).map(|slot| heap.entry_at(slot).view).collect();
+            assert!(named.is_subset(&table), "{name}: {said}: a slot names a view that is not there");
+            (named.len(), table.len())
+        };
+        let mut frame = 0;
+        let mut a_frame = || {
+            frame += every;
+            typed_sweep::tick(frame);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        for k in 0..2 * RECORDS {
+            heap.sync_indices_with(&mut vec![((k % 8) as u32, rig.records + k % RECORDS * 16)], false);
+            a_frame();
+            there("beside the sweeps");
+        }
+        let began = std::time::Instant::now();
+        loop {
+            let (named, table) = there("at the end");
+            if named == table && typed_sweep::tests_state(wrap_id, 0).1.is_empty() {
+                break;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "{name}: {named} views are named, {table} are in the table");
+            a_frame();
+        }
+    }
+
     /// mac (`VICTORY_TYPED_VIEW_SWEEP`), on the GPU: typed-test.hlsl reads
     /// through slot 1, made in turn from the records of two places; after each
     /// run the slot is cleared, a sweep lets the view go and it is released,
@@ -9538,33 +9817,9 @@ mod tests {
     #[cfg(victory_dxc_metal)]
     #[test]
     fn views_made_after_a_sweep_read_their_own_bytes_under_numbers_used_before() {
-        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         let name = "views_made_after_a_sweep_read_their_own_bytes_under_numbers_used_before";
         let Some((rig, wrap_id)) = sweep_rig(name) else { return };
         let m = crate::metal::metal().expect("the rig asked");
-        let layout = RootLayout {
-            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
-            samplers: Vec::new(),
-            flags: RootLayout::flags_for(true),
-        };
-        let container = with_root_signature(TYPED, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
-            Ok(p) => p,
-            Err(e) if e.contains("VICTORY_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
-                return;
-            }
-            Err(e) => panic!("pipeline: {e}"),
-        };
-        // SAFETY: fresh allocations of ours.
-        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        let (uav, out) = (alloc(), alloc());
-        for at in [uav, out] {
-            crate::metal::memory::wrap(at as usize, 1 << 16);
-        }
-        for at in [rig.data, uav, out] {
-            pages::name_buffer(at, 1 << 16);
-        }
         // Texel k of place p: bytes (k, p + 1, 7, 255), from element 16 of the place on.
         let place = |p: u64| rig.data + 0x1000 * (p + 1);
         for (p, k) in (0..2u64).flat_map(|p| (0..64u64).map(move |k| (p, k))) {
@@ -9572,11 +9827,7 @@ mod tests {
             unsafe { ((place(p) + (16 + k) * 4) as *mut [u8; 4]).write([k as u8, p as u8 + 1, 7, 255]) };
         }
         let heap = MetalHeap::new(false, 8).expect("a view heap");
-        let mut uav_desc = [0u32; 10];
-        (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
-        heap.set(2, buffer_view(uav, 1 << 16, Some(&uav_desc), true, &mut SlotMeta::default()), false, None);
-        heap.set(3, buffer(out, 1 << 16, &mut SlotMeta::default()), false, None);
-        let arguments: Vec<u8> = [1u32, 2, 3, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let Some(reader) = TexelReader::new(name, rig.data, &heap, 2) else { return };
         let errors = m.errors();
         let mut numbers = std::collections::HashSet::new();
         let mut twice = 0;
@@ -9587,12 +9838,7 @@ mod tests {
             let id = heap.entry_at(1).view;
             assert!(typed_sweep::tests_state(wrap_id, id).0, "{name}: run {run}: the slot names a view that is not there");
             twice += usize::from(!numbers.insert(id));
-            let mut s = crate::metal::Stream::default();
-            s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
-            let serial = m.submit(&mut s).expect("submit");
-            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
-            // SAFETY: the output's first words; the GPU is done.
-            let floats = unsafe { std::slice::from_raw_parts(out as *const f32, 64) };
+            let floats = reader.read(&heap, 1);
             for k in 0..16 {
                 let want = [k as f32 / 255.0, (p + 1) as f32 / 255.0, 7.0 / 255.0, 1.0];
                 for (j, w) in want.iter().enumerate() {
@@ -9615,15 +9861,7 @@ mod tests {
             println!("{name}: a number came again {twice} times in 60 runs");
         }
         drop(heap);
-        for at in [rig.data, uav, out] {
-            pages::buffer_released(at, 1 << 16);
-        }
-        for at in [uav, out] {
-            crate::metal::memory::unwrap(at as usize, 0);
-            // SAFETY: ours, no longer used.
-            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
-        }
-        m.release(pipeline.handle);
+        reader.end();
     }
 
     #[test]

@@ -2580,6 +2580,22 @@ enum Gone {
     Memory(usize),
 }
 
+/// Tests: releases those of `handles` that are buried and not released yet: how many.
+#[cfg(test)]
+pub(crate) fn tests_release_buried(handles: &std::collections::HashSet<super::Handle>) -> usize {
+    let mut found = Vec::new();
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, item)| match item {
+        Gone::Object(h) if handles.contains(h) => {
+            found.push(*h);
+            false
+        }
+        _ => true,
+    });
+    let m = super::metal().expect("they were made by it");
+    found.iter().for_each(|h| m.release(*h));
+    found.len()
+}
+
 /// Frames a gone object waits before its release.
 const GRAVE_FRAMES: u64 = 4;
 

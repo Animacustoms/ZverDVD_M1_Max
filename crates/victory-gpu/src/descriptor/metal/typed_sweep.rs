@@ -38,11 +38,16 @@
 //! is read before the lookup and compared at the keeping
 //! ([`super::made::put_since`]).
 //!
-//! Work the GPU still has reads a slot as it was: what leaves the table is
-//! buried ([`crate::metal::memory::bury_view`]), and released when the frames
-//! up to four after that are done. At most [`BURIED_A_FRAME`] are buried a
-//! frame, since they are released on the frame's own thread; the rest waits
-//! in [`LEFT`]. If the wrap goes meanwhile, its views go with it from there.
+//! What leaves the table waits aside ([`LEFT`]) until the next sweep, whose
+//! step 4 looks for it too: a view some slot names after all stays there and
+//! is told of (a fault of ours, in the log and not on the screen); of the
+//! others at most [`BURIED_A_FRAME`] a frame are buried
+//! ([`crate::metal::memory::bury_view`]), since they are released on the
+//! frame's own thread, when the frames up to four after that are done: work
+//! the GPU still has reads a slot as it was. (Not seen: a slot written with
+//! such a view after step 4 passed it, or written with it and again with
+//! another between two sweeps. `hold` sees the second.) If the wrap goes
+//! meanwhile, its views go with it from [`LEFT`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -151,14 +156,20 @@ impl TypedBuffer {
     }
 }
 
-/// What left the table and is not buried yet, by wrap.
+/// Views by wrap.
+type ByWrap = HashMap<u64, Vec<(Handle, u64)>, crate::fast_keys::Keys>;
+
+/// What left the table and is not buried yet.
 struct Left {
-    by_wrap: Option<HashMap<u64, Vec<(Handle, u64)>, crate::fast_keys::Keys>>,
-    /// `hold`: their numbers.
+    /// Until the next sweep has looked for them.
+    aside: Option<ByWrap>,
+    /// To be buried: that sweep found no slot that names one.
+    ready: Option<ByWrap>,
+    /// `hold`: the numbers of those in `aside`.
     ids: Option<HashSet<u64, crate::fast_keys::Keys>>,
 }
 
-static LEFT: Mutex<Left> = Mutex::new(Left { by_wrap: None, ids: None });
+static LEFT: Mutex<Left> = Mutex::new(Left { aside: None, ready: None, ids: None });
 /// How many are in [`LEFT`] (looked at without its lock).
 static LEFT_N: AtomicUsize = AtomicUsize::new(0);
 /// Slots written with a view that was kept aside (`hold`), and views gone, since the start.
@@ -174,7 +185,11 @@ pub(super) fn wrap_gone(wrap_id: u64, views: &mut Vec<Handle>) {
         return;
     }
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(gone) = left.by_wrap.as_mut().and_then(|m| m.remove(&wrap_id)) else { return };
+    let left = &mut *left;
+    let mut gone = Vec::new();
+    for by_wrap in [&mut left.aside, &mut left.ready].into_iter().flatten() {
+        gone.extend(by_wrap.remove(&wrap_id).unwrap_or_default());
+    }
     LEFT_N.fetch_sub(gone.len(), Ordering::AcqRel);
     if let Some(ids) = &mut left.ids {
         for (_, id) in &gone {
@@ -186,8 +201,11 @@ pub(super) fn wrap_gone(wrap_id: u64, views: &mut Vec<Handle>) {
 
 /// Whether wrap `wrap_id` has views in [`LEFT`].
 pub(super) fn has_views(wrap_id: u64) -> bool {
-    LEFT_N.load(Ordering::Acquire) != 0
-        && LEFT.lock().unwrap_or_else(|e| e.into_inner()).by_wrap.as_ref().is_some_and(|m| m.contains_key(&wrap_id))
+    if LEFT_N.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    [&left.aside, &left.ready].into_iter().flatten().any(|m| m.contains_key(&wrap_id))
 }
 
 /// `hold`: a slot is being written with view `id`, under its stripe's lock.
@@ -250,6 +268,14 @@ pub(crate) fn tick(frame: u64) {
         if mode == Mode::Count || told.gone != 0 || told.still != 0 {
             tracing::info!("{}", told.line(mode));
         }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if told.still != 0 && mode != Mode::Hold && SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!(
+                "VICTORY_TYPED_VIEW_SWEEP: {} slots name {} typed views that left the table: they are not released (a fault; 0 turns the sweep off)",
+                told.still,
+                told.kept
+            );
+        }
         SWEEPING.store(false, Ordering::Release);
     });
     if spawned.is_err() {
@@ -257,13 +283,13 @@ pub(crate) fn tick(frame: u64) {
     }
 }
 
-/// Buries up to `most` of what left the table.
+/// Buries up to `most` of what a sweep found no slot for once more.
 pub(super) fn bury_some(most: usize) {
     if LEFT_N.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(by_wrap) = left.by_wrap.as_mut() else { return };
+    let Some(by_wrap) = left.ready.as_mut() else { return };
     let mut buried = 0;
     while buried < most {
         let Some(&wrap_id) = by_wrap.keys().next() else { break };
@@ -290,8 +316,11 @@ pub(super) struct Told {
     slots: usize,
     heaps: usize,
     ms: f64,
-    /// `hold`: slots, and writes the GPU is yet to make to them, that name a view an earlier sweep kept aside.
+    /// Slots, and writes the GPU is yet to make to them, that name a view an earlier sweep put aside: none, or
+    /// the sweep has a fault.
     pub(super) still: usize,
+    /// Those views: they are not released.
+    pub(super) kept: usize,
     /// The longest hold of a shard's lock alone, and shared.
     hold_ms: f64,
     shared_ms: f64,
@@ -307,24 +336,27 @@ impl Told {
         };
         let mut line = format!(
             "typed views (VICTORY_TYPED_VIEW_SWEEP): {} in the table (about {:.1} MiB in macOS's malloc), {} named by no slot, {} {what} \
-             (about {:.1} MiB); {} slots of {} heaps read in {:.1} ms on a thread of its own, a table's lock held {:.2} ms at the longest \
-             (shared {:.2})",
+             (about {:.1} MiB), {} stay; all of it took {:.1} ms on a thread of its own ({} slots of {} heaps), a table's lock held {:.2} ms \
+             at the longest (shared {:.2})",
             self.views,
             mib(self.views),
             self.unnamed,
             self.gone,
             mib(self.gone),
+            self.views - if mode == Mode::Count { 0 } else { self.gone },
+            self.ms,
             self.slots,
             self.heaps,
-            self.ms,
             self.hold_ms,
             self.shared_ms,
         );
         if mode != Mode::Count {
             line += &format!("; since the start {} {what}, {} wait", GONE.load(Ordering::Relaxed), LEFT_N.load(Ordering::Relaxed));
         }
-        if mode == Mode::Hold {
-            line += &format!(", {} slots took one of them, {} name one now (0 and 0 expected)", MET.load(Ordering::Relaxed), self.still);
+        match mode {
+            Mode::Hold => line += &format!(", {} slots took one of them, {} name one now (0 and 0 expected)", MET.load(Ordering::Relaxed), self.still),
+            Mode::Sweep(_) => line += &format!(", {} of them named by a slot again and not released (0 expected)", self.kept),
+            _ => {}
         }
         line
     }
@@ -367,10 +399,13 @@ pub(super) fn sweep(mode: Mode, only: Option<u64>) -> Told {
         longest_shared = longest_shared.max(held.elapsed());
     }
     let mut unnamed: HashSet<u64, crate::fast_keys::Keys> = numbers.into_iter().collect();
-    // `hold`: what earlier sweeps kept aside. A slot written just before its view was put there is told of by no
-    // `slot_takes`; it is found here, by the next sweep.
-    let aside: HashSet<u64, crate::fast_keys::Keys> =
-        if mode == Mode::Hold { LEFT.lock().unwrap_or_else(|e| e.into_inner()).ids.clone().unwrap_or_default() } else { HashSet::default() };
+    // What earlier sweeps put aside. (With `hold` a slot written just before its view was put there is told of by
+    // no `slot_takes`; it is found here.)
+    let aside: HashSet<u64, crate::fast_keys::Keys> = {
+        let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        left.aside.iter().flatten().filter(|(id, _)| ours(**id)).flat_map(|(_, views)| views.iter().map(|v| v.1)).collect()
+    };
+    let mut met: HashSet<u64, crate::fast_keys::Keys> = HashSet::default();
     told.views = unnamed.len();
     if unnamed.is_empty() && aside.is_empty() {
         return told;
@@ -390,7 +425,10 @@ pub(super) fn sweep(mode: Mode, only: Option<u64>) -> Told {
             let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             let mut named = |id: u64| {
                 unnamed.remove(&id);
-                told.still += usize::from(aside.contains(&id));
+                if aside.contains(&id) {
+                    told.still += 1;
+                    met.insert(id);
+                }
             };
             for idx in first..end {
                 // (Before the slot's own entry: one the GPU wrote meanwhile is there.)
@@ -408,7 +446,11 @@ pub(super) fn sweep(mode: Mode, only: Option<u64>) -> Told {
         }
     }
     told.heaps = heaps.len();
+    told.kept = met.len();
     told.unnamed = unnamed.len();
+    if matches!(mode, Mode::Sweep(_)) {
+        looked_for(&aside, &met);
+    }
     // 5. Those not looked up since are copied under the shared lock and compared after it, then taken out a few at a time.
     let old = |t: &TypedBuffer| t.stamp.load(Ordering::Acquire) < epoch;
     let mut longest = Duration::ZERO;
@@ -456,7 +498,50 @@ pub(super) fn sweep(mode: Mode, only: Option<u64>) -> Told {
     told.shared_ms = longest_shared.as_secs_f64() * 1e3;
     told.hold_ms = longest.as_secs_f64() * 1e3;
     told.ms = started.elapsed().as_secs_f64() * 1e3;
+    #[cfg(test)]
+    tests_trace(mode, only, &told);
     told
+}
+
+/// Tests: a line a sweep that let views go, written past libtest's capture (it keeps what `eprintln!` writes on a
+/// thread a test made), so that a run of the whole suite with the switch on shows that sweeps ran. `test`: of a
+/// test's own call; `switch`: begun by [`tick`].
+#[cfg(test)]
+fn tests_trace(mode: Mode, only: Option<u64>, told: &Told) {
+    use std::io::Write;
+    if mode == Mode::Count || told.gone == 0 {
+        return;
+    }
+    let (gone, wait) = (GONE.load(Ordering::Relaxed), LEFT_N.load(Ordering::Relaxed) as u64);
+    // (In one write: in pieces the other tests' lines come between.)
+    let line = format!(
+        "typed-sweep {}: sweep {} ({mode:?}): {} gone, {} slots name one that left; since the start {gone} gone, {} given back, {wait} wait\n",
+        if only.is_some() { "test" } else { "switch" },
+        EPOCH.load(Ordering::Relaxed) - 1,
+        told.gone,
+        told.still,
+        gone.saturating_sub(wait),
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// Of the views `aside` when the sweep began, those no slot names (`met`: those one does) are to be buried.
+fn looked_for(aside: &HashSet<u64, crate::fast_keys::Keys>, met: &HashSet<u64, crate::fast_keys::Keys>) {
+    if aside.is_empty() {
+        return;
+    }
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    let left = &mut *left;
+    let Some(by_wrap) = left.aside.as_mut() else { return };
+    let ready = left.ready.get_or_insert_with(Default::default);
+    by_wrap.retain(|wrap_id, views| {
+        let (go, stay): (Vec<_>, Vec<_>) = views.drain(..).partition(|(_, id)| aside.contains(id) && !met.contains(id));
+        *views = stay;
+        if !go.is_empty() {
+            ready.entry(*wrap_id).or_default().extend(go);
+        }
+        !views.is_empty()
+    });
 }
 
 /// Puts what left the table into [`LEFT`], while its shard's lock is held.
@@ -467,7 +552,7 @@ fn leave(out: Vec<(u64, Handle, u64)>, numbers: bool) {
         if numbers {
             left.ids.get_or_insert_with(Default::default).insert(id);
         }
-        left.by_wrap.get_or_insert_with(Default::default).entry(wrap_id).or_default().push((view, id));
+        left.aside.get_or_insert_with(Default::default).entry(wrap_id).or_default().push((view, id));
     }
 }
 
@@ -481,8 +566,23 @@ pub(super) fn tests_state(wrap_id: u64, id: u64) -> (bool, Vec<u64>) {
         .and_then(|m| m.get(&wrap_id))
         .is_some_and(|w| w.values().any(|t| t.id == id));
     let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let waits = left.by_wrap.as_ref().and_then(|m| m.get(&wrap_id)).map(|v| v.iter().map(|w| w.1).collect()).unwrap_or_default();
+    let waits = [&left.aside, &left.ready].into_iter().flatten().filter_map(|m| m.get(&wrap_id)).flatten().map(|w| w.1).collect();
     (there, waits)
+}
+
+/// Tests: the views in the table for wrap `wrap_id`: number, key and object.
+#[cfg(test)]
+pub(super) fn tests_table(wrap_id: u64) -> Vec<(u64, TypedKey, Handle)> {
+    let table = super::typed_shard(wrap_id).read().unwrap_or_else(|e| e.into_inner());
+    let views = table.as_ref().and_then(|m| m.get(&wrap_id));
+    views.into_iter().flatten().map(|(key, t)| (t.id, *key, t.view)).collect()
+}
+
+/// Tests: the views of wrap `wrap_id` that are to be buried: object and number.
+#[cfg(test)]
+pub(super) fn tests_ready(wrap_id: u64) -> Vec<(Handle, u64)> {
+    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    left.ready.as_ref().and_then(|m| m.get(&wrap_id)).cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -491,10 +591,10 @@ mod tests {
 
     #[test]
     fn the_switch_is_count_hold_or_frames() {
-        let modes = [None, Some(""), Some("0"), Some("count"), Some(" hold "), Some("240"), Some("all"), Some("-1")].map(mode_of);
+        let modes = [None, Some(""), Some("0"), Some("count"), Some(" hold "), Some("240"), Some("1"), Some("all"), Some("-1")].map(mode_of);
         assert_eq!(
             modes,
-            [Some(Mode::Off), Some(Mode::Off), Some(Mode::Off), Some(Mode::Count), Some(Mode::Hold), Some(Mode::Sweep(240)), None, None]
+            [Some(Mode::Off), Some(Mode::Off), Some(Mode::Off), Some(Mode::Count), Some(Mode::Hold), Some(Mode::Sweep(240)), Some(Mode::Sweep(1)), None, None]
         );
         // What gives views back only beside records that are kept by thread and let go by the count, or none kept.
         for mode in [Mode::Hold, Mode::Sweep(240)] {
@@ -516,11 +616,12 @@ mod tests {
 
     #[test]
     fn the_line_says_what_each_mode_did() {
-        let told = Told { views: 100_000, unnamed: 60_000, gone: 50_000, slots: 1 << 20, heaps: 2, ms: 12.34, still: 0, hold_ms: 0.05, shared_ms: 0.4 };
+        let told = Told { views: 100_000, unnamed: 60_000, gone: 50_000, slots: 1 << 20, heaps: 2, ms: 12.34, still: 0, kept: 0, hold_ms: 0.05, shared_ms: 0.4 };
         let line = told.line(Mode::Count);
         assert!(line.contains("100000 in the table (about 127.8 MiB") && line.contains("60000 named by no slot, 50000 would go (about 63.9 MiB)"), "{line}");
         assert!(!line.contains("since the start"), "{line}");
-        assert!(told.line(Mode::Sweep(240)).contains("50000 gone"));
+        let swept = told.line(Mode::Sweep(240));
+        assert!(swept.contains("50000 gone") && swept.contains(", 50000 stay; all of it took 12.3 ms") && swept.ends_with(", 0 of them named by a slot again and not released (0 expected)"), "{swept}");
         assert!(told.line(Mode::Hold).ends_with("slots took one of them, 0 name one now (0 and 0 expected)"));
     }
 }
