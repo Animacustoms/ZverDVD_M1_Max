@@ -21,6 +21,7 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use super::View;
+use crate::metal::memory_count::{Arrays, Counted};
 
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
@@ -80,8 +81,44 @@ thread_local! {
     /// met, by number, and how many shapes it has seen the table hold. A
     /// number is never given to another shape and the table only grows, so
     /// neither goes stale.
-    static SEEN_SHAPES: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SEEN_SHAPES: std::cell::RefCell<Counted<Option<Shape>>> = const { std::cell::RefCell::new(Counted::new(&COPIES)) };
     static SEEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The threads' [`SEEN_SHAPES`] together, for [`memory`].
+static COPIES: Arrays = Arrays::new();
+
+/// What the shapes take, in bytes, by capacity.
+#[cfg(windows)]
+pub(crate) struct Memory {
+    pub(crate) shapes: usize,
+    pub(crate) list: usize,
+    pub(crate) map: usize,
+    /// An estimate: the tree does not say what its nodes take.
+    pub(crate) tree: usize,
+    pub(crate) copies: usize,
+    /// The threads that have a copy.
+    pub(crate) threads: usize,
+    /// The threads' short forms by the shape's number (`VICTORY_SLOT_DIRECT`), and those threads.
+    pub(crate) shorts: (usize, usize),
+}
+
+/// mac (`VICTORY_MEMORY_COUNT`, once a minute).
+#[cfg(windows)]
+pub(crate) fn memory() -> Memory {
+    let (copies, threads, _) = COPIES.now();
+    let each = size_of::<(Shape, u32)>();
+    let t = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    Memory {
+        shapes: t.list.len(),
+        list: t.list.capacity() * size_of::<Shape>(),
+        // (Seven eighths of its places are used at most; a byte a place beside the entry.)
+        map: t.hashed.capacity() * 8 / 7 * (each + 1),
+        tree: t.index.len() * each * 3 / 2,
+        copies,
+        threads,
+        shorts: super::metal::short_forms_held(),
+    }
 }
 
 /// Whether shapes are looked up in the thread's own table first
@@ -108,14 +145,15 @@ fn shape_at(number: usize) -> Option<Shape> {
     }
     SEEN_SHAPES.with(|seen| {
         let mut seen = seen.borrow_mut();
-        if let Some(Some(shape)) = seen.get(number) {
+        if let Some(Some(shape)) = seen.array.get(number) {
             return Some(*shape);
         }
         let shape = locked()?;
-        if seen.len() <= number {
-            seen.resize(number + 1, None);
+        if seen.array.len() <= number {
+            seen.array.resize(number + 1, None);
+            seen.count();
         }
-        seen[number] = Some(shape);
+        seen.array[number] = Some(shape);
         Some(shape)
     })
 }

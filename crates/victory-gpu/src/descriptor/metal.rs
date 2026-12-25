@@ -63,6 +63,12 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     words[2].store(entry.metadata, Ordering::Release);
 }
 
+/// mac (`VICTORY_MEMORY_COUNT`): the bytes of the threads' short forms of
+/// the placed views' shapes (`VICTORY_SLOT_DIRECT`), and those threads.
+pub(super) fn short_forms_held() -> (usize, usize) {
+    direct::held()
+}
+
 /// Sentinel stored in `MetalHeap::keys` by [`forget_uses`] so `mirror` still
 /// re-syncs a forgotten slot if the title later writes or clears it, while
 /// clean unwritten null slots (`0`) can be skipped without locking.
@@ -592,6 +598,7 @@ mod direct {
 
     use super::{Entry, MadeSlot, SlotMeta};
     use crate::descriptor::{View, inline};
+    use crate::metal::memory_count::{Arrays, Counted};
     use crate::metal::upload_stats::kind;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,12 +723,21 @@ mod direct {
     thread_local! {
         /// The short forms this thread has worked out, by shape number
         /// (`None`: not yet; a number is never given to another shape).
-        static SHORTS: std::cell::RefCell<Vec<Option<Option<Short>>>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SHORTS: std::cell::RefCell<Counted<Option<Option<Short>>>> = const { std::cell::RefCell::new(Counted::new(&HELD)) };
+    }
+
+    /// The threads' [`SHORTS`] together (`VICTORY_MEMORY_COUNT`'s line).
+    static HELD: Arrays = Arrays::new();
+
+    /// (their bytes, those threads.)
+    pub(super) fn held() -> (usize, usize) {
+        let (bytes, threads, _) = HELD.now();
+        (bytes, threads)
     }
 
     fn short(number: usize, records: bool) -> Option<Short> {
         SHORTS.with_borrow_mut(|shorts| {
-            if let Some(Some(known)) = shorts.get(number) {
+            if let Some(Some(known)) = shorts.array.get(number) {
                 return *known;
             }
             // (A shape not in the table yet is asked for again next time; and so is any shape while there
@@ -729,10 +745,11 @@ mod direct {
             inline::placed_view(number, 0)?;
             super::stand_in(0)?;
             let made = short_of(number, records);
-            if shorts.len() <= number {
-                shorts.resize(number + 1, None);
+            if shorts.array.len() <= number {
+                shorts.array.resize(number + 1, None);
+                shorts.count();
             }
-            shorts[number] = Some(made);
+            shorts.array[number] = Some(made);
             made
         })
     }

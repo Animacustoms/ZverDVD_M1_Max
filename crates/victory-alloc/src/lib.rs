@@ -22,9 +22,14 @@
 //! `MIMALLOC_PURGE_DELAY=<ms>`, `MIMALLOC_ARENA_RESERVE=<size>`, ...).
 //!
 //! `VICTORY_MEMORY_COUNT=1` (off by default): the bytes and blocks our code
-//! holds are counted as it takes and frees them ([`held`]); [`line`] says
-//! them with what mimalloc itself keeps ([`kept`]). Without it an allocation
-//! has one test more, of the byte the choice is read from.
+//! holds are counted as it takes and frees them, by the size of the block
+//! ([`held`]); [`line`] says them with what mimalloc itself keeps
+//! ([`kept`]), and [`large_line`] which places in the program made the
+//! blocks of 4 MiB or more. Without it an allocation has one test more, of
+//! the byte the choice is read from.
+
+#[cfg(windows)]
+mod large;
 
 #[cfg(windows)]
 mod imp {
@@ -36,6 +41,8 @@ mod imp {
     use mimalloc::MiMalloc;
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    use super::large;
 
     /// mimalloc, or the Windows heap with `VICTORY_ALLOC=system`.
     pub struct Alloc;
@@ -105,15 +112,33 @@ mod imp {
     /// nothing goes when a thread ends, and no thread-local value is needed.
     #[repr(align(128))]
     struct Cell {
-        bytes: AtomicI64,
-        blocks: AtomicI64,
+        /// By [`size_class`].
+        bytes: [AtomicI64; CLASSES],
+        blocks: [AtomicI64; CLASSES],
         made: AtomicU64,
     }
 
     const CELLS: usize = 256;
     static COUNTS: [Cell; CELLS] = [const {
-        Cell { bytes: AtomicI64::new(0), blocks: AtomicI64::new(0), made: AtomicU64::new(0) }
+        Cell {
+            bytes: [const { AtomicI64::new(0) }; CLASSES],
+            blocks: [const { AtomicI64::new(0) }; CLASSES],
+            made: AtomicU64::new(0),
+        }
     }; CELLS];
+    const _: () = assert!(size_of::<Cell>() == 128);
+
+    /// Blocks are counted apart by the bytes asked for: below 1 KiB, below
+    /// 64 KiB, below 1 MiB, below 4 MiB, and from there on.
+    const CLASSES: usize = 5;
+
+    #[inline]
+    fn size_class(size: usize) -> usize {
+        usize::from(size >= 1 << 10)
+            + usize::from(size >= 64 << 10)
+            + usize::from(size >= 1 << 20)
+            + usize::from(size >= large::AT_LEAST)
+    }
 
     #[inline]
     fn cell() -> &'static Cell {
@@ -124,23 +149,41 @@ mod imp {
     }
 
     #[inline(never)]
-    fn count_made(size: usize) {
-        let c = cell();
-        c.bytes.fetch_add(size as i64, Relaxed);
-        c.blocks.fetch_add(1, Relaxed);
+    fn count_made(at: usize, size: usize) {
+        let (c, class) = (cell(), size_class(size));
+        c.bytes[class].fetch_add(size as i64, Relaxed);
+        c.blocks[class].fetch_add(1, Relaxed);
         c.made.fetch_add(1, Relaxed);
+        if size >= large::AT_LEAST {
+            large::made(at, size);
+        }
+    }
+
+    /// The block at `at` is about to be freed.
+    #[inline(never)]
+    fn count_freed(at: usize, size: usize) {
+        let (c, class) = (cell(), size_class(size));
+        c.bytes[class].fetch_sub(size as i64, Relaxed);
+        c.blocks[class].fetch_sub(1, Relaxed);
+        if size >= large::AT_LEAST {
+            large::gone(at);
+        }
     }
 
     #[inline(never)]
-    fn count_freed(size: usize) {
-        let c = cell();
-        c.bytes.fetch_sub(size as i64, Relaxed);
-        c.blocks.fetch_sub(1, Relaxed);
-    }
-
-    #[inline(never)]
-    fn count_resized(from: usize, to: usize) {
-        cell().bytes.fetch_add(to as i64 - from as i64, Relaxed);
+    fn count_resized(at: usize, from: usize, to: usize) {
+        let (c, was, is) = (cell(), size_class(from), size_class(to));
+        if was == is {
+            c.bytes[is].fetch_add(to as i64 - from as i64, Relaxed);
+        } else {
+            c.bytes[was].fetch_sub(from as i64, Relaxed);
+            c.blocks[was].fetch_sub(1, Relaxed);
+            c.bytes[is].fetch_add(to as i64, Relaxed);
+            c.blocks[is].fetch_add(1, Relaxed);
+        }
+        if to >= large::AT_LEAST {
+            large::made(at, to);
+        }
     }
 
     /// What our code holds, by the sizes it asked for.
@@ -150,17 +193,31 @@ mod imp {
         pub blocks: i64,
         /// Blocks made since the start.
         pub made: u64,
+        /// The bytes and the blocks of each size: below 1 KiB, below 64 KiB,
+        /// below 1 MiB, below 4 MiB, and from there on.
+        pub by_size: [(i64, i64); CLASSES],
+    }
+
+    /// The places that made the blocks of 4 MiB or more, by the bytes they
+    /// hold, in words; none without `VICTORY_MEMORY_COUNT=1`.
+    pub fn large_line() -> Option<String> {
+        (choice() & COUNTED != 0).then(large::line)
     }
 
     /// The counts' sum; none without `VICTORY_MEMORY_COUNT=1`. Threads go on
     /// meanwhile: it is as exact as what they do during the sum is small.
     pub fn held() -> Option<Held> {
         (choice() & COUNTED != 0).then(|| {
-            COUNTS.iter().fold(Held { bytes: 0, blocks: 0, made: 0 }, |h, c| Held {
-                bytes: h.bytes + c.bytes.load(Relaxed),
-                blocks: h.blocks + c.blocks.load(Relaxed),
-                made: h.made + c.made.load(Relaxed),
-            })
+            let mut h = Held { bytes: 0, blocks: 0, made: 0, by_size: [(0, 0); CLASSES] };
+            for c in &COUNTS {
+                for (class, sum) in h.by_size.iter_mut().enumerate() {
+                    sum.0 += c.bytes[class].load(Relaxed);
+                    sum.1 += c.blocks[class].load(Relaxed);
+                }
+                h.made += c.made.load(Relaxed);
+            }
+            (h.bytes, h.blocks) = h.by_size.iter().fold((0, 0), |(bytes, blocks), s| (bytes + s.0, blocks + s.1));
+            h
         })
     }
 
@@ -215,7 +272,14 @@ mod imp {
     pub fn line() -> String {
         let mib = |b: i64| b as f64 / 1048576.0;
         let held = match held() {
-            Some(h) => format!("our code holds {:.1} MiB in {} blocks ({} made so far)", mib(h.bytes), h.blocks, h.made),
+            Some(h) => {
+                let [tiny, small, middle, big, large] = h.by_size.map(|(bytes, blocks)| format!("{:.1} in {blocks}", mib(bytes)));
+                format!(
+                    "our code holds {:.1} MiB in {} blocks ({} made so far), by size: below 1 KiB {tiny}, below 64 KiB {small}, \
+                     below 1 MiB {middle}, below 4 MiB {big}, 4 MiB or more {large}",
+                    mib(h.bytes), h.blocks, h.made
+                )
+            }
             None => "our code's blocks are not counted".to_owned(),
         };
         let kept = match kept() {
@@ -242,7 +306,7 @@ mod imp {
                 }
             };
             if c & COUNTED != 0 && !p.is_null() {
-                count_made(layout.size());
+                count_made(p as usize, layout.size());
             }
             p
         }
@@ -259,7 +323,7 @@ mod imp {
                 }
             };
             if c & COUNTED != 0 && !p.is_null() {
-                count_made(layout.size());
+                count_made(p as usize, layout.size());
             }
             p
         }
@@ -267,6 +331,9 @@ mod imp {
         #[inline]
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             let c = choice();
+            if c & COUNTED != 0 {
+                count_freed(ptr as usize, layout.size());
+            }
             // SAFETY: a block of this allocator, which made it with the
             // same choice.
             unsafe {
@@ -276,14 +343,13 @@ mod imp {
                     System.dealloc(ptr, layout)
                 }
             }
-            if c & COUNTED != 0 {
-                count_freed(layout.size());
-            }
         }
 
         #[inline]
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             let c = choice();
+            let counted = c & COUNTED != 0;
+            let large = if counted && layout.size() >= large::AT_LEAST { large::gone(ptr as usize) } else { None };
             // SAFETY: as above.
             let p = unsafe {
                 if c & SYSTEM == 0 {
@@ -292,9 +358,13 @@ mod imp {
                     System.realloc(ptr, layout, new_size)
                 }
             };
-            // (Refused, the block is as it was.)
-            if c & COUNTED != 0 && !p.is_null() {
-                count_resized(layout.size(), new_size);
+            if counted {
+                if !p.is_null() {
+                    count_resized(p as usize, layout.size(), new_size);
+                } else if let Some(block) = large {
+                    // (Refused, the block is as it was.)
+                    large::put(block);
+                }
             }
             p
         }
@@ -302,14 +372,14 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{Alloc, Held, Kept, held, kept, line, name};
+pub use imp::{Alloc, Held, Kept, held, kept, large_line, line, name};
 
 #[cfg(all(test, windows))]
 mod tests {
     use std::alloc::{GlobalAlloc, Layout};
     use std::time::{Duration, Instant};
 
-    use super::{Alloc, held, kept, line, name};
+    use super::{Alloc, held, kept, large_line, line, name};
 
     #[global_allocator]
     static TEST_ALLOC: Alloc = Alloc;
@@ -335,6 +405,7 @@ mod tests {
     #[test]
     fn blocks_are_counted_only_when_asked() {
         alone("counts_come_back_to_what_they_were", "1");
+        alone("large_blocks_are_known_by_size_and_place", "1");
         assert!(alone("says_whether_it_counts", "1").contains("our code holds "));
         assert!(alone("says_whether_it_counts", "0").contains("not counted"));
         assert!(alone("says_whether_it_counts", "").contains("not counted"));
@@ -345,6 +416,60 @@ mod tests {
     fn says_whether_it_counts() {
         println!("{}", line());
         assert_eq!(held().is_some(), line().contains("our code holds"));
+        assert_eq!(held().is_some(), large_line().is_some());
+    }
+
+    /// A block is in the class of its size and moves with it; one of 4 MiB
+    /// or more is in the table of places while it is held, once, also when a
+    /// resize moved it or was refused.
+    #[test]
+    #[ignore = "run by blocks_are_counted_only_when_asked, in a process of its own"]
+    fn large_blocks_are_known_by_size_and_place() {
+        // (The large class alone: the runner makes no such block.)
+        let large = || held().unwrap().by_size[4];
+        let said = || large_line().unwrap();
+        assert_eq!(large(), (0, 0));
+        for (class, size) in [(0, 1_023), (1, 1 << 10), (1, 65_535), (2, 64 << 10), (3, 1 << 20), (3, (4 << 20) - 1), (4, 4 << 20)] {
+            let before = held().unwrap().by_size[class];
+            let blocks: Vec<Vec<u8>> = (0..200).map(|_| Vec::with_capacity(size)).collect();
+            let with = held().unwrap().by_size[class];
+            assert!((with.1 - before.1 - 200).abs() < 32, "{size}: {before:?} {with:?}");
+            assert!(with.0 - before.0 >= 200 * size as i64 - (32 << 10), "{size}: {before:?} {with:?}");
+            drop(blocks);
+        }
+        assert_eq!(large(), (0, 0));
+        assert!(said().starts_with("0.0 MiB in 0 blocks"), "{}", said());
+        let layout = |mib: usize| Layout::from_size_align(mib << 20, 16).unwrap();
+        // SAFETY: non-zero layouts; the blocks are ours until freed.
+        unsafe {
+            // Grown into the class, within it, refused, and out of it again.
+            let p = Alloc.alloc(layout(3));
+            let p = Alloc.realloc(p, layout(3), 5 << 20);
+            assert_eq!(large(), (5 * MIB, 1));
+            let p = Alloc.realloc(p, layout(5), 40 << 20);
+            assert!(Alloc.realloc(p, layout(40), 1 << 60).is_null());
+            assert_eq!(large(), (40 * MIB, 1));
+            assert!(said().starts_with("40.0 MiB in 1 blocks of 4 MiB or more, made at 1 places; 40.0 MiB in 1"), "{}", said());
+            let p = Alloc.realloc(p, layout(40), 2 << 20);
+            assert_eq!(large(), (0, 0));
+            assert!(said().starts_with("0.0 MiB in 0 blocks"), "{}", said());
+            Alloc.dealloc(p, layout(2));
+        }
+        // One place, several threads; freed here.
+        let blocks: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let running: Vec<_> = (0..3).map(|_| s.spawn(|| vec![1u8; 6 << 20])).collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(said().contains("; 18.0 MiB in 3 (largest 6.0, by 3 threads) at "), "{}", said());
+        println!("{}", said());
+        drop(blocks);
+        // More than the table holds: said, and those it held go.
+        let blocks: Vec<Vec<u8>> = (0..600).map(|_| Vec::with_capacity(4 << 20)).collect();
+        assert_eq!(large(), (2_400 * MIB, 600));
+        assert!(said().contains("(88 blocks since the start had no room in the table)"), "{}", said());
+        drop(blocks);
+        assert_eq!(large(), (0, 0));
+        assert!(said().starts_with("0.0 MiB in 0 blocks"), "{}", said());
     }
 
     #[test]
@@ -437,9 +562,9 @@ mod tests {
     #[test]
     #[ignore = "a measurement: run by name"]
     fn what_counting_costs() {
-        const PAIRS: usize = 2_000_000;
         for threads in [1, 8] {
-            for size in [64, 4_096] {
+            for size in [64, 4_096, 3 << 20, 4 << 20] {
+                let pairs = if size < 1 << 20 { 2_000_000 } else { 2_000 };
                 let mut samples: Vec<f64> = (0..15)
                     .map(|_| {
                         let start = std::sync::Barrier::new(threads);
@@ -450,7 +575,7 @@ mod tests {
                                         let layout = Layout::from_size_align(size, 16).unwrap();
                                         start.wait();
                                         let began = Instant::now();
-                                        for _ in 0..PAIRS {
+                                        for _ in 0..pairs {
                                             // SAFETY: a non-zero layout; freed at once.
                                             unsafe { Alloc.dealloc(std::hint::black_box(Alloc.alloc(layout)), layout) };
                                         }
@@ -460,7 +585,7 @@ mod tests {
                                 .collect();
                             running.into_iter().map(|t| t.join().unwrap()).max().unwrap()
                         });
-                        slowest.as_nanos() as f64 / PAIRS as f64
+                        slowest.as_nanos() as f64 / f64::from(pairs)
                     })
                     .collect();
                 samples.sort_by(f64::total_cmp);
@@ -469,6 +594,40 @@ mod tests {
                     held().is_some(), samples[0], samples[samples.len() / 2]
                 );
             }
+        }
+    }
+
+    /// What a thread pays to fill a buffer made for it, zeroed, against one it
+    /// kept: the price of not keeping large ones.
+    /// `cargo test --release -p victory-alloc what_a_buffer_not_kept_costs -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn what_a_buffer_not_kept_costs() {
+        for mib in [4usize, 16, 32, 64] {
+            let size = mib << 20;
+            let from = vec![3u8; size];
+            let median = |mut f: Box<dyn FnMut() + '_>| {
+                let mut ms: Vec<f64> = (0..21)
+                    .map(|_| {
+                        let began = Instant::now();
+                        f();
+                        began.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                ms[ms.len() / 2]
+            };
+            let mut kept = vec![0u8; size];
+            let filled = median(Box::new(|| {
+                kept.copy_from_slice(&from);
+                std::hint::black_box(&kept);
+            }));
+            let made = median(Box::new(|| {
+                let mut new = vec![0u8; size];
+                new.copy_from_slice(&from);
+                std::hint::black_box(&new);
+            }));
+            println!("{mib} MiB: filled {filled:.2} ms in a buffer kept, {made:.2} ms in one made for it and freed");
         }
     }
 

@@ -319,7 +319,7 @@ pub fn run(
     #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
     if victory_gpu::memory_count_on() {
         println!("memory count   on (VICTORY_MEMORY_COUNT=1): {}", victory_alloc::line());
-        victory_gpu::memory_count_our_heap(victory_alloc::line);
+        victory_gpu::memory_count_our_heap(victory_alloc::line, victory_alloc::large_line);
     }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,

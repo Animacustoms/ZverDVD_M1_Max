@@ -1534,6 +1534,10 @@ pub(crate) fn log_views(frames: f64) {
     );
 }
 
+/// mac (`VICTORY_MEMORY_COUNT`): the memory of the placed views' shapes.
+#[cfg(windows)]
+pub(crate) use inline::memory as shape_memory;
+
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
