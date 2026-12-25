@@ -1,0 +1,49 @@
+# What "i just want to play now" sets over the zverdvd profile: the one place its values are written down.
+# ZverDVD reads this file from the checkout (a copy is in the app), shows the values and lets only HDR be changed.
+# The form is that of tools/macos/profile-zverdvd.txt: NAME=value, a value may be empty.
+#
+# PROVISIONAL: these are the values prepared for build 5 (25 December 2026), which the owner has not approved yet. They are
+# to be those of the build approved for the release, compared with a dry run of it:
+#     tools/macos/zverdvd/compare-play-now.sh <the dry run's output>
+# That script does not pass while this mark is here.
+#
+# No counters, logs or pictures taken of the run (PlayNow.instruments). HDR is not a line of this file: it is the mode's
+# one switch. Folders come from the window.
+
+# The picture: drawn at 1280x720, shown at 1664x936.
+VICTORY_FFX_SCALE=1280x720
+VICTORY_OUTPUT=1664x936
+VICTORY_UI_SIZE=1664x936
+VICTORY_PRESENT_SCALE=screen
+VICTORY_PRESENT_FIT=1
+
+# Generated frames. (The switch of the same name in Max and Pro takes the VICTORY_FRAMEGEN lines from here too.)
+VICTORY_FRAMEGEN=mvfg
+VICTORY_FRAMEGEN_PACE=1
+VICTORY_FRAMEGEN_READY=1
+VICTORY_FRAMEGEN_EDGE=1
+VICTORY_FRAMEGEN_RIM=1
+
+# How far and how much.
+VICTORY_LOD_SCALE=0.7
+VICTORY_TRAFFIC_DENSITY=0.5
+VICTORY_CROWD_DENSITY=0.7
+
+# The picture's fixes.
+VICTORY_HAIR_TABLES=1
+VICTORY_HALVES_SITE_SLOTS=922e1d0ee1e19a85,be6ce5d849d51127,20b78ee12ecdb57d,ce79e9eba7ae0348,f133e35efed2a48a,fa0bd10a35bfef3c
+VICTORY_HALVES_WALK_COPIES=1
+VICTORY_METAL_ALIAS_GLASS=1
+VICTORY_METAL_ALIAS_MOST=1
+VICTORY_METAL_R8_ATOMICS=1
+VICTORY_NO_DEPTH_WRITE=
+VICTORY_ROAD_NORMAL_BIAS=1
+VICTORY_SHAPES_SHARED=1
+VICTORY_WATER_FIX=1
+VICTORY_METAL_SKIP_DISPATCH=0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,27eda70a9b51b1b7,2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,3a3c2b3f2364d207,4a1a6cda9de2974b,5a51983c7d66607b,5ed77e9e8f084dea,6200a2bc2cf0e9e8,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,76c35de1c2444e67,7ec32976ba4a1227,81560230fcde2b0a,8463df89f38deca1,93fb87bdc7295d2b,a119712dc08b0171,ad20c49d82b0501b,b2efa9e53e9aa087,ba8d7e9186d13c60,bf59ac28a62312e6,ca7946cd9fb13845,cf7a9d328289d2a8,cfd83392ec9ae408,dd300c5b7ad5fad2,e947e7be26d05c57,f607780aa8e502d0,fb351395fc26d2d8
+
+# The pad.
+VICTORY_DUALSENSE=1
+VICTORY_DS_TRIGGERS=1
+VICTORY_DS_RUMBLE=1
+VICTORY_DS_HAPTICS=1

@@ -865,6 +865,29 @@ final class ScriptProfileTests: XCTestCase {
         return out.count > 50 ? out : nil
     }
 
+    /// "i just want to play now" through the launch script, on Macs of every size: each switch the mode passes reaches the
+    /// game as it is (the script's rules for little memory change none), and all the rest is the profile's.
+    func testThePlayModeReachesTheGame() throws {
+        let root = scriptURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+        let list = try XCTUnwrap(PlayNow.load(root: root, bundled: nil))
+        let bin = try fakeSysctl()
+        defer { try? FileManager.default.removeItem(at: bin) }
+        for (gib, name) in [(16, ScriptProfile.ecoName), (24, ScriptProfile.ecoName), (32, ScriptProfile.name), (64, ScriptProfile.name)] {
+            let memory = UInt64(gib) * 1_073_741_824
+            let base = PlayNow.base(memory: memory, hasEco: true)
+            XCTAssertEqual(base.profile, name)
+            let set = try XCTUnwrap(PlayNow.set(base: base, list: list))
+            let given = Dictionary(uniqueKeysWithValues: PlayNow.environment(Settings(), list: set, prefix: "/p", hdrScreen: true))
+            var extra = given
+            extra["ZVERDVD_TEST_MEM"] = String(memory)
+            guard let ran = dryRun(extra, pathFirst: bin.path, profile: name) else { throw XCTSkip("forjavi-play.sh does not run dry here") }
+            for (k, v) in given { XCTAssertEqual(ran[k], v, "\(gib) GB: \(k)") }
+            var shown = try XCTUnwrap(ScriptProfile.load(name, root: root)).environment(memory: memory, outside: given)
+            shown.merge(given) { $1 }
+            XCTAssertEqual(Self.ofTheProfile(ran), shown, "\(gib) GB")
+        }
+    }
+
     /// flags.json repeats, for the switches it describes, what the list sets: the two agree
     /// (tools/macos/zverdvd/sync-profile.py brings them in line), and a switch the list does not name has no
     /// script default; no switch is for some profiles only any more.

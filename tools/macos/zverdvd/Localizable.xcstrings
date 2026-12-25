@@ -185,29 +185,6 @@
         }
       }
     },
-    "bench.button": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Performance test…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Teste de desempenho…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Тест производительности…"
-          }
-        }
-      }
-    },
     "bench.cancel": {
       "extractionState": "manual",
       "localizations": {
@@ -2965,29 +2942,6 @@
         }
       }
     },
-    "main.profile": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Profile"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Perfil"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Профиль"
-          }
-        }
-      }
-    },
     "main.profile.about.max": {
       "extractionState": "manual",
       "localizations": {
@@ -3030,29 +2984,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Для чипов Pro, обычных M и Mac с 16 ГБ. Картинка проще: мир виден ближе, разрешение ниже, людей и машин меньше."
-          }
-        }
-      }
-    },
-    "main.profile.help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Max is the main profile. Pro is the same with a smaller render size, detailed models kept to a shorter distance, half the people and cars, and less memory for textures. Pro has run on an M1 Max only, not yet on a Mac with 16 GB."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Max é o perfil principal. O Pro é o mesmo com um tamanho de render menor, modelos detalhados até uma distância mais curta, metade das pessoas e dos carros e menos memória para texturas. O Pro só rodou em um M1 Max, ainda não em um Mac com 16 GB."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Max — основной профиль. Pro — он же, но размер рендера меньше, подробные модели видны не так далеко, людей и машин вдвое меньше и на текстуры отдано меньше памяти. Pro запускали только на M1 Max, на Mac с 16 ГБ ещё нет."
           }
         }
       }
@@ -3168,98 +3099,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "собранный репозиторий (папка с tools/macos/forjavi-play.sh)"
-          }
-        }
-      }
-    },
-    "main.resolution": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Picture"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Imagem"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Картинка"
-          }
-        }
-      }
-    },
-    "main.resolution.note.1080": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1080p: the output and the interface are set to 1920x1080, as the profile's list has them. This is the size the numbers were measured at on an M1 Max."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1080p: a saída e a interface ficam em 1920x1080, como na lista do perfil. É o tamanho em que os números foram medidos num M1 Max."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1080p: вывод и интерфейс ставятся в 1920x1080, как в списке профиля. На этом размере сняты цифры на M1 Max."
-          }
-        }
-      }
-    },
-    "main.resolution.note.720": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "720p: the output and the interface are set to 1280x720, the rest of the profile is the same. Most of the measurements were made at 1920x1080; 720p was measured in one run on an M1 Max."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "720p: a saída e a interface passam a 1280x720, o resto do perfil é o mesmo. A maioria das medições foi feita em 1920x1080; 720p foi medido em uma execução em um M1 Max."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "720p: вывод и интерфейс ставятся в 1280x720, остальной профиль тот же. Большинство замеров сделано в 1920x1080; 720p измерен одним прогоном на M1 Max."
-          }
-        }
-      }
-    },
-    "main.resolution.note.eco": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The output and the interface are set to %1$@; with Pro the game is rendered at %2$@ and scaled up. Pro was measured only at 720p, on an M1 Max."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "A saída e a interface ficam em %1$@; com o Pro o jogo é renderizado em %2$@ e ampliado. O Pro só foi medido em 720p, em um M1 Max."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Вывод и интерфейс ставятся в %1$@; с профилем Pro игра рисуется в %2$@ и увеличивается. Pro измеряли только в 720p, на M1 Max."
           }
         }
       }
@@ -3899,29 +3738,6 @@
         }
       }
     },
-    "run.running": {
-      "extractionState": "manual",
-      "localizations": {
-        "en-GB": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Running…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rodando…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Идёт…"
-          }
-        }
-      }
-    },
     "run.stop": {
       "extractionState": "manual",
       "localizations": {
@@ -4447,6 +4263,673 @@
           "stringUnit": {
             "state": "translated",
             "value": "Series X на M1 Max не проверялась: больше памяти тайтла (10 + 3,5 ГиБ). Экспериментально."
+          }
+        }
+      }
+    },
+    "main.mode": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mode"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modo"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Режим"
+          }
+        }
+      }
+    },
+    "main.settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajustes"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Настройки"
+          }
+        }
+      }
+    },
+    "main.render": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Render"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Render"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рендер"
+          }
+        }
+      }
+    },
+    "main.output": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saída"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вывод"
+          }
+        }
+      }
+    },
+    "main.framegen": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frame generation"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geração de quadros"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Генерация кадров"
+          }
+        }
+      }
+    },
+    "main.serial": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perfil"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Профиль"
+          }
+        }
+      }
+    },
+    "main.folders": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folders"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pastas"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Папки"
+          }
+        }
+      }
+    },
+    "main.benchmark": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Benchmark"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Benchmark"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бенчмарк"
+          }
+        }
+      }
+    },
+    "main.music.on": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Music: on"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Música: sim"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Музыка: вкл"
+          }
+        }
+      }
+    },
+    "main.music.off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Music: off"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Música: não"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Музыка: выкл"
+          }
+        }
+      }
+    },
+    "value.fg.on": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "on"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ligada"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "включена"
+          }
+        }
+      }
+    },
+    "value.fg.off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "off"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "desligada"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "выключена"
+          }
+        }
+      }
+    },
+    "value.hdr.on": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "on"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ligado"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "включён"
+          }
+        }
+      }
+    },
+    "value.hdr.off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "off"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "desligado"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "выключен"
+          }
+        }
+      }
+    },
+    "mode.play.about": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "all set already, just press Play"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "já está tudo pronto, é só jogar"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "всё уже настроено, жми «Играть»"
+          }
+        }
+      }
+    },
+    "mode.max.about": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p, for Max chips"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p, para chips Max"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p, для чипов Max"
+          }
+        }
+      }
+    },
+    "mode.pro.about": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24 GB of memory or less"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24 GB de memória ou menos"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "24 ГБ памяти и меньше"
+          }
+        }
+      }
+    },
+    "mode.play.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These are no special super settings, but the best there are today: a balance of speed and picture. The rest is locked here."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não são superajustes especiais, e sim os melhores de hoje: um equilíbrio entre velocidade e imagem. O resto fica bloqueado aqui."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Это не особые супернастройки, а лучшие на сегодня: баланс скорости и картинки. Остальное здесь заблокировано."
+          }
+        }
+      }
+    },
+    "mode.play.note.small": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These are no special super settings, but the best there are today: a balance of speed and picture. On this Mac the picture is softer for the sake of speed and memory. The rest is locked here."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não são superajustes especiais, e sim os melhores de hoje: um equilíbrio entre velocidade e imagem. Neste Mac a imagem é mais suave em troca de velocidade e memória. O resto fica bloqueado aqui."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Это не особые супернастройки, а лучшие на сегодня: баланс скорости и картинки. На этом Mac картинка мягче ради скорости и памяти. Остальное здесь заблокировано."
+          }
+        }
+      }
+    },
+    "mode.max.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In 0.5 the Max mode is slower by 0.5 fps for now. A coming update will make it better."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Na 0.5 o modo Max está 0,5 fps mais lento por enquanto. Uma próxima atualização vai melhorar isso."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В 0.5 режим Max временно медленнее на 0.5 fps. В будущем обновлении будет лучше."
+          }
+        }
+      }
+    },
+    "mode.pro.note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The game has not been tried yet on a Mac with 16 GB of memory."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O jogo ainda não foi testado num Mac com 16 GB de memória."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "На Mac с 16 ГБ памяти игра пока не проверена."
+          }
+        }
+      }
+    },
+    "hdr.note.on": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HDR is recommended for displays that have it. Turning it off is not recommended."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O HDR é recomendado para telas compatíveis. Não é recomendado desligar."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HDR рекомендован для дисплеев, которые его поддерживают. Отключать не рекомендуется."
+          }
+        }
+      }
+    },
+    "hdr.note.off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HDR is off. If your display has it, better turn it back on."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O HDR está desligado. Se a sua tela for compatível, é melhor ligar de novo."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HDR выключен. Если ваш дисплей его поддерживает, лучше включить обратно."
+          }
+        }
+      }
+    },
+    "hdr.note.screen": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This display has no HDR, so the switch is not available."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta tela não tem HDR, por isso a opção não está disponível."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Этот дисплей не поддерживает HDR, поэтому переключатель недоступен."
+          }
+        }
+      }
+    },
+    "hdr.note.build": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The build of the game in the chosen folder knows no HDR: the switch changes nothing there."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A versão do jogo na pasta escolhida não conhece HDR: a opção não muda nada nela."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сборка игры в выбранной папке не знает HDR: переключатель в ней ничего не меняет."
+          }
+        }
+      }
+    },
+    "advanced.locked": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locked in the mode “%@”. What you have set stays and works again in Max or Pro."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bloqueado no modo “%@”. O que você ajustou fica guardado e volta a valer no Max ou no Pro."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В режиме «%@» закрыто. Ваши настройки на месте и снова действуют в Max и Pro."
+          }
+        }
+      }
+    },
+    "advanced.dualsense": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triggers, motors and haptics of the pad"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gatilhos, motores e vibração tátil do controle"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Курки, моторы и вибрация геймпада"
+          }
+        }
+      }
+    },
+    "window.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fechar"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть"
+          }
+        }
+      }
+    },
+    "window.minimise": {
+      "extractionState": "manual",
+      "localizations": {
+        "en-GB": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minimise"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minimizar"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Свернуть"
           }
         }
       }

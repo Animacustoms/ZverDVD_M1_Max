@@ -17,11 +17,16 @@ struct ZverDVDApp: App {
 
     var body: some Scene {
         Window("ZverDVD", id: "main") {
-            MainWithFlags(model: model)
+            MainWithWindows(model: model)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        Window(Text(model.t("main.advanced")), id: "advanced") {
+            AdvancedWithFlags(model: model)
         }
         .windowResizability(.contentSize)
         Window(Text(model.t("flags.window")), id: "flags") {
-            FlagsView(model: model)
+            FlagsView(model: model).disabled(model.settings.playNow)
         }
         .defaultSize(width: 1040, height: 780)
         Settings {
@@ -71,12 +76,19 @@ struct AppSettingsView: View {
     }
 }
 
-struct MainWithFlags: View {
+struct AdvancedWithFlags: View {
+    var model: LauncherModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View { AdvancedView(model: model) { openWindow(id: "flags") } }
+}
+
+struct MainWithWindows: View {
     var model: LauncherModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        MainView(model: model) { openWindow(id: "flags") }
+        MainView(model: model) { openWindow(id: "advanced") }
             .task {
                 if let dir = Snapshot.folder { await Snapshot.take(model: model, into: dir) }
             }
@@ -95,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// The main window closed: the app ends, whether Advanced or Extra flags is still open or not.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
@@ -110,49 +123,56 @@ enum Snapshot {
     static var folder: String? { argument("--snapshot") }
     /// `--snapshot-exe <path>` fills the exe field for the picture.
     static var exe: String? { argument("--snapshot-exe") }
-    /// `--snapshot-advanced` draws the main window with Advanced open.
-    static var advanced: Bool { CommandLine.arguments.contains("--snapshot-advanced") }
 
     @MainActor
     static func take(model: LauncherModel, into dir: String) async {
         if let exe { model.settings.exePath = exe }
-        if advanced { model.settings.advancedOpen = true }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? await Task.sleep(for: .milliseconds(400))
+        // "i just want to play now" first, with its command (compare-play-now.sh); then Max.
+        for lang in Lang.allCases {
+            model.settings.language = lang.rawValue
+            render(MainView(model: model) {}, to: dir + "/main_\(lang.rawValue)_play.png")
+            render(FoldersView(model: model), to: dir + "/folders_\(lang.rawValue).png")
+        }
+        try? (model.command + "\n").write(toFile: dir + "/command-play.txt", atomically: true, encoding: .utf8)
+        let states = states(model: model, into: dir)
+        model.mode = .max
         // What "Copy the command" gives for the default (Recommended) settings, to check against a dry run.
         try? (model.command + "\n").write(toFile: dir + "/command.txt", atomically: true, encoding: .utf8)
-        var written: [String] = []
+        var written = Lang.allCases.flatMap { ["main_\($0.rawValue)_play", "folders_\($0.rawValue)"] } + states
         for lang in Lang.allCases {
             model.settings.language = lang.rawValue
             let tag = lang.rawValue
-            render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(tag).png")
+            render(MainView(model: model) {}, to: dir + "/main_\(tag).png")
+            render(AdvancedView(model: model) {}.frame(width: 1080), to: dir + "/advanced_\(tag).png")
             render(TimeStepHelp(model: model), to: dir + "/time-help_\(tag).png")
             render(FlagsView(model: model).frame(width: 1060, height: 1500), to: dir + "/extra-flags_\(tag).png")
             if let f = model.catalog?.flag("VICTORY_METAL_MESH_PULL") {
                 render(FlagInfo(flag: f, model: model), to: dir + "/flag-info_\(tag).png")
             }
-            written += ["main_\(tag)", "time-help_\(tag)", "extra-flags_\(tag)", "flag-info_\(tag)"]
+            written += ["main_\(tag)", "advanced_\(tag)", "time-help_\(tag)", "extra-flags_\(tag)", "flag-info_\(tag)"]
         }
         // Russian with a decimal comma typed in: the command still gets points.
         model.settings.language = Lang.ru.rawValue
         model.settings.timeStep = "0.1"
         model.settings.console = "series-x"
         model.set("VICTORY_METAL_BUDGET_GB", "14,4")
-        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_step-0.1_series-x.png")
-        written.append("main_ru_step-0.1_series-x")
+        render(AdvancedView(model: model) {}.frame(width: 1080), to: dir + "/advanced_ru_step-0.1_series-x.png")
+        written.append("advanced_ru_step-0.1_series-x")
         // The second profile chosen, with what Copy the command gives for it.
         var plain = ZverCore.Settings()
         plain.repoRoot = model.settings.repoRoot
         model.settings = plain
-        model.settings.profile = ScriptProfile.ecoName
+        model.mode = .pro
         for lang in Lang.allCases {
             model.settings.language = lang.rawValue
-            render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_\(lang.rawValue)_pro.png")
+            render(MainView(model: model) {}, to: dir + "/main_\(lang.rawValue)_pro.png")
             written.append("main_\(lang.rawValue)_pro")
         }
         model.settings.language = Lang.ru.rawValue
         model.resolution = "720p"
-        render(MainView(model: model) {}.frame(width: 1080), to: dir + "/main_ru_pro_720p.png")
+        render(MainView(model: model) {}, to: dir + "/main_ru_pro_720p.png")
         written.append("main_ru_pro_720p")
         model.resolution = "1080p"
         try? (model.command + "\n").write(toFile: dir + "/command-pro.txt", atomically: true, encoding: .utf8)
@@ -160,6 +180,52 @@ enum Snapshot {
         written += benchmark(model: model, into: dir)
         print("snapshot: wrote \(written.count) pictures to \(dir)")
         NSApp.terminate(nil)
+    }
+
+    /// The first mode, in Russian, in the states a person can meet: ready, the game running, a file missing, a run that
+    /// ended with an error, HDR turned off, a screen without HDR, a Mac with 24 GB or less; and Advanced as that mode locks it. Made up, all of
+    /// it: nothing is started, and the model is as it was afterwards.
+    @MainActor
+    static func states(model: LauncherModel, into dir: String) -> [String] {
+        let (settings, screens, running, lastExit, failed) = (model.settings, model.screens, model.running, model.lastExit, model.failed)
+        var written: [String] = []
+        func draw(_ name: String, _ view: some View) {
+            render(view, to: dir + "/state-\(name)_ru.png")
+            written.append("state-\(name)_ru")
+        }
+        func reset() {
+            (model.settings, model.running, model.lastExit, model.failed) = (settings, false, nil, false)
+            model.settings.language = Lang.ru.rawValue
+            model.settings.playNow = true
+            model.settings.playHDR = true
+            model.asSmallMac = false
+            model.screens = [HDRScreen(frame: CGRect(x: 0, y: 0, width: 1728, height: 1117), potential: 16)]
+        }
+        reset()
+        draw("ready", MainView(model: model) {})
+        model.running = true
+        draw("running", MainView(model: model) {})
+        reset()
+        model.settings.exePath = "/no/such/folder/game.exe"
+        draw("missing", MainView(model: model) {})
+        draw("missing-folders", FoldersView(model: model))
+        reset()
+        (model.lastExit, model.failed) = (model.t("run.exit", 1), true)
+        draw("failed", MainView(model: model) {})
+        reset()
+        model.settings.playHDR = false
+        draw("hdr-off", MainView(model: model) {})
+        reset()
+        model.screens = [HDRScreen(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080), potential: 1)]
+        draw("no-hdr-screen", MainView(model: model) {})
+        reset()
+        model.asSmallMac = true
+        draw("small-mac", MainView(model: model) {})
+        reset()
+        draw("advanced-locked", AdvancedView(model: model) {}.frame(width: 1080))
+        model.asSmallMac = nil
+        (model.settings, model.screens, model.running, model.lastExit, model.failed) = (settings, screens, running, lastExit, failed)
+        return written
     }
 
     /// The performance test's screens. `--snapshot-bench <log>`: the numbers are those of this finished run's log;

@@ -23,6 +23,7 @@ struct FlagsView: View {
         }
         .padding(14)
         .frame(minWidth: 900, minHeight: 600)
+        .keygen()
         .environment(\.locale, model.lang.locale)
     }
 
@@ -110,8 +111,7 @@ struct FlagsView: View {
                 .opacity(dimmed ? 0.5 : 1)
         }
         .padding(8)
-        .background(.quaternary.opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .background(Look.steel.opacity(0.6))
     }
 }
 
@@ -236,6 +236,7 @@ struct FlagInfo: View {
         }
         .padding(14)
         .frame(width: 460)
+        .keygen()
         .environment(\.locale, model.lang.locale)
     }
 

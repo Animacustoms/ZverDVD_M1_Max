@@ -18,6 +18,7 @@ struct BenchmarkView: View {
         }
         .padding(20)
         .frame(width: 600, alignment: .leading)
+        .keygen()
         .environment(\.locale, run.lang.locale)
         .interactiveDismissDisabled(run.isRunning)
         .task {

@@ -31,7 +31,25 @@ final class LauncherModel {
     var scripts: [String: ScriptProfile] = [:]
     /// The profile a run gets: the one chosen, or zverdvd where the checkout has no zverdvd_eco (the window shows
     /// this one, so what is shown is what runs).
-    var profile: String { settings.profile == ScriptProfile.ecoName && hasEco ? ScriptProfile.ecoName : ScriptProfile.name }
+    var profile: String {
+        if settings.playNow { return playBase.profile }
+        return settings.profile == ScriptProfile.ecoName && hasEco ? ScriptProfile.ecoName : ScriptProfile.name
+    }
+    /// The mode shown and run. Choosing one changes nothing of what is set in another.
+    var mode: PlayMode {
+        get { settings.playNow ? .play : (isEco ? .pro : .max) }
+        set {
+            settings.playNow = newValue == .play
+            if newValue != .play { settings.profile = newValue.profile }
+        }
+    }
+    /// The list of "i just want to play now" (`PlayNow.listPath`); nil: none was found.
+    var playList: [String: String]?
+    /// Whose profile that mode has on this Mac (`PlayNow.onSmallMacs`), and what it passes over it; nil: it cannot start.
+    var playBase: PlayMode { hasEco && asSmallMac == true ? .pro : asSmallMac == false ? .max : PlayNow.base(memory: mac.memoryBytes, hasEco: hasEco) }
+    var playSet: [String: String]? { PlayNow.set(base: playBase, list: playList) }
+    /// For the pictures and the tests: as on a Mac with little memory, or with much; nil: as on this one.
+    var asSmallMac: Bool?
     var hasEco: Bool { scripts[ScriptProfile.ecoName] != nil }
     var isEco: Bool { profile == ScriptProfile.ecoName }
     var script: ScriptProfile? { scripts[profile] }
@@ -46,9 +64,17 @@ final class LauncherModel {
     var output: [String] = []
     @ObservationIgnored private(set) lazy var benchmark = BenchmarkRun(model: self)
     var lastExit: String?
+    /// The last run ended with an error (its words are `lastExit`).
+    var failed = false
+    /// Whether the main window can be seen: the stars and the music stand still while it cannot, and while the game runs.
+    var windowSeen = true
+    var idles: Bool { windowSeen && !running }
+    var playsMusic: Bool { settings.music && idles && !snapshotMode }
+    @ObservationIgnored let music = Music()
     var snapshotMode = false
 
     @ObservationIgnored private var process: Process?
+    @ObservationIgnored private var stopping = false
     @ObservationIgnored private var pending = ""
     @ObservationIgnored private var locs: [Lang: Loc] = [:]
 
@@ -148,6 +174,7 @@ final class LauncherModel {
 
     func reloadCatalog() {
         scripts = [:]
+        playList = PlayNow.load(root: repo, bundled: Bundle.main.url(forResource: "play-now", withExtension: "txt"))
         if !repo.isEmpty {
             for name in ScriptProfile.names { scripts[name] = ScriptProfile.load(name, root: repo) }
         }
@@ -172,8 +199,11 @@ final class LauncherModel {
     /// and the script's rules (empty without a repository). What Advanced shows; a test compares it with a dry
     /// run of the script.
     var scriptValues: [String: String] {
-        script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console,
-                            output: settings.output.isEmpty ? nil : settings.output) ?? [:]
+        if settings.playNow {
+            return script?.environment(memory: ProcessInfo.processInfo.physicalMemory, output: playSet?["VICTORY_OUTPUT"]) ?? [:]
+        }
+        return script?.environment(memory: ProcessInfo.processInfo.physicalMemory, console: settings.console,
+                                   output: settings.output.isEmpty ? nil : settings.output) ?? [:]
     }
 
     func profileSetsIt(_ f: Catalog.Flag) -> Bool {
@@ -345,29 +375,66 @@ final class LauncherModel {
 
     /// The variables the launcher gives the script, sorted, as the terminal runs set them.
     var environment: [(String, String)] {
-        EnvBuilder.build(settings, prefix: prefix, numeric: catalog?.numericNames ?? [],
-                         renderSizeOK: renderOptions.contains(settings.renderSize), hdrScreen: hasHDR && hdrScreen)
+        if settings.playNow {
+            return PlayNow.environment(settings, list: playSet ?? [:], prefix: prefix, hdrScreen: hasHDR && hdrScreen)
+        }
+        return EnvBuilder.build(settings, prefix: prefix, numeric: catalog?.numericNames ?? [],
+                                renderSizeOK: renderOptions.contains(settings.renderSize), hdrScreen: hasHDR && hdrScreen,
+                                frameGeneration: PlayNow.frameGeneration(playList))
     }
 
-    /// Whether the window offers HDR. Not now: in the game's first run with it (23 December 2026) the scene was black
-    /// and the interface's colours were wrong. Its switch is out of the window (`MainView`), and a choice saved by a
-    /// build that had one is not passed; VICTORY_HDR typed by hand under Advanced still is. The tests turn this on.
-    @ObservationIgnored var offersHDR = false
-
     /// Whether the checkout's game knows HDR at all (an older one would take no notice of the switch).
-    var hasHDR: Bool { offersHDR && !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
+    var hasHDR: Bool { !repo.isEmpty && FileManager.default.fileExists(atPath: inRepo("crates/victory-gpu/src/hdr.rs")) }
 
     /// Whether the screen the game opens on is an HDR one.
     var hdrScreen: Bool {
         // (Only what the launcher passes: a VICTORY_ variable of its own environment does not reach the game.)
-        HDRScreen.ofTheGame(screens, secondary: settings.flags["VICTORY_WINDOW_SECONDARY"])?.isHDR ?? false
+        let secondary = settings.playNow ? playSet?["VICTORY_WINDOW_SECONDARY"] : settings.flags["VICTORY_WINDOW_SECONDARY"]
+        return HDRScreen.ofTheGame(screens, secondary: secondary)?.isHDR ?? false
     }
 
     /// The switch as shown: off where the screen is no HDR one, whatever was chosen; the choice stays.
     var hdr: Bool {
-        get { hdrScreen && settings.hdr }
-        set { if hdrScreen { settings.hdr = newValue } }
+        get { hdrScreen && (settings.playNow ? settings.playHDR : settings.hdr) }
+        set {
+            guard hdrScreen else { return }
+            if settings.playNow { settings.playHDR = newValue } else { settings.hdr = newValue }
+        }
     }
+
+    /// The switch for generated frames as shown: in the first mode the list's; else the one chosen, or a value set by
+    /// hand among the flags, which wins.
+    var frameGen: Bool {
+        get {
+            let of = settings.playNow ? playSet?["VICTORY_FRAMEGEN"] : settings.flags["VICTORY_FRAMEGEN"]
+            if settings.playNow || of != nil { return !["", "0"].contains(of ?? "") }
+            return settings.frameGen
+        }
+        set {
+            guard !settings.playNow else { return }
+            settings.flags.removeValue(forKey: "VICTORY_FRAMEGEN")
+            settings.frameGen = newValue
+        }
+    }
+
+    /// The sizes the main screen shows, those of the run.
+    var shownOutput: String {
+        settings.playNow ? playSet?["VICTORY_OUTPUT"] ?? "?" : settings.flags["VICTORY_OUTPUT"] ?? effectiveOutput
+    }
+    var shownRender: String {
+        if settings.playNow { return PlayNow.render(output: shownOutput, scale: playSet?["VICTORY_FFX_SCALE"] ?? scriptValues["VICTORY_FFX_SCALE"]) ?? "?" }
+        if !settings.renderSize.isEmpty, renderOptions.contains(settings.renderSize) { return settings.renderSize }
+        return PlayNow.render(output: shownOutput, scale: settings.flags["VICTORY_FFX_SCALE"] ?? scriptValues["VICTORY_FFX_SCALE"]) ?? "?"
+    }
+    /// The output and the interface's layout, always together from the main screen.
+    func choose(output: String) {
+        settings.flags.removeValue(forKey: "VICTORY_OUTPUT")
+        settings.flags.removeValue(forKey: "VICTORY_UI_SIZE")
+        (settings.output, settings.uiSize) = (output, output)
+        if !settings.renderSize.isEmpty, !renderOptions.contains(settings.renderSize) { settings.renderSize = "" }
+    }
+
+    var serial: String { PlayNow.serial(mode, output: shownOutput, frameGeneration: frameGen, hdr: hdr) }
 
     var exeWine: String { settings.exePath.isEmpty ? "" : Wine.path(settings.exePath, prefix: prefix) }
 
@@ -397,6 +464,9 @@ final class LauncherModel {
         let vexe = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
         let vexeOK = fm.fileExists(atPath: inRepo(vexe))
         out.append(Check(name: "victory.exe", ok: vexeOK, detail: vexeOK ? t("check.built", modified(inRepo(vexe))) : t("check.missing_file", vexe)))
+        if settings.playNow, playSet == nil {
+            out.append(Check(name: PlayMode.play.title, ok: false, detail: t("check.missing_file", PlayNow.listPath)))
+        }
         if settings.exePath.isEmpty {
             out.append(Check(name: t("check.exe"), ok: false, detail: t("check.exe.none")))
         } else {
@@ -443,7 +513,7 @@ final class LauncherModel {
     // MARK: - Warnings
 
     var warnings: [Warning] {
-        guard let catalog else { return [] }
+        guard let catalog, !settings.playNow else { return [] }
         var out: [Warning] = []
         let byHand = Set(settings.flags.filter { !$0.value.isEmpty }.keys)
         for rule in catalog.rules where rule.concerns(setByHand: byHand) && rule.when.allSatisfy(holds) {
@@ -500,7 +570,7 @@ final class LauncherModel {
         p.standardOutput = pipe
         p.standardError = pipe
         output = ["$ " + shown]
-        lastExit = nil
+        (lastExit, failed) = (nil, false)
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
             guard !data.isEmpty else { return }
@@ -514,6 +584,8 @@ final class LauncherModel {
                 self.running = false
                 self.process = nil
                 self.lastExit = self.t("run.exit", Int(proc.terminationStatus))
+                self.failed = proc.terminationStatus != 0 && !self.stopping
+                self.stopping = false
                 self.append("\n[exit \(proc.terminationStatus)]\n")
                 done?(Int(proc.terminationStatus))
             }
@@ -524,6 +596,7 @@ final class LauncherModel {
             running = true
         } catch {
             output.append(t("run.failed", "\(error)"))
+            (lastExit, failed) = (t("run.failed", "\(error)"), true)
             done?(-1)
         }
     }
@@ -540,6 +613,7 @@ final class LauncherModel {
     /// Only a run of this window's own: with none going on there is nothing here to stop.
     func stop() {
         guard let process, process.isRunning else { return }
+        stopping = true
         let server = inRepo("target/wine-cx/bin/wineserver")
         if FileManager.default.isExecutableFile(atPath: server) {
             let k = Process()

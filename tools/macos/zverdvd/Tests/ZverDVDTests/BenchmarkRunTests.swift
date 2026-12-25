@@ -20,6 +20,7 @@ final class BenchmarkRunTests: XCTestCase {
         }
         try write("data/AAAA/saves/u/slot/v1/0", String(repeating: "s", count: 70_000))
         model = LauncherModel(snapshot: true)
+        model.settings.playNow = false
         model.settings.repoRoot = base + "/repo"
         model.settings.exePath = base + "/game.exe"
         model.settings.dataDir = base + "/data"

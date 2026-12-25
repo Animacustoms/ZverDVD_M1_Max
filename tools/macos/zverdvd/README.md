@@ -1,6 +1,6 @@
 # ZverDVD
 
-> **The launcher is experimental.** It was not tested in the game when 0.4.0 was published. It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
+> **The launcher is experimental.** It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
 
 ZverDVD is a native macOS app (SwiftUI) for starting the console runtime in this repository on an Apple Silicon Mac. It sets the switches, paths and profile in one window and then runs the repository's own launch script, `tools/macos/forjavi-play.sh`, from the repository root. A run started from ZverDVD is the same as one typed into Terminal: **Copy the command** gives you that exact command.
 
@@ -98,7 +98,15 @@ Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
 
-Version 0.4.0 (23 December 2026) has a short main screen; everything else is under **Advanced**, closed until you open it. New since 0.3.3: the choice of profile (**Max** or **Pro**) and the **Performance test…**. Pro has run on an M1 Max only, not yet on a Mac with 16 GB.
+Version 0.5.0 has one small window of a fixed size, drawn in the manner of the key generators of the 2000s, with three modes. New since 0.4.0: the mode **i just want to play now**, the HDR switch, the switch for generated frames, and **Advanced** and **Folders** in windows of their own.
+
+| Mode | What it is |
+|---|---|
+| **i just want to play now** (what opens first) | One chosen set of switches, `play-now.txt` in this folder, given to the launch script over the `zverdvd` profile. Only HDR can be changed. The other rows are shown and locked. Nothing you set under Max or Pro is passed, but your folders are. |
+| **Max** | The `zverdvd` profile, for Max chips. |
+| **Pro** | The `zverdvd_eco` profile, for 24 GB of memory or less. It has run on an M1 Max only, not yet on a Mac with 16 GB. |
+
+Changing the mode changes no setting of another: what you had under Max or Pro is there when you come back, and so is what version 0.4.0 saved.
 
 **What you start from.** The interface is in English unless you choose another language in the app's settings (⌘,: Russian, Portuguese, or "as the system"); the menu bar and the file dialog follow the same choice (a language changed in the settings reaches those two at the next start). The console is Xbox Series S, the one the profile is measured on. Settings saved by an older version are brought to the same start when 0.3.1 or later first loads them: a saved Series X goes back to Series S, a language that followed the system becomes English (one chosen by name stays), and a saved repository folder that has no `tools/macos/profile-zverdvd.txt` (an older checkout, or a place that is gone) is dropped and asked for again. Paths to the game and what you set by hand stay.
 
@@ -106,15 +114,28 @@ Version 0.4.0 (23 December 2026) has a short main screen; everything else is und
 
 | Control | What it does |
 |---|---|
-| **Repository** | The built checkout (the folder with `tools/macos/forjavi-play.sh`). |
-| **Game** | Your copy of the game's executable. |
-| **Data folder** | Where the game keeps its data and saves (`VICTORY_DATA_DIR`). Under the field ZverDVD names the folder a run would really use and how many save files it holds; with none it says so in orange, because the game then starts from its beginning (as it should for someone who has no saves yet). Empty means the game's own folder inside the launcher's Wine prefix (`target/wineprefix-play` of the repository), which a new prefix has empty: if your saves are elsewhere (another prefix, a folder of your own), choose that folder here. |
-| **Profile: Max / Pro** | **Max**: for Max chips, the full picture (the script's `zverdvd`; the default). **Pro**: for Pro chips, plain M chips and Macs with 16 GB, a simpler picture (the script's `zverdvd_eco`; it has run on an M1 Max only, not yet on a Mac with 16 GB). The line under the choice describes the one chosen. On a Mac with 16 GB or less another says that Pro is there; ZverDVD never changes the profile by itself. Not shown for a checkout that has no `tools/macos/profile-zverdvd_eco.txt`. |
-| **Picture: 1080p / 720p** | Both sizes are always passed: `VICTORY_OUTPUT` and `VICTORY_UI_SIZE`, 1920x1080 for 1080p (what the profile's list has too) or 1280x720 for 720p. They are the only two switches of the set that name a size; the rest of the profile is the same. Most of the measurements were made at 1920x1080; 720p was measured in a few single runs on an M1 Max, any other size (under Advanced) was not. |
-| **DualSense** | Passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1`; what else a pad wants (`VICTORY_PAD_REARM=1`, `VICTORY_PROMPTS=auto`, `VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`) is in the profile. Leave it off for another pad. An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile (a guard against a hang of the input). |
-| **Play**, **Stop**, **Copy the command** | As before; the command shown is exactly what Play runs. |
+| **Render** | The size the scene is drawn at: `VICTORY_RENDER_SIZE`. Left alone in Max and Pro it is the profile's. |
+| **Output** | The picture's size. In Max and Pro `VICTORY_OUTPUT` and `VICTORY_UI_SIZE` are always passed, both at the size chosen; the interface can be given another size under Advanced. |
+| **Frame generation** | Max and Pro: off unless you turn it on. On passes the `VICTORY_FRAMEGEN…` lines of `play-now.txt`; a value set by hand among the extra flags wins. |
+| **HDR** | `VICTORY_HDR=1`. In the first mode it is on by itself; Max and Pro keep a choice of their own, off at first. On a display without HDR the switch is off and cannot be turned on; it is looked at again when the displays change, and your choice stays. Recommended for displays that have HDR. |
+| **Profile** | The run's settings in one line. After a run that ended with an error, how it ended. |
+| **Play** | Starts the game, and is **Stop** while it runs. While something a run needs is missing it opens Folders, where it is named. |
+| **Advanced** (Max and Pro) | The pad, the console, the sizes, the textures, the game-time slow-down, the caches and the Wine prefix, the presets, what the profile sets, and the extra flags. |
+| **Folders** | The built checkout (**Repository**, the folder with `tools/macos/forjavi-play.sh`), your copy of the game's executable (**Game**) and the **Data folder** (`VICTORY_DATA_DIR`); then the checks, the command, the log and the logs folder. The button is amber while something is missing or the data folder holds no saves. |
+| **Benchmark** | See [Performance test](#performance-test). |
+| **Music** | Off at first; the choice is kept. |
 
-**One place for the set.** ZverDVD sets no switch of the set itself. The set is the profile chosen, `zverdvd` or `zverdvd_eco` (the same with the lines of `tools/macos/profile-zverdvd_eco.txt` over it): a flat list, `tools/macos/profile-zverdvd.txt`, which the launch script and ZverDVD both read, and a few rules of the script that depend on the Mac's memory. ZverDVD shows both (**Advanced → What the profile sets**) and passes only what you choose in the window. A run from ZverDVD is `tools/macos/forjavi-play.sh <the profile> '<the game>'` with the two sizes, switch for switch; a test runs the script dry and compares what is shown with what the game gets, both ways. The profile has no instrument in it (a switch that only logs, counts or checks); a test looks for any. Settings saved by versions 0.1.0 and 0.2.0 load: a set of their own (0.1.0) is dropped and a profile chosen among the four of before (0.2.0) becomes `zverdvd`; the paths stay.
+**The data folder.** Under the field ZverDVD names the folder a run would really use and how many save files it holds; with none it says so in amber, because the game then starts from its beginning (as it should for someone who has no saves yet). Empty means the game's own folder inside the launcher's Wine prefix (`target/wineprefix-play` of the repository), which a new prefix has empty: if your saves are elsewhere, choose that folder.
+
+**The pad.** DualSense (under Advanced) passes `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1`; the first mode has them in its set. What else a pad wants (`VICTORY_PAD_REARM=1`, `VICTORY_PROMPTS=auto`, `VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`) is in the profile. An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile (a guard against a hang of the input).
+
+**The stars and the music** stop while the game runs and while the window cannot be seen. With "Reduce motion" on in macOS the picture stands still.
+
+**The first mode on a Mac with 24 GB or less** has the `zverdvd_eco` profile instead, and over it only the output 1664x936, the scene drawn at 1024x576 (`VICTORY_FFX_SCALE=1024x576`), and the lines of `play-now.txt` for generated frames, for a DualSense and for the picture's way to the screen (`VICTORY_PRESENT_SCALE=screen`, in the screen's own pixels; `VICTORY_PRESENT_FIT=1`, in its own shape). The picture is softer there for the sake of speed and memory. **This set has not been tried in the game:** `zverdvd_eco` has not been run with generated frames, with these sizes or, as far as is on record, with HDR, and neither has it been run on a Mac with 16 or 24 GB. What `VICTORY_PRESENT_SCALE=screen` costs a smaller GPU is not known. The mode **Pro** itself is as it was.
+
+**The first mode's set** on every other Mac is `play-now.txt` and nothing else: the repository's file, or the app's own copy for a checkout that has none. `compare-play-now.sh <file>` compares what the mode gives the game with the dry run of the run that was approved, switch for switch, and fails while the list is marked provisional.
+
+**One place for the set of Max and Pro.** ZverDVD sets no switch of it itself. The set is the profile chosen, `zverdvd` or `zverdvd_eco` (the same with the lines of `tools/macos/profile-zverdvd_eco.txt` over it): a flat list, `tools/macos/profile-zverdvd.txt`, which the launch script and ZverDVD both read, and a few rules of the script that depend on the Mac's memory. ZverDVD shows both (**Advanced → What the profile sets**) and passes only what you choose in the window. A run from ZverDVD is `tools/macos/forjavi-play.sh <the profile> '<the game>'` with the two sizes and what you turned on, switch for switch; a test runs the script dry and compares what is shown with what the game gets, both ways. The profile has no instrument in it (a switch that only logs, counts or checks); a test looks for any. Settings saved by versions 0.1.0 and 0.2.0 load: a set of their own (0.1.0) is dropped and a profile chosen among the four of before (0.2.0) becomes `zverdvd`; the paths stay.
 
 **The profile presses Enter by itself** 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty, under Advanced) turns that off. **It is made for a pad:** the mouse as the right stick and the keyboard's automatic driving are off (`VICTORY_MOUSE=0`, `VICTORY_AUTO_DRIVE=0`); for the keyboard with the mouse set `VICTORY_MOUSE=1`.
 
@@ -122,7 +143,7 @@ Version 0.4.0 (23 December 2026) has a short main screen; everything else is und
 
 ### Performance test
 
-**Performance test…** beside **Play** runs the game without hands and gives its frame rates.
+**Benchmark** runs the game without hands and gives its frame rates.
 
 **You need a save from the open world.** A new game starts with the prologue and cutscenes, and the benchmark cannot run there. Play until you can walk around freely, save on foot, then come back. The game loads its latest save, so that is the one that must be on foot, not in a vehicle.
 
@@ -181,16 +202,16 @@ Settings saved by an older ZverDVD with 0.25 (then the default) load as "as on t
 | Field | Variable | Empty means |
 |---|---|---|
 | **Game executable** (required) | the script's second argument | — |
-| **Data folder** (saves; on the main screen) | `VICTORY_DATA_DIR` | `%LOCALAPPDATA%\victory\data` in the Wine prefix `target/wineprefix-play` |
+| **Data folder** (saves; under Folders) | `VICTORY_DATA_DIR` | `%LOCALAPPDATA%\victory\data` in the Wine prefix `target/wineprefix-play` |
 | **Caches** (shaders, pipelines) | `VICTORY_CACHE_DIR` | `%LOCALAPPDATA%\victory\cache` in the same prefix |
 | **Metal cache** | `VICTORY_METAL_CACHE` (a Mac path, passed as it is) | ZverDVD's own folder, `~/Library/Caches/ZverDVD/metal` (made at the first run); where a **Caches** folder outside the prefix is chosen, nothing is passed and the bridge keeps its Metal cache in that folder (a folder inside the prefix reaches the game as `C:\…`, which the bridge cannot use: ZverDVD's own folder is passed then) |
 | **Wine prefix** | `WINEPREFIX` | `target/wineprefix-play` of the repository |
 
 - **Path conversion.** You pick Mac paths. ZverDVD turns them into the paths Wine sees: `C:\…` inside the prefix's `drive_c`, `Z:\…` for anything else.
-- **Saves.** The data folder keeps one `<title id>/{saves, storage, temp}` folder per title. ZverDVD counts the save files there (files, at any depth: the game makes `saves/<user id>/` at its first start, before anything is saved) and shows the number under the field on the main screen.
+- **Saves.** The data folder keeps one `<title id>/{saves, storage, temp}` folder per title. ZverDVD counts the save files there (files, at any depth: the game makes `saves/<user id>/` at its first start, before anything is saved) and shows the number under the field.
 - **Caches.** A new cache folder means the first run is cold: shaders are translated again.
 - **Metal cache.** The bridge's shader cache and pipeline archive, kept between runs: without a folder every run would compile its Metal shaders and pipelines again, which is stutter in the first minutes, so ZverDVD passes a folder of its own when you choose none (it is what the repository's README passes as `VICTORY_METAL_CACHE` on the command line). Choose another to keep the cache elsewhere; a Metal cache set by hand among the switches wins over the field.
-- **Wine prefix.** The prefix holds the game's data and caches wherever the fields above are empty, so a run in another prefix has neither your saves nor the translated shaders. If you have run the game from a terminal in a prefix of your own, choose that prefix here (and your data folder on the main screen) to get the same run. Under the field ZverDVD names the prefix a run would use and says, in orange, when it is not there yet (Wine then makes a new, empty one). **Stop** ends everything that runs in the chosen prefix, and the launch script does the same before a run: choose only a prefix made by these scripts, never another program's (a CrossOver bottle), which this Wine would also rebuild for itself. Play always runs in the prefix the window names, whatever `WINEPREFIX` the app itself was started with.
+- **Wine prefix.** The prefix holds the game's data and caches wherever the fields above are empty, so a run in another prefix has neither your saves nor the translated shaders. If you have run the game from a terminal in a prefix of your own, choose that prefix here (and your data folder under Folders) to get the same run. Under the field ZverDVD names the prefix a run would use and says, in amber, when it is not there yet (Wine then makes a new, empty one). **Stop** ends everything that runs in the chosen prefix, and the launch script does the same before a run: choose only a prefix made by these scripts, never another program's (a CrossOver bottle), which this Wine would also rebuild for itself. Play always runs in the prefix the window names, whatever `WINEPREFIX` the app itself was started with.
 
 ### Flag preset and Extra flags
 
@@ -228,7 +249,7 @@ The catalogue is read from `tools/macos/zverdvd/flags.json` in the repository. T
   - the bridge (`victory_metal.dll` / `.so`) and `victory.exe`;
   - the game executable and the folders.
 
-  If anything is missing, **Play** is disabled and the reason is shown.
+  If anything is missing, **Play** starts nothing and opens **Folders**, where the reason is shown.
 - **A run still alive.** If an earlier `victory.exe` or `wineserver` is still running, ZverDVD only warns: the script itself waits for it for up to 180 s.
 - **Stop** ends the prefix's Wine server (`wineserver -k`), then the script.
 - **Copy the command** gives the same run as a Terminal command, to be run from the repository root.
@@ -261,14 +282,15 @@ tools/macos/zverdvd/build/ZverDVD.app/Contents/MacOS/ZverDVD --snapshot <folder>
 ```
 
 For each language it writes:
-- the main window;
+- the main window in each mode, Advanced and Folders;
+- in Russian only, the first mode's states (`state-…`): ready, running, a file missing, a run that failed, HDR off, a screen without HDR, a Mac with 24 GB or less;
 - the time slider's help;
 - Extra flags;
 - one switch's ⓘ card;
 - the performance test's screens (`--snapshot-bench <log>` adds those with numbers, from a finished test's log).
 
-It also writes one Russian main window with a 0.1 s step, Series X and a budget typed as "14,4".
+It also writes one Russian Advanced with a 0.1 s step, Series X and a budget typed as "14,4", and the commands of the first mode and of Max (`command-play.txt`, `command.txt`).
 
 ## Licence
 
-GPL-3.0-or-later, like the rest of the repository.
+GPL-3.0-or-later, like the rest of the repository. The window's drawing, the logo's letters (`Logo.swift`) and the tune (`Chiptune.swift`, computed when it is first played) were made for ZverDVD; no picture, font or recording of anyone else's is in the app. The text is in Monaco, which macOS has.

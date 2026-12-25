@@ -1,10 +1,10 @@
 {
  "version": 3,
- "updated": "2026-12-23",
+ "updated": "2026-12-25",
  "provisional_note": {
-  "ru": "Каталог для v0.4.0. Набор ключей задаёт выбранный профиль, Max или Pro, — плоский список, который читают и скрипт запуска, и лаунчер (набор 23 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
-  "pt-BR": "Catálogo da v0.4.0. O conjunto de opções é o perfil escolhido, Max ou Pro — uma lista lida pelo script de execução e pelo launcher (conjunto de 23 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
-  "en-GB": "Catalogue for v0.4.0. The set of switches is the profile chosen, Max or Pro: a flat list which the launch script and the launcher both read (the set of 23 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
+  "ru": "Каталог для v0.5.0. Набор ключей задаёт выбранный профиль, Max или Pro, — плоский список, который читают и скрипт запуска, и лаунчер (набор 23 декабря 2026, M1 Max); лаунчер по умолчанию не ставит ни одного ключа. Здесь — описания ключей и то, что можно переопределить. Цифры в описаниях — измеренные, с датой; «не доказан» — эффект не вышел за шум или не мерился.",
+  "pt-BR": "Catálogo da v0.5.0. O conjunto de opções é o perfil escolhido, Max ou Pro — uma lista lida pelo script de execução e pelo launcher (conjunto de 23 de dezembro de 2026, M1 Max); por padrão o launcher não define nenhuma opção. Aqui estão as descrições das opções e o que pode ser alterado. Os números nas descrições são medidos, com data; «não comprovado» — o efeito não passou do ruído ou não foi medido.",
+  "en-GB": "Catalogue for v0.5.0. The set of switches is the profile chosen, Max or Pro: a flat list which the launch script and the launcher both read (the set of 23 December 2026, M1 Max); by default the launcher sets no switch. Here are the switches' descriptions and what can be overridden. The numbers in the descriptions are measured, with their date; «unproven» — the effect stayed within the noise or was not measured."
  },
  "categories": [
   {
@@ -2080,6 +2080,83 @@
    }
   },
   {
+   "name": "VICTORY_SHAPES_SHARED",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "stability",
+   "status": "unproven",
+   "ru": {
+    "title": "Общая таблица видов",
+    "what": "Потоки, которые записывают кадр, читают описания видов из одной таблицы, а не держат каждый свою копию.",
+    "gives": "Замер 25.12: через 15 минут поездки копии занимали около 460 МиБ и росли. Общая таблица — около 16 МиБ (расчёт).",
+    "not_gives": "Скорость: чтение не дороже, чем из копий.",
+    "risks": "На 25.12 в игре не проверено.",
+    "source": "docs/macos.md; замер 25.12"
+   },
+   "pt-BR": {
+    "title": "Tabela comum de views",
+    "what": "As threads que gravam o quadro leem as descrições das views de uma só tabela, em vez de cada uma manter a sua cópia.",
+    "gives": "Medição de 25/12: após 15 minutos dirigindo as cópias ocupavam cerca de 460 MiB e cresciam. A tabela comum ocupa cerca de 16 MiB (calculado).",
+    "not_gives": "Velocidade: a leitura não custa mais que a das cópias.",
+    "risks": "Em 25/12 ainda não testado no jogo.",
+    "source": "docs/macos.md; medição de 25/12"
+   },
+   "en-GB": {
+    "title": "Shared table of views",
+    "what": "The threads that record the frame read the views' descriptions from one table instead of keeping a copy each.",
+    "gives": "Measured 25 Dec: after 15 minutes of driving the copies held about 460 MiB and kept growing. The one table takes about 16 MiB (computed).",
+    "not_gives": "Speed: reading costs no more than from the copies.",
+    "risks": "Not tried in the game as of 25 Dec.",
+    "source": "docs/macos.md; measured 25 Dec"
+   }
+  },
+  {
+   "name": "VICTORY_TYPED_VIEW_SWEEP",
+   "type": "int",
+   "default": "0",
+   "min": 0,
+   "max": 100000,
+   "category": "stability",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_HEAP_SYNC_CACHE",
+     "is": "thread2",
+     "why": {
+      "ru": "без режима thread2 ничего не убирает",
+      "pt-BR": "sem o modo thread2 não remove nada",
+      "en-GB": "removes nothing without the thread2 mode"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Чистка видов буферов, кадров",
+    "what": "Раз в столько кадров убирает мелкие объекты Metal, на которые больше никто не ссылается. 0 — не убирать; для игры 1200, около минуты при 20 fps.",
+    "gives": "Память перестаёт расти от этих объектов. Замер 25.12: за 7 минут поездки их стало больше на 68 тысяч, это около 89 из 91 МиБ прироста. Сколько вернётся, не измерено.",
+    "not_gives": "Первая память возвращается не раньше второй чистки: каждый объект проверяется дважды.",
+    "risks": "На 25.12 в игре не проверено: возможен рывок в момент чистки.",
+    "source": "docs/macos.md; замер 25.12"
+   },
+   "pt-BR": {
+    "title": "Limpeza de views de buffer, quadros",
+    "what": "A cada tantos quadros remove os pequenos objetos Metal que ninguém mais usa. 0 — não remove; para o jogo 1200, cerca de um minuto a 20 fps.",
+    "gives": "A memória para de crescer por causa desses objetos. Medição de 25/12: em 7 minutos dirigindo surgiram mais 68 mil, cerca de 89 dos 91 MiB de aumento. Quanto volta não foi medido.",
+    "not_gives": "A primeira memória só volta na segunda limpeza: cada objeto é verificado duas vezes.",
+    "risks": "Em 25/12 ainda não testado no jogo: pode haver um engasgo durante a limpeza.",
+    "source": "docs/macos.md; medição de 25/12"
+   },
+   "en-GB": {
+    "title": "Buffer view sweep, frames",
+    "what": "Every this many frames the small Metal objects nothing refers to any more are removed. 0 — never; 1200 for the game, about a minute at 20 fps.",
+    "gives": "Memory stops growing by these objects. Measured 25 Dec: 7 minutes of driving added 68 thousand, about 89 of the 91 MiB of growth. How much comes back is not measured.",
+    "not_gives": "The first memory comes back at the second sweep at the earliest: each object is checked twice.",
+    "risks": "Not tried in the game as of 25 Dec: there may be a hitch during a sweep.",
+    "source": "docs/macos.md; measured 25 Dec"
+   }
+  },
+  {
    "name": "VICTORY_METAL_CONCURRENT_PIPES",
    "type": "string",
    "default": "",
@@ -2434,6 +2511,94 @@
     "not_gives": "—",
     "risks": "Picture: how fast the eye adapts at low fps.",
     "source": "legend 5.2"
+   }
+  },
+  {
+   "name": "VICTORY_METAL_ALIAS_GLASS",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "picture",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_METAL_ALIAS_SHARE",
+     "is": "1",
+     "why": {
+      "ru": "без ALIAS_SHARE память и так не общая",
+      "pt-BR": "sem ALIAS_SHARE a memória já não é dividida",
+      "en-GB": "without ALIAS_SHARE nothing shares memory anyway"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Свет в стекле отдельно",
+    "what": "Картинки, где игра держит свет в стекле, больше не делят видеопамять с другими.",
+    "gives": "Попытка убрать красные стёкла машин и витрин. Что причина именно в общей памяти, не доказано.",
+    "not_gives": "Скорость. Занимает примерно на 11–13 МиБ больше (расчёт).",
+    "risks": "На 25.12 в игре не проверено.",
+    "source": "docs/macos.md"
+   },
+   "pt-BR": {
+    "title": "Luz no vidro à parte",
+    "what": "As imagens em que o jogo guarda a luz no vidro deixam de dividir memória de vídeo com outras.",
+    "gives": "Uma tentativa de eliminar os vidros vermelhos de carros e vitrines. Não está provado que a memória dividida seja a causa.",
+    "not_gives": "Velocidade. Ocupa cerca de 11–13 MiB a mais (calculado).",
+    "risks": "Em 25/12 ainda não testado no jogo.",
+    "source": "docs/macos.md"
+   },
+   "en-GB": {
+    "title": "Light in glass kept apart",
+    "what": "The images the game keeps the light in glass in no longer share video memory with others.",
+    "gives": "A try at the red glass of cars and shop windows. That the sharing is its cause is not proven.",
+    "not_gives": "Speed. Takes about 11–13 MiB more (computed).",
+    "risks": "Not tried in the game as of 25 Dec.",
+    "source": "docs/macos.md"
+   }
+  },
+  {
+   "name": "VICTORY_FRAMEGEN_RIM",
+   "type": "bool",
+   "on": "1",
+   "off": "0",
+   "default": "0",
+   "category": "picture",
+   "status": "unproven",
+   "requires": [
+    {
+     "flag": "VICTORY_FRAMEGEN",
+     "is": "mvfg",
+     "why": {
+      "ru": "действует только на сгенерированные кадры",
+      "pt-BR": "age só nos quadros gerados",
+      "en-GB": "acts on generated frames only"
+     }
+    }
+   ],
+   "ru": {
+    "title": "Генерация: без линии по краю",
+    "what": "Убирает тонкую светлую линию у боков и нижнего края сгенерированных кадров при езде вперёд.",
+    "gives": "На нарисованных сценах 1664x936 линии нет; цена 0,00 мс на кадр с HDR и 0,02 без него.",
+    "not_gives": "Задний ход и дальняя сторона поворота — как раньше. Дорога у краёв остаётся мягче.",
+    "risks": "На 25.12 в игре не проверено.",
+    "source": "docs/macos.md"
+   },
+   "pt-BR": {
+    "title": "Geração: sem linha na borda",
+    "what": "Remove a linha clara e fina nas laterais e na borda inferior dos quadros gerados ao dirigir para a frente.",
+    "gives": "Em cenas desenhadas a 1664x936 a linha some; custo de 0,00 ms por quadro com HDR e 0,02 sem.",
+    "not_gives": "A ré e o outro lado da curva ficam como antes. A pista perto das bordas continua mais suave.",
+    "risks": "Em 25/12 ainda não testado no jogo.",
+    "source": "docs/macos.md"
+   },
+   "en-GB": {
+    "title": "Generation: no line at the rim",
+    "what": "Removes the thin light line along the sides and the lower edge of generated frames when driving ahead.",
+    "gives": "On drawn scenes at 1664x936 the line is gone; it costs 0.00 ms a frame with HDR and 0.02 without.",
+    "not_gives": "Reversing and a turn's other side are as before. The road stays softer near the edges.",
+    "risks": "Not tried in the game as of 25 Dec.",
+    "source": "docs/macos.md"
    }
   },
   {

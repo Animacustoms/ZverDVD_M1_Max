@@ -211,17 +211,18 @@ final class BenchmarkRun {
     var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?" }
     /// What is set by hand over the profile: such a result is not the profile's.
     var own: Int {
-        model.settings.flags.count + (TimeStep.envValue(model.settings.timeStep) == nil ? 0 : 1)
+        if model.settings.playNow { return 0 }
+        return model.settings.flags.count + (model.frameGen && model.settings.frameGen ? 1 : 0) + (model.hdr ? 1 : 0) + (TimeStep.envValue(model.settings.timeStep) == nil ? 0 : 1)
             + [model.settings.renderSize, model.settings.mipDrop].filter { !$0.isEmpty }.count + (model.settings.console == "series-s" ? 0 : 1)
     }
 
     func lines(_ r: BenchmarkResult) -> [BenchmarkReport.Line] {
-        BenchmarkReport.run(r, mac: macInfo, profile: ScriptProfile.title(model.profile), version: version, own: own, model.t)
+        BenchmarkReport.run(r, mac: macInfo, profile: model.mode.title, version: version, own: own, model.t)
     }
 
     func copyResult(_ r: BenchmarkResult) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(BenchmarkReport.text(r, mac: macInfo, profile: ScriptProfile.title(model.profile),
+        NSPasteboard.general.setString(BenchmarkReport.text(r, mac: macInfo, profile: model.mode.title,
                                                             version: version, own: own, model.t), forType: .string)
     }
 

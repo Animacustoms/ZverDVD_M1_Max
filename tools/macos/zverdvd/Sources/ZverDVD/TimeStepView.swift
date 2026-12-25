@@ -108,6 +108,7 @@ struct TimeStepHelp: View {
         }
         .padding(16)
         .frame(width: 470)
+        .keygen()
         .environment(\.locale, model.lang.locale)
     }
 }

@@ -14,6 +14,8 @@ cp "$bin" "$app/Contents/MacOS/ZverDVD"
 strip -S "$app/Contents/MacOS/ZverDVD"
 # A copy of the catalog, used only if the repository's tools/macos/zverdvd/flags.json is not found.
 cp "$here/flags.json" "$app/Contents/Resources/flags.json"
+# The same of what "i just want to play now" sets.
+cp "$here/play-now.txt" "$app/Contents/Resources/play-now.txt"
 # The interface strings: Localizable.xcstrings compiled into ru.lproj, pt-BR.lproj and en-GB.lproj.
 xcrun xcstringstool compile "$here/Localizable.xcstrings" --output-directory "$app/Contents/Resources"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -28,8 +30,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
     <key>CFBundleLocalizations</key><array><string>en-GB</string><string>pt-BR</string><string>ru</string></array>
-    <key>CFBundleShortVersionString</key><string>0.4.0</string>
-    <key>CFBundleVersion</key><string>7</string>
+    <key>CFBundleShortVersionString</key><string>0.5.0</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSArchitecturePriority</key><array><string>arm64</string></array>
     <key>NSHighResolutionCapable</key><true/>

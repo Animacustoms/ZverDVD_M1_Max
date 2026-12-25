@@ -52,8 +52,14 @@ public struct Settings: Codable, Equatable, Sendable {
     /// The HDR switch, as chosen: kept while the screen there is now is no HDR one, and not passed then
     /// (`EnvBuilder.build`).
     public var hdr: Bool = false
-    /// Whether "Advanced" is open on the main screen.
-    public var advancedOpen: Bool = false
+    /// "i just want to play now" (`PlayNow`): what is above, but the folders, is then not passed, and stays.
+    public var playNow: Bool = true
+    /// HDR in that mode: its own choice, on unless turned off.
+    public var playHDR: Bool = true
+    /// Generated frames in Max and Pro.
+    public var frameGen: Bool = false
+    /// The window's music.
+    public var music: Bool = false
     /// 3 since the launcher sets no switch of its own by default (0.2.0, 21 December 2026: the script's
     /// profile is the set); 4 since there is one profile, the console is Series S unless chosen anew and the
     /// language English unless chosen (0.3.1, 22 December 2026). Settings with a lower number, or none, are an
@@ -97,7 +103,10 @@ public struct Settings: Codable, Equatable, Sendable {
         flags.removeValue(forKey: "VICTORY_TIME_STEP_MAX")
         dualSense = try c.decodeIfPresent(Bool.self, forKey: .dualSense) ?? d.dualSense
         hdr = try c.decodeIfPresent(Bool.self, forKey: .hdr) ?? d.hdr
-        advancedOpen = try c.decodeIfPresent(Bool.self, forKey: .advancedOpen) ?? d.advancedOpen
+        playNow = try c.decodeIfPresent(Bool.self, forKey: .playNow) ?? d.playNow
+        playHDR = try c.decodeIfPresent(Bool.self, forKey: .playHDR) ?? d.playHDR
+        frameGen = try c.decodeIfPresent(Bool.self, forKey: .frameGen) ?? d.frameGen
+        music = try c.decodeIfPresent(Bool.self, forKey: .music) ?? d.music
         // Before version 3 the launcher carried the set itself (the preset's switches, the output, the mip
         // drop): those values would now override the script's profile with an older set. They go; the paths,
         // the language, the console, the time step and the render size stay.
@@ -201,7 +210,9 @@ public enum EnvBuilder {
 
     /// - prefix: the Wine prefix the run uses (`prefix(of:repo:)`), to name paths inside it by drive C.
     /// - hdrScreen: whether the screen the game opens on is an HDR one (`HDRScreen`); without it HDR is not passed.
-    public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool, hdrScreen: Bool = false) -> [(String, String)] {
+    /// - frameGeneration: what the switch for generated frames sets (`PlayNow.frameGeneration`).
+    public static func build(_ s: Settings, prefix: String, numeric: Set<String>, renderSizeOK: Bool, hdrScreen: Bool = false,
+                             frameGeneration: [String: String] = [:]) -> [(String, String)] {
         var env: [String: String] = [:]
         for (k, v) in s.flags where k != "VICTORY_TIME_STEP_MAX" {
             env[k] = numeric.contains(k) ? EnvNumber.normalize(v) : v
@@ -211,6 +222,9 @@ public enum EnvBuilder {
             for (k, v) in dualSense where env[k] == nil { env[k] = v }
         }
         if s.hdr, hdrScreen, env["VICTORY_HDR"] == nil { env["VICTORY_HDR"] = "1" }
+        if s.frameGen {
+            for (k, v) in frameGeneration where env[k] == nil { env[k] = v }
+        }
         // The size of the output and of the interface's layout: both always named, never left to a default
         // of the scripts (1920x1080 where nothing is chosen, the profile's own; a size set by hand in Advanced
         // through the flags wins).
