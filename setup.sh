@@ -73,7 +73,7 @@ if [[ ! -f $ROOT/target/wine-cx/$CONVERTER ]]; then
     print "  1. Open https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
     print "  2. Sign in with any Apple account (a free one works) and download the newest Game Porting Toolkit .dmg (4.0 beta 3 or newer)"
     print "  3. Leave it in your Downloads folder and run ./setup.sh again"
-    print "Nothing has been installed or built yet."
+    print "Nothing new has been installed or built yet."
     exit 1
   fi
   say "looking into ${dmg:t}"
