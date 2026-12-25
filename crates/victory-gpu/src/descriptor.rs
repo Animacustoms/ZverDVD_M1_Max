@@ -31,6 +31,8 @@ pub(crate) mod reports;
 pub(crate) mod slots;
 // mac: views named whole in their records (`VICTORY_VIEW_INLINE`).
 mod inline;
+// mac: one table by number for every thread (`VICTORY_SHAPES_SHARED`).
+mod shared;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(

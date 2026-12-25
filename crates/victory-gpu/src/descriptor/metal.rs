@@ -729,13 +729,35 @@ mod direct {
     /// The threads' [`SHORTS`] together (`VICTORY_MEMORY_COUNT`'s line).
     static HELD: Arrays = Arrays::new();
 
-    /// (their bytes, those threads.)
+    /// `VICTORY_SHAPES_SHARED=1`: the short forms by shape number, one table
+    /// for every thread in place of the threads' [`SHORTS`]: written by the
+    /// first that works one out (a form goes by the shape and the process's
+    /// switches alone, so two that do it at once write the same).
+    static ALL_SHORTS: crate::descriptor::shared::Shared<Option<Short>> = crate::descriptor::shared::Shared::new();
+
+    /// (their bytes, those threads: none that has a table of its own with `VICTORY_SHAPES_SHARED=1`.)
     pub(super) fn held() -> (usize, usize) {
         let (bytes, threads, _) = HELD.now();
-        (bytes, threads)
+        (bytes + ALL_SHORTS.bytes(), threads)
     }
 
-    fn short(number: usize, records: bool) -> Option<Short> {
+    pub(super) fn short(number: usize, records: bool) -> Option<Short> {
+        if inline::shapes_shared() {
+            if let Some(known) = ALL_SHORTS.get(number) {
+                return *known;
+            }
+            // (Not kept while there is no shape or no stand-in, as below.)
+            inline::placed_view(number, 0)?;
+            super::stand_in(0)?;
+            let made = short_of(number, records);
+            ALL_SHORTS.set(number, made);
+            return made;
+        }
+        short_own(number, records)
+    }
+
+    /// [`short`] without `VICTORY_SHAPES_SHARED`.
+    fn short_own(number: usize, records: bool) -> Option<Short> {
         SHORTS.with_borrow_mut(|shorts| {
             if let Some(Some(known)) = shorts.array.get(number) {
                 return *known;
@@ -8436,6 +8458,157 @@ mod tests {
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, first, second] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// What the shape of a placed view costs the threads that record, with the
+    /// process's switches (`VICTORY_SHAPES_SHARED` and without): one thread
+    /// and six at once, over 64 shapes and over 90,000 in no order. `made`: a
+    /// changed slot of a buffer view, five a batch through
+    /// [`MetalHeap::sync_indices`]; `short`: its short form looked up alone;
+    /// `view`: a view given back from its record (what the usual way does).
+    /// The threads live through all samples and have met every shape before
+    /// the first, as the title's have, and each has gone through 24 MiB of its
+    /// own before a sample where it says cold. A sample is the slowest
+    /// thread's time by the clock; nothing is submitted.
+    /// `cargo test --release -p victory-gpu --lib recording_cost_of_placed -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_placed_views_by_shapes() {
+        let name = "recording_cost_of_placed_views_by_shapes";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        if direct::mode() != direct::Mode::On {
+            println!("SKIPPED {name}: needs VICTORY_SLOT_DIRECT=1 and VICTORY_VIEW_SHAPE_PADDING=2");
+            return;
+        }
+        const EACH: usize = 4096;
+        const THREADS: usize = 6;
+        const BATCH: usize = 5;
+        const WRAPS: usize = 8;
+        const LEN: usize = 1 << 20;
+        const SHAPES: usize = 90_000;
+        const SAMPLES: usize = 45;
+        const ROUNDS: usize = 8;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let data: Vec<u64> = (0..WRAPS).map(|_| alloc()).collect();
+        for &at in &data {
+            crate::metal::memory::wrap(at as usize, LEN);
+        }
+        let slots = EACH * THREADS;
+        // A structured view of 32 records of 16 bytes in a buffer whose width tells the shape.
+        let view = |shape: usize, at: u64| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000 + 4 * shape as u32);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[6], desc[7]) = (0, 1, 0x1688, 4, 32, 16);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let words = |shape: usize, at: u64| super::super::inline::words(&view(shape, at), true).expect("named whole");
+        let all: Vec<[u32; 2]> = (0..SHAPES).map(|shape| words(shape, data[0])).collect();
+        let address = |set: usize, slot: usize| data[slot / 16 % WRAPS] + 256 * ((slot + set * 2048) % 4080) as u64;
+        // The slots' records twice (the second names other addresses, so every slot changes), over `many` shapes.
+        let records_of = |many: usize| -> [u64; 2] {
+            std::array::from_fn(|set| {
+                let records = alloc();
+                for slot in 0..slots {
+                    let [i, generation] = words((slot * 7919 + set * 31) % many, address(set, slot));
+                    // SAFETY: inside `records`, 16 bytes a record.
+                    unsafe { ((records + slot as u64 * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+                }
+                records
+            })
+        };
+        let sets = [records_of(64), records_of(SHAPES)];
+        let heap = MetalHeap::new(false, slots as u32).expect("a view heap");
+        let as_data = crate::shader_cache::descriptor_as_data();
+        let shared = super::super::inline::shapes_shared();
+        const WAYS: [&str; 3] = ["made", "short", "view"];
+        for (threads, cold) in [(1, false), (THREADS, false), (1, true), (THREADS, true)] {
+            for (sets, many) in sets.iter().zip([64, SHAPES]) {
+                for (way, said) in WAYS.iter().enumerate() {
+                    let start = std::sync::Barrier::new(threads);
+                    let took: Vec<Vec<f64>> = std::thread::scope(|scope| {
+                        let running: Vec<_> = (0..threads)
+                            .map(|thread| {
+                                let (start, heap, all) = (&start, &heap, &all);
+                                scope.spawn(move || {
+                                    for &[i, generation] in all {
+                                        let (_, number) = super::super::inline::placed(i, generation).expect("placed");
+                                        assert!(direct::short(number, as_data).is_some() && view_at(i, generation).is_some());
+                                    }
+                                    let first = thread * EACH;
+                                    let mut batch = Vec::with_capacity(BATCH);
+                                    let mut other = vec![0u64; if cold { 24 << 17 } else { 0 }];
+                                    let mut samples = Vec::with_capacity(SAMPLES);
+                                    for _ in 0..SAMPLES {
+                                        start.wait();
+                                        let mut spent = std::time::Duration::ZERO;
+                                        for round in 0..ROUNDS {
+                                            for word in other.iter_mut().step_by(8) {
+                                                *word = word.wrapping_add(1);
+                                            }
+                                            std::hint::black_box(&other);
+                                            let records = sets[round % 2];
+                                            let began = std::time::Instant::now();
+                                            for at in (first..first + EACH).step_by(BATCH) {
+                                                let until = (at + BATCH).min(first + EACH);
+                                                if way == 0 {
+                                                    batch.clear();
+                                                    batch.extend((at..until).map(|slot| (slot as u32, records + slot as u64 * 16)));
+                                                    std::hint::black_box(heap.sync_indices(&mut batch));
+                                                    continue;
+                                                }
+                                                for slot in at..until {
+                                                    // SAFETY: a record of `sets`.
+                                                    let [_, i, generation] = unsafe { ((records + slot as u64 * 16) as *const [u32; 3]).read_volatile() };
+                                                    if way == 1 {
+                                                        let (_, number) = super::super::inline::placed(i, generation).expect("placed");
+                                                        std::hint::black_box(direct::short(number, as_data));
+                                                    } else {
+                                                        std::hint::black_box(super::super::inline::view_of(i, generation));
+                                                    }
+                                                }
+                                            }
+                                            spent += began.elapsed();
+                                        }
+                                        samples.push(spent.as_nanos() as f64 / (ROUNDS * EACH) as f64);
+                                    }
+                                    samples
+                                })
+                            })
+                            .collect();
+                        running.into_iter().map(|t| t.join().expect("a thread of the measurement")).collect()
+                    });
+                    // (The first few warm it up.)
+                    let mut slowest: Vec<f64> = (5..SAMPLES).map(|k| took.iter().map(|t| t[k]).fold(0.0, f64::max)).collect();
+                    slowest.sort_by(f64::total_cmp);
+                    let caches = if cold { "cold" } else { "warm" };
+                    println!(
+                        "{name}: shared {shared}, {threads} threads, {caches}, {many} shapes, {said}: least {:.1} median {:.1} ns",
+                        slowest[0],
+                        slowest[slowest.len() / 2]
+                    );
+                }
+            }
+        }
+        for slot in (0..slots).step_by(97) {
+            // SAFETY: inside the heap's entries.
+            let entry = unsafe { heap.entries.add(slot).read() };
+            let gpu = crate::metal::memory::translate(address(1, slot) + 64, 512).expect("wrapped").gpu;
+            assert_eq!((entry.gpu, entry.metadata), (gpu, 512), "{name}: slot {slot}");
+        }
+        drop(heap);
+        for &at in &data {
+            crate::metal::memory::unwrap(at as usize, 0);
+        }
+        for at in data.into_iter().chain(sets.into_iter().flatten()) {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }

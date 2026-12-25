@@ -122,7 +122,7 @@ fn tables() -> String {
     let (bytes, threads, longest) = super::texture::tiled_memory();
     format!(
         "memory count, tables: view shapes {}, the list {:.1} MiB, the hash map {:.1}, the tree about {:.1}, the threads' copies {:.1} by {} \
-         threads, their short forms {:.1} by {}; the threads' texture buffers {:.1} MiB by {threads} threads, the longest asked for {:.1}",
+         threads, the short forms {:.1} by {} (0 threads: one table for all); the threads' texture buffers {:.1} MiB by {threads} threads, the longest asked for {:.1}",
         s.shapes,
         mib(s.list),
         mib(s.map),

@@ -8,6 +8,10 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 - **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
 
+## Less memory in a long session (25 December 2026)
+
+- **New:** `VICTORY_SHAPES_SHARED=1` (off by default, not seen in the game yet): the threads that record the frame read the shapes of views from one table instead of a copy each. After 15 minutes of a drive the copies held about 460 MiB and kept growing; the one table takes about 16 (computed). Reading it costs no more than the copies did.
+
 ## The phone's screen is lit again (24 December 2026)
 
 - **Fixed:** the screen of the phone in the character's hand was dark with the list of `VICTORY_METAL_SKIP_DISPATCH` that the profile has had since 19 December. The screen takes its light from a cache which the listed programs fill. The profile's list is now 40 programs, not 61; Max and Pro both take it. Seen lit in the game with the new list in a run of about a minute on an M1 Max; not run on Pro. It costs about 0.6 ms of GPU time a frame (an estimate). No shader is translated again.
