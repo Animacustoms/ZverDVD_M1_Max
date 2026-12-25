@@ -178,16 +178,17 @@ fn run() {
 }
 
 /// What macOS's own malloc holds, all its zones together (the bridge, Metal,
-/// its driver and Wine's Mac side take from it; our own code does not).
+/// its driver and Wine's Mac side take from it; our own code does not). Its
+/// count of blocks is left out: it is not of live ones, and grows as threads
+/// take and give back.
 fn macos_malloc(w: &[u64; lw::WORDS]) -> String {
     let mib = |word: usize| w[word] as f64 / 1048576.0;
     if w[lw::MALLOC_KEPT] == 0 {
         return "memory count, macOS malloc: it did not say".to_owned();
     }
     format!(
-        "memory count, macOS malloc: in use {:.1} MiB in {} blocks, kept from the system {:.1} (asked in {:.2} ms, on this line's own thread)",
+        "memory count, macOS malloc: in use {:.1} MiB, kept from the system {:.1} (asked in {:.2} ms, on this line's own thread)",
         mib(lw::MALLOC_USED),
-        w[lw::MALLOC_BLOCKS],
         mib(lw::MALLOC_KEPT),
         w[lw::MALLOC_NS] as f64 / 1e6,
     )
@@ -285,7 +286,7 @@ mod tests {
         let w = m.ledger(lw::TASK).w;
         let took = began.elapsed();
         assert!(w[lw::NOW + lw::S_FOOTPRINT] > 1 << 20 && w[lw::NOW + lw::S_INTERNAL] > 1 << 20);
-        let malloc = [lw::MALLOC_USED, lw::MALLOC_KEPT, lw::MALLOC_BLOCKS, lw::MALLOC_NS];
+        let malloc = [lw::MALLOC_USED, lw::MALLOC_KEPT, lw::MALLOC_NS];
         assert!(w.iter().enumerate().all(|(i, &v)| {
             v == 0 || i == lw::DEVICE || (lw::NOW..lw::NOW + lw::SNAP).contains(&i) || malloc.contains(&i)
         }));
@@ -302,10 +303,10 @@ mod tests {
             return;
         };
         let w = m.ledger(lw::TASK).w;
-        assert!(w[lw::MALLOC_USED] > 1 << 20 && w[lw::MALLOC_USED] <= w[lw::MALLOC_KEPT] && w[lw::MALLOC_BLOCKS] > 1000, "{}", macos_malloc(&w));
+        assert!(w[lw::MALLOC_USED] > 1 << 20 && w[lw::MALLOC_USED] <= w[lw::MALLOC_KEPT], "{}", macos_malloc(&w));
         let said = macos_malloc(&w);
         println!("{name}: {said}");
-        assert!(said.starts_with("memory count, macOS malloc: in use ") && said.contains(" blocks, kept from the system "), "{said}");
+        assert!(said.starts_with("memory count, macOS malloc: in use ") && said.contains(" MiB, kept from the system "), "{said}");
         assert_eq!(macos_malloc(&[0; lw::WORDS]), "memory count, macOS malloc: it did not say");
     }
 
