@@ -3138,6 +3138,13 @@ static NTSTATUS fg_pace_test(void *p)
 // All of it is touched under submit_lock alone. VICTORY_FRAMEGEN_OFF=<names, comma separated> turns single rules off
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
 // nogen takes the copies and generates nothing.
+//
+// VICTORY_FRAMEGEN_EDGE=1 or 2 (off by default): another rule for the edge of a shadow that goes along with the camera, as
+// the car's own does. The road under it moves and the shadow does not, so along the road's vector one frame is lit and
+// the other is not. The rule as it is takes the same place of both frames where five places 8 pixels apart agree within
+// a fixed number of codes; the grain of a road going by passes that number here and there, and neighbours are decided
+// differently. With the switch the two are compared instead: the same place is taken where the frames agree better
+// there than along the vector. 2 is the stronger of the two: for fainter shadows, and at a smaller difference.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
 struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
@@ -3173,6 +3180,8 @@ static const char *MVFG_SOURCE =
     "#define F_MVFLIP 256u\n"
     "#define F_PQ 512u\n"
     "#define F_NOPQ 1024u\n"
+    "#define F_EDGE 2048u\n"
+    "#define F_EDGE_MORE 4096u\n"
     "#define F_NOFRINGE 0x80000000u\n"
     "typedef texture2d<float> T;\n"
     "constexpr sampler linearClamp(filter::linear, mip_filter::none, address::clamp_to_edge);\n"
@@ -3405,6 +3414,20 @@ static const char *MVFG_SOURCE =
     "    const float3 d = abs(a - b);\n"
     "    return (k.flags & (F_PQ | F_NOPQ)) == F_PQ ? d * (0.55f * exp2((a + b) * 0.01f)) : d;\n"
     "}\n"
+    // VICTORY_FRAMEGEN_EDGE: how far apart the two frames are about a place of each: there, or on average over it and four
+    // places near it, whichever is more (one place alone may agree by chance where the road's grain does).
+    "static inline float apart_about(const K k, T frameA, T frameB, float2 qA, float2 qB)\n"
+    "{\n"
+    "    float sum = 0.0f, here = 0.0f;\n"
+    "    for (int i = 0; i < 5; ++i) {\n"
+    "        const float2 n = i == 0 ? float2(0.0f) : i == 1 ? float2(1.0f, 2.0f) : i == 2 ? float2(-1.0f, -2.0f) : i == 3 ? float2(-2.0f, 1.0f) : float2(2.0f, -1.0f);\n"
+    "        const float3 d = apart(k, bilinear(k, frameA, qA + n).rgb, bilinear(k, frameB, qB + n).rgb);\n"
+    "        const float most = max(d.r, max(d.g, d.b));\n"
+    "        here = i == 0 ? most : here;\n"
+    "        sum += most;\n"
+    "    }\n"
+    "    return max(here, sum / 5.0f);\n"
+    "}\n"
     "static inline float4 out_of(const K k, float3 c, float a)\n"
     "{\n"
     "    if ((k.flags & F_HDR) != 0u)\n"
@@ -3534,10 +3557,19 @@ static const char *MVFG_SOURCE =
     "    const float du = max(dd.r, max(dd.g, dd.b));\n"
     "    if ((k.flags & F_NOSHADE) == 0u) {\n"
     "        bool want = false;\n"
-    "        float kdis = 1.0f;\n"
+    "        float kdis = 1.0f, kedge = 0.0f;\n"
     "        if (visA && visB && wA > 0.05f && wA < 0.95f && (k.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
     "            const float3 dw3 = apart(k, cA.rgb, cB.rgb);\n"
     "            kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0f) / 10.0f);\n"
+    "            if ((k.flags & (F_EDGE | F_EDGE_MORE)) != 0u) {\n"
+    "                kdis = 0.0f;\n"
+    "                if (length(m) > 2.0f) {\n"
+    "                    const float along = apart_about(k, frameA, frameB, qA, qB), still = apart_about(k, frameA, frameB, c, c);\n"
+    "                    kedge = (k.flags & F_EDGE_MORE) != 0u\n"
+    "                        ? saturate((along - 4.0f) / 4.0f) * saturate((along - still) / (0.2f * along + 1e-6f))\n"
+    "                        : saturate((along - 10.0f) / 10.0f) * saturate((0.9f * along - still) / (0.4f * along + 1e-6f));\n"
+    "                }\n"
+    "            }\n"
     "            if (min(fA, fB) < 1.0f)\n"
     "                kdis = max(kdis, saturate((abs(wA - 0.5f) * 2.0f - 0.1f) / 0.8f));\n"
     "            want = kdis > 0.0f;\n"
@@ -3565,6 +3597,8 @@ static const char *MVFG_SOURCE =
     "                o.rgb = clamp(o.rgb + kst * ((A0 * (1.0f - t) + B0 * t) - (Aw * wA + Bw * (1.0f - wA))), 0.0f, 255.0f);\n"
     "            }\n"
     "        }\n"
+    "        if (kedge > 0.0f)\n"
+    "            o.rgb = mix(o.rgb, a0.rgb * (1.0f - t) + b0.rgb * t, kedge);\n"
     "    }\n"
     "    if (offB && inA && length(mA_land) * sc.x < 24.0f && length(mA_land - v.xy) > 0.6f * length(v.xy))\n"
     "        o = a0 * (1.0f - t) + b0 * t;\n"
@@ -3645,6 +3679,11 @@ static uint32_t fg_switches(void)
                                                                          {"noboth", 128}, {"mvflip", 256}, {"nofringe", 0x80000000u}, {"nopq", 1024} };
         for (int i = 0; v && i < 8; i++) if (strstr(v, all[i].name)) flags |= all[i].bit;
         if (flags) fprintf(stderr, "victory_metal: framegen: rules off by VICTORY_FRAMEGEN_OFF=%s (flags %#x)\n", v, flags);
+        const char *edge = getenv("VICTORY_FRAMEGEN_EDGE");
+        if (edge && (strcmp(edge, "1") == 0 || strcmp(edge, "2") == 0)) {
+            flags |= edge[0] == '2' ? 4096u : 2048u;
+            fprintf(stderr, "victory_metal: framegen: at a shadow's edge what agrees better is taken, the vector or the same place (VICTORY_FRAMEGEN_EDGE=%s)\n", edge);
+        } else if (edge && strcmp(edge, "0") != 0) fprintf(stderr, "victory_metal: framegen: VICTORY_FRAMEGEN_EDGE=%s is not 0, 1 or 2: not taken\n", edge);
         once = 1;
     }
     return flags;
