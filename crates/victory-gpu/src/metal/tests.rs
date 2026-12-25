@@ -3805,6 +3805,60 @@ fn a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture() {
     }
 }
 
+/// mac (`VICTORY_FRAMEGEN_RIM=1`, by its flag): a road goes by towards the
+/// lower side of a picture that darkens to it. In the made picture a few rows
+/// half the way before that side were the older frame's alone, lighter than
+/// those above and below them, a line; with the switch they are the same
+/// place of both frames as those are. Away from the sides, and in a scene that
+/// stands still, not a point is changed.
+#[test]
+fn a_road_that_leaves_the_picture_has_no_line_before_its_side() {
+    // (The bridge adds the switch's flag to every picture it makes, those that are to be without it too.)
+    if std::env::var("VICTORY_FRAMEGEN_RIM").as_deref() == Ok("1") {
+        println!("SKIPPED a_road_that_leaves_the_picture_has_no_line_before_its_side: VICTORY_FRAMEGEN_RIM=1");
+        return;
+    }
+    let Some(m) = bridge("a_road_that_leaves_the_picture_has_no_line_before_its_side") else { return };
+    const W: usize = 1024;
+    const H: usize = 576;
+    const WENT: usize = 48;
+    let mut noise = fg_noise(0x6c07_8965);
+    let grain: Vec<i64> = (0..W * (H + WENT) / 4).map(|_| i64::from(noise() % 21) - 10).collect();
+    // The road `down` pixels before where it is in the newer frame, half a level of 255 darker with each of the last
+    // 160 rows; grey. (In PQ the grain is a third: the rules count in sRGB's codes, and one of PQ's is about three of
+    // them here. So the road is as grainy to them in both.)
+    let scene = |down: usize, pq: bool| -> Vec<u32> {
+        (0..W * H)
+            .map(|i| {
+                let (x, y) = (i % W, i / W);
+                let grain = 4 * grain[(y + down) / 2 * (W / 2) + x / 2] / if pq { 3 } else { 1 };
+                let quarters = (600 + grain - 2 * (y.max(H - 160) - (H - 160)) as i64) as u32;
+                if pq { quarters * 0x0010_0401 | 0xc000_0000 } else { quarters / 4 * 0x0001_0101 | 0xff00_0000 }
+            })
+            .collect()
+    };
+    for pq in [false, true] {
+        let level = |word: u32| if pq { f64::from(word & 1023) / 4.0 } else { f64::from(word & 255) };
+        let (a, b) = (scene(WENT, pq), scene(0, pq));
+        let made = |flags: u64| fg_frame_of(&m, [W, H, 1], pq, flags, &a, &b, None, [0.0, -(WENT as f32)]).made;
+        // The most that a row of the last 60 is lighter than the two frames there, on average over it.
+        let line = |got: &[u32]| {
+            let row = |of: &[u32], y: usize| (220..W - 220).map(|x| level(of[y * W + x])).sum::<f64>() / (W - 440) as f64;
+            (H - 60..H).map(|y| row(got, y) - (row(&a, y) + row(&b, y)) / 2.0).fold(f64::MIN, f64::max)
+        };
+        // Alone and with VICTORY_FRAMEGEN_EDGE=1's.
+        for others in [0, 2048] {
+            let (plain, with) = (made(others), made(others | 8192));
+            let (before, after) = (line(&plain), line(&with));
+            eprintln!("pq {pq}, flags {others}: the lightest row by {before:.2} of 255 without, {after:.2} with");
+            assert!(before > 6.0 && after < 2.0, "pq {pq}, flags {others}: {before:.2} without, {after:.2} with");
+            let inside = |i: usize| (220..W - 220).contains(&(i % W)) && (220..H - 220).contains(&(i / W));
+            assert_eq!((0..W * H).filter(|&i| inside(i) && with[i] != plain[i]).count(), 0, "away from the sides, pq {pq}, flags {others}");
+            assert_eq!(fg_frame_of(&m, [W, H, 1], pq, others | 8192, &b, &b, None, [0.0, 0.0]).made, b, "a still scene, pq {pq}, flags {others}");
+        }
+    }
+}
+
 /// mac (`VICTORY_PRESENT_SCALE=screen` with both): an output of 1664x936 in
 /// PQ shown in a window of 3328x1872, two by two pixels each of its own.
 /// Fields of one colour, 16 pixels a side, keep their code in the middle (the
