@@ -1,4 +1,4 @@
-//! mac (`VICTORY_SHAPES_SHARED=1`, `crate::mac_switches::shapes_shared`):
+//! mac (`VICTORY_SHAPES_SHARED=1`, `super::inline::shapes_shared`):
 //! one table by number for every thread, where each thread kept a copy of
 //! its own (`super::inline`'s shapes, `super::metal`'s short forms).
 //!
@@ -111,11 +111,14 @@ mod tests {
         let table: Box<Shared<[u32; 29]>> = Box::new(Shared::new());
         let told = AtomicUsize::new(0);
         let done = AtomicBool::new(false);
+        // (The writers wait for every reader: none comes when all is written.)
+        let start = std::sync::Barrier::new(10);
         let found = std::thread::scope(|scope| {
             let readers: Vec<_> = (0..8u64)
                 .map(|reader| {
-                    let (table, told, done) = (&table, &told, &done);
+                    let (table, told, done, start) = (&table, &told, &done, &start);
                     scope.spawn(move || {
+                        start.wait();
                         let mut seed = 0x2545_F491_4F6C_DD1D ^ (reader + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                         let mut found = 0u64;
                         while !done.load(Ordering::Acquire) {
@@ -142,8 +145,9 @@ mod tests {
                 .collect();
             let writers: Vec<_> = (0..2)
                 .map(|writer| {
-                    let (table, told) = (&table, &told);
+                    let (table, told, start) = (&table, &told, &start);
                     scope.spawn(move || {
+                        start.wait();
                         for number in 0..LAST {
                             table.set(number, value(number));
                             if writer == 0 {
