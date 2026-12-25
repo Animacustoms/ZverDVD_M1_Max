@@ -8,6 +8,11 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 - **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
 
+## The phone's screen is lit again (24 December 2026)
+
+- **Fixed:** the screen of the phone in the character's hand was dark with the list of `VICTORY_METAL_SKIP_DISPATCH` that the profile has had since 19 December. The screen takes its light from a cache which the listed programs fill. The profile's list is now 40 programs, not 61; Max and Pro both take it. Seen lit in the game with the new list in a run of about a minute on an M1 Max; not run on Pro. It costs about 0.6 ms of GPU time a frame (an estimate). No shader is translated again.
+- **If you keep a list of your own:** do not put `da2fdff4709c3189` or `b0dacb40e18deaeb` in it. They clear the counters of the whole chain; without them the GPU's frame grew to 430 ms within seconds.
+
 ## In the Max profile since 0.4.0
 
 - **`VICTORY_METAL_PULL_ONCE=1`**: a pulled mesh program writes each primitive once. The geometry kernels took 5.95 → 5.49 ms of GPU time a frame, one run of 23 December against four earlier ones, taken together with `VICTORY_SHADER_CLEAN=1` (not in the profile); the average fps did not change.

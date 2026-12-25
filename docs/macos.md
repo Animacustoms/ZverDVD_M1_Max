@@ -370,6 +370,21 @@ Under Wine the passes' shader keeps to what Wine's compiler takes. Besides what 
 
 Per frame it adds two small dispatches after `CS_CacheScreenSpaceRadiance` (2,304 and 1 threads), three after each resolve (2,304 threads, 14,400 threads that each walk the 2,304 cells, and one thread per texel of the light image), and one per texel of the reflection image. The constant stand-in adds one per resolve and one for the reflections.
 
+## Compute programs left out: `VICTORY_METAL_SKIP_DISPATCH`
+
+The dispatches of the listed compute programs are not run (hashes, commas). They belong to the ray chain, whose light we estimate ourselves. The profile listed 61 programs from 19 December and lists 40 since 24 December; `zverdvd_eco` has no line of its own and takes the main list's.
+
+**Why the list is shorter.** Not all of that light was unused. The programs that draw the phone in the character's hand take their light from one of the two light caches the chain fills. With the 61 left out nothing filled it, and the phone's screen stayed dark. Short runs with a part of the list each (24 December, M1 Max) left these 21 to run:
+
+- the 19 that fill that cache. Left out of it are only the check whether a place's light changed and the shadow rays, 8 programs. With the shading and the filter left out as well the screen was broken again.
+- `da2fdff4709c3189` and `b0dacb40e18deaeb`, which count as the other cache's.
+
+**Never list `da2fdff4709c3189` and `b0dacb40e18deaeb` while any of the chain runs.** They set the counters and the indirect arguments of *both* caches to 0. Without them the counters only grow, and every frame does the work of all before it: the GPU's frame went from about 45 ms to 430 within seconds of entering the world, the same in two runs.
+
+**What it costs.** About 0.6 ms of GPU time a frame against the list of 61, from the programs' own times of 16 December; not measured by halves.
+
+**What to watch.** Without the check a place of the cache is lit again by its age only. After a sudden change of light the phone may keep its old brightness for some seconds. This is read from the programs, not seen in the title.
+
 ## Title buffers on D3DMetal's pages
 
 Under Rosetta with D3DMetal, memory the title commits read-write with `XMemVirtualAlloc`, in whole 64 KiB pages, is pointed at the pages of a D3DMetal buffer with `mach_vm_remap` (#204). The GPU then reads and writes the title's own memory, so those buffers need no host copy, no copy-back after a submission that wrote them, and no refresh before one. A probe at start-up falls back to the copies if the remap does not work, and `VICTORY_ALIAS_BUFFERS=0` keeps the copies. On this line it is off unless `VICTORY_ALIAS_BUFFERS=1`, and it needs `VICTORY_COPY_ORDER=split` (refused otherwise, with a line that says why): title copies are made on the CPU before the GPU runs the submission, and in aliased memory only the split's cuts keep them behind the commands recorded before them. Here GPU writes into aliased memory mark the other trackers without opening their write guards, memory the title frees or decommits through the host and commits again is pointed back at its buffer, and the end of the frame line counts what took the zero-copy path against the copy path.

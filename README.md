@@ -98,7 +98,7 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 | `VICTORY_METAL_NOBOUNDS=<hashes>` + `VICTORY_METAL_NULL_GUARD=1` | The listed compute programs run without the shader converter's bounds checks; entries that name no memory point at memory of ours, so a read without a check finds zeros | in the profile (the four shadow programs) | GPU −1.17 ± 0.21 ms (A/B within one run, 17 Dec) |
 | `VICTORY_METAL_NOBOUNDS_ALL=1` | Compute programs are built without bounds checks, their writes kept inside their views | in the profile | GPU −0.8 to −1.0 ± 0.2 ms, all of it in compute (A/B within one run) |
 | `VICTORY_METAL_NOBOUNDS_PS=<hashes>` | The listed pixel programs are also built without bounds checks | in the profile (71 programs) | pixel passes −0.15 ± 0.08 ms (A/B within one run, 19 Dec) |
-| `VICTORY_METAL_SKIP_DISPATCH=<hashes>` | The dispatches of the listed compute programs are left out | in the profile (61 programs of the ray chain) | GPU −1.7 to −2.2 ms, frame −1.9 ± 0.8 ms, hitches 10.9 → 5.7 in 1,000 frames (A/B within one run, 18 Dec) |
+| `VICTORY_METAL_SKIP_DISPATCH=<hashes>` | The dispatches of the listed compute programs are left out | in the profile (40 programs of the ray chain; 61 until 24 Dec, see `docs/macos.md`) | with the 61: GPU −1.7 to −2.2 ms, frame −1.9 ± 0.8 ms, hitches 10.9 → 5.7 in 1,000 frames (A/B within one run, 18 Dec). The 40 leave out less: about 0.6 ms of it comes back by an estimate, no A/B yet |
 | `VICTORY_METAL_RECT_VERTEX=1` | Rectangle lists are completed by their vertex programs and drawn as triangles | in the profile | GPU −1.7 ± 0.3 ms (A/B within one run) |
 | `VICTORY_NOFENCE=1` | The listed compute programs read the textures they write through read-only views, before they write any | in the profile | −0.75 ± 0.08 ms in its program (A/B within one run) |
 | `VICTORY_METAL_COPIES_IN_COMPUTE=1`, `VICTORY_METAL_PULL_ONE_ENC=1` | Copies go into compute encoders; the pulled meshes of a pass share one encoder | in the profile | gaps between encoders −0.46 ± 0.07 and −0.29 ± 0.08 ms (A/B within one run) |
@@ -219,7 +219,7 @@ Everything measured before Rush Hour became the standard: free play, drives and 
 - **By five-minute stretch:** 24.2 / 24.8 / 22.6 / 25.1 / 21.3 fps.
 - **No crash, no GPU error, no out-of-memory error.** The swap file did not grow (2,064 → 1,943 MB in use).
 - What moved since 17 December:
-  - **The ray chain's empty dispatches are left out** (`VICTORY_METAL_SKIP_DISPATCH`, 61 compute programs): GPU −1.7 to −2.2 ms a frame, frame −1.9 ± 0.8 ms, half the hitches (A/B within one run, 18 Dec).
+  - **The ray chain's empty dispatches are left out** (`VICTORY_METAL_SKIP_DISPATCH`, then 61 compute programs, 40 since 24 December): GPU −1.7 to −2.2 ms a frame, frame −1.9 ± 0.8 ms, half the hitches (A/B within one run with the 61, 18 Dec).
   - **Rectangle lists completed by their vertex programs** (`VICTORY_METAL_RECT_VERTEX=1`): GPU −1.7 ± 0.3 ms a frame.
   - **Every compute program without bounds checks** (`VICTORY_METAL_NOBOUNDS_ALL=1`): GPU −0.8 to −1.0 ± 0.2 ms a frame; 71 pixel programs as well (`VICTORY_METAL_NOBOUNDS_PS`): −0.15 ± 0.08 ms.
   - **Smaller GPU steps, each measured within one run:** reads through read-only views before a program writes (`VICTORY_NOFENCE=1`, −0.75 ± 0.08 ms in its program), copies inside compute encoders (`VICTORY_METAL_COPIES_IN_COMPUTE=1`, gaps −0.46 ± 0.07 ms), one encoder for a pass's pulled meshes (`VICTORY_METAL_PULL_ONE_ENC=1`, gaps −0.29 ± 0.08 ms).
