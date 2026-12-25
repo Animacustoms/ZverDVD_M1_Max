@@ -8125,6 +8125,9 @@ mod tests {
             });
         }
         leave_now(leave::SUBMISSION);
+        // (Another test's thread may have taken the list and be emptying the slots, `BUILDING` held alone:
+        // `leave_now` has nothing to do then. A submission takes `BUILDING` shared next, and so waits for it.)
+        drop(BUILDING.read().unwrap_or_else(|e| e.into_inner()));
         assert_eq!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY, "the second step left the slot naming the view that went");
         assert_eq!(entry_at(0).gpu, pages::null_gpu(false));
         assert_eq!(slots_naming(&[wrap_id], false), 0);
