@@ -3639,9 +3639,19 @@ static const char *MVFG_SOURCE =
     "    K k = kc;\n"
     "    k.flags = F_DEPTH_INVERTED;\n"
     "    resolve_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
+    "}\n"
+    // The same with VICTORY_FRAMEGEN_EDGE's flags let through: the general one costs an SDR picture 0.4 ms more.
+    "kernel void mvfg_resolve_sdr_edge(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                                  const device uint *keys [[buffer(1)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                                  T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                                  T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "{\n"
+    "    K k = kc;\n"
+    "    k.flags = F_DEPTH_INVERTED | ((kc.flags & F_EDGE_MORE) != 0u ? F_EDGE_MORE : F_EDGE);\n"
+    "    resolve_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
     "}\n";
 
-static id<MTLComputePipelineState> fg_pipe[6];
+static id<MTLComputePipelineState> fg_pipe[7];
 static atomic_int fg_pipe_state; // 0 not asked for, 1 being built, 2 built, 3 not built
 // The passes are built on another thread, asked for at the first present with the generator on (the title is loading
 // then): built where the first frame was generated, they held the presenting thread, and with it every submission of
@@ -3654,14 +3664,14 @@ static BOOL fg_pipelines(void)
             NSError *e = nil;
             u64 start = now_ns();
             id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:nil error:&e];
-            static NSString *names[6] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve"};
+            static NSString *names[7] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_resolve_sdr_edge"};
             BOOL ok = l != nil;
-            for (int i = 0; i < 6 && ok; i++) {
+            for (int i = 0; i < 7 && ok; i++) {
                 id<MTLFunction> f = [l newFunctionWithName:names[i]];
                 fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
                 if (!fg_pipe[i]) ok = NO;
             }
-            if (ok) fprintf(stderr, "victory_metal: framegen: mvfg, 6 passes built in %.0f ms on another thread\n", (double)(now_ns() - start) * 1e-6);
+            if (ok) fprintf(stderr, "victory_metal: framegen: mvfg, 7 passes built in %.0f ms on another thread\n", (double)(now_ns() - start) * 1e-6);
             else fprintf(stderr, "victory_metal: framegen: mvfg, its passes did not build (%s); the title's frames are shown as they are\n",
                          e.localizedDescription.UTF8String ?: "?");
             atomic_store(&fg_pipe_state, ok ? 2 : 3);
@@ -3822,7 +3832,7 @@ static BOOL fg_generate(int a, int b)
     [c setComputePipelineState:fg_pipe[3]];
     [c dispatchThreadgroups:MTLSizeMake((k.rsz[0] + 63) / 64, (k.rsz[1] + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [c memoryBarrierWithScope:all];
-    [c setComputePipelineState:fg_pipe[flags == 1u ? 4 : 5]];
+    [c setComputePipelineState:fg_pipe[flags == 1u ? 4 : (flags & ~6144u) == 1u ? 6 : 5]];
     [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] + 7) / 8, 1) threadsPerThreadgroup:g8];
     [c updateFence:fence];
     if (rr_frag_level() >= 3) [c updateFence:gfence];
