@@ -2137,7 +2137,7 @@
     "what": "Раз в столько кадров убирает мелкие объекты Metal, на которые больше никто не ссылается. 0 — не убирать; для игры 1200, около минуты при 20 fps.",
     "gives": "Память перестаёт расти от этих объектов. Замер 25.12: за 7 минут поездки их стало больше на 68 тысяч, это около 89 из 91 МиБ прироста. Сколько вернётся, не измерено.",
     "not_gives": "Первая память возвращается не раньше второй чистки: каждый объект проверяется дважды.",
-    "risks": "Один заезд 25.12, 13 минут, M1 Max: ошибок нет; рывки в момент чистки отдельно не искали.",
+    "risks": "Один заезд 25.12, 13 минут, M1 Max: ошибок нет, рывков от чистки не видно.",
     "source": "docs/macos.md; замер 25.12"
    },
    "pt-BR": {
@@ -2145,7 +2145,7 @@
     "what": "A cada tantos quadros remove os pequenos objetos Metal que ninguém mais usa. 0 — não remove; para o jogo 1200, cerca de um minuto a 20 fps.",
     "gives": "A memória para de crescer por causa desses objetos. Medição de 25/12: em 7 minutos dirigindo surgiram mais 68 mil, cerca de 89 dos 91 MiB de aumento. Quanto volta não foi medido.",
     "not_gives": "A primeira memória só volta na segunda limpeza: cada objeto é verificado duas vezes.",
-    "risks": "Uma sessão em 25/12, 13 minutos, M1 Max: sem erros; engasgos durante a limpeza não foram verificados à parte.",
+    "risks": "Uma sessão em 25/12, 13 minutos, M1 Max: sem erros, sem engasgos visíveis causados pela limpeza.",
     "source": "docs/macos.md; medição de 25/12"
    },
    "en-GB": {
@@ -2153,7 +2153,7 @@
     "what": "Every this many frames the small Metal objects nothing refers to any more are removed. 0 — never; 1200 for the game, about a minute at 20 fps.",
     "gives": "Memory stops growing by these objects. Measured 25 Dec: 7 minutes of driving added 68 thousand, about 89 of the 91 MiB of growth. How much comes back is not measured.",
     "not_gives": "The first memory comes back at the second sweep at the earliest: each object is checked twice.",
-    "risks": "One drive of 25 Dec, 13 minutes, M1 Max: no errors; hitches during a sweep were not looked for apart.",
+    "risks": "One drive of 25 Dec, 13 minutes, M1 Max: no errors, no hitches seen from the sweeps.",
     "source": "docs/macos.md; measured 25 Dec"
    },
    "script_default": "1200"

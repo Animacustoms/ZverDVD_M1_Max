@@ -80,7 +80,7 @@ The figures at the top are of version 0.4.0; the profile has changed since, and 
 - **`VICTORY_METAL_TEX_MIP_DROP=0` only together with `VICTORY_MIPS_ON_CARD=1`.** Without it, keeping every level runs out of memory (21.8 GiB on the device); leave `MIPS_ON_CARD` out only with `VICTORY_METAL_TEX_MIP_DROP=2`. If `MIPS_ON_CARD=1` is set but its patches do not apply to the build, `MIP_DROP` is raised to 2 by itself and the log says so. On a Mac with more than 24 GB the profile keeps every level (0); on 24 GB or less the launch script sets 2.
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
-- For frame generation add `VICTORY_FRAMEGEN=mvfg VICTORY_FRAMEGEN_PACE=1 VICTORY_FRAMEGEN_READY=1 VICTORY_FRAMEGEN_EDGE=1 VICTORY_FRAMEGEN_RIM=1`, for HDR on an HDR display `VICTORY_HDR=1` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)).
+- For frame generation add `VICTORY_FRAMEGEN=mvfg VICTORY_FRAMEGEN_PACE=1 VICTORY_FRAMEGEN_READY=1 VICTORY_FRAMEGEN_EDGE=1 VICTORY_FRAMEGEN_RIM=1` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)), for HDR on an HDR display `VICTORY_HDR=1` (its cost is not measured).
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
@@ -194,7 +194,7 @@ The figures at the top are of version 0.4.0; the profile has changed since, and 
 | `VICTORY_POSTFX_AIM_VIGNETTE=0` | Leaves out the darker vignette when aiming or moving fast | optional | not measured |
 | **Picture fixes and memory** | | | |
 | `VICTORY_HAIR_TABLES=1` | Hair that flashes in another colour when characters come and go (from vodka-macos) | in the profile | not measured |
-| `VICTORY_METAL_ALIAS_GLASS=1` | Red glass in cars and shop windows: the light in glass keeps memory of its own | in the profile | about 12 MiB more (computed) |
+| `VICTORY_METAL_ALIAS_GLASS=1` | A try at the red glass in cars and shop windows, whose cause is not proven: the light in glass keeps memory of its own | in the profile | about 12 MiB more (computed) |
 | `VICTORY_METAL_R8_ATOMICS=1` | Masks of transparent things are kept in a format Metal can count in | in the profile | not measured |
 | `VICTORY_SHAPES_SHARED=1` | One table of view shapes for all threads instead of a copy each | in the profile | 16 MiB at the end of a 13-minute drive; the copies held about 460 after 15 minutes of another |
 | `VICTORY_TYPED_VIEW_SWEEP=1200` | Small Metal objects nothing uses any more are released, about once a minute; `0` turns it off | in the profile | not measured against a run without it |
