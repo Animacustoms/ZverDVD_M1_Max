@@ -130,7 +130,15 @@ public struct Settings: Codable, Equatable, Sendable {
         settingsVersion = d.settingsVersion
     }
 
-    public static var fileURL: URL { file(in: "ZverDVD") }
+    public static var fileURL: URL { named(in: CommandLine.arguments) ?? file(in: "ZverDVD") }
+
+    /// `--settings <file>`: settings of their own for one start (another checkout, other folders); the usual ones are
+    /// neither read nor written then.
+    static func named(in arguments: [String]) -> URL? {
+        guard let i = arguments.firstIndex(of: "--settings"), i + 1 < arguments.count else { return nil }
+        return URL(fileURLWithPath: arguments[i + 1])
+    }
+    public static var areNamed: Bool { named(in: CommandLine.arguments) != nil }
 
     /// Where the launcher kept its settings before it was called ZverDVD; read only while fileURL does not exist.
     public static var oldFileURL: URL { file(in: "ForjaLauncher") }
@@ -141,7 +149,7 @@ public struct Settings: Codable, Equatable, Sendable {
     }
 
     public static func load() -> Settings? {
-        guard let data = (try? Data(contentsOf: fileURL)) ?? (try? Data(contentsOf: oldFileURL)) else { return nil }
+        guard let data = (try? Data(contentsOf: fileURL)) ?? (areNamed ? nil : try? Data(contentsOf: oldFileURL)) else { return nil }
         return try? JSONDecoder().decode(Settings.self, from: data)
     }
 

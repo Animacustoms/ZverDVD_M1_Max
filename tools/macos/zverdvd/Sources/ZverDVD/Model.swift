@@ -85,7 +85,8 @@ final class LauncherModel {
 
     init(snapshot: Bool = false) {
         snapshotMode = snapshot
-        settings = (snapshot ? nil : Settings.load()) ?? Settings()
+        // (Pictures are of the defaults, unless settings were named for them.)
+        settings = (snapshot && !Settings.areNamed ? nil : Settings.load()) ?? Settings()
         // A saved folder that is not a checkout of the one profile (an older checkout, a place that is gone) is
         // dropped, so that the folder is found or asked for anew instead of failing at Play.
         if !snapshot, !settings.repoRoot.isEmpty, !ScriptProfile.isCheckout(settings.repoRoot) { settings.repoRoot = "" }

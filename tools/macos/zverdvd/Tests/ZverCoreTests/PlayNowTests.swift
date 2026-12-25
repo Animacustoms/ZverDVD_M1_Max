@@ -134,6 +134,14 @@ final class PlayNowTests: XCTestCase {
         XCTAssertEqual(PlayNow.serial(.pro, output: "?", frameGeneration: false, hdr: false), "ZV05-PROO-AUTO-NOFG-HDR0")
     }
 
+    /// `--settings <file>` names the settings of one start; without it, or with nothing after it, they are the usual ones.
+    func testSettingsOfTheirOwn() {
+        XCTAssertEqual(Settings.named(in: ["app", "--settings", "/a/b.json"])?.path, "/a/b.json")
+        XCTAssertNil(Settings.named(in: ["app", "--settings"]))
+        XCTAssertNil(Settings.named(in: ["app"]))
+        XCTAssertTrue(Settings.fileURL.path.hasSuffix("/ZverDVD/settings.json"))
+    }
+
     /// The tune: its length, no clipping, no hole and no jump where it goes round; the bars move with it.
     func testTheTune() {
         let s = Chiptune.samples()
