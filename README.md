@@ -31,8 +31,6 @@ ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The
 
 There is a new launcher: pick **i just want to play now**, press **Play**, and everything is set for you.
 
-![The launcher's window: three modes at the left, four settings at the right, the Play button](docs/images/launcher-0.5.png)
-
 A lot of this version went into the picture and into memory. Frame generation has been improved: movement looks cleaner, and there are fewer trails behind moving objects. The picture bugs we found since the last version have been cleaned up, and HDR has been added for displays that support it, together with frame generation. The game also takes less memory than before: it kept things it no longer needed, and now it lets them go, so a long session should be easier on your Mac. The rest is small fixes here and there.
 
 The first run after the update translates every shader again: some minutes of stutter, once. More in [WHATS-NEW.md](WHATS-NEW.md).
