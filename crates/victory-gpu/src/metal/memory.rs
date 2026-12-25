@@ -2826,6 +2826,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     super::memory_count::tick();
     super::lazy_sections::maybe_log();
     crate::descriptor::metal::maybe_sweep_shadows(frame);
+    crate::descriptor::metal::typed_sweep::tick(frame);
     if frame.is_multiple_of(15) && frame > 0 {
         super::texture::evict_unused(frame);
     }

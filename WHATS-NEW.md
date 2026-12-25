@@ -11,6 +11,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 ## Less memory in a long session (25 December 2026)
 
 - **New:** `VICTORY_SHAPES_SHARED=1` (off by default, not seen in the game yet): the threads that record the frame read the shapes of views from one table instead of a copy each. After 15 minutes of a drive the copies held about 460 MiB and kept growing; the one table takes about 16 (computed). Reading it costs no more than the copies did.
+- **New:** `VICTORY_TYPED_VIEW_SWEEP=count|hold|<frames>` (off by default, not seen in the game yet): the small Metal objects made for typed buffer views no longer have to stay for the whole session: those nothing names any more are released. `count` only counts them. In a drive of seven minutes there were 68 thousand more of them, about as much memory as macOS's malloc grew by; how much of it the sweep gives back is not measured yet.
 
 ## The phone's screen is lit again (24 December 2026)
 
