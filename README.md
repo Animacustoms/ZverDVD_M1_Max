@@ -309,14 +309,14 @@ Requirements:
 - an Apple Silicon Mac with macOS 15 or newer (tested on macOS 27.3) and 32 GB of memory; for 16 to 24 GB there is the Pro profile, which has not been tried on such a Mac yet;
 - Rosetta 2, Xcode Command Line Tools, Homebrew, rustup;
 - Apple's Game Porting Toolkit **4.0 beta 3 or newer**, its `.dmg` in Downloads;
-- disk space: `setup.sh` asks for 15 GB before it starts, and the builds, the shader cache and your copy of the game come on top. The whole has not been measured.
+- disk space: `setup.sh` asks for 15 GB before it starts. After a first install about 12 GB were taken: 7.5 by the repository's folder with its builds, 1.1 by Rust, 3.5 by the Homebrew tools. The shader cache and your copy of the game come on top.
 
 Take the code with `git clone`, not as a ZIP: the build and launch scripts ask git which commit they are at.
 
 ```sh
 git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git
 cd ZverDVD_M1_Max
-./setup.sh                                   # once: tools, Wine, D3DMetal and the program (about an hour)
+./setup.sh                                   # once: tools, Wine, D3DMetal and the program (18 minutes on an M1 Max that had the Homebrew tools; longer without them)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```

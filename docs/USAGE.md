@@ -7,14 +7,14 @@ Tested on a MacBook Pro with an **M1 Max and 32 GB**, macOS 27.3 (the steps were
 | What | Where to get it |
 |---|---|
 | An Apple Silicon Mac with **32 GB**, macOS 15 or newer | For 16 to 24 GB there is the profile `zverdvd_eco` (**Pro** in the launcher). It has not been tried on such a Mac; the main profile runs out of GPU memory on 16 GB once you're in the world |
-| Free disk space | `setup.sh` asks for 15 GB before it starts; the builds and the shader cache come on top. The whole has not been measured |
+| Free disk space | `setup.sh` asks for 15 GB before it starts; about 12 GB were taken after a first install, the Homebrew tools included. The shader cache and your copy of the game come on top |
 | Xcode Command Line Tools | `xcode-select --install` |
 | Homebrew | https://brew.sh |
 | rustup | `brew install rustup` (not the `rust` package) |
 | Apple's Game Porting Toolkit, **4.0 beta 3 or newer** | Free with an Apple ID at developer.apple.com → Downloads. Leave the `.dmg` in Downloads: D3DMetal and the shader converter come from it |
 | Your copy of the title | For example in `~/Games/<title>/`. It is never copied or modified |
 
-## 2. One-time setup (about an hour)
+## 2. One-time setup (18 minutes on an M1 Max that had the Homebrew tools; longer without them)
 
 ```bash
 git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git

@@ -28,7 +28,7 @@ ZverDVD checks for these before it lets you press **Play**, and says which one i
 ```sh
 git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git
 cd ZverDVD_M1_Max
-./setup.sh                                   # once: Homebrew tools, Wine, D3DMetal and victory.exe (about an hour)
+./setup.sh                                   # once: Homebrew tools, Wine, D3DMetal and victory.exe (18 minutes on an M1 Max that had the Homebrew tools; longer without them)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
