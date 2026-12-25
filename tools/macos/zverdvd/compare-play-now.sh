@@ -11,7 +11,7 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/play-now.XXXXXX")
 trap 'rm -rf "$t"' EXIT
 # (The same names as PlayNow.instruments; a test compares the two.)
 instruments='VICTORY_MEMORY_COUNT|VICTORY_MEMORY_LEDGER|VICTORY_METAL_ALIAS_REPORT|VICTORY_METAL_UPSCALER_CLAMP_COUNT|VICTORY_METAL_SHOT|VICTORY_METAL_MEMLOG'
-folders='VICTORY_DATA_DIR|VICTORY_CACHE_DIR|VICTORY_METAL_CACHE|VICTORY_MSC_LIB|VICTORY_METAL_DLL'
+folders='VICTORY_DATA_DIR|VICTORY_CACHE_DIR|VICTORY_METAL_CACHE|VICTORY_MSC_LIB|VICTORY_METAL_DLL|VICTORY_HELPER_DXC'
 switches() { grep '^VICTORY_[A-Z0-9_]*=' "$1" | grep -vE "^($instruments|$folders)=" | sort -u; }
 set --
 while IFS= read -r line; do
