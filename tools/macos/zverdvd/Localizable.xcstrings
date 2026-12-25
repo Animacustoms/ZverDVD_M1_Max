@@ -4710,19 +4710,19 @@
         "en-GB": {
           "stringUnit": {
             "state": "translated",
-            "value": "In 0.5 the Max mode is slower by 0.5 fps for now. A coming update will make it better."
+            "value": "Max is a little slower than in 0.4.0 for now; the next update is about speed."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Na 0.5 o modo Max está 0,5 fps mais lento por enquanto. Uma próxima atualização vai melhorar isso."
+            "value": "Na 0.5 o modo Max está um pouco mais lento por enquanto. Uma próxima atualização vai melhorar isso."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "В 0.5 режим Max временно медленнее на 0.5 fps. В будущем обновлении будет лучше."
+            "value": "В 0.5 режим Max временно чуть медленнее. В будущем обновлении будет лучше."
           }
         }
       }

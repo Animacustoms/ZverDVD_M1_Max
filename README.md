@@ -33,11 +33,15 @@ There is a new launcher: pick **i just want to play now**, press **Play**, and e
 
 A lot of this version went into the picture and into memory. Frame generation has been improved: movement looks cleaner, and there are fewer trails behind moving objects. The picture bugs we found since the last version have been cleaned up, and HDR has been added for displays that support it, together with frame generation. The game also takes less memory than before: it kept things it no longer needed, and now it lets them go, so a long session should be easier on your Mac. The rest is small fixes here and there.
 
+Max is a little slower than in 0.4.0 for now; the next update is about speed. If the light flickers with HDR on, turn HDR off and tell us.
+
+The game has not been started from the new launcher itself yet. Its first mode's switches were driven with for 13 minutes on 25 December, started from Terminal, on an M1 Max with 32 GB. If something goes wrong with the launcher, start the game from Terminal: [How to run](#how-to-run).
+
 The first run after the update translates every shader again: some minutes of stutter, once. More in [WHATS-NEW.md](WHATS-NEW.md).
 
 ## Frame rates
 
-**Measured on version 0.4.0, 23 December** (not measured again on 0.5.0; real frames, no frame generation, no diagnostic switches):
+**Measured on version 0.4.0, 23 December** (these are the figures of 0.4.0; those of 0.5.0 will come later; real frames, no frame generation, no diagnostic switches):
 
 > **Acknowledgement.** All current frame rates in this README were measured with Rush Hour, the benchmark of the VODKA project, which adapted it from PengVIn. It gives us repeatable results that can be compared fairly between versions and between machines, and we have adopted it as our standard. We are sincerely grateful to the VODKA developers for building it and making it open, and to the PengVIn contributors for the original scene. ([vodka-macos](https://github.com/mathiash98/vodka-macos))
 
@@ -70,7 +74,7 @@ Build once (see [Build](#build)), then start the game from the repository root:
 VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z:\path\to\the\game.exe'
 ```
 
-The figures at the top are of version 0.4.0; the profile has changed since, and 0.5.0 has not been measured yet. Its new switches were driven with in the launcher's mode **i just want to play now** (13 minutes on 25 December, M1 Max), not in this profile by itself nor in `zverdvd_eco`: please report what you see.
+The figures at the top are of version 0.4.0; the profile has changed since, and 0.5.0 has not been measured yet. Its new switches were driven with among those of the launcher's mode **i just want to play now**, started from Terminal (13 minutes on 25 December, M1 Max), not in this profile by itself nor in `zverdvd_eco`: please report what you see.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
 - **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). So far it has run on the M1 Max only, not on a Mac with 16 GB. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
@@ -80,7 +84,7 @@ The figures at the top are of version 0.4.0; the profile has changed since, and 
 - **`VICTORY_METAL_TEX_MIP_DROP=0` only together with `VICTORY_MIPS_ON_CARD=1`.** Without it, keeping every level runs out of memory (21.8 GiB on the device); leave `MIPS_ON_CARD` out only with `VICTORY_METAL_TEX_MIP_DROP=2`. If `MIPS_ON_CARD=1` is set but its patches do not apply to the build, `MIP_DROP` is raised to 2 by itself and the log says so. On a Mac with more than 24 GB the profile keeps every level (0); on 24 GB or less the launch script sets 2.
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
-- For frame generation add `VICTORY_FRAMEGEN=mvfg VICTORY_FRAMEGEN_PACE=1 VICTORY_FRAMEGEN_READY=1 VICTORY_FRAMEGEN_EDGE=1 VICTORY_FRAMEGEN_RIM=1` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)), for HDR on an HDR display `VICTORY_HDR=1` (its cost is not measured).
+- For frame generation add `VICTORY_FRAMEGEN=mvfg VICTORY_FRAMEGEN_PACE=1 VICTORY_FRAMEGEN_READY=1 VICTORY_FRAMEGEN_EDGE=1 VICTORY_FRAMEGEN_RIM=1` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)), for HDR on an HDR display `VICTORY_HDR=1` (its cost is not measured). If the light flickers with HDR on, turn HDR off and tell us.
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
@@ -198,7 +202,7 @@ The figures at the top are of version 0.4.0; the profile has changed since, and 
 | `VICTORY_METAL_R8_ATOMICS=1` | Masks of transparent things are kept in a format Metal can count in | in the profile | not measured |
 | `VICTORY_SHAPES_SHARED=1` | One table of view shapes for all threads instead of a copy each | in the profile | 16 MiB at the end of a 13-minute drive; the copies held about 460 after 15 minutes of another |
 | `VICTORY_TYPED_VIEW_SWEEP=1200` | Small Metal objects nothing uses any more are released, about once a minute; `0` turns it off | in the profile | not measured against a run without it |
-| **Picture fixes to try** (off by default; the water's was driven with in the launcher's first mode) | | | |
+| **Picture fixes to try** (off by default; the water's is in the launcher's first mode) | | | |
 | `VICTORY_WATER_FIX=1` | Coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water (from WinMac) | optional | not measured |
 | `VICTORY_FOG_FIX=1` | Rectangles of the previous frame's sky in the fog while the camera turns past a bright sky (from WinMac) | optional | not measured |
 | `VICTORY_D16S8_BIAS=1` | Stripes or specks on surfaces drawn into the console's 16-bit depth with stencil, where a depth bias counts for too little here (from larp-macos) | optional | not measured |

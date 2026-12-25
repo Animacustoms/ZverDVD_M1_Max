@@ -99,7 +99,7 @@ Only do this for a copy whose SHA-256 you have checked.
 
 ## The window
 
-Version 0.5.0 has one small window of a fixed size, drawn in the manner of the key generators of the 2000s, with three modes. New since 0.4.0: the mode **i just want to play now**, the HDR switch, the switch for generated frames, and **Advanced** and **Folders** in windows of their own.
+Version 0.5.0 has one small window of a fixed size, drawn in the manner of the key generators of the 2000s, with three modes. New since 0.4.0: the mode **i just want to play now**, the HDR switch, the switch for generated frames, and **Advanced** and **Folders** in windows of their own. The game has not been started from the new launcher itself yet: the first mode's switches were driven with from Terminal. If something goes wrong, start the game from there (the repository's README, How to run).
 
 | Mode | What it is |
 |---|---|
@@ -118,7 +118,7 @@ Changing the mode changes no setting of another: what you had under Max or Pro i
 | **Render** | The size the scene is drawn at: `VICTORY_RENDER_SIZE`. Left alone in Max and Pro it is the profile's. |
 | **Output** | The picture's size. In Max and Pro `VICTORY_OUTPUT` and `VICTORY_UI_SIZE` are always passed, both at the size chosen; the interface can be given another size under Advanced. |
 | **Frame generation** | Max and Pro: off unless you turn it on. On passes the `VICTORY_FRAMEGEN…` lines of `play-now.txt`; a value set by hand among the extra flags wins. |
-| **HDR** | `VICTORY_HDR=1`. In the first mode it is on by itself; Max and Pro keep a choice of their own, off at first. On a display without HDR the switch is off and cannot be turned on; it is looked at again when the displays change, and your choice stays. Recommended for displays that have HDR. |
+| **HDR** | `VICTORY_HDR=1`. In the first mode it is on by itself; Max and Pro keep a choice of their own, off at first. On a display without HDR the switch is off and cannot be turned on; it is looked at again when the displays change, and your choice stays. Recommended for displays that have HDR. If the light flickers with HDR on, turn HDR off and tell us. |
 | **Profile** | The run's settings in one line. After a run that ended with an error, how it ended. |
 | **Play** | Starts the game, and is **Stop** while it runs. While something a run needs is missing it opens Folders, where it is named. |
 | **Advanced** (Max and Pro) | The pad, the console, the sizes, the textures, the game-time slow-down, the caches and the Wine prefix, the presets, what the profile sets, and the extra flags. |
