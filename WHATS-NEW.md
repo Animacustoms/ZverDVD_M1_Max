@@ -10,9 +10,9 @@ There is a new launcher. Pick **i just want to play now**, press **Play**, and e
 
 A lot of this version went into the picture and into memory. Frame generation has been improved: movement looks cleaner, and there are fewer trails behind moving objects. The picture bugs we found since the last version have been cleaned up, and HDR has been added for displays that support it, together with frame generation. The game also takes less memory than before: it kept things it no longer needed, and now it lets them go, so a long session should be easier on your Mac. The rest is small fixes here and there.
 
-The new switches are in the Max and Pro profiles too. They were driven with among the first mode's switches, started from Terminal, for 13 minutes on an M1 Max with 32 GB; not yet in Max or Pro by themselves, and the first mode's own set for Macs with 24 GB or less has not been tried in the game. The game has not been started from the new launcher itself yet: if something goes wrong with it, start the game from Terminal (README, How to run).
+Most of the new switches are in the Max and Pro profiles too. The first mode was driven on an M1 Max with 32 GB, 13 minutes started from Terminal and 5 minutes from the new launcher; Max, Pro and the first mode's own set for Macs with 24 GB or less have run in the benchmark only, on the same Mac. If something goes wrong with the launcher, start the game from Terminal (README, How to run).
 
-Max is a little slower than in 0.4.0 for now; the next update is about speed. Frame rates of 0.5.0 have not been measured yet: those in the README are of 0.4.0. If the light flickers with HDR on, turn HDR off and tell us.
+Max and Pro run at the same speed as in 0.4.0: the frame rates of 0.5.0 are in the README. The next update is about speed. If the light flickers with HDR on, turn HDR off and tell us.
 
 The first run after the update translates every shader again: some minutes of stutter, once. Judge the second run.
 

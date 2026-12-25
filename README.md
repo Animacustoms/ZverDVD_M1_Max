@@ -33,27 +33,33 @@ There is a new launcher: pick **i just want to play now**, press **Play**, and e
 
 A lot of this version went into the picture and into memory. Frame generation has been improved: movement looks cleaner, and there are fewer trails behind moving objects. The picture bugs we found since the last version have been cleaned up, and HDR has been added for displays that support it, together with frame generation. The game also takes less memory than before: it kept things it no longer needed, and now it lets them go, so a long session should be easier on your Mac. The rest is small fixes here and there.
 
-Max is a little slower than in 0.4.0 for now; the next update is about speed. If the light flickers with HDR on, turn HDR off and tell us.
+Max and Pro run at the same speed as in 0.4.0 ([frame rates](#frame-rates)); the next update is about speed. If the light flickers with HDR on, turn HDR off and tell us.
 
-The game has not been started from the new launcher itself yet. Its first mode's switches were driven with for 13 minutes on 25 December, started from Terminal, on an M1 Max with 32 GB. If something goes wrong with the launcher, start the game from Terminal: [How to run](#how-to-run).
+The first mode was driven on 25 December on an M1 Max with 32 GB: for 13 minutes started from Terminal, then for 5 minutes from the new launcher. If something goes wrong with the launcher, start the game from Terminal: [How to run](#how-to-run).
 
 The first run after the update translates every shader again: some minutes of stutter, once. More in [WHATS-NEW.md](WHATS-NEW.md).
 
 ## Frame rates
 
-**Measured on version 0.4.0, 23 December** (these are the figures of 0.4.0; those of 0.5.0 will come later; real frames, no frame generation, no diagnostic switches):
+**Measured on version 0.5.0, 25 December** (one run each, no diagnostic switches). **Average fps** and every column after **On screen** count the game's real frames only; **On screen** is the average with the generated frames, in the modes that generate them:
 
 > **Acknowledgement.** All current frame rates in this README were measured with Rush Hour, the benchmark of the VODKA project, which adapted it from PengVIn. It gives us repeatable results that can be compared fairly between versions and between machines, and we have adopted it as our standard. We are sincerely grateful to the VODKA developers for building it and making it open, and to the PengVIn contributors for the original scene. ([vodka-macos](https://github.com/mathiash98/vodka-macos))
 
-| | Average fps | Median frame | 1% low | Best 5 s | Best 10 % of 5 s windows | Worst 10 % of 5 s windows | GPU a frame | Frames of 100 ms or more |
-|---|---|---|---|---|---|---|---|---|
-| **Max, 1080p** | **19.4** | 50.9 ms | 12.9 fps | 21.6 fps | 21.3 fps | 17.3 fps | 48.0 ms | 0.14 % |
-| **Max, 720p** | **20.2** | 48.7 ms | 13.5 fps | 23.1 fps | 22.5 fps | 17.6 fps | 40.2 ms | 0.16 % |
-| **Pro, 720p** | **23.1** | 42.5 ms | 14.8 fps | 27.8 fps | 26.8 fps | 20.3 fps | 35.8 ms | 0.12 % |
+| | Average fps | On screen, with generated frames | Median frame | 1% low | Best 5 s | Best 10 % of 5 s windows | Worst 10 % of 5 s windows | GPU a frame | Frames of 100 ms or more |
+|---|---|---|---|---|---|---|---|---|---|
+| **i just want to play now** | **20.5** | **41.0** | 48.1 ms | 14.0 fps | 22.0 fps | 21.9 fps | 18.7 fps | 45.6 ms | 0.16 % |
+| **i just want to play now**, the set for Macs with 24 GB or less | **21.4** | **42.8** | 45.9 ms | 13.5 fps | 23.5 fps | 23.2 fps | 18.7 fps | 43.0 ms | 0.15 % |
+| **Max, 1080p** | **19.4** | — | 50.5 ms | 13.1 fps | 21.6 fps | 21.3 fps | 17.4 fps | 48.4 ms | 0.07 % |
+| **Max, 720p** | **20.3** | — | 48.6 ms | 13.9 fps | 23.0 fps | 22.9 fps | 17.5 fps | 40.7 ms | 0.10 % |
+| **Pro, 720p** | **23.1** | — | 42.3 ms | 14.6 fps | 26.1 fps | 25.8 fps | 20.3 fps | 37.7 ms | 0.14 % |
 
-**All tests were run on a MacBook Pro with M1 Max and 32 GB.** The three runs above had the thread priority switch on, `VICTORY_THREAD_PRIORITY=record_high`; it is in both profiles. It gave Pro 23.1 fps against 21.1 without it (one run each). The M1 Max has 8 performance cores; on a Mac with fewer the world may load more slowly with it. If you see that, set `VICTORY_THREAD_PRIORITY=record_all_pool`, the value of before.
+Generated frames make movement look smoother; the game itself still runs at its real frame rate. Both rows of **i just want to play now** ran with HDR on, shown at 1664x936. The set for smaller Macs was measured on the same M1 Max with 32 GB: it shows the set's speed there, not what a Mac with 24 GB will do.
 
-No crash and no GPU error in any of these three runs.
+In 0.4.0 (23 December) the averages were 19.4 for Max at 1080p, 20.2 for Max at 720p and 23.1 for Pro.
+
+**All tests were run on a MacBook Pro with M1 Max and 32 GB.** The thread priority switch was on in all of them: `VICTORY_THREAD_PRIORITY=record_fixed` in Max, `record_high` in Pro. On 23 December `record_high` gave Pro 23.1 fps against 21.1 without it (one run each). The M1 Max has 8 performance cores; on a Mac with fewer the world may load more slowly with it. If you see that, set `VICTORY_THREAD_PRIORITY=record_all_pool`, the value of before.
+
+No crash and no GPU error in any of these five runs.
 
 **How it plays now** (M1 Max, Max profile):
 
@@ -74,7 +80,7 @@ Build once (see [Build](#build)), then start the game from the repository root:
 VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z:\path\to\the\game.exe'
 ```
 
-The figures at the top are of version 0.4.0; the profile has changed since, and 0.5.0 has not been measured yet. Its new switches were driven with among those of the launcher's mode **i just want to play now**, started from Terminal (13 minutes on 25 December, M1 Max), not in this profile by itself nor in `zverdvd_eco`: please report what you see.
+The figures at the top are of version 0.5.0. Its new switches were driven with by hand in the launcher's mode **i just want to play now** (25 December, M1 Max); this profile and `zverdvd_eco` have run with them in the benchmark only: please report what you see.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
 - **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). So far it has run on the M1 Max only, not on a Mac with 16 GB. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
