@@ -21,13 +21,25 @@ Also inside:
 
 ---
 
-Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 23 December 2026 · License: GPL-3.0-or-later
+Platform: macOS on Apple Silicon · Tested on: M1 Max, 32 GB, macOS 27.3 · GPU: native Metal · Status: experimental, 25 December 2026 · License: GPL-3.0-or-later
 
 ZverDVD runs the Xbox Series build of a console title on Apple Silicon Macs. The title runs as a Windows program under Wine and Rosetta 2, and its GPU work goes through a native Metal bridge. It is tuned on one machine, the **MacBook Pro 16" with M1 Max (32-core GPU, 32 GB)**; every number below was measured there.
 
 > **Source code only.** This repository contains no game files. You need your own copy of the console build.
 
-**Where it is on 23 December, version 0.4.0** (real frames, no frame generation, no diagnostic switches):
+## New in 0.5.0
+
+There is a new launcher: pick **i just want to play now**, press **Play**, and everything is set for you.
+
+![The launcher's window: three modes at the left, four settings at the right, the Play button](docs/images/launcher-0.5.png)
+
+A lot of this version went into the picture and into memory. Frame generation has been improved: movement looks cleaner, and there are fewer trails behind moving objects. The picture bugs we found since the last version have been cleaned up, and HDR has been added for displays that support it, together with frame generation. The game also takes less memory than before: it kept things it no longer needed, and now it lets them go, so a long session should be easier on your Mac. The rest is small fixes here and there.
+
+The first run after the update translates every shader again: some minutes of stutter, once. More in [WHATS-NEW.md](WHATS-NEW.md).
+
+## Frame rates
+
+**Measured on version 0.4.0, 23 December** (not measured again on 0.5.0; real frames, no frame generation, no diagnostic switches):
 
 > **Acknowledgement.** All current frame rates in this README were measured with Rush Hour, the benchmark of the VODKA project, which adapted it from PengVIn. It gives us repeatable results that can be compared fairly between versions and between machines, and we have adopted it as our standard. We are sincerely grateful to the VODKA developers for building it and making it open, and to the PengVIn contributors for the original scene. ([vodka-macos](https://github.com/mathiash98/vodka-macos))
 
@@ -60,7 +72,7 @@ Build once (see [Build](#build)), then start the game from the repository root:
 VICTORY_METAL_CACHE="$HOME/zverdvd-cache" tools/macos/forjavi-play.sh zverdvd 'Z:\path\to\the\game.exe'
 ```
 
-The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` and `VICTORY_METAL_STEP_PLACE=1` were added to this profile. There has been no long session with it yet: please report what you see.
+The figures at the top are of version 0.4.0; the profile has changed since, and 0.5.0 has not been measured yet. Its new switches were driven with in the launcher's mode **i just want to play now** (13 minutes on 25 December, M1 Max), not in this profile by itself nor in `zverdvd_eco`: please report what you see.
 
 - **The main profile is `zverdvd`.** Its switches are the lines of `tools/macos/profile-zverdvd.txt`; a switch you set yourself wins over its line. The four profiles of before and `play-main-mac.sh` are gone.
 - **`zverdvd_eco` is a second one, for Macs with 16 GB and chips that are not a Max:** the main profile with the few lines of `tools/macos/profile-zverdvd_eco.txt` over it. The picture is lowered there on purpose (detailed models to 0.7 of the distance, a render of 1024x576 for 1080p and 640x360 for 720p), half of the game's crowd and traffic is about, and less memory is held (`VICTORY_KEPT_MIPS_MB=320`, `VICTORY_PAGER_ARENA_IDLE=5`). So far it has run on the M1 Max only, not on a Mac with 16 GB. In the ZverDVD app the two are called by Apple's chips: `zverdvd` is **Max**, the default, and `zverdvd_eco` is **Pro**.
@@ -70,7 +82,7 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 - **`VICTORY_METAL_TEX_MIP_DROP=0` only together with `VICTORY_MIPS_ON_CARD=1`.** Without it, keeping every level runs out of memory (21.8 GiB on the device); leave `MIPS_ON_CARD` out only with `VICTORY_METAL_TEX_MIP_DROP=2`. If `MIPS_ON_CARD=1` is set but its patches do not apply to the build, `MIP_DROP` is raised to 2 by itself and the log says so. On a Mac with more than 24 GB the profile keeps every level (0); on 24 GB or less the launch script sets 2.
 - `VICTORY_METAL_CACHE` names a folder of your choice for the shader cache and the pipeline archive; keep it between runs. The first run with an empty folder translates shaders for several minutes.
 - In the title's own settings file, `vehicleHDCount` 2 instead of 0 draws far vehicles better at no cost to the frame (65.1 ms against 66.1 ms, one drive each).
-- For frame generation add `VICTORY_FRAMEGEN=mvfg` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)).
+- For frame generation add `VICTORY_FRAMEGEN=mvfg VICTORY_FRAMEGEN_PACE=1 VICTORY_FRAMEGEN_READY=1 VICTORY_FRAMEGEN_EDGE=1 VICTORY_FRAMEGEN_RIM=1`, for HDR on an HDR display `VICTORY_HDR=1` (measured before Rush Hour only: see [Earlier measurements](#earlier-measurements)).
 - For a DualSense add `VICTORY_DUALSENSE=1 VICTORY_DS_TRIGGERS=1 VICTORY_DS_RUMBLE=1 VICTORY_DS_HAPTICS=1` (in the launcher: the DualSense switch), in a Wine prefix without `DisableHidraw`. What else a pad wants (`VICTORY_AUTO_DRIVE=0`, `VICTORY_PROMPTS=auto`, `VICTORY_PAD_REARM=1`, `VICTORY_MOUSE=0`) is in the profile.
 - The profile presses Enter by itself 20, 30 and 40 s after the start (`VICTORY_KEYS`), to get through the first screens; `VICTORY_KEYS=` (empty) turns that off.
 - An Xbox pad gets no rumble: `VICTORY_PAD_RUMBLE=0` is in the profile as a guard against a hang of the input; `VICTORY_PAD_RUMBLE=1` brings it back.
@@ -78,15 +90,15 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 - `FORJAVI_DRY_RUN=1` prints what would run and starts nothing.
 - Each log begins with the commit, the build times and every `VICTORY_*` switch the game was started with.
 
-> **ZverDVD 0.4.0, the macOS launcher app:** the profiles **Max** and **Pro**, 1080p or 720p, a DualSense switch and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
+> **ZverDVD 0.5.0, the macOS launcher app:** one-button play (**i just want to play now**), the profiles **Max** and **Pro**, switches for frame generation and HDR, and a built-in performance test ([`tools/macos/zverdvd/README.md`](tools/macos/zverdvd/README.md)).
 >
-> **The launcher is experimental.** It was not tested in the game when 0.4.0 was published. It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
+> **The launcher is experimental.** It is made on the side, and the author of the Metal bridge does not use it at the moment. Its one purpose is to make things easier for early testers. Until version 1.0 the terminal is the main way to start the game, and the launcher comes second to it.
 
 ---
 
 ## Switches
 
-"In the profile" means it is a line of the `zverdvd` profile. The whole list (158 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
+"In the profile" means it is a line of the `zverdvd` profile. The whole list (171 switches) is `tools/macos/profile-zverdvd.txt`; this table describes the part of it that has been written about, and some switches that are not in it. "Optional" means it is off unless you add it. Measured effects come from the logs of A/B runs (11 Dec: what the frame loses when the switch is taken out of the base) or of check runs.
 
 | Switch | What it does | Recommended | Measured effect |
 |---|---|---|---|
@@ -98,7 +110,7 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 | `VICTORY_METAL_NOBOUNDS=<hashes>` + `VICTORY_METAL_NULL_GUARD=1` | The listed compute programs run without the shader converter's bounds checks; entries that name no memory point at memory of ours, so a read without a check finds zeros | in the profile (the four shadow programs) | GPU −1.17 ± 0.21 ms (A/B within one run, 17 Dec) |
 | `VICTORY_METAL_NOBOUNDS_ALL=1` | Compute programs are built without bounds checks, their writes kept inside their views | in the profile | GPU −0.8 to −1.0 ± 0.2 ms, all of it in compute (A/B within one run) |
 | `VICTORY_METAL_NOBOUNDS_PS=<hashes>` | The listed pixel programs are also built without bounds checks | in the profile (71 programs) | pixel passes −0.15 ± 0.08 ms (A/B within one run, 19 Dec) |
-| `VICTORY_METAL_SKIP_DISPATCH=<hashes>` | The dispatches of the listed compute programs are left out | in the profile (40 programs of the ray chain; 61 until 24 Dec, see `docs/macos.md`) | with the 61: GPU −1.7 to −2.2 ms, frame −1.9 ± 0.8 ms, hitches 10.9 → 5.7 in 1,000 frames (A/B within one run, 18 Dec). The 40 leave out less: about 0.6 ms of it comes back by an estimate, no A/B yet |
+| `VICTORY_METAL_SKIP_DISPATCH=<hashes>` | The dispatches of the listed compute programs are left out | in the profile (33 programs of the ray chain; 61 until 24 Dec, see `docs/macos.md`) | with the 61: GPU −1.7 to −2.2 ms, frame −1.9 ± 0.8 ms, hitches 10.9 → 5.7 in 1,000 frames (A/B within one run, 18 Dec). The 40 leave out less: about 0.6 ms of it comes back by an estimate, no A/B yet |
 | `VICTORY_METAL_RECT_VERTEX=1` | Rectangle lists are completed by their vertex programs and drawn as triangles | in the profile | GPU −1.7 ± 0.3 ms (A/B within one run) |
 | `VICTORY_NOFENCE=1` | The listed compute programs read the textures they write through read-only views, before they write any | in the profile | −0.75 ± 0.08 ms in its program (A/B within one run) |
 | `VICTORY_METAL_COPIES_IN_COMPUTE=1`, `VICTORY_METAL_PULL_ONE_ENC=1` | Copies go into compute encoders; the pulled meshes of a pass share one encoder | in the profile | gaps between encoders −0.46 ± 0.07 and −0.29 ± 0.08 ms (A/B within one run) |
@@ -167,7 +179,8 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 | `VICTORY_FRAMEGEN=metalfx` | A generated frame with Apple's frame interpolator | optional | 3.64 ms of GPU time a generated frame (20 Dec); trails behind moving things (the owner's eye) |
 | `VICTORY_FRAMEGEN_PACE=1` | With frame generation, holds a generated picture for whole refreshes so that the title's frame sits nearer the middle of its pair | optional | the title's frame off the middle of its pair by 6 ms against 16 ms, the pair no longer than the frame; 3–7 % of the title's frames go without a generated one shown (20 Dec) |
 | `VICTORY_TURN_LIMIT_PATCH=1` | Removes the title's cap on camera turn between frames | in the profile | — |
-| `VICTORY_HDR=1` | HDR10 output on an HDR display | leave it off | in progress: the light on some things flickers |
+| `VICTORY_FRAMEGEN_READY=1`, `VICTORY_FRAMEGEN_EDGE=1`, `VICTORY_FRAMEGEN_RIM=1` | With frame generation: a picture is shown as soon as it is done; fewer trails at the edge of the car's shadow; no thin line near the picture's edges | in the launcher's first mode | see `docs/macos.md` |
+| `VICTORY_HDR=1` | HDR10 output on an HDR display, with frame generation too (`mvfg`) | in the launcher's first mode | not measured |
 | **Pad** | | | |
 | `VICTORY_DUALSENSE=1` | PlayStation pads (DualSense, DualSense Edge, DualShock 4) read over HID, USB or Bluetooth | optional | about 2 % of one core over USB |
 | `VICTORY_DS_TRIGGERS=1` | Adaptive triggers, including the throttle notch in vehicles | optional | — |
@@ -181,10 +194,15 @@ The figures at the top are of version 0.4.0, before `VICTORY_METAL_PULL_ONCE=1` 
 | **Screen effects** (all on unless you leave them out) | | | |
 | `VICTORY_POSTFX_VIGNETTE=0`, `_DARK_EDGES=0`, `_DOF=0`, `_HEAT_HAZE=0` | Leave out the vignette, the dark screen edges, depth of field or heat haze | optional | not measured |
 | `VICTORY_POSTFX_AIM_VIGNETTE=0` | Leaves out the darker vignette when aiming or moving fast | optional | not measured |
-| **Picture fixes to try** (off by default, not seen in the game yet) | | | |
+| **Picture fixes and memory** | | | |
+| `VICTORY_HAIR_TABLES=1` | Hair that flashes in another colour when characters come and go (from vodka-macos) | in the profile | not measured |
+| `VICTORY_METAL_ALIAS_GLASS=1` | Red glass in cars and shop windows: the light in glass keeps memory of its own | in the profile | about 12 MiB more (computed) |
+| `VICTORY_METAL_R8_ATOMICS=1` | Masks of transparent things are kept in a format Metal can count in | in the profile | not measured |
+| `VICTORY_SHAPES_SHARED=1` | One table of view shapes for all threads instead of a copy each | in the profile | 16 MiB at the end of a 13-minute drive; the copies held about 460 after 15 minutes of another |
+| `VICTORY_TYPED_VIEW_SWEEP=1200` | Small Metal objects nothing uses any more are released, about once a minute; `0` turns it off | in the profile | not measured against a run without it |
+| **Picture fixes to try** (off by default; the water's was driven with in the launcher's first mode) | | | |
 | `VICTORY_WATER_FIX=1` | Coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water (from WinMac) | optional | not measured |
 | `VICTORY_FOG_FIX=1` | Rectangles of the previous frame's sky in the fog while the camera turns past a bright sky (from WinMac) | optional | not measured |
-| `VICTORY_HAIR_TABLES=1` | Hair that flashes in another colour when characters come and go (from vodka-macos) | optional | not measured |
 | `VICTORY_D16S8_BIAS=1` | Stripes or specks on surfaces drawn into the console's 16-bit depth with stencil, where a depth bias counts for too little here (from larp-macos) | optional | not measured |
 | `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150` | Near black shadows and figures against the light out of doors by day: the sky's light is added while the picture looks out into the open (from larp-macos) | optional | not measured |
 | **Fewer people and vehicles** (not in the main profile) | | | |
@@ -290,16 +308,25 @@ What we tried, what failed and why — see [docs/PLAYBOOK.md](docs/PLAYBOOK.md).
 ## Build
 
 Requirements:
-- an Apple Silicon Mac with 32 GB and macOS 15 or newer (tested on macOS 27.3);
+- an Apple Silicon Mac with macOS 15 or newer (tested on macOS 27.3) and 32 GB of memory; for 16 to 24 GB there is the Pro profile, which has not been tried on such a Mac yet;
 - Rosetta 2, Xcode Command Line Tools, Homebrew, rustup;
-- Apple's Game Porting Toolkit `.dmg` in Downloads.
+- Apple's Game Porting Toolkit **4.0 beta 3 or newer**, its `.dmg` in Downloads;
+- disk space: `setup.sh` asks for 15 GB before it starts, and the builds, the shader cache and your copy of the game come on top. The whole has not been measured.
+
+Take the code with `git clone`, not as a ZIP: the build and launch scripts ask git which commit they are at.
 
 ```sh
-./setup.sh                                   # once: tools, Wine, D3DMetal (about an hour)
+git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git
+cd ZverDVD_M1_Max
+./setup.sh                                   # once: tools, Wine, D3DMetal and the program (about an hour)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-nice -n 10 cargo build --release -j4 -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin
-cp target/aarch64-apple-darwin/release/victory-unpack-host target/x86_64-pc-windows-gnullvm/release/
+sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
+```
+
+After an update of the code build both again:
+
+```sh
+FORJAVI_BUILD_ONLY=1 tools/macos/victory.sh    # builds the program, starts nothing
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 

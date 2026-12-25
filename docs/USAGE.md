@@ -6,34 +6,38 @@ Tested on a MacBook Pro with an **M1 Max and 32 GB**, macOS 27.3 (the steps were
 
 | What | Where to get it |
 |---|---|
-| An Apple Silicon Mac with **32 GB** | 16 GB runs out of GPU memory once you're in the world |
-| About 80 GB free | Wine, the build and the shader cache |
+| An Apple Silicon Mac with **32 GB**, macOS 15 or newer | For 16 to 24 GB there is the profile `zverdvd_eco` (**Pro** in the launcher). It has not been tried on such a Mac; the main profile runs out of GPU memory on 16 GB once you're in the world |
+| Free disk space | `setup.sh` asks for 15 GB before it starts; the builds and the shader cache come on top. The whole has not been measured |
 | Xcode Command Line Tools | `xcode-select --install` |
 | Homebrew | https://brew.sh |
 | rustup | `brew install rustup` (not the `rust` package) |
-| Apple's Game Porting Toolkit | Free with an Apple ID at developer.apple.com → Downloads. Leave the `.dmg` in Downloads: D3DMetal and the shader converter come from it |
+| Apple's Game Porting Toolkit, **4.0 beta 3 or newer** | Free with an Apple ID at developer.apple.com → Downloads. Leave the `.dmg` in Downloads: D3DMetal and the shader converter come from it |
 | Your copy of the title | For example in `~/Games/<title>/`. It is never copied or modified |
 
 ## 2. One-time setup (about an hour)
 
 ```bash
-cd ~/Desktop/ForjaVI
+git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git
+cd ZverDVD_M1_Max
 ./setup.sh
 ```
 
-It installs anything missing through Homebrew, builds Wine from CrossOver's source, adds D3DMetal from the Game Porting Toolkit, and builds the program. If it stops halfway, run it again: it skips the steps that are already done.
+Take the code with `git clone`, not as a ZIP: the build and launch scripts ask git which commit they are at.
 
-## 3. Build ForjaVI and the Metal bridge
+`setup.sh` installs anything missing through Homebrew, builds Wine from CrossOver's source, adds D3DMetal from the Game Porting Toolkit, and builds the program. If it stops halfway, run it again: it skips the steps that are already done.
+
+## 3. Build the Metal bridge
 
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-nice -n 10 cargo build --release -j4 -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin
-cp target/aarch64-apple-darwin/release/victory-unpack-host target/x86_64-pc-windows-gnullvm/release/
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
-`-j4` and `nice` keep the Mac usable while it builds. Repeat this step whenever you change the code.
+`setup.sh` has built the program already. Whenever you change or update the code, build the program again too, before the bridge:
+
+```bash
+FORJAVI_BUILD_ONLY=1 tools/macos/victory.sh
+```
 
 ## 4. Play
 

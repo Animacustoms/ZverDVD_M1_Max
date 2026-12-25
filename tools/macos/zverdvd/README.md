@@ -12,12 +12,12 @@ ZverDVD contains no game files, and none come with the repository. You need your
 
 | What | Notes |
 |---|---|
-| Apple Silicon Mac (M1 or newer) | Measured on an M1 Max with 32 GB. 16 GB runs out of GPU memory in the world. |
+| Apple Silicon Mac (M1 or newer) | Measured on an M1 Max with 32 GB. Max runs out of GPU memory on 16 GB; Pro is meant for 24 GB or less and has not been tried on such a Mac. |
 | macOS 14 Sonoma or newer for ZverDVD itself | The runtime's one-step setup (`./setup.sh`) asks for macOS 15 Sequoia or newer. |
 | Rosetta 2 | `softwareupdate --install-rosetta` |
 | A built checkout of this repository | ZverDVD only starts what the checkout has built (see below). |
 | Wine | Built by `./setup.sh` from CrossOver's source into `target/wine-cx/`. |
-| Apple's Game Porting Toolkit | Free from developer.apple.com → Downloads. `./setup.sh` takes D3DMetal and the Metal shader converter from it. |
+| Apple's Game Porting Toolkit, 4.0 beta 3 or newer | Free from developer.apple.com → Downloads. `./setup.sh` takes D3DMetal and the Metal shader converter from it. |
 | Xcode Command Line Tools, Homebrew, rustup | Needed to build the runtime. `./setup.sh` installs the rest (llvm, lld, mingw-w64…). |
 | Xcode (Swift 5.9+) | Only to build ZverDVD from source. |
 
@@ -26,11 +26,10 @@ ZverDVD contains no game files, and none come with the repository. You need your
 ZverDVD checks for these before it lets you press **Play**, and says which one is missing:
 
 ```sh
-./setup.sh                                   # once: Homebrew tools, Wine, D3DMetal (about an hour)
+git clone https://github.com/Animacustoms/ZverDVD_M1_Max.git
+cd ZverDVD_M1_Max
+./setup.sh                                   # once: Homebrew tools, Wine, D3DMetal and victory.exe (about an hour)
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm
-nice -n 10 cargo build --release -j4 -p victory-unpack --bin victory-unpack-host --target aarch64-apple-darwin
-cp target/aarch64-apple-darwin/release/victory-unpack-host target/x86_64-pc-windows-gnullvm/release/
 sh tools/macos/metal-bridge.sh target/metal-forja tools/macos/gnullvm-cc.sh
 ```
 
@@ -64,6 +63,8 @@ open tools/macos/zverdvd/build/ZverDVD.app
 There are no third-party dependencies, and `build/` and `.build/` are not tracked by git.
 
 An app built inside the checkout finds the repository by itself: it walks up from the `.app` to the folder that holds `tools/macos/forjavi-play.sh`.
+
+`open -n ZverDVD.app --args --settings <file>` starts it with settings of their own, for another checkout or other folders; the usual ones are neither read nor changed.
 
 Tests:
 
