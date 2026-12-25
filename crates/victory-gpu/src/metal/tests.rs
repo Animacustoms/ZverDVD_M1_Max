@@ -3750,6 +3750,11 @@ fn a_still_picture_in_pq_is_generated_and_shown_as_it_is() {
 /// scene that stands still, not a point is changed.
 #[test]
 fn a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture() {
+    // (The bridge adds the switch's flag to every picture it makes, those that are to be without it too.)
+    if let Ok(edge @ ("1" | "2")) = std::env::var("VICTORY_FRAMEGEN_EDGE").as_deref() {
+        println!("SKIPPED a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture: VICTORY_FRAMEGEN_EDGE={edge}");
+        return;
+    }
     let Some(m) = bridge("a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture") else { return };
     const W: usize = 1024;
     const H: usize = 576;
@@ -3781,21 +3786,75 @@ fn a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture() {
             sum / points
         };
         let (plain, bare) = (off(&made(0, true)), made(0, false));
-        // The best there is to be had about the edge: the same place of both frames, half and half. (The road's grain
-        // is another in each, so it is not nothing.)
+        // What the rule goes to about the edge: the same place of both frames, half and half. (The road's grain is
+        // another in each, so it is not nothing; nor is it the least there can be.)
         let (a, b) = (scene(WENT, true, pq), scene(0, true, pq));
         let half = |a: u32, b: u32| if pq { (((a & 1023) + (b & 1023)) / 2) * 0x0010_0401 } else { ((a & 255) + (b & 255)) / 2 };
-        let best = off(&a.iter().zip(&b).map(|(&a, &b)| half(a, b)).collect::<Vec<u32>>());
+        let same = off(&a.iter().zip(&b).map(|(&a, &b)| half(a, b)).collect::<Vec<u32>>());
         for flags in [2048, 4096] {
             let with = off(&made(flags, true));
-            eprintln!("pq {pq}, flags {flags}: off by {with:.2} of 255 about the edge, {plain:.2} without, {best:.2} at best");
+            eprintln!("pq {pq}, flags {flags}: off by {with:.2} of 255 about the edge, {plain:.2} without, {same:.2} the same place");
             // (1 goes from the one to the other by degrees, so not all the way.)
-            assert!(plain > best && with < best + 0.25 * (plain - best), "pq {pq}, flags {flags}: {with:.2}, without {plain:.2}, at best {best:.2}");
+            assert!(plain > same && with < same + 0.25 * (plain - same), "pq {pq}, flags {flags}: {with:.2}, without {plain:.2}, the same place {same:.2}");
             let inside = |i: usize| (220..W - 220).contains(&(i % W)) && (220..H - 220).contains(&(i / W));
             let road = made(flags, false);
             assert_eq!((0..W * H).filter(|&i| inside(i) && road[i] != bare[i]).count(), 0, "the road alone, pq {pq}, flags {flags}");
             let still = scene(0, true, pq);
             assert_eq!(fg_frame_of(&m, [W, H, 1], pq, flags, &still, &still, None, [0.0, 0.0]).made, still, "a still scene, pq {pq}, flags {flags}");
+        }
+    }
+}
+
+/// mac (`VICTORY_FRAMEGEN_RIM=1`, by its flag): a road goes by towards the
+/// lower side of a picture that darkens to it. In the made picture a few rows
+/// half the way before that side were the older frame's alone, lighter than
+/// those above and below them, a line; with the switch they are the same
+/// place of both frames as those are. Away from the sides, and in a scene that
+/// stands still, not a point is changed.
+#[test]
+fn a_road_that_leaves_the_picture_has_no_line_before_its_side() {
+    // (The bridge adds the switch's flag to every picture it makes, those that are to be without it too.)
+    if std::env::var("VICTORY_FRAMEGEN_RIM").as_deref() == Ok("1") {
+        println!("SKIPPED a_road_that_leaves_the_picture_has_no_line_before_its_side: VICTORY_FRAMEGEN_RIM=1");
+        return;
+    }
+    let Some(m) = bridge("a_road_that_leaves_the_picture_has_no_line_before_its_side") else { return };
+    const W: usize = 1024;
+    const H: usize = 576;
+    const WENT: usize = 48;
+    let mut noise = fg_noise(0x6c07_8965);
+    let grain: Vec<i64> = (0..W * (H + WENT) / 4).map(|_| i64::from(noise() % 21) - 10).collect();
+    // The road `down` pixels before where it is in the newer frame, half a level of 255 darker with each of the last
+    // 160 rows; grey. (In PQ the grain is a third: the rules count in sRGB's codes, and one of PQ's is about three of
+    // them here. So the road is as grainy to them in both.)
+    let scene = |down: usize, pq: bool| -> Vec<u32> {
+        (0..W * H)
+            .map(|i| {
+                let (x, y) = (i % W, i / W);
+                let grain = 4 * grain[(y + down) / 2 * (W / 2) + x / 2] / if pq { 3 } else { 1 };
+                let quarters = (600 + grain - 2 * (y.max(H - 160) - (H - 160)) as i64) as u32;
+                if pq { quarters * 0x0010_0401 | 0xc000_0000 } else { quarters / 4 * 0x0001_0101 | 0xff00_0000 }
+            })
+            .collect()
+    };
+    for pq in [false, true] {
+        let level = |word: u32| if pq { f64::from(word & 1023) / 4.0 } else { f64::from(word & 255) };
+        let (a, b) = (scene(WENT, pq), scene(0, pq));
+        let made = |flags: u64| fg_frame_of(&m, [W, H, 1], pq, flags, &a, &b, None, [0.0, -(WENT as f32)]).made;
+        // The most that a row of the last 60 is lighter than the two frames there, on average over it.
+        let line = |got: &[u32]| {
+            let row = |of: &[u32], y: usize| (220..W - 220).map(|x| level(of[y * W + x])).sum::<f64>() / (W - 440) as f64;
+            (H - 60..H).map(|y| row(got, y) - (row(&a, y) + row(&b, y)) / 2.0).fold(f64::MIN, f64::max)
+        };
+        // Alone and with VICTORY_FRAMEGEN_EDGE=1's.
+        for others in [0, 2048] {
+            let (plain, with) = (made(others), made(others | 8192));
+            let (before, after) = (line(&plain), line(&with));
+            eprintln!("pq {pq}, flags {others}: the lightest row by {before:.2} of 255 without, {after:.2} with");
+            assert!(before > 6.0 && after < 2.0, "pq {pq}, flags {others}: {before:.2} without, {after:.2} with");
+            let inside = |i: usize| (220..W - 220).contains(&(i % W)) && (220..H - 220).contains(&(i / W));
+            assert_eq!((0..W * H).filter(|&i| inside(i) && with[i] != plain[i]).count(), 0, "away from the sides, pq {pq}, flags {others}");
+            assert_eq!(fg_frame_of(&m, [W, H, 1], pq, others | 8192, &b, &b, None, [0.0, 0.0]).made, b, "a still scene, pq {pq}, flags {others}");
         }
     }
 }

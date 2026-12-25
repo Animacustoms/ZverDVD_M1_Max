@@ -3145,6 +3145,11 @@ static NTSTATUS fg_pace_test(void *p)
 // a fixed number of codes; the grain of a road going by passes that number here and there, and neighbours are decided
 // differently. With the switch the two are compared instead: the same place is taken where the frames agree better
 // there than along the vector. 2 is the stronger of the two: for fainter shadows, and at a smaller difference.
+//
+// VICTORY_FRAMEGEN_RIM=1 (off by default): no thin line along the picture's sides and its lower edge on a drive ahead.
+// Near the edge, where the newer frame's place comes to it, the rules go over to the same place of both frames, and
+// past it they take that too; between the two were a few pixels with neither, the older frame along the vector alone:
+// brighter than what is beside them (the picture darkens to its edges) and sharper. With the switch they are as both.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
 struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
@@ -3182,6 +3187,7 @@ static const char *MVFG_SOURCE =
     "#define F_NOPQ 1024u\n"
     "#define F_EDGE 2048u\n"
     "#define F_EDGE_MORE 4096u\n"
+    "#define F_RIM 8192u\n"
     "#define F_NOFRINGE 0x80000000u\n"
     "typedef texture2d<float> T;\n"
     "constexpr sampler linearClamp(filter::linear, mip_filter::none, address::clamp_to_edge);\n"
@@ -3558,7 +3564,10 @@ static const char *MVFG_SOURCE =
     "    if ((k.flags & F_NOSHADE) == 0u) {\n"
     "        bool want = false;\n"
     "        float kdis = 1.0f, kedge = 0.0f;\n"
-    "        if (visA && visB && wA > 0.05f && wA < 0.95f && (k.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
+    // VICTORY_FRAMEGEN_RIM: `just`, the newer frame's place is a few pixels from its picture's side, so the older one has
+    // all the weight, and the rule for both ended there, a few pixels before the one for a place outside begins.
+    "        const bool rim = (k.flags & F_RIM) != 0u, just = rim && wA >= 0.95f;\n"
+    "        if (visA && visB && ((wA > 0.05f && wA < 0.95f) || just) && (k.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
     "            const float3 dw3 = apart(k, cA.rgb, cB.rgb);\n"
     "            kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0f) / 10.0f);\n"
     "            if ((k.flags & (F_EDGE | F_EDGE_MORE)) != 0u) {\n"
@@ -3575,7 +3584,7 @@ static const char *MVFG_SOURCE =
     "            want = kdis > 0.0f;\n"
     "        } else if (wA <= 0.05f && !hole && inA && inB)\n"
     "            want = length(mA_land) * sc.x < 16.0f;\n"
-    "        else if (wA >= 0.95f && hole && inA) {\n"
+    "        else if (wA >= 0.95f && (hole || (rim && !inB)) && inA) {\n"
     "            want = !inB;\n"
     "            if (inB) {\n"
     "                const float2 mBq = mB(int2(qB / sc));\n"
@@ -3640,14 +3649,14 @@ static const char *MVFG_SOURCE =
     "    k.flags = F_DEPTH_INVERTED;\n"
     "    resolve_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
     "}\n"
-    // The same with VICTORY_FRAMEGEN_EDGE's flags let through: the general one costs an SDR picture 0.4 ms more.
+    // The same with the flags of VICTORY_FRAMEGEN_EDGE and _RIM let through: the general one costs an SDR picture 0.4 ms more.
     "kernel void mvfg_resolve_sdr_edge(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                                  const device uint *keys [[buffer(1)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                                  T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
     "                                  T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
     "{\n"
     "    K k = kc;\n"
-    "    k.flags = F_DEPTH_INVERTED | ((kc.flags & F_EDGE_MORE) != 0u ? F_EDGE_MORE : F_EDGE);\n"
+    "    k.flags = F_DEPTH_INVERTED | (kc.flags & (F_EDGE | F_EDGE_MORE | F_RIM));\n"
     "    resolve_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
     "}\n";
 
@@ -3694,6 +3703,11 @@ static uint32_t fg_switches(void)
             flags |= edge[0] == '2' ? 4096u : 2048u;
             fprintf(stderr, "victory_metal: framegen: at a shadow's edge what agrees better is taken, the vector or the same place (VICTORY_FRAMEGEN_EDGE=%s)\n", edge);
         } else if (edge && strcmp(edge, "0") != 0) fprintf(stderr, "victory_metal: framegen: VICTORY_FRAMEGEN_EDGE=%s is not 0, 1 or 2: not taken\n", edge);
+        const char *rim = getenv("VICTORY_FRAMEGEN_RIM");
+        if (rim && strcmp(rim, "1") == 0) {
+            flags |= 8192u;
+            fprintf(stderr, "victory_metal: framegen: no line where a place is just out of the newer picture (VICTORY_FRAMEGEN_RIM=1)\n");
+        } else if (rim && strcmp(rim, "0") != 0) fprintf(stderr, "victory_metal: framegen: VICTORY_FRAMEGEN_RIM=%s is not 0 or 1: not taken\n", rim);
         once = 1;
     }
     return flags;
@@ -3832,7 +3846,7 @@ static BOOL fg_generate(int a, int b)
     [c setComputePipelineState:fg_pipe[3]];
     [c dispatchThreadgroups:MTLSizeMake((k.rsz[0] + 63) / 64, (k.rsz[1] + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [c memoryBarrierWithScope:all];
-    [c setComputePipelineState:fg_pipe[flags == 1u ? 4 : (flags & ~6144u) == 1u ? 6 : 5]];
+    [c setComputePipelineState:fg_pipe[flags == 1u ? 4 : (flags & ~14336u) == 1u ? 6 : 5]];
     [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] + 7) / 8, 1) threadsPerThreadgroup:g8];
     [c updateFence:fence];
     if (rr_frag_level() >= 3) [c updateFence:gfence];
