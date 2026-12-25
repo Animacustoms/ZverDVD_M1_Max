@@ -21,6 +21,7 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use super::View;
+use super::shared::Shared;
 use crate::metal::memory_count::{Arrays, Counted};
 
 /// Where the kind sits in a record's `generation` word.
@@ -43,7 +44,7 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Bits of a placed view's address in its record: placed memory is title
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
-const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+pub(super) const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -54,6 +55,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// own: nearly every placed view has a shape seen before, so it is taken
 /// shared, apart from the table's.
 struct Shapes {
+    /// By number; empty with `VICTORY_SHAPES_SHARED=1` ([`ALL_SHAPES`] has them).
     list: Vec<Shape>,
     index: std::collections::BTreeMap<Shape, u32>,
     /// mac: the same index as a hash map, looked up with
@@ -88,6 +90,28 @@ thread_local! {
 /// The threads' [`SEEN_SHAPES`] together, for [`memory`].
 static COPIES: Arrays = Arrays::new();
 
+/// mac (`VICTORY_SHAPES_SHARED=1`): the shapes by number, one table for every
+/// thread, in place of [`Shapes::list`] and the threads' [`SEEN_SHAPES`]. A
+/// shape is written here under [`SHAPE_TABLE`]'s lock, before its number is
+/// given to anyone, and read without the lock (`super::shared`).
+static ALL_SHAPES: Shared<Shape> = Shared::new();
+
+/// mac (`VICTORY_SHAPES_SHARED=1`, off by default, read once): the threads
+/// read the shapes and their short forms (`super::metal`'s `direct`) from
+/// one table, where each thread that makes, copies or binds a view kept a
+/// copy of its own, as long as the highest number it met: 27 threads held
+/// 459 MiB of copies at 91,548 shapes (a drive of 25 December).
+pub(super) fn shapes_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SHAPES_SHARED");
+        if on {
+            tracing::info!("VICTORY_SHAPES_SHARED=1: placed views' shapes and their short forms are in one table for all threads, not a copy a thread");
+        }
+        on
+    })
+}
+
 /// What the shapes take, in bytes, by capacity.
 #[cfg(windows)]
 pub(crate) struct Memory {
@@ -110,8 +134,8 @@ pub(crate) fn memory() -> Memory {
     let each = size_of::<(Shape, u32)>();
     let t = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
     Memory {
-        shapes: t.list.len(),
-        list: t.list.capacity() * size_of::<Shape>(),
+        shapes: t.index.len(),
+        list: t.list.capacity() * size_of::<Shape>() + ALL_SHAPES.bytes(),
         // (Seven eighths of its places are used at most; a byte a place beside the entry.)
         map: t.hashed.capacity() * 8 / 7 * (each + 1),
         tree: t.index.len() * each * 3 / 2,
@@ -137,8 +161,28 @@ fn cheap_shapes() -> bool {
 /// recording thread makes asks for its shape: with the switch, from the
 /// thread's own table, and under the shapes' lock only the first time the
 /// thread meets the shape; without, under the lock every time, which is a
-/// write to a word every recording thread writes.
+/// write to a word every recording thread writes. With
+/// `VICTORY_SHAPES_SHARED=1` from the one table, without the lock.
 fn shape_at(number: usize) -> Option<Shape> {
+    if shapes_shared() {
+        return in_all_shapes(number).copied();
+    }
+    shape_at_own(number)
+}
+
+/// Shape number `number` in [`ALL_SHAPES`]. One not seen there is looked for
+/// again under the shapes' lock, which its writer held: a number this thread
+/// was told of is then seen, whatever way it was told.
+fn in_all_shapes(number: usize) -> Option<&'static Shape> {
+    if let Some(shape) = ALL_SHAPES.get(number) {
+        return Some(shape);
+    }
+    let _written = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    ALL_SHAPES.get(number)
+}
+
+/// [`shape_at`] without `VICTORY_SHAPES_SHARED`.
+fn shape_at_own(number: usize) -> Option<Shape> {
     let locked = || SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.get(number).copied();
     if !cheap_shapes() {
         return locked();
@@ -161,6 +205,9 @@ fn shape_at(number: usize) -> Option<Shape> {
 /// Whether there is a shape number `number`: with the switch, without the
 /// lock where the thread has seen the table that long already.
 fn has_shape(number: usize) -> bool {
+    if shapes_shared() {
+        return in_all_shapes(number).is_some();
+    }
     let locked = || SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len();
     if !cheap_shapes() {
         return number < locked();
@@ -345,10 +392,14 @@ fn shape_number_in(shape: Shape, fast: bool) -> Option<u32> {
     let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
     let at = match shapes.index.get(&shape) {
         Some(&at) => at,
-        None if shapes.list.len() >= SHAPES => return None,
+        None if shapes.index.len() >= SHAPES => return None,
         None => {
-            let at = shapes.list.len() as u32;
-            shapes.list.push(shape);
+            let at = shapes.index.len() as u32;
+            if shapes_shared() {
+                ALL_SHAPES.set(at as usize, shape);
+            } else {
+                shapes.list.push(shape);
+            }
             shapes.index.insert(shape, at);
             shapes.hashed.insert(shape, at);
             at
@@ -452,12 +503,51 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 /// The shapes of placed views kept (for the views line).
 #[cfg(windows)]
 pub(super) fn shapes() -> usize {
-    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_SHAPES_SHARED`, and without it the same: four threads name
+    /// views of shapes of their own and of shapes all four name, and hand the
+    /// records to four that read them at once: every record gives its view
+    /// back whole, whichever thread wrote the shape and however late.
+    #[test]
+    fn a_shape_is_there_for_whoever_is_given_its_record() {
+        const EACH: usize = 3000;
+        let view = |writer: usize, k: usize| {
+            // (Every third shape is one all four writers name.)
+            let own = if k % 3 == 0 { 9 } else { writer };
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4], resource[5]) = (1, 0x7700_0000 + k as u32, own as u32);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[6], desc[7]) = (0, 1, 0x1688, 4, 32, 16);
+            (desc[10], desc[11]) = (0x4940_0000 + 256 * k as u32, 0xd);
+            View::Placed(false, resource, desc)
+        };
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let (tell, told) = std::sync::mpsc::channel::<(usize, [u32; 2])>();
+                scope.spawn(move || {
+                    for k in 0..EACH {
+                        tell.send((k, words(&view(writer, k), true).expect("named whole"))).expect("a reader");
+                    }
+                });
+                scope.spawn(move || {
+                    for (k, [i, generation]) in told {
+                        assert!(current(i, generation), "writer {writer}, shape {k}");
+                        assert_eq!(view_of(i, generation), Some(view(writer, k)));
+                    }
+                });
+            }
+        });
+        // One number for a shape, whoever named it; none past the last.
+        assert_eq!(words(&view(0, 3), true), words(&view(3, 3), true));
+        assert_ne!(words(&view(0, 4), true), words(&view(3, 4), true));
+        assert!(!has_shape(SHAPES - 1) && shape_at(SHAPES - 1).is_none());
+    }
 
     /// `VICTORY_VIEW_SHAPE_PADDING`: views that differ in padding alone are
     /// one shape with it, two without; the other words and the address stay.

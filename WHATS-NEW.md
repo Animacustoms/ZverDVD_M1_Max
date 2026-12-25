@@ -8,6 +8,10 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 - **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
 
+## Less memory in a long session (25 December 2026)
+
+- **New:** `VICTORY_SHAPES_SHARED=1` (off by default, not seen in the game yet): the threads that record the frame read the shapes of views from one table instead of a copy each. After 15 minutes of a drive the copies held about 460 MiB and kept growing; the one table takes about 16 (computed). Reading it costs no more than the copies did.
+
 ## The phone's screen is lit again (24 December 2026)
 
 - **Fixed:** the screen of the phone in the character's hand was dark with the list of `VICTORY_METAL_SKIP_DISPATCH` that the profile has had since 19 December. The screen takes its light from a cache which the listed programs fill. The profile's list is now 40 programs, not 61; Max and Pro both take it. Seen lit in the game with the new list in a run of about a minute on an M1 Max; not run on Pro. It costs about 0.6 ms of GPU time a frame (an estimate). No shader is translated again.
@@ -41,8 +45,9 @@ All off by default and not seen in the game yet; without a switch the picture's 
 - **New:** `VICTORY_PRESENT_FIT=1`: the picture is no longer stretched in full screen: it keeps its shape, with black bars beside it. With the frame generator and HDR too. After WinMac 6d9fb03 and 4f233e2 (GPL-3.0).
 - **New:** `VICTORY_METAL_ALIAS_STRICT=1`: render targets share GPU memory only where the title's own overlap, no longer where they merely lie side by side in one page. A possible cause of coloured fringes, not proven.
 - **New:** `VICTORY_METAL_ALIAS_MOST=1` (off by default, not seen in the title yet): render targets share GPU memory only where the title has nearly all of the smaller one inside the other. For the coloured squares on glass at 1664x936, which are gone when nothing is shared; about 200 MiB more than now, not 1,000.
+- **New (25 December):** `VICTORY_METAL_ALIAS_GLASS=1` (off by default, not seen in the game yet): the render targets that hold the light in glass share GPU memory with no other. A try at the red glass, whose cause is not proven. About 12 MiB.
 - **New:** `VICTORY_HALVES_WALK_COPIES=1` (off by default): meant for dark stripes on surfaces the sun lights; not confirmed in the title yet. Four programs of the sun's shadows have the two halves of a wave exchange what each used to answer alone. From WinMac a8574df (TeamConceptKR, GPL-3.0). The first run after the update translates every shader again.
-- **New:** `VICTORY_MEMORY_COUNT=1` (log only, off by default): once a minute, what our code, mimalloc and the whole process hold, with the number of textures. For finding what grows in a long session; it does not walk the memory, so it makes no pause. Also our memory by the size of its blocks, which places in the program hold the large ones, and two tables that only grow.
+- **New:** `VICTORY_MEMORY_COUNT=1` (log only, off by default): once a minute, what our code, mimalloc and the whole process hold, with the number of textures. For finding what grows in a long session; it does not walk the memory, so it makes no pause. Also our memory by the size of its blocks, which places in the program hold the large ones, and two tables that only grow; since 25 December also what macOS's own malloc holds, where the bridge and Metal take theirs.
 - **New:** `VICTORY_ROAD_NORMAL_BIAS=<n>`: rings that a headlight draws on the concrete road of the bridges. The road's normal maps are read `n` levels softer (1 to begin with). After vodka-macos 1951ae2 and 31f7b40 (GPL-3.0). One program is translated again.
 - **New:** `VICTORY_D16S8_BIAS=1`: the depth bias of surfaces drawn into the console's 16-bit depth with stencil counts in that format's steps. From larp-macos 5866f17d (GPL-3.0-or-later). Whether the game has such draws is what the log will say.
 - **New:** `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150`: out of doors by day, what the sun does not reach gets the sky's light and is no longer near black. A room with a large window in view gets it too. From larp-macos 53ccf413 (GPL-3.0-or-later).

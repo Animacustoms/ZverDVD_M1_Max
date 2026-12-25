@@ -1,5 +1,5 @@
 //! mac: `VICTORY_MEMORY_COUNT=1` (off by default; log lines only, nothing
-//! behaves otherwise): three lines at the start and each minute, for telling
+//! behaves otherwise): four lines at the start and each minute, for telling
 //! what a slow growth of the process's memory is.
 //!
 //! - What our own code holds, by the sizes it asked for, and what mimalloc
@@ -9,6 +9,7 @@
 //! - On a line of its own two tables that only grow: the shapes of placed
 //!   views with every thread's copy (`crate::descriptor`), and the threads'
 //!   buffers for textures' tiled bytes ([`Arrays`]).
+//! - On a line of its own what macOS's malloc holds, by its own counts.
 //! - The process as the kernel counts it (`TASK_VM_INFO`): its footprint,
 //!   and of it the ordinary memory, the compressed, and the graphics.
 //! - The textures in our map, as [`super::texture::evict_unused`] counted
@@ -122,7 +123,7 @@ fn tables() -> String {
     let (bytes, threads, longest) = super::texture::tiled_memory();
     format!(
         "memory count, tables: view shapes {}, the list {:.1} MiB, the hash map {:.1}, the tree about {:.1}, the threads' copies {:.1} by {} \
-         threads, their short forms {:.1} by {}; the threads' texture buffers {:.1} MiB by {threads} threads, the longest asked for {:.1}",
+         threads, the short forms {:.1} by {} (0 threads: one table for all); the threads' texture buffers {:.1} MiB by {threads} threads, the longest asked for {:.1}",
         s.shapes,
         mib(s.list),
         mib(s.map),
@@ -168,11 +169,28 @@ fn run() {
         let took = began.elapsed();
         let task = std::array::from_fn(|i| w[lw::NOW + i]);
         tracing::info!("{} (read in {:.2} ms)", line(minute, &heap, &task, TEXTURES.load(Relaxed), handles), took.as_secs_f64() * 1e3);
+        tracing::info!("{}", macos_malloc(&w));
         tracing::info!("{}", tables());
         if let Some(large) = OUR_HEAP.get().and_then(|(_, large)| large()) {
             tracing::info!("memory count, large blocks: {large}");
         }
     }
+}
+
+/// What macOS's own malloc holds, all its zones together (the bridge, Metal,
+/// its driver and Wine's Mac side take from it; our own code does not).
+fn macos_malloc(w: &[u64; lw::WORDS]) -> String {
+    let mib = |word: usize| w[word] as f64 / 1048576.0;
+    if w[lw::MALLOC_KEPT] == 0 {
+        return "memory count, macOS malloc: it did not say".to_owned();
+    }
+    format!(
+        "memory count, macOS malloc: in use {:.1} MiB in {} blocks, kept from the system {:.1} (asked in {:.2} ms, on this line's own thread)",
+        mib(lw::MALLOC_USED),
+        w[lw::MALLOC_BLOCKS],
+        mib(lw::MALLOC_KEPT),
+        w[lw::MALLOC_NS] as f64 / 1e6,
+    )
 }
 
 fn line(minute: u32, heap: &str, task: &[u64; lw::SNAP], textures: u64, handles: usize) -> String {
@@ -267,8 +285,73 @@ mod tests {
         let w = m.ledger(lw::TASK).w;
         let took = began.elapsed();
         assert!(w[lw::NOW + lw::S_FOOTPRINT] > 1 << 20 && w[lw::NOW + lw::S_INTERNAL] > 1 << 20);
-        assert!(w.iter().enumerate().all(|(i, &v)| v == 0 || i == lw::DEVICE || (lw::NOW..lw::NOW + lw::SNAP).contains(&i)));
+        let malloc = [lw::MALLOC_USED, lw::MALLOC_KEPT, lw::MALLOC_BLOCKS, lw::MALLOC_NS];
+        assert!(w.iter().enumerate().all(|(i, &v)| {
+            v == 0 || i == lw::DEVICE || (lw::NOW..lw::NOW + lw::SNAP).contains(&i) || malloc.contains(&i)
+        }));
         println!("the_bridge_gives_the_tasks_figures_alone: {:.3} ms", took.as_secs_f64() * 1e3);
+    }
+
+    /// macOS malloc's own counts: some memory is in use, not more than is
+    /// kept, and what the bridge makes shows in them.
+    #[test]
+    fn the_bridge_says_what_macos_malloc_holds() {
+        let name = "the_bridge_says_what_macos_malloc_holds";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let w = m.ledger(lw::TASK).w;
+        assert!(w[lw::MALLOC_USED] > 1 << 20 && w[lw::MALLOC_USED] <= w[lw::MALLOC_KEPT] && w[lw::MALLOC_BLOCKS] > 1000, "{}", macos_malloc(&w));
+        let said = macos_malloc(&w);
+        println!("{name}: {said}");
+        assert!(said.starts_with("memory count, macOS malloc: in use ") && said.contains(" blocks, kept from the system "), "{said}");
+        assert_eq!(macos_malloc(&[0; lw::WORDS]), "memory count, macOS malloc: it did not say");
+    }
+
+    /// How long macOS malloc is asked while other threads make and free
+    /// blocks in it, with as many blocks as a long session has: the bridge's
+    /// objects (event-sized resources) are what this process can make there.
+    /// `cargo test --release -p victory-gpu --lib asking_macos_malloc -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn the_time_of_asking_macos_malloc() {
+        let name = "the_time_of_asking_macos_malloc";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let zeros = crate::metal::pages::Ours::new(1 << 20).expect("a buffer");
+        let view = |k: u64| m.buffer_view(zeros.handle(), 256 * (k % 4000), 16, crate::metal::format::mtl::RGBA32_FLOAT, 16).expect("a view").handle;
+        let ask = |said: &str| {
+            let mut took: Vec<f64> = (0..50).map(|_| m.ledger(lw::TASK).w[lw::MALLOC_NS] as f64 / 1e6).collect();
+            took.sort_by(f64::total_cmp);
+            println!("{name}: {said}: median {:.3} ms, longest {:.3}; {}", took[25], took[49], macos_malloc(&m.ledger(lw::TASK).w));
+        };
+        ask("as the test starts");
+        let mut held = Vec::new();
+        for many in [20_000u64, 100_000] {
+            held.extend((held.len() as u64..many).map(view));
+            ask(&format!("with {many} views more"));
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let (done, view) = (&done, &view);
+                scope.spawn(move || {
+                    let mut longest = Duration::ZERO;
+                    while !done.load(Relaxed) {
+                        let began = Instant::now();
+                        m.release(view(t));
+                        longest = longest.max(began.elapsed());
+                    }
+                    println!("{name}: a view made and let go beside it took {:.3} ms at the longest", longest.as_secs_f64() * 1e3);
+                });
+            }
+            ask("while four threads make and let go views");
+            done.store(true, Relaxed);
+        });
+        held.into_iter().for_each(|h| m.release(h));
     }
 
     #[test]
