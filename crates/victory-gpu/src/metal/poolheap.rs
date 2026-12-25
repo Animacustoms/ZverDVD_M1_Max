@@ -57,7 +57,7 @@
 //! targets with more than one level, 8 plain render targets (none of the
 //! three), 16 those of 3840 texels or wider.
 //!
-//! `VICTORY_METAL_ALIAS_STRICT=1` ([`strict`]) asks for a common byte, not
+//! `VICTORY_METAL_ALIAS_STRICT=1` ([`rule`]) asks for a common byte, not
 //! a common page, before two may lie over each other. Is that enough, where
 //! the title's two overlap by an edge and ours lie over each other whole?
 //! The title is told the sizes these spans are made of
@@ -70,6 +70,19 @@
 //! `VICTORY_METAL_ALIAS_REPORT=1` says which pairs meet by how much, where
 //! the one begins in the other there and here, and what stricter rules would
 //! take. (Read from the code; which of this the title does is not known.)
+//!
+//! `VICTORY_METAL_ALIAS_MOST=1` ([`rule`]) keeps such pairs apart: two may
+//! lie over each other only where nine tenths of the smaller one's bytes are
+//! the larger one's in the title's memory. Then writing the smaller one
+//! spoils the larger one's memory there as it does here, wherever in it the
+//! packing puts it; what the title may still mean to keep is the rest of the
+//! larger one, which this rule does not know of either. Found in the 1664x936
+//! layout of 24 December, in which squares of 16 pixels of the render size
+//! showed on glass, and did not with a memory for each target: of 1013 pairs
+//! 286 had less in common than that, among them two 640x360 targets (R16F and
+//! RG8) that met 256x256 ones by a quarter and an eighth, at their ends, and
+//! were given one start with them here. Which pair spoiled the glass is not
+//! known.
 //!
 //! Lock order: [`STATE`] is taken under `super::texture`'s table lock by a
 //! texture's making; under it only `victory_hle`'s page table is asked,
@@ -116,14 +129,45 @@ pub(crate) fn share() -> bool {
     })
 }
 
+/// The rule by which the targets are laid out.
+///
 /// `VICTORY_METAL_ALIAS_STRICT=1` (off unless set): targets lie over each
 /// other only where the title's own share a byte; without it a common
 /// 64 KiB page is enough, and two that lie side by side in one page (the
 /// console aligns some textures to 4 KiB) may be given one place here
 /// though the title may use both at once.
-fn strict() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ALIAS_STRICT"))
+///
+/// `VICTORY_METAL_ALIAS_MOST=1` (off unless set; it goes before the other):
+/// only where nine tenths of the smaller one's bytes are the other's too.
+fn rule() -> Rule {
+    static RULE: OnceLock<Rule> = OnceLock::new();
+    *RULE.get_or_init(|| Rule::of(crate::switch::on("VICTORY_METAL_ALIAS_STRICT"), crate::switch::on("VICTORY_METAL_ALIAS_MOST")))
+}
+
+/// What two of the title's targets must have in common to be given one place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rule {
+    Page,
+    Byte,
+    Most,
+}
+
+impl Rule {
+    fn of(strict: bool, most: bool) -> Self {
+        match (strict, most) {
+            (_, true) => Rule::Most,
+            (true, false) => Rule::Byte,
+            (false, false) => Rule::Page,
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Rule::Page => "a page",
+            Rule::Byte => "a byte (VICTORY_METAL_ALIAS_STRICT)",
+            Rule::Most => "nine tenths of the smaller one (VICTORY_METAL_ALIAS_MOST)",
+        }
+    }
 }
 
 /// `victory_hle` reserved `[base, base + len)` for the title's
@@ -538,7 +582,8 @@ fn lay_out(
     let (common, any) = sharing(&spans, &pages);
     let with_pages: Vec<usize> = (0..spans.len()).filter(|&i| any[i]).collect();
     let ones: Vec<(u64, u64)> = with_pages.iter().map(|&i| sized[i]).collect();
-    let (offsets, top) = pack(&ones, |a, b| common[with_pages[a]][with_pages[b]].overlap(strict()));
+    let bytes = |k: usize| (spans[with_pages[k]].1 - spans[with_pages[k]].0) as u64;
+    let (offsets, top) = pack(&ones, |a, b| common[with_pages[a]][with_pages[b]].overlap(rule(), bytes(a).min(bytes(b))));
     if crate::switch::on("VICTORY_METAL_ALIAS_REPORT") {
         let report = Report { spans: &spans, shapes: &shapes, laid: &with_pages, ones: &ones, offsets: &offsets, common: &common };
         for line in report.lines() {
@@ -574,14 +619,14 @@ fn lay_out(
     LAST[2].store(top, Relaxed);
     tracing::info!(
         "metal render targets' pool: {:#x}+{} MiB, placement {placement}, laid out: {} render targets of {} textures made in \
-         it, {} MiB as a texture each, {} MiB packed, overlapping only where the title has them share a {}; in {} of {} MiB",
+         it, {} MiB as a texture each, {} MiB packed, overlapping only where the title has them share {}; in {} of {} MiB",
         range.0,
         (range.1 - range.0) >> 20,
         ones.len(),
         known.range(range.0..range.1).count(),
         own >> 20,
         top >> 20,
-        if strict() { "byte (VICTORY_METAL_ALIAS_STRICT)" } else { "page" },
+        rule().words(),
         if again { "the heap there was" } else { "a new heap" },
         heap.size >> 20,
     );
@@ -654,10 +699,14 @@ impl Common {
         Common { first: (self.first.1, self.first.0), ..self }
     }
 
-    /// Whether the two may lie over each other: they share a page, or
-    /// (`strict`) a byte.
-    fn overlap(self, strict: bool) -> bool {
-        if strict { self.bytes != 0 } else { self.pages != 0 }
+    /// Whether the two may lie over each other by `rule`; `smaller`: the
+    /// bytes of the one with fewer in the title's memory.
+    fn overlap(self, rule: Rule, smaller: u64) -> bool {
+        match rule {
+            Rule::Page => self.pages != 0,
+            Rule::Byte => self.bytes != 0,
+            Rule::Most => self.bytes != 0 && self.bytes * 10 >= smaller * 9,
+        }
     }
 }
 
@@ -759,10 +808,11 @@ impl Report<'_> {
     /// and both begin at the same place.
     fn tops(&self) -> [u64; 4] {
         let bytes = |k: usize| (self.spans[self.laid[k]].1 - self.spans[self.laid[k]].0) as u64;
+        let by = |rule| pack(self.ones, |a, b| self.common(a, b).overlap(rule, bytes(a).min(bytes(b)))).1;
         [
-            pack(self.ones, |a, b| self.common(a, b).overlap(false)).1,
-            pack(self.ones, |a, b| self.common(a, b).overlap(true)).1,
-            pack(self.ones, |a, b| self.common(a, b).bytes * 10 >= bytes(a).min(bytes(b)) * 9 && self.common(a, b).bytes != 0).1,
+            by(Rule::Page),
+            by(Rule::Byte),
+            by(Rule::Most),
             pack(self.ones, |a, b| self.common(a, b).bytes != 0 && self.common(a, b).first == (0, 0)).1,
         ]
     }
@@ -1021,9 +1071,54 @@ mod tests {
 
     /// The layout of `spans` over `pages`, each target as large as its span.
     fn laid(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])], strict: bool) -> (Vec<u64>, u64) {
+        laid_by(spans, pages, Rule::of(strict, false))
+    }
+
+    fn laid_by(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])], rule: Rule) -> (Vec<u64>, u64) {
         let ones: Vec<(u64, u64)> = spans.iter().map(|s| ((s.1 - s.0) as u64, 0x1000)).collect();
         let (common, _) = sharing(spans, pages);
-        pack(&ones, |a, b| common[a][b].overlap(strict))
+        pack(&ones, |a, b| common[a][b].overlap(rule, ones[a].0.min(ones[b].0)))
+    }
+
+    #[test]
+    fn the_rule_is_what_the_switches_say() {
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(s, m)| Rule::of(s, m)), [Rule::Page, Rule::Byte, Rule::Most, Rule::Most]);
+    }
+
+    /// `VICTORY_METAL_ALIAS_MOST`, on the spans of the 1664x936 layout of 24
+    /// December (its targets' numbers, their first physical page as the
+    /// report's pairs give it, and their pages): two 640x360 targets that
+    /// meet 256x256 ones by their ends lie apart, and what the title has
+    /// whole inside another still lies over it.
+    #[test]
+    fn two_that_meet_by_their_ends_lie_apart_by_most_of_the_smaller() {
+        let targets = [(84, 0, 8), (85, 8, 4), (86, 12, 4), (87, 16, 8), (88, 24, 8), (189, 1, 1), (192, 4, 1), (195, 8, 4), (196, 12, 4), (198, 22, 9), (199, 31, 9)];
+        // (Each at addresses of its own, as the title has them.)
+        let start = |k: usize| (k + 1) << 24;
+        let spans: Vec<(usize, usize)> = targets.iter().enumerate().map(|(k, t)| (start(k), start(k) + t.2 * PAGE)).collect();
+        let pages: Vec<(usize, [usize; 2])> =
+            targets.iter().enumerate().flat_map(|(k, t)| (0..t.2).map(move |p| (start(k) + p * PAGE, [1, t.1 + p]))).collect();
+        let ones: Vec<(u64, u64)> = spans.iter().map(|s| ((s.1 - s.0) as u64, 0x1000)).collect();
+        let over = |rule| -> Vec<(i32, i32)> {
+            laid_over(&ones, &laid_by(&spans, &pages, rule).0).iter().map(|&(a, b)| (targets[a].0, targets[b].0)).collect()
+        };
+        let ends = [(87, 198), (88, 199)];
+        let whole = [(84, 189), (84, 192), (85, 195), (86, 196)];
+        for rule in [Rule::Page, Rule::Byte] {
+            assert!(ends.iter().chain(&whole).all(|pair| over(rule).contains(pair)), "{rule:?}: {:?}", over(rule));
+        }
+        assert_eq!(over(Rule::Most), whole);
+        // The two whose ends they are begin at one place by the page, as in the title.
+        let (at, _) = laid_by(&spans, &pages, Rule::Page);
+        assert_eq!(at[3], at[9]);
+    }
+
+    /// Nine tenths of the smaller one, neither less nor of the larger.
+    #[test]
+    fn most_is_nine_tenths_of_the_smaller_ones_bytes() {
+        let common = |bytes| Common { pages: 1, bytes, first: (0, 0) };
+        assert!(common(900).overlap(Rule::Most, 1000) && !common(899).overlap(Rule::Most, 1000));
+        assert!(!common(0).overlap(Rule::Most, 0) && common(0).overlap(Rule::Page, 0) && !common(0).overlap(Rule::Byte, 0));
     }
 
     /// Two targets that lie side by side and have the page between them in
@@ -1083,7 +1178,7 @@ mod tests {
         let (common, _) = sharing(&spans, &pages);
         assert_eq!(common[0][1], Common { pages: 16, bytes: MIB as u64, first: (MIB as u64, 0) });
         let ones = [(2 * MIB as u64, 0x1000), (MIB as u64, 0x1000)];
-        let (offsets, _) = pack(&ones, |a, b| common[a][b].overlap(true));
+        let (offsets, _) = pack(&ones, |a, b| common[a][b].overlap(Rule::Byte, 0));
         assert_eq!(offsets, vec![0, 0]);
         let shapes = [[2, 70, 640, 360, 1, 1, 1, 1]; 2];
         let report = Report { spans: &spans, shapes: &shapes, laid: &[0, 1], ones: &ones, offsets: &offsets, common: &common };
@@ -1109,7 +1204,7 @@ mod tests {
         let shapes = [[2, 70, 640, 360, 1, 1, 1, 1]; 3];
         let laid = [0, 1, 2];
         let lines = |strict: bool| {
-            let (offsets, _) = pack(&ones, |a, b| common[a][b].overlap(strict));
+            let (offsets, _) = pack(&ones, |a, b| common[a][b].overlap(Rule::of(strict, false), 0));
             Report { spans: &spans, shapes: &shapes, laid: &laid, ones: &ones, offsets: &offsets, common: &common }.lines()
         };
         let loose = lines(false);
