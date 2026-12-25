@@ -3860,11 +3860,14 @@ static BOOL fg_generate(int a, int b)
 // from the same copies, into fg_gen[b]. With `reset` (a scene cut, a first frame, a frame it was not given: a may be
 // -1) it is given b alone and its picture is not for showing: the call only starts its history anew. NO where it
 // cannot be. The title's vertical field of view is taken as radians where it is under pi.
+// The interpolator is in the SDK since macOS 26's: with an older one (macOS 15 with its own Xcode) the rest of the
+// bridge builds, and this says so once.
 static id fg_mfx;
 static u64 fg_mfx_made[6], fg_mfx_token;
 static int fg_mfx_last = -1; // the slot of the frame it was last given
 static BOOL fg_interpolate(int a, int b, BOOL reset)
 {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         id<MTLTexture> pb = fg_ring[b], pa = a >= 0 && !reset ? fg_ring[a] : pb;
         const struct fg_inputs *ib = &fg_in[b];
@@ -3930,6 +3933,13 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
     if (!atomic_exchange(&said, 1))
         fprintf(stderr, "victory_metal: framegen: metalfx needs macOS 26; the title's frames are shown as they are\n");
     return NO;
+#else
+    (void)a; (void)b; (void)reset; (void)fg_mfx; (void)fg_mfx_made; (void)fg_mfx_token;
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1))
+        fprintf(stderr, "victory_metal: framegen: metalfx is not in this bridge: it was built with an SDK older than macOS 26's; the title's frames are shown as they are\n");
+    return NO;
+#endif
 }
 // Every 300 frames of the title's: what became of them since the start.
 // (Log only.) The frame generator's thread asks the layer for a drawable twice a title's frame, and the layer has
