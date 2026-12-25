@@ -6,7 +6,7 @@
 # It installs the tools it needs with Homebrew, builds an x86_64 Wine from
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
 # Toolkit in your Downloads folder, and builds VIctory. Run it again at any
-# time: finished steps are skipped. The first run takes about an hour.
+# time: finished steps are skipped. The first run took 18 minutes on an M1 Max that had the Homebrew tools; a slower Mac or their download takes longer.
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
