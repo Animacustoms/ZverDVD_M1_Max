@@ -109,7 +109,7 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 ## Running VIctory on a Mac
 
-Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
+Run `./setup.sh` from the top of the repository. It checks the Mac and looks into the Game Porting Toolkit in Downloads, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, copies D3DMetal from the toolkit, and builds VIctory. The Metal bridge is built after it (README, Build). The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
 ## Controls
 
