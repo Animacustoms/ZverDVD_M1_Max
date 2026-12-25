@@ -5261,7 +5261,7 @@ fn shadow_typed_view(
     {
         let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = guard.as_ref().and_then(|m| m.get(&wrap_id)).and_then(|w| w.get(&key)) {
-            s.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+            s.stamp.fetch_max(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::AcqRel);
             if shadow_refill() {
                 // The buffer lives while its entry does, and a sweep takes it
                 // out only under the write lock.
@@ -5283,7 +5283,7 @@ fn shadow_typed_view(
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
-        existing.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+        existing.stamp.fetch_max(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::AcqRel);
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
         return Ok(existing.resource_id);
@@ -9240,6 +9240,19 @@ mod tests {
         let again = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()))
             .expect("made again");
         assert_ne!(again, 0);
+        // Looked up by a thread that read the sweeps' number before another's lookup stamped it with a later one:
+        // the later stays.
+        let stamp = |set: Option<u64>| {
+            let guard = SHADOW_TYPED.read().unwrap();
+            let shadow = guard.as_ref().and_then(|m| m.get(&wrap_id)?.values().find(|s| s.resource_id == again)).expect("there");
+            if let Some(later) = set {
+                shadow.stamp.store(later, Ordering::Release);
+            }
+            shadow.stamp.load(Ordering::Acquire)
+        };
+        stamp(Some(u64::MAX));
+        let found = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()));
+        assert_eq!((found.ok(), stamp(None)), (Some(again), u64::MAX), "the stamp was set back");
         crate::metal::memory::reap(crate::frame::current(), 0);
         let _ = wrap_gone(wrap_id);
     }
