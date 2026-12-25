@@ -144,6 +144,56 @@ fn rule() -> Rule {
     *RULE.get_or_init(|| Rule::of(crate::switch::on("VICTORY_METAL_ALIAS_STRICT"), crate::switch::on("VICTORY_METAL_ALIAS_MOST")))
 }
 
+/// `VICTORY_METAL_ALIAS_GLASS=1` (off unless set, read once; with
+/// `VICTORY_METAL_ALIAS_SHARE=1`): the targets [`glass_layers`] finds lie
+/// apart from every other one in the pool's heap, whatever [`rule`] says.
+fn glass_alone() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ALIAS_GLASS"))
+}
+
+/// Of a layout's targets, in the order of their addresses, those the title
+/// keeps the light in glass and other see-through surfaces in, told by what
+/// they are and by which lie next to which, never by a number or an address:
+/// - the ladder: at five sizes, each twice the one before, a target of one
+///   16-bit float, one of two 8-bit channels and one of four, side by side;
+///   then at twice the last size one of four channels, one of two, one of four;
+/// - the three volumes of 32x16x64, side by side: one 16-bit float, four
+///   8-bit channels, three small floats.
+///
+/// A format and a size alone would not do: others in the pool have the same.
+/// A ladder that is not whole is not found.
+fn glass_layers(shapes: &[[u64; 8]]) -> Vec<bool> {
+    use super::format::mtl::{R16_FLOAT, RG8_UNORM, RG11B10_FLOAT, RGBA8_UNORM};
+    const STEPS: usize = 5;
+    const LADDER: usize = 3 * STEPS + 3;
+    let format = |i: usize| shapes[i][1];
+    let size = |i: usize| (shapes[i][2], shapes[i][3], shapes[i][4]);
+    let three = |i: usize, formats: [u64; 3]| {
+        (0..3).all(|k| format(i + k) == formats[k] && size(i + k) == size(i) && shapes[i + k][5..] == [1, 1, 1])
+    };
+    // (Halved sizes are rounded down: 45 comes before 22.)
+    let twice = |small: usize, large: usize| {
+        let (s, l) = (size(small), size(large));
+        l.0 / 2 == s.0 && l.1 / 2 == s.1 && (s.2, l.2) == (1, 1)
+    };
+    let ladder = |i: usize| {
+        (0..STEPS).all(|k| three(i + 3 * k, [R16_FLOAT, RG8_UNORM, RGBA8_UNORM]) && twice(i + 3 * k, i + 3 * k + 3))
+            && three(i + 3 * STEPS, [RGBA8_UNORM, RG8_UNORM, RGBA8_UNORM])
+    };
+    let volumes = |i: usize| size(i) == (32, 16, 64) && three(i, [R16_FLOAT, RGBA8_UNORM, RG11B10_FLOAT]);
+    let mut found = vec![false; shapes.len()];
+    for i in 0..shapes.len() {
+        if i + LADDER <= shapes.len() && ladder(i) {
+            found[i..i + LADDER].fill(true);
+        }
+        if i + 3 <= shapes.len() && volumes(i) {
+            found[i..i + 3].fill(true);
+        }
+    }
+    found
+}
+
 /// What two of the title's targets must have in common to be given one place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rule {
@@ -583,7 +633,24 @@ fn lay_out(
     let with_pages: Vec<usize> = (0..spans.len()).filter(|&i| any[i]).collect();
     let ones: Vec<(u64, u64)> = with_pages.iter().map(|&i| sized[i]).collect();
     let bytes = |k: usize| (spans[with_pages[k]].1 - spans[with_pages[k]].0) as u64;
-    let (offsets, top) = pack(&ones, |a, b| common[with_pages[a]][with_pages[b]].overlap(rule(), bytes(a).min(bytes(b))));
+    let alone = if glass_alone() {
+        let laid: Vec<[u64; 8]> = with_pages.iter().map(|&i| shapes[i]).collect();
+        let alone = glass_layers(&laid);
+        let which = || alone.iter().enumerate().filter(|a| *a.1).map(|a| a.0);
+        tracing::info!(
+            "VICTORY_METAL_ALIAS_GLASS=1: placement {placement}: {} render targets of the light in glass lie apart from every other one, \
+             {} KiB: {:?}",
+            which().count(),
+            which().map(|k| ones[k].0).sum::<u64>() >> 10,
+            which().collect::<Vec<_>>(),
+        );
+        alone
+    } else {
+        vec![false; ones.len()]
+    };
+    let (offsets, top) = pack(&ones, |a, b| {
+        !alone[a] && !alone[b] && common[with_pages[a]][with_pages[b]].overlap(rule(), bytes(a).min(bytes(b)))
+    });
     if crate::switch::on("VICTORY_METAL_ALIAS_REPORT") {
         let report = Report { spans: &spans, shapes: &shapes, laid: &with_pages, ones: &ones, offsets: &offsets, common: &common };
         for line in report.lines() {
@@ -1111,6 +1178,46 @@ mod tests {
         // The two whose ends they are begin at one place by the page, as in the title.
         let (at, _) = laid_by(&spans, &pages, Rule::Page);
         assert_eq!(at[3], at[9]);
+    }
+
+    /// `VICTORY_METAL_ALIAS_GLASS`: the ladder and the volumes, as they lie in
+    /// the layouts of 24 and 25 December, among others of the same formats and
+    /// sizes; and none where one of the ladder is not there or is of another
+    /// format or size.
+    #[test]
+    fn the_light_in_glass_is_told_by_its_neighbours() {
+        let flat = |format, width, height| [2, format, width, height, 1, 1, 1, 1];
+        let volume = |format| [3, format, 32, 16, 64, 1, 1, 1];
+        let ladder: Vec<[u64; 8]> = [(40, 22), (80, 45), (160, 90), (320, 180), (640, 360)]
+            .iter()
+            .flat_map(|&(w, h)| [flat(25, w, h), flat(30, w, h), flat(70, w, h)])
+            .chain([flat(70, 1280, 720), flat(30, 1280, 720), flat(70, 1280, 720)])
+            .collect();
+        // (Before it the two of the output's size; one of its sizes and formats alone, and a run of them that breaks off.)
+        let mut all = vec![flat(25, 40, 22), flat(30, 1280, 720), flat(70, 1280, 720)];
+        all.extend_from_slice(&ladder[..9]);
+        all.extend([flat(30, 1664, 936), flat(70, 1664, 936)]);
+        let first = all.len();
+        all.extend_from_slice(&ladder);
+        // (Not one like the ladder's last right behind it: it would stand in for that one below.)
+        all.extend([flat(25, 40, 22), flat(70, 1280, 720), volume(70)]);
+        let volumes = all.len();
+        all.extend([volume(25), volume(70), volume(92), volume(92)]);
+        let which = |all: &[[u64; 8]]| -> Vec<usize> { glass_layers(all).iter().enumerate().filter(|f| *f.1).map(|f| f.0).collect() };
+        let whole: Vec<usize> = (first..first + 18).chain(volumes..volumes + 3).collect();
+        assert_eq!(which(&all), whole);
+        for k in 0..18 {
+            let mut one_gone = all.clone();
+            one_gone.remove(first + k);
+            assert_eq!(which(&one_gone).len(), 3, "without the ladder's {k}");
+            let mut other = all.clone();
+            other[first + k][1] = 115;
+            assert_eq!(which(&other).len(), 3, "the ladder's {k} of another format");
+            let mut other = all.clone();
+            other[first + k][2] += 2;
+            assert_eq!(which(&other).len(), 3, "the ladder's {k} of another size");
+        }
+        assert_eq!((which(&all[..volumes + 2]).len(), which(&[]).len(), which(&ladder[..17]).len()), (18, 0, 0));
     }
 
     /// Nine tenths of the smaller one, neither less nor of the larger.
