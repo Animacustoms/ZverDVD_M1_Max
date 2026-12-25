@@ -3743,6 +3743,57 @@ fn a_still_picture_in_pq_is_generated_and_shown_as_it_is() {
     assert_eq!(f.shown, f.shown_own);
 }
 
+/// mac (`VICTORY_FRAMEGEN_EDGE=1` and `2`, by their flags): a road goes by
+/// under a shadow that stays where it is, as the car's own does. About the
+/// shadow's edge the made picture is nearer to the true one with either value
+/// than without; where the road's vector describes the picture, and in a
+/// scene that stands still, not a point is changed.
+#[test]
+fn a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture() {
+    let Some(m) = bridge("a_shadow_that_stays_over_a_moving_road_keeps_its_edge_in_the_made_picture") else { return };
+    const W: usize = 1024;
+    const H: usize = 576;
+    const WENT: usize = 24;
+    let mut noise = fg_noise(0x2545_f491);
+    let grain: Vec<i64> = (0..W * (H + WENT) / 4).map(|_| i64::from(noise() % 61) - 30).collect();
+    // The road `down` pixels before where it is in the newer frame; a level of 255, grey.
+    let scene = |down: usize, shadow: bool, pq: bool| -> Vec<u32> {
+        (0..W * H)
+            .map(|i| {
+                let (x, y) = (i % W, i / W);
+                let lit = 150 + grain[(y + down) / 2 * (W / 2) + x / 2];
+                let v = if shadow && y >= H / 2 { lit * 2 / 5 } else { lit } as u32;
+                if pq { (v * 4) * 0x0010_0401 | 0xc000_0000 } else { v * 0x0001_0101 | 0xff00_0000 }
+            })
+            .collect()
+    };
+    for pq in [false, true] {
+        let level = |word: u32| if pq { f64::from(word & 1023) / 4.0 } else { f64::from(word & 255) };
+        let made = |flags: u64, shadow: bool| {
+            let (a, b) = (scene(WENT, shadow, pq), scene(0, shadow, pq));
+            fg_frame_of(&m, [W, H, 1], pq, flags, &a, &b, None, [0.0, -(WENT as f32)]).made
+        };
+        // What is between the two frames' places of the edge, away from the picture's sides.
+        let off = |got: &[u32]| {
+            let truth = scene(WENT / 2, true, pq);
+            let band = (H / 2 - WENT / 2 + 1..H / 2 + WENT / 2 - 1).flat_map(|y| (220..W - 220).map(move |x| y * W + x));
+            let (sum, points) = band.fold((0.0, 0.0), |(s, n), i| (s + (level(got[i]) - level(truth[i])).abs(), n + 1.0));
+            sum / points
+        };
+        let (plain, bare) = (off(&made(0, true)), made(0, false));
+        for flags in [2048, 4096] {
+            let with = off(&made(flags, true));
+            eprintln!("pq {pq}, flags {flags}: off by {with:.2} of 255 about the edge, {plain:.2} without");
+            assert!(with < 0.8 * plain, "pq {pq}, flags {flags}: {with:.2}, without {plain:.2}");
+            let inside = |i: usize| (220..W - 220).contains(&(i % W)) && (220..H - 220).contains(&(i / W));
+            let road = made(flags, false);
+            assert_eq!((0..W * H).filter(|&i| inside(i) && road[i] != bare[i]).count(), 0, "the road alone, pq {pq}, flags {flags}");
+            let still = scene(0, true, pq);
+            assert_eq!(fg_frame_of(&m, [W, H, 1], pq, flags, &still, &still, None, [0.0, 0.0]).made, still, "a still scene, pq {pq}, flags {flags}");
+        }
+    }
+}
+
 /// mac (`VICTORY_PRESENT_SCALE=screen` with both): an output of 1664x936 in
 /// PQ shown in a window of 3328x1872, two by two pixels each of its own.
 /// Fields of one colour, 16 pixels a side, keep their code in the middle (the
