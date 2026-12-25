@@ -15190,7 +15190,8 @@ static NTSTATUS ledger(void *p)
     // Word 0 in: 0 the light call (the device, the task's figures and the ring's counters, no lock of the pools), 1
     // the whole one, 2 the whole one with the walk of the address space, 3 the task's figures alone
     // (VICTORY_MEMORY_COUNT: no counter taken) and macOS malloc's, all its zones together, in the place of the
-    // walk's kind for malloc: bytes in use, bytes kept from the system, blocks in use, and how long it took to ask.
+    // walk's kind for malloc: bytes in use, bytes kept from the system, and how long it took to ask. (Its count of
+    // blocks is not handed on: it is not of live ones, it grows as threads take and give back.)
     const u64 how = w[LA_CENSUS];
     const int census = how == 2;
     memset(w, 0, sizeof a->w);
@@ -15205,7 +15206,6 @@ static NTSTATUS ledger(void *p)
             w[LA_REGION_NS] = now_ns() - t0;
             w[LA_REGIONS + 4 * 3] = ms.size_in_use;
             w[LA_REGIONS + 4 * 3 + 3] = ms.size_allocated;
-            w[LA_REGION_N] = ms.blocks_in_use;
             return 0;
         }
         // (The most taken between two presents and the presents counted start again with each call.)
