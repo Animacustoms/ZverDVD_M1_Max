@@ -4092,6 +4092,8 @@ fn forget_uses(wrap_id: u64) {
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            // (After the list, as wherever it grows: the next sync looks at it whether or not a wrap entered since.)
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
 }
@@ -5467,6 +5469,8 @@ pub(crate) fn slots_naming(ids: &[u64], empty: bool) -> u64 {
         if !emptied.is_empty() {
             FORGOTTEN.fetch_add(emptied.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&emptied);
+            // (After the list, as wherever it grows: the next sync looks at it whether or not a wrap entered since.)
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
     found
@@ -9277,12 +9281,23 @@ mod tests {
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
         let before = forgotten();
+        // (As a sync of the forgotten slots leaves it that found none.)
+        h.forgotten_epoch.store(crate::metal::memory::wrap_epoch(), Ordering::Release);
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.
         let after = unsafe { h.entries.add(3).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 5, 0), "the slot is null, with its stand-in");
         assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "marked forgotten and made again when next named");
         assert!(forgotten() > before);
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX, "the slot waits for another wrap to enter");
+        // The same of a slot the second step's check on itself empties.
+        h.forgotten_epoch.store(crate::metal::memory::wrap_epoch(), Ordering::Release);
+        h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
+        {
+            let _building = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(slots_naming(&[meta.wrap_id], true), 1);
+        }
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX, "the slot the check emptied waits for another wrap to enter");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
