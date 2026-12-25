@@ -192,20 +192,16 @@ fn place() -> Place {
     let mut n = 0;
     while n < DEPTH {
         let Some(at) = (c.Rip as usize).checked_sub(base).filter(|&at| at < last.EndAddress as usize) else { break };
-        match function(functions, at as u32) {
-            // SAFETY: a function of this image in which this thread is, with
-            // the registers it has there: the walk reads what the function
-            // saved on this thread's own stack.
-            Some(f) => unsafe {
-                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base as u64, c.Rip, f, c, &mut data, &mut frame, std::ptr::null_mut());
-            },
-            // SAFETY: a function without an entry has moved no stack: its
-            // return address is on top.
-            None => unsafe {
-                c.Rip = (c.Rsp as *const u64).read();
-                c.Rsp += 8;
-            },
+        // Every function met here has called another, so the compiler gave it
+        // an entry. One without is an assembly thunk of ours that the title
+        // calls: what it did to the stack is not known, and the walk ends.
+        let Some(f) = function(functions, at as u32) else { break };
+        // SAFETY: a function of this image in which this thread is, with the
+        // registers it has there: the walk reads what the function saved on
+        // this thread's own stack.
+        unsafe {
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base as u64, c.Rip, f, c, &mut data, &mut frame, std::ptr::null_mut());
         }
         let Some(at) = (c.Rip as usize).checked_sub(base).filter(|&at| at < last.EndAddress as usize) else { break };
         place[n] = at as u32;
@@ -252,6 +248,44 @@ mod tests {
         let above: Vec<u32> = place.iter().take_while(|&&at| at != 0).filter_map(|&at| Some(function(functions(), at)?.BeginAddress)).collect();
         assert_eq!(above[..2], [asks, test], "{place:x?}");
         assert!(above.len() > 2);
+    }
+
+    // A thunk without unwind data, as those the title calls: on top of its
+    // stack, where the shadow space of its call is, lies an address of this
+    // program that is no return address.
+    std::arch::global_asm!(
+        ".globl victory_alloc_test_thunk",
+        "victory_alloc_test_thunk:",
+        "sub rsp, 0x38",
+        "lea rax, [rip + victory_alloc_test_thunk]",
+        "mov [rsp], rax",
+        "mov [rsp + 0x20], rax",
+        "call rcx",
+        "add rsp, 0x38",
+        "ret",
+    );
+
+    unsafe extern "C" {
+        fn victory_alloc_test_thunk(f: extern "C" fn());
+    }
+
+    static THROUGH: Mutex<Place> = Mutex::new([0; DEPTH]);
+
+    #[inline(never)]
+    extern "C" fn asks_through_the_thunk() {
+        *THROUGH.lock().unwrap() = asks_for_its_place();
+    }
+
+    #[test]
+    fn a_thunk_without_unwind_data_ends_the_walk() {
+        // SAFETY: the thunk calls the function it is given.
+        unsafe { victory_alloc_test_thunk(asks_through_the_thunk) };
+        let place = *THROUGH.lock().unwrap();
+        let thunk = (victory_alloc_test_thunk as *const () as usize - base()) as u32;
+        // The return address in it is the last, and what lies on its stack is no place.
+        let n = place.iter().take_while(|&&at| at != 0).count();
+        let within: Vec<usize> = (0..n).filter(|&i| (thunk..thunk + 0x1b).contains(&place[i])).collect();
+        assert_eq!(within, [n - 1], "{place:x?}, the thunk at {thunk:x}");
     }
 
     #[test]
