@@ -158,6 +158,7 @@ say "building VIctory"
 # victory.toml, whose example game_dir does not exist yet, so a fresh setup
 # does not fail here. Stderr stays visible, and captured stdout is printed on
 # failure so diagnostics from either Cargo or a custom Wine wrapper are kept.
+print "(A line about syswow64\\\\rundll32.exe failing to start is expected: this Wine has no 32-bit half, and the game needs none.)"
 version_out=$(tools/macos/victory.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
   die "VIctory failed to build or start under Wine. Run tools/macos/victory.sh --version to see why"
