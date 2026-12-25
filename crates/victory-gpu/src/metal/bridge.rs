@@ -477,6 +477,13 @@ pub(crate) mod ledger_words {
     pub(crate) const REGION_KINDS: usize = 7;
     pub(crate) const REGION_N: usize = REGIONS + 4 * REGION_KINDS;
     pub(crate) const REGION_NS: usize = REGION_N + 1;
+    /// With [`TASK`] macOS malloc's own counts are in the place of the walk's
+    /// kind for malloc: bytes in use, bytes it keeps from the system, blocks
+    /// in use, and the nanoseconds asking took.
+    pub(crate) const MALLOC_USED: usize = REGIONS + 4 * 3;
+    pub(crate) const MALLOC_KEPT: usize = MALLOC_USED + 3;
+    pub(crate) const MALLOC_BLOCKS: usize = REGION_N;
+    pub(crate) const MALLOC_NS: usize = REGION_NS;
     pub(crate) const WORDS: usize = REGION_NS + 1;
 }
 

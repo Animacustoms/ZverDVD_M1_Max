@@ -51,6 +51,7 @@ cat <<'OBJC'
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <malloc/malloc.h>
 #include <libproc.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -15174,7 +15175,8 @@ static NTSTATUS ledger(void *p)
     u64 *w = a->w;
     // Word 0 in: 0 the light call (the device, the task's figures and the ring's counters, no lock of the pools), 1
     // the whole one, 2 the whole one with the walk of the address space, 3 the task's figures alone
-    // (VICTORY_MEMORY_COUNT: no counter taken).
+    // (VICTORY_MEMORY_COUNT: no counter taken) and macOS malloc's, all its zones together, in the place of the
+    // walk's kind for malloc: bytes in use, bytes kept from the system, blocks in use, and how long it took to ask.
     const u64 how = w[LA_CENSUS];
     const int census = how == 2;
     memset(w, 0, sizeof a->w);
@@ -15182,7 +15184,16 @@ static NTSTATUS ledger(void *p)
     @autoreleasepool {
         lg_snap(&w[LA_NOW]);
         w[LA_DEVICE] = w[LA_NOW + LS_DEVICE];
-        if (how == 3) return 0;
+        if (how == 3) {
+            const u64 t0 = now_ns();
+            malloc_statistics_t ms = { 0 };
+            malloc_zone_statistics(NULL, &ms);
+            w[LA_REGION_NS] = now_ns() - t0;
+            w[LA_REGIONS + 4 * 3] = ms.size_in_use;
+            w[LA_REGIONS + 4 * 3 + 3] = ms.size_allocated;
+            w[LA_REGION_N] = ms.blocks_in_use;
+            return 0;
+        }
         // (The most taken between two presents and the presents counted start again with each call.)
         w[LA_LG + LG_RING_FRAME_MOST] = atomic_exchange(&lg_v[LG_RING_FRAME_MOST], 0);
         w[LA_LG + LG_RING_FRAMES] = atomic_exchange(&lg_v[LG_RING_FRAMES], 0);
