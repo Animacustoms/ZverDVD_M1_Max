@@ -772,6 +772,26 @@ pub(crate) fn end() {
     end_with(0)
 }
 
+/// mac (a build that records how often each part of the program runs, for the
+/// compiler: `-Cprofile-generate=<folder> --cfg pgo_record`, docs/macos.md):
+/// writes the record. The compiler's own library writes it as a process ends
+/// by returning; neither `TerminateProcess` nor the bridge's `_exit` does.
+/// No other build has this.
+#[cfg(all(windows, pgo_record))]
+fn write_the_record() {
+    use std::io::Write;
+    unsafe extern "C" {
+        /// LLVM's profile runtime (linked in by `-Cprofile-generate`): 0 when
+        /// the file is written.
+        safe fn __llvm_profile_write_file() -> std::ffi::c_int;
+    }
+    let from = std::time::Instant::now();
+    let said = __llvm_profile_write_file();
+    let ms = from.elapsed().as_millis();
+    println!("lifecycle: the record for the compiler: {} ({said}), {ms} ms", if said == 0 { "written" } else { "NOT WRITTEN" });
+    let _ = std::io::stdout().flush();
+}
+
 /// [`end`] with the process's exit code (macOS port: 3 after a scenario run
 /// that failed, so that the launch script can tell it from a run that ended
 /// as it should).
@@ -779,6 +799,8 @@ pub(crate) fn end_with(code: u32) {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    #[cfg(all(windows, pgo_record))]
+    write_the_record();
     // mac (the run w6 of 22 December: the process hung at its end after the pipelines' line, and
     // nothing said whether the end was asked of the system): one line right before, pushed out to
     // the log's file at once. Nothing else of the end changes.
@@ -823,6 +845,18 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    /// Ends the test process as a run is ended: to be run alone, by hand, as
+    /// `the_end_of_a_run -- --ignored`, once as it is and once with
+    /// `VICTORY_EXIT_BY_HOST=1` and the bridge's variables. It passes if the
+    /// test program ends with exit code 7 (cargo says so); a build that
+    /// records for the compiler leaves its file both ways.
+    #[test]
+    #[ignore = "ends the test process: run alone (see its note)"]
+    fn the_end_of_a_run() {
+        end_with(7);
+        panic!("the process did not end");
+    }
 
     #[test]
     #[ignore = "requires exactly two extended displays under Wine"]

@@ -10,12 +10,16 @@
 pub(crate) mod bridge;
 pub(crate) mod buffer_sources;
 pub(crate) mod discards;
+mod first_piece;
 pub(crate) mod format;
 mod frame_hist;
 pub(crate) mod frame_thread;
+pub(crate) mod hole_lists;
 pub(crate) mod lazy_sections;
 pub(crate) mod ledger;
 pub(crate) mod memory;
+// mac (`VICTORY_MEMORY_COUNT`, log only): what our code, mimalloc and the process hold, once a minute.
+pub(crate) mod memory_count;
 /// mac (`VICTORY_METAL_ALIAS_SHARE`): the title's pool of render targets as
 /// one placement heap.
 pub(crate) mod poolheap;
@@ -31,7 +35,11 @@ pub(crate) mod barrier_stats;
 pub(crate) mod fence_deps;
 // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): what each of the title's dispatches after a pass waits for.
 pub(crate) mod fence_causes;
+// mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): which of those waits the title's own barriers give leave to drop.
+pub(crate) mod barrier_journal;
 pub(crate) mod clear_stats;
+// mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only): which targets the clears with a pass of their own clear.
+pub(crate) mod clear_census;
 pub(crate) mod evict_limits;
 pub(crate) mod evict_watch;
 pub(crate) mod queue_stats;
@@ -48,6 +56,8 @@ pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod pull_merge_tests;
 pub(crate) mod waits;
+// mac (`VICTORY_METAL_R8_ATOMICS=1`): R8Uint textures programs write, kept as R32Uint.
+pub(crate) mod wide_r8;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -113,6 +123,45 @@ pub(crate) fn core_wait(how: u64) -> Option<bridge::CoreWaitArgs> {
 pub fn thread_mac_priority() -> Option<[u32; 2]> {
     let [_, base, current] = metal()?.bridge.thread_cpu();
     (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
+}
+
+/// mac (`VICTORY_THREAD_PRIORITY=record_fixed`): a thread's Mach port, with a
+/// right of ours to it: while this lives its name is not given to another
+/// thread, and after the thread's end macOS refuses what is asked of it.
+#[derive(Debug)]
+pub struct ThreadPort(u64);
+
+impl ThreadPort {
+    /// The calling thread's; `None` without the Metal bridge.
+    pub fn of_this_thread() -> Option<ThreadPort> {
+        let port = metal()?.bridge.thread_level(0, 0).port;
+        (port != 0).then_some(ThreadPort(port))
+    }
+
+    fn ask(&self, how: u64) -> Option<[u32; 2]> {
+        let a = metal()?.bridge.thread_level(self.0, how);
+        (a.error == 0 && a.base != 0 && a.current != 0).then(|| [a.base as u32 - 1, a.current as u32 - 1])
+    }
+
+    /// Sets the thread to 41, not timeshared (`fixed`), or to 40,
+    /// timeshared, as Wine's server sets `THREAD_PRIORITY_HIGHEST`; its
+    /// priority then as macOS has it, base and current. `None`: refused.
+    pub fn set(&self, fixed: bool) -> Option<[u32; 2]> {
+        self.ask(if fixed { 1 } else { 2 })
+    }
+
+    /// The thread's priority as macOS has it, base and current.
+    pub fn look(&self) -> Option<[u32; 2]> {
+        self.ask(3)
+    }
+}
+
+impl Drop for ThreadPort {
+    fn drop(&mut self) {
+        if let Some(m) = metal() {
+            m.bridge.thread_level(self.0, 4);
+        }
+    }
 }
 
 pub(crate) fn metal() -> Option<&'static Metal> {
@@ -549,28 +598,30 @@ impl Metal {
         (desc.ok != 0).then_some(desc.handle)
     }
 
-    /// Encodes `stream` into one command buffer and commits it; the serial
-    /// [`Metal::completed`] reaches when the GPU has finished it, or the
-    /// word where decoding stopped.
+    /// [`Metal::submit_words_since`] of a test's own stream.
+    #[cfg(test)]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
         self.submit_words(words)
     }
 
-    /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
-    /// which nothing recorded into since.
+    /// The same of a stream sealed already.
+    #[cfg(test)]
+    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        self.submit_words_since(words, Default::default())
+    }
+
+    /// Encodes `words`, a sealed stream ([`Stream::sealed`]) which nothing
+    /// recorded into since, into one command buffer and commits it; the serial
+    /// [`Metal::completed`] reaches when the GPU has finished it, or the
+    /// word where decoding stopped. `since`: when the title's submission
+    /// began and when it was queued, where known (log only, the bridge's "gpu
+    /// holes").
     ///
     /// mac (`VICTORY_METAL_RT_LAZY_USAGE`): heap slots naming textures
     /// promoted since the last submission are rewritten first
     /// (`texture::repoint_promoted`), and no promotion runs between that and
     /// the submission (`texture::PROMOTING`).
-    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        self.submit_words_since(words, Default::default())
-    }
-
-    /// [`Metal::submit_words`] of work of the title's: when its submission
-    /// began and when it was queued, where known (log only, the bridge's "gpu
-    /// holes").
     pub(crate) fn submit_words_since(&self, words: &[u64], since: queue::Since) -> Result<u64, u64> {
         let _promoting = loop {
             if texture::repoints_waiting() {
@@ -584,6 +635,10 @@ impl Metal {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         let ago = |at: Option<std::time::Instant>| at.map_or(0, |at| (at.elapsed().as_nanos() as u64).max(1));
         (a.prepared_ago, a.queued_ago) = (ago(since.prepared), ago(since.queued));
+        // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it).
+        if let Some(sent) = &since.sent {
+            a.hole = sent.words(std::time::Instant::now());
+        }
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
@@ -958,6 +1013,10 @@ impl Metal {
             if let Some(line) = memory::wrap_ring_line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_METAL_STEP_PLACE`): the places in the arena answered by their step, and those looked up.
+            if let Some(line) = memory::step_place::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_PAGER_ARENA=1`; from WinMac ab1d7f8): the allocator of streamed memory's line (nothing
             // where it does not stand in the title's pager's place).
             crate::pager::line(frames as f64);
@@ -971,6 +1030,11 @@ impl Metal {
             }
             // mac (`VICTORY_METAL_FENCE_DEPS=causes`): its dispatches by what stands between them and the passes before.
             if let Some(line) = fence_causes::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`): what the title's own barriers give leave to drop, and
+            // the colour targets it may write from a shader.
+            for line in [barrier_journal::line(frames as f64), barrier_journal::colours_line(frames as f64)].into_iter().flatten() {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.
@@ -993,8 +1057,16 @@ impl Metal {
             if let Some(line) = crate::list::arg_stats::line(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_ARGS_PLAN`): the calls whose arguments were made by their pipeline's plan.
+            if let Some(line) = crate::list::metal::plan::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_SLOT_DIRECT`): the slots made from their records' words, and those given to the usual way.
             if let Some(line) = crate::descriptor::metal::direct_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_SLOT_NULLS`): the slots of empty references written from what their records gave once.
+            if let Some(line) = crate::descriptor::metal::nulls::line(frames) {
                 tracing::info!("metal: {line}");
             }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
@@ -1061,7 +1133,7 @@ impl Metal {
             },
         };
         // (The layer is in PQ exactly when the title was told HDR is on: one answer, worked out once.)
-        let hdr = u64::from(crate::hdr::display_info().is_some());
+        let hdr = crate::hdr::display_info().map_or(0, |nits| nits[1] as u64);
         let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, hdr, err: [0; 128] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };

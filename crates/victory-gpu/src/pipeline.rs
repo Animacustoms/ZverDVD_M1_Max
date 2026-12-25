@@ -125,7 +125,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
     if created {
-        spill(&shader, full.as_bytes());
+        // (`full`, but for a program whose container was changed.)
+        spill(&shader, &shader.full_hash);
     }
     #[cfg(not(windows))]
     let _ = created;
@@ -185,14 +186,22 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        // mac: the one program `VICTORY_ROAD_NORMAL_BIAS` changes keeps its
+        // changed container and that one's full hash (what is translated, cached
+        // and spilled goes by it) under the title's short one.
+        #[cfg(any(windows, test))]
+        let kept = crate::road_normals::container(bytes, &digest);
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
             #[cfg(windows)]
-            full_hash: *digest.as_bytes(),
+            full_hash: match &kept {
+                std::borrow::Cow::Borrowed(_) => *digest.as_bytes(),
+                std::borrow::Cow::Owned(changed) => *blake3::hash(changed).as_bytes(),
+            },
             size: bytes.len(),
             #[cfg(any(windows, test))]
-            container: Mutex::new(bytes.to_vec()),
+            container: Mutex::new(kept.into_owned()),
             #[cfg(windows)]
             spilled: OnceLock::new(),
             #[cfg(windows)]
@@ -269,10 +278,11 @@ impl Shader {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
             crate::mac_switches::Second::NoFence => options.own_reads = true,
-            crate::mac_switches::Second::Slots => options.halves_site_slots = true,
+            crate::mac_switches::Second::Slots | crate::mac_switches::Second::SlotsAll => options.halves_site_slots = true,
             crate::mac_switches::Second::Bounds => options.store_guard_all = true,
         }
-        let made = crate::shader_cache::host_shader_with(&container, options).0?;
+        let translate = || crate::shader_cache::host_shader_with(&container, options).0;
+        let made = if which == crate::mac_switches::Second::SlotsAll { crate::mac_switches::with_site_slots_rest(translate) } else { translate() }?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
     }
@@ -362,6 +372,7 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        crate::mac_switches::walk_copies_met(&self.hash, cached, &t.host.dxil);
                         // mac, log only: samplers an M1 has no filter for
                         // (minimum, maximum), the first 64 programs with one.
                         let extremes: Vec<String> =
@@ -1044,6 +1055,27 @@ pub(crate) fn pull_cull() -> u8 {
     })
 }
 
+/// `VICTORY_METAL_PULL_ONCE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
+/// default until measured): a pull variant's compute form writes each
+/// thread's primitive to the ring once, not an empty one first
+/// (`victory_shader::emit::Options::mesh_pull_once`). With
+/// `VICTORY_METAL_PULL_CULL`, whose forms write at their end alone, it is
+/// for the forms for runs only.
+#[cfg(windows)]
+pub(crate) fn pull_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_PULL_ONCE").is_ok_and(|v| v.trim() == "1");
+        let on = asked && mesh_pull();
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_ONCE: pull variants' compute forms write each primitive to the ring once, not an empty one first");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_PULL_ONCE changes nothing without VICTORY_METAL_MESH_PULL=1");
+        }
+        on
+    })
+}
+
 /// [`pull_cull`]'s rule: `1` on, `count` on and counted, anything else off
 /// (as the bridge reads it).
 #[cfg(windows)]
@@ -1153,6 +1185,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_sha
         options.mesh_pull_merged = merged;
         options.pull_keep = keep;
         options.mesh_pull_cull = if merged { 0 } else { pull_cull() };
+        options.mesh_pull_once = pull_once();
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None

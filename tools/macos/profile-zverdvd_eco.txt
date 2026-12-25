@@ -33,3 +33,13 @@ VICTORY_METAL_BUF_HEAP_MB=64
 VICTORY_SPILL_SHADERS=1
 # The title's hang watchdog is off: on a slow Mac the world may load for longer than it allows.
 VICTORY_NO_HANG_WATCHDOG=1
+# Switches of the main list that ran on the Max profile only: off here until they have run on this one. (Its two for
+# the unpacking helper's threads do nothing without the helper, which is off above.)
+VICTORY_METAL_PULL_ONCE=0
+VICTORY_METAL_STEP_PLACE=0
+VICTORY_SLOT_NULLS=0
+VICTORY_ARGS_PLAN=0
+VICTORY_FAULT_PRIORITY=0
+VICTORY_METAL_PULL_IN_TITLE=0
+# Not the main list's record_fixed, which ran on the Max profile only: what this profile ran with.
+VICTORY_THREAD_PRIORITY=record_high

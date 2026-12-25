@@ -13,9 +13,9 @@
 //! own tone curve to SDR is not run. The present puts both on one layer in
 //! PQ, the SDR parts converted with white at `VICTORY_HDR_PAPER_WHITE` nits.
 //!
-//! Ours: HDR is not turned on while frame generation is (`VICTORY_FRAMEGEN`):
-//! that mixes finished frames and has no PQ way yet. Nor on a screen that is
-//! no HDR one, by the bridge's rule (`hdr_headroom`: 2.5 times SDR white and
+//! Ours: of the ways of frame generation (`VICTORY_FRAMEGEN`) `mvfg` alone
+//! takes a scene in PQ; with another HDR is not turned on. Nor on a screen
+//! that is no HDR one, by the bridge's rule (`hdr_told`: 2.5 times SDR white and
 //! more, on the screen the window opens on). A line says why, the title is
 //! told "off", and everything is as without the switch.
 
@@ -51,9 +51,15 @@ fn display() -> Option<Display> {
 }
 
 /// Why HDR is not turned on though the switch asks for it; `None`: it is.
-fn refused(frame_generation: bool, display: Option<Display>) -> Option<&'static str> {
-    if frame_generation {
-        Some("frame generation is on (VICTORY_FRAMEGEN), which has no HDR way yet")
+/// `frame_generation` is `VICTORY_FRAMEGEN` as it is set, empty without it.
+fn refused(frame_generation: &str, display: Option<Display>) -> Option<&'static str> {
+    let generation = match frame_generation.trim() {
+        "" | "0" | "mvfg" => None,
+        "metalfx" => Some("frame generation by MetalFX (VICTORY_FRAMEGEN=metalfx) was not tried with a scene in PQ; VICTORY_FRAMEGEN=mvfg takes one"),
+        _ => Some("frame generation by mixing two frames (VICTORY_FRAMEGEN) has no way for a scene in PQ; VICTORY_FRAMEGEN=mvfg has one"),
+    };
+    if generation.is_some() {
+        generation
     } else if display.is_none() {
         Some("the title's screen is not an HDR one, or there is no Metal bridge to ask it through (its lines \"HDR:\" say what was found)")
     } else {
@@ -72,9 +78,9 @@ pub fn display_info() -> Option<[f32; 3]> {
         if !crate::switch::on(SWITCH) {
             return None;
         }
-        let frame_generation = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        let frame_generation = std::env::var("VICTORY_FRAMEGEN").unwrap_or_default();
         let screen = display();
-        if let Some(why) = refused(frame_generation, screen) {
+        if let Some(why) = refused(&frame_generation, screen) {
             tracing::warn!(
                 display = ?screen,
                 "{SWITCH}=1: HDR is not turned on: {why}; the title is told \"off\" and presents SDR as without the switch"
@@ -87,6 +93,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         tracing::info!(
             min_nits = info[0],
             max_nits = info[1],
+            whole_screen_nits = info[2],
             paper_white = screen.paper_white,
             "{SWITCH}=1: HDR is on: the title is told the display's luminance and presents its scene in HDR10"
         );
@@ -113,10 +120,11 @@ pub fn peek(at: usize) -> Option<[u8; 16]> {
 }
 
 /// macOS gives no separate limit for the whole screen: the title gets the
-/// peak for both.
+/// peak, held to the 1,000 nits an XDR panel keeps up over all of it (from
+/// BareMetalVI #965, AnastasisKon, 83ae7a08, GPL-3.0).
 fn luminance(display: f32, asked: Option<&str>) -> [f32; 3] {
     let max = asked.and_then(|v| v.trim().parse::<f32>().ok()).filter(|n| n.is_finite()).map_or(display, |n| n.clamp(200.0, 10_000.0));
-    [0.001, max, max]
+    [0.001, max, max.min(1_000.0)]
 }
 
 /// Which of the presented planes carries the HDR10 scene, by their colour
@@ -140,7 +148,9 @@ mod tests {
 
     #[test]
     fn the_asked_luminance_is_held_to_what_hdr10_has() {
-        assert_eq!(luminance(1015.0, None), [0.001, 1015.0, 1015.0]);
+        assert_eq!(luminance(1600.0, None), [0.001, 1600.0, 1000.0]);
+        assert_eq!(luminance(500.0, None), [0.001, 500.0, 500.0]);
+        assert_eq!(luminance(500.0, Some("1200")), [0.001, 1200.0, 1000.0]);
         assert_eq!(luminance(1015.0, Some("600"))[1], 600.0);
         assert_eq!(luminance(1015.0, Some("5"))[1], 200.0);
         assert_eq!(luminance(1015.0, Some("99999"))[1], 10_000.0);
@@ -148,14 +158,18 @@ mod tests {
         assert_eq!(luminance(1015.0, Some("NaN"))[1], 1015.0);
     }
 
-    /// HDR is not turned on with frame generation, nor without a display
-    /// that has room; with both in order it is.
+    /// HDR is not turned on with a frame generation that has no way for PQ,
+    /// nor without a display that has room; with both in order it is, with
+    /// `mvfg` too.
     #[test]
-    fn hdr_is_refused_with_frame_generation_or_without_a_display() {
+    fn hdr_is_refused_with_other_frame_generation_than_mvfg_or_without_a_display() {
         let display = Some(Display { max_nits: 1_000., paper_white: 203. });
-        assert!(refused(true, display).unwrap().contains("frame generation"));
-        assert!(refused(false, None).unwrap().contains("not an HDR one"));
-        assert_eq!(refused(false, display), None);
+        assert!(refused("metalfx", display).unwrap().contains("MetalFX"));
+        assert!(refused("1", display).unwrap().contains("mixing"));
+        for generation in ["", "0", "mvfg"] {
+            assert_eq!(refused(generation, display), None, "{generation}");
+            assert!(refused(generation, None).unwrap().contains("not an HDR one"), "{generation}");
+        }
         // Without the switch it is off, whatever the display.
         if std::env::var_os(SWITCH).is_none() {
             assert_eq!(display_info(), None);

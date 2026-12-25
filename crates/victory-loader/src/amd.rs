@@ -221,21 +221,23 @@ fn waited_by(id: u32, take: bool) -> Option<&'static std::sync::atomic::AtomicU6
 }
 
 /// The nanoseconds thread `id` has spent in the title's patched fence waits so
-/// far (0 without `VICTORY_METAL_FRAME_THREAD=1`).
+/// far (0 without `VICTORY_METAL_FRAME_THREAD=1` or `VICTORY_HOLE_LISTS=1`).
 #[cfg(windows)]
 pub fn thread_waits(id: u32) -> u64 {
     waited_by(id, false).map_or(0, |ns| ns.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Whether the waits are counted: with `VICTORY_METAL_FRAME_THREAD=1`, the
-/// instrument that reads them by thread ([`thread_waits`]), and in tests
+/// Whether the waits are counted: with `VICTORY_METAL_FRAME_THREAD=1` or
+/// `VICTORY_HOLE_LISTS=1` (log only), the instruments that read them by
+/// thread ([`thread_waits`]), and in tests
 /// ([`take_waits`]). They were counted in every run, three shared counters
 /// and two more readings of the clock a wait, and nothing outside the tests
 /// reads the sums.
 #[cfg(windows)]
 fn counting() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAME_THREAD").is_ok_and(|v| v.trim() == "1"))
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+    cfg!(test) || *ON.get_or_init(|| set("VICTORY_METAL_FRAME_THREAD") || set("VICTORY_HOLE_LISTS"))
 }
 
 /// Counts a wait of the calling thread's that began at `started` (`None`:

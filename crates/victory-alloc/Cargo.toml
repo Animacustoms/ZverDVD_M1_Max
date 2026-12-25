@@ -11,7 +11,7 @@ publish.workspace = true
 # names for the target (`tools/macos/gnullvm-cc.sh` on the Mac).
 [target.'cfg(windows)'.dependencies]
 mimalloc.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Environment"] }
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

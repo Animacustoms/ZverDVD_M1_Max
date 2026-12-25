@@ -803,8 +803,9 @@ fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -
 }
 
 /// Logs what the title presents whenever it changes: each plane's
-/// resources as (width, height, host format) (#15: the first plane held a
-/// black 1920x1080 texture while a larger render target held the picture).
+/// resources as (width, height, host format; with Metal the title's own
+/// format number) (#15: the first plane held a black 1920x1080 texture while
+/// a larger render target held the picture).
 #[cfg(windows)]
 fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     use std::sync::Mutex;
@@ -817,6 +818,11 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
             plane
                 .iter()
                 .map(|&r| {
+                    // mac: no host resource there with the Metal backend: the title's own size and its own
+                    // format number (the interface's surfaces are one of the planes).
+                    if crate::metal::on() {
+                        return crate::resource::texture_kind(r).map_or((0, 0, -1), |(w, h, f)| (w, h, f as i32));
+                    }
                     crate::resource::host_resource(r).map_or((0, 0, -1), |t| {
                         // SAFETY: a live resource.
                         let d = unsafe { t.GetDesc() };
@@ -905,6 +911,9 @@ extern "system" fn present(
     // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
     #[cfg(windows)]
     let _time = crate::metal::frame_thread::presenting();
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): and between two of its calls.
+    #[cfg(windows)]
+    let _ours = crate::metal::hole_lists::inside(crate::metal::hole_lists::Ours::Present);
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
     // mac (`VICTORY_THREAD_PRIORITY=record_frame`): the frame's thread is told of; nothing without the switch.

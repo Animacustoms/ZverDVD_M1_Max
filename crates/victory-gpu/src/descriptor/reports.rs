@@ -341,6 +341,12 @@ fn mark_slot(slot: usize, by: u8) {
 /// is of a record that is there to read, and a record whose mark comes
 /// after this taking is found by the next.
 pub(crate) fn take(start: u64) -> Vec<(u32, u32)> {
+    take_most(start, usize::MAX)
+}
+
+/// [`take`], but once `most` slots are taken no further chunk of marks is
+/// begun: what is left stays told (mac: `super::metal_ahead`).
+pub(crate) fn take_most(start: u64, most: usize) -> Vec<(u32, u32)> {
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref().filter(|a| a.start == start) else {
         return Vec::new();
@@ -348,6 +354,9 @@ pub(crate) fn take(start: u64) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut by = [0u64; 2];
     for (c, chunk) in a.chunks.iter().enumerate() {
+        if by[0] + by[1] >= most as u64 {
+            break;
+        }
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         if chunk.load(Relaxed) == 0 || chunk.swap(0, AcqRel) == 0 {
             continue;
@@ -710,7 +719,7 @@ pub(crate) mod tests {
     /// What a patched store does after its store, as the loader's code
     /// does it: the address against the heap's start and length, then the
     /// slot's and the chunk's byte.
-    fn store_marks(address: u64) {
+    pub(crate) fn store_marks(address: u64) {
         let at = address.wrapping_sub(MARKS.start.load(Relaxed));
         if at < MARKS.len.load(Relaxed) {
             mark_slot((at >> 5) as usize, STORE);
@@ -719,12 +728,50 @@ pub(crate) mod tests {
 
     /// Releases `ADOPTED` on scope exit (including panic) so a failing test
     /// cannot poison subsequent `reports` tests.
-    struct AdoptedGuard(u64);
+    pub(crate) struct AdoptedGuard(u64);
 
     impl Drop for AdoptedGuard {
         fn drop(&mut self) {
             let_go_now(self.0);
         }
+    }
+
+    /// The heap at `start` is the marked one and its marks decide, whatever
+    /// making it adopted it as; for other tests ([`ONE`] held).
+    #[cfg(windows)]
+    pub(crate) fn adopted(start: u64, count: u32) -> AdoptedGuard {
+        let_go_now(start);
+        assert!(adopt_as(start, count, Mode::Use, true));
+        AdoptedGuard(start)
+    }
+
+    /// Taken in parts, the told slots are those of one taking, in order: a
+    /// part ends with the chunk of marks that filled it, and what it left
+    /// stays told.
+    #[test]
+    fn told_slots_taken_in_parts_are_those_of_one_taking() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x1800_0000u64;
+        assert!(adopt_as(start, 1000, Mode::Use, true));
+        let _guard = AdoptedGuard(start);
+        let mark = || (0..1000u64).filter(|slot| slot % 5 != 0).for_each(|slot| store_marks(start + slot * 32));
+        mark();
+        let whole = take(start);
+        mark();
+        let mut parts = Vec::new();
+        let mut sizes = Vec::new();
+        loop {
+            let part = take_most(start, 150);
+            sizes.push(part.iter().map(|&(_, n)| n).sum::<u32>());
+            if part.is_empty() {
+                break;
+            }
+            parts.extend(part);
+        }
+        let slots = |runs: &[(u32, u32)]| runs.iter().flat_map(|&(first, n)| first..first + n).collect::<Vec<_>>();
+        assert_eq!(slots(&parts), slots(&whole));
+        assert_eq!(slots(&whole).len(), 800);
+        assert!(sizes[..sizes.len() - 2].iter().all(|&n| (150..150 + CHUNK as u32).contains(&n)), "{sizes:?}");
     }
 
     /// Slots marked as the stores mark them come out once each, as runs in

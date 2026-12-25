@@ -19,7 +19,8 @@
 //!
 //! A line every 5 s, per frame: submissions, those idle at the start and at
 //! the end, the preparation's time for all, and for the idle ones split
-//! into heap sync, uploads and the rest.
+//! into heap sync, uploads and the rest. With a switch of the runtime's in
+//! `VICTORY_METAL_AB` a second line has the same of each half's frames.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -76,11 +77,15 @@ impl Counts {
 
     /// The window's line for `frames` frames.
     pub(crate) fn line(&self, frames: u64) -> String {
+        format!("send report (5 s, {}", self.text(frames))
+    }
+
+    fn text(&self, frames: u64) -> String {
         let f = frames.max(1) as f64;
         let ms = |ns: u64| ns as f64 / 1e6 / f;
         let rest = |p: &[u64; 3]| p[0].saturating_sub(p[1] + p[2]);
         format!(
-            "send report (5 s, {frames} frames; per frame): submissions {:.1}, preparation {:.2} ms; GPU idle at the start of {:.1}: {:.2} ms (heap sync {:.2}, uploads {:.2}, rest {:.2}); idle at the end of {:.1}: {:.2} ms (heap sync {:.2}, uploads {:.2}, rest {:.2})",
+            "{frames} frames; per frame): submissions {:.1}, preparation {:.2} ms; GPU idle at the start of {:.1}: {:.2} ms (heap sync {:.2}, uploads {:.2}, rest {:.2}); idle at the end of {:.1}: {:.2} ms (heap sync {:.2}, uploads {:.2}, rest {:.2})",
             self.submissions as f64 / f,
             ms(self.all_ns),
             self.idle_start as f64 / f,
@@ -97,7 +102,9 @@ impl Counts {
     }
 }
 
-static WINDOW: Mutex<Option<(Instant, u64, Counts)>> = Mutex::new(None);
+/// The window's beginning, its first frame, and its counts: of all frames,
+/// and of the halves A and B of `VICTORY_METAL_AB`.
+static WINDOW: Mutex<Option<(Instant, u64, [Counts; 3])>> = Mutex::new(None);
 /// Submissions being prepared at once (the title submits from more than one
 /// thread): counted, since their times overlap.
 static OVERLAPPED: AtomicU64 = AtomicU64::new(0);
@@ -148,12 +155,18 @@ impl Timing {
         OPEN.fetch_sub(1, Relaxed);
         let frame = crate::frame::current();
         let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, first, counts) = window.get_or_insert_with(|| (Instant::now(), frame, Counts::default()));
-        counts.add(self.idle_start, idle_end, self.sync, self.upload, whole);
+        let (since, first, counts) = window.get_or_insert_with(|| (Instant::now(), frame, Default::default()));
+        for at in [0, 1 + usize::from(crate::frame::half_b(frame))] {
+            counts[at].add(self.idle_start, idle_end, self.sync, self.upload, whole);
+        }
         if since.elapsed() >= Duration::from_secs(5) {
-            let frames = frame.saturating_sub(*first);
-            tracing::info!("{}; prepared while another was: {}", counts.line(frames), OVERLAPPED.swap(0, Relaxed));
-            *window = Some((Instant::now(), frame, Counts::default()));
+            let [all, a, b] = &*counts;
+            tracing::info!("{}; prepared while another was: {}", all.line(frame.saturating_sub(*first)), OVERLAPPED.swap(0, Relaxed));
+            if let Some(name) = crate::ab_frames::name() {
+                let [in_a, in_b] = crate::list::metal::frames_by_half(*first, frame);
+                tracing::info!("send report by half of {name}: A (5 s, {}; B (5 s, {}", a.text(in_a), b.text(in_b));
+            }
+            *window = Some((Instant::now(), frame, Default::default()));
         }
     }
 }

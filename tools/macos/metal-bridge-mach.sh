@@ -312,6 +312,40 @@ static NTSTATUS thread_cpu(void *p)
     return 0;
 }
 
+// 39 (VICTORY_THREAD_PRIORITY=record_fixed; ABI 46): the level of one thread, by its Mach port. how 0: the port of the
+// calling thread, with a right of its own that keeps the name from another thread until it is given back (how 4).
+// how 1: priority 41 (31 and 10), not timeshared, so that macOS does not lower it for the time it runs. how 2: 40
+// (31 and 9), timeshared: what Wine's server gives THREAD_PRIORITY_HIGHEST. how 3: nothing is set. After 0 to 3 the
+// thread's priority as macOS has it, base and current, each plus 1 (0: not known); `error`: the first refusal of
+// thread_policy_set (0: none). Wine's server sets these two policies anew at every SetThreadPriority of the thread.
+struct thread_level_args { u64 port, how, base, current, error; };
+static NTSTATUS thread_level(void *p)
+{
+    struct thread_level_args *a = p;
+    a->base = a->current = a->error = 0;
+    if (a->how == 0) a->port = mach_thread_self();
+    const mach_port_t thread = (mach_port_t)a->port;
+    if (!thread) return 0;
+    if (a->how == 4) {
+        mach_port_deallocate(mach_task_self(), thread);
+        a->port = 0;
+        return 0;
+    }
+    if (a->how == 1 || a->how == 2) {
+        thread_extended_policy_data_t share = { .timeshare = a->how == 2 };
+        thread_precedence_policy_data_t ahead = { .importance = a->how == 1 ? 10 : 9 };
+        kern_return_t r = thread_policy_set(thread, THREAD_EXTENDED_POLICY, (thread_policy_t)&share, THREAD_EXTENDED_POLICY_COUNT);
+        const kern_return_t second = thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&ahead, THREAD_PRECEDENCE_POLICY_COUNT);
+        a->error = (u64)(uint32_t)(r ? r : second);
+    }
+    thread_extended_info_data_t ex; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
+    if (!thread_info(thread, THREAD_EXTENDED_INFO, (thread_info_t)&ex, &c)) {
+        a->base = (u64)ex.pth_priority + 1;
+        a->current = (u64)ex.pth_curpri + 1;
+    }
+    return 0;
+}
+
 // mac (VICTORY_METAL_CORE_WAIT=1, log only; an ask of 19 December, the QoS report section 4): how 0, the core
 // the calling thread is on now (pthread_cpu_number_np, plus 1; 0 not known: under Rosetta it may not be the core's
 // [unverified until the first run]) and the machine's cores of each performance level (hw.perflevel0/1.logicalcpu:

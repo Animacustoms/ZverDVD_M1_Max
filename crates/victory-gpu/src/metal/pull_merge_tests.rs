@@ -687,6 +687,89 @@ fn a_form_that_culls_draws_the_plain_forms_picture() {
     b.state = ([0; 3], viewports[0]);
 }
 
+/// `VICTORY_METAL_PULL_ONCE`: the compute form that writes each primitive
+/// once (`Options::mesh_pull_once`) leaves in the ring, byte for byte, what
+/// the plain form does, and draws its picture, for programs whose threads
+/// all export one, whose odd threads branch past the export or stand
+/// outside EXEC at it (theirs is the group's first vertex thrice) or have an
+/// export of their own, with a loop before it and with it in a loop. (The
+/// ring is filled with other bytes before each run, so a primitive no way
+/// writes would show.)
+#[test]
+fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring: no Metal bridge or converter");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let render = b.render;
+    const GROUPS: u32 = 3;
+    const DRAWS: usize = 8;
+    let slots = u64::from(GROUPS) * THREADS;
+    // Of each draw: the first vertex's number in the ring, the vertices'
+    // bits less it, and the indices less it.
+    let ring = |b: &Bench, from: u64| -> Vec<(Vec<u32>, Vec<[u32; 3]>)> {
+        (0..DRAWS as u64)
+            .map(|i| {
+                let first = (from + i * need(u64::from(GROUPS))).div_ceil(STRIDE);
+                let vertices = b.ring.cpu + (first * STRIDE) as usize;
+                let indices = b.ring.cpu + ((first + slots) * STRIDE) as usize;
+                // SAFETY: the GPU finished; the ranges are the draw's vertices and indices in the buffer.
+                let (vertices, indices) = unsafe {
+                    (
+                        std::slice::from_raw_parts(vertices as *const u32, (slots * STRIDE / 4) as usize),
+                        std::slice::from_raw_parts(indices as *const [u32; 3], slots as usize),
+                    )
+                };
+                (vertices.to_vec(), indices.iter().map(|t| t.map(|k| k.wrapping_sub(first as u32))).collect())
+            })
+            .collect()
+    };
+    // With the odd threads' last two indices; none: they export nothing.
+    for (name, program, odd) in [
+        ("all", test_programs::mesh as MeshProgram, Some([1, 2])),
+        ("a branch", test_programs::mesh_branching_past_the_primitive, None),
+        ("a guard", test_programs::mesh_guarding_the_primitive, None),
+        ("either side", test_programs::mesh_with_a_primitive_on_either_side, Some([2, 1])),
+        ("a far branch", test_programs::mesh_branching_far_past_the_primitive, None),
+        ("after a loop", test_programs::mesh_looping_before_the_primitive, Some([1, 2])),
+        ("in a loop", test_programs::mesh_looping_over_the_primitive, Some([1, 2])),
+    ] {
+        let plain_options = Options { mesh_pull: true, ..Options::default() };
+        let (plain, stride) = form_with(m, program, PLAIN_Z, plain_options);
+        let (once, _) = form_with(m, program, PLAIN_Z, Options { mesh_pull_once: true, ..plain_options });
+        assert_eq!(stride, STRIDE, "{name}");
+        assert_eq!(
+            (once.bytes, once.user_at, once.record_at, once.ring_at, once.threads, &once.vertex),
+            (plain.bytes, plain.user_at, plain.record_at, plain.ring_at, plain.threads, &plain.vertex),
+            "{name}: the plain form's arguments and vertex program fit it"
+        );
+        // 1. The pictures, from the bridge's ring.
+        b.run_form(DRAWS, GROUPS, &plain, STRIDE, render, true);
+        let want = b.texels();
+        b.run_form(DRAWS, GROUPS, &once, STRIDE, render, true);
+        assert!(want == b.texels(), "{name}: the picture");
+        assert!(want.iter().filter(|t| t[0] != 0).count() > 100, "{name}: something is drawn");
+        // 2. The bytes, in a ring of ours.
+        let from = b.run_form(DRAWS, GROUPS, &plain, STRIDE, render, false);
+        let want = ring(&b, from);
+        let from = b.run_form(DRAWS, GROUPS, &once, STRIDE, render, false);
+        let got = ring(&b, from);
+        for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+            assert!(want.0 == got.0, "{name}, draw {i}: the vertices");
+            for (t, (want, got)) in want.1.iter().zip(&got.1).enumerate() {
+                let group = (t as u64 / THREADS * THREADS) as u32;
+                let says = match if t % 2 == 1 { odd } else { Some([1, 2]) } {
+                    Some([b, c]) => [group + t as u32 % THREADS as u32, group + b, group + c],
+                    None => [group; 3],
+                };
+                assert_eq!((want, got), (&says, &says), "{name}, draw {i}, thread {t}: plain and once");
+            }
+        }
+    }
+}
+
 /// Copies beside compute work and pulled draws, one after another in one
 /// stream: each pass's records are copied into the one place all of them read
 /// theirs from, just before it, and what its kernels wrote is copied out just
@@ -695,7 +778,10 @@ fn a_form_that_culls_draws_the_plain_forms_picture() {
 /// pass, the prep goes there and the kernels have one of their own). Run it
 /// with `VICTORY_METAL_PULL_ONE_ENC=1` and
 /// `VICTORY_METAL_COPIES_IN_COMPUTE=1` together, each alone, and without: both
-/// move the encoders' boundaries the order hangs on.
+/// move the encoders' boundaries the order hangs on. And with the second and
+/// `VICTORY_METAL_PULL_IN_TITLE=1`: the pass's kernels go into the encoder the
+/// clear or the dispatch before it opened, behind the copy of their records.
+#[cfg(victory_dxc_metal)]
 #[test]
 fn copies_between_pulled_passes_keep_their_order() {
     if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
@@ -707,6 +793,11 @@ fn copies_between_pulled_passes_keep_their_order() {
     let m = metal().expect("the bridge");
     let b = &mut Bench::new(m);
     let (staged, kept, marks) = (m.new_buffer(1 << 16).expect("a buffer"), m.new_buffer(64 << 20).expect("a buffer"), m.new_buffer(1 << 16).expect("a buffer"));
+    let count = {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
     // (Its lines say which path was taken after five seconds: 600 rounds.)
     let rounds = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for round in 0..rounds {
@@ -729,8 +820,12 @@ fn copies_between_pulled_passes_keep_their_order() {
                 unsafe { (staged.cpu as *mut [u32; 4]).add(p * DRAWS + i).write([draw.groups, 1, 1, 0]) };
             }
             if !again(p) {
-                // (A dispatch of the bridge's own: an open compute encoder.)
-                s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                // (A dispatch of the bridge's own, or one of a pipeline as the title's: an open compute encoder.)
+                if p % 4 == 1 {
+                    s.dispatch(count.handle, count.threads, (0, 0), &(marks.gpu + 8192).to_le_bytes(), [1, 1, 1]);
+                } else {
+                    s.clear_uav(0, marks.handle, 4 * p as u64, 1 | 1 << 32, 0, [p as u32 + 1, 0, 0, 0]);
+                }
                 s.barrier();
                 s.copy((staged.handle, (16 * DRAWS * p) as u64), (b.args.handle, 0), (16 * DRAWS) as u64);
                 if p % 3 == 0 {
@@ -826,12 +921,16 @@ fn the_halves_of_an_ab_run_take_turns() {
 /// Nothing is checked here (the line goes to the bridge's stderr): the first
 /// line after 5 s is to say, for 192 presents with a pulled draw each, A
 /// frames 128 with 1 over 100 ms, the longest about 150 ms, and B frames 64
-/// with 2 over 100 ms, the longest about 250 ms.
+/// with 2 over 100 ms, the longest about 250 ms. With
+/// `VICTORY_METAL_AB2=pull_title` and `VICTORY_METAL_PULL_IN_TITLE=1` too, "ab
+/// pairs" says 39 frames of each pair, and in each as many stretches as
+/// command buffers timed.
 #[test]
 #[ignore = "6 seconds, read by eye; needs VICTORY_METAL_AB=sort (or another of the bridge's by frames); alone, with --nocapture"]
 fn the_ab_frames_line_has_each_halfs_slow_frames() {
     let m = metal().expect("the bridge");
     let mut b = Bench::new(m);
+    let marks = m.new_buffer(1 << 16).expect("a buffer");
     let start = std::time::Instant::now();
     for i in 0..192 {
         // Presents 0..64 and 128..192 are of half A, 64..128 of half B.
@@ -846,7 +945,14 @@ fn the_ab_frames_line_has_each_halfs_slow_frames() {
         let mut shown = PresentArgs::default();
         // SAFETY: the entry's struct.
         unsafe { m.bridge.call(Call::Present, &mut shown) };
-        b.run(&[d(1)], 0, false);
+        // (Behind a clear of the title's, whose encoder the kernels may go into.)
+        let mut s = Stream::default();
+        s.clear_uav(0, marks.handle, 0, 1 | 1 << 32, 0, [1, 0, 0, 0]);
+        s.barrier();
+        b.record(&mut s, &[d(1)], 0, false);
+        *b.cursor += need(1);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
     }
     println!("192 presents in {:.1} s", start.elapsed().as_secs_f64());
     // The command buffer whose completed handler says the line.
@@ -1361,6 +1467,90 @@ fn the_pull_repeats_lines_at_the_titles_numbers() {
         frames += 1;
     }
     println!("{frames} frames; submitting {:.3} ms a frame", submitting.as_secs_f64() * 1e3 / f64::from(frames));
+}
+
+/// What `submit` costs the thread that calls it, for a frame of 14 command
+/// buffers sealed beforehand: in each two passes of 64 pulled draws of two
+/// compute forms, two passes of 96 plain draws (every eighth changes the
+/// pipeline, each its arguments, and in turn the raster state), and between
+/// the passes dispatches of two pipelines, fills and barriers. The bridge
+/// encodes and commits within the call; the wait for the GPU is outside it.
+/// Most of the time is Metal's own. To compare builds of the bridge.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "a measurement of some seconds, read by eye; alone, with --nocapture"]
+fn submit_cost_of_a_frame() {
+    const FRAMES: usize = 120;
+    const FIRST: usize = 20;
+    const BUFFERS: usize = 14;
+    const TRIANGLES: u64 = 3;
+    let m = metal().expect("the bridge");
+    let b = Bench::new(m);
+    let renders = [b.render, render_of(m, &b.plain[0].vertex, &test_programs::pixel())];
+    let counting = || {
+        let params = vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }];
+        let layout = RootLayout { params, samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+        m.compute_pipeline(&with_root_signature(super::tests::COUNT, &layout.serialize()).expect("container")).expect("a pipeline")
+    };
+    let counts = [counting(), counting()];
+    assert!(renders[0] != renders[1] && counts[0].handle != counts[1].handle, "pipelines of their own");
+    let marks = m.new_buffer(1 << 16).expect("a buffer");
+    let mut streams: Vec<Stream> = (0..BUFFERS)
+        .map(|c| {
+            let mut s = Stream::default();
+            for p in 0..2usize {
+                let base = (c * 2 + p) * 64;
+                let draws: Vec<Draw> = (0..64).map(|i| Draw { pipe: i / 8 % 2, ..d([4, 0, 12][i % 3]) }).collect();
+                b.record_from(&mut s, &draws, 0, true, base, p == 0);
+                for i in 0..12usize {
+                    let count = &counts[i / 3 % 2];
+                    s.dispatch(count.handle, count.threads, (0, 0), &(marks.gpu + 256 * i as u64).to_le_bytes(), [1, 1, 1]);
+                    if i % 3 == 2 {
+                        s.barrier();
+                    }
+                }
+                s.fill(marks.handle, 32768 + 256 * p as u64, 256, 0);
+                s.barrier();
+                let attachment = Attachment { texture: b.target.handle, load: 0, ..Default::default() };
+                s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+                s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+                s.scissors(&[[0, 0, SIDE, SIDE]]);
+                for i in 0..96usize {
+                    if i % 8 == 0 {
+                        s.render_pipeline(renders[i / 8 % 2], 0);
+                        s.raster((i / 16 % 2) as u64, 0, 0, [0.0; 3], 0);
+                    }
+                    s.args(super::stream::RenderStage::Vertex, (0, 0), &(b.ring.gpu + 4096 * i as u64).to_le_bytes());
+                    s.args(super::stream::RenderStage::Fragment, (0, 0), &[i as u8; 16]);
+                    s.draw(TRIANGLES, 0, 3, 1, 0);
+                }
+                s.end_pass();
+                s.barrier();
+            }
+            s
+        })
+        .collect();
+    let commands: usize = streams.iter().map(Stream::commands).sum();
+    let mut times = Vec::with_capacity(FRAMES);
+    for _ in 0..FRAMES {
+        let mut shown = PresentArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Present, &mut shown) };
+        let (mut last, mut spent) = (0, Duration::ZERO);
+        for s in &mut streams {
+            let words = s.sealed();
+            let began = std::time::Instant::now();
+            let sent = m.submit_words(words);
+            spent += began.elapsed();
+            last = sent.unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        }
+        assert!(m.wait(last, Duration::from_secs(20)) >= last, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        times.push(spent.as_secs_f64() * 1e3);
+    }
+    let mut times = times.split_off(FIRST);
+    times.sort_by(f64::total_cmp);
+    println!("submit_cost_of_a_frame: least {:.4} median {:.4} ms a frame of {BUFFERS} submits, {commands} commands", times[0], times[times.len() / 2]);
 }
 
 /// `VICTORY_METAL_PULL_REPEATS`: pulled draws that prepare what the frame has

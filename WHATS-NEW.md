@@ -4,6 +4,31 @@ ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Frame generation up to 50 frames a second (24 December 2026)
+
+- **Changed default:** `VICTORY_FRAMEGEN=mvfg` stopped generating at 25 frames a second of the game's own. The limit now follows the display: 50 at 120 Hz, still 25 at 60 Hz. `VICTORY_FRAMEGEN_MAX=60` gives the old limit on a faster display. Not seen in the game yet.
+
+## Less memory in a long session (25 December 2026)
+
+- **New:** `VICTORY_SHAPES_SHARED=1` (off by default, not seen in the game yet): the threads that record the frame read the shapes of views from one table instead of a copy each. After 15 minutes of a drive the copies held about 460 MiB and kept growing; the one table takes about 16 (computed). Reading it costs no more than the copies did.
+- **New:** `VICTORY_TYPED_VIEW_SWEEP=count|hold|<frames>` (off by default, not seen in the game yet): the small Metal objects made for typed buffer views no longer have to stay for the whole session: those nothing names any more are released. `count` only counts them. In a drive of seven minutes there were 68 thousand more of them, about as much memory as macOS's malloc grew by; how much of it the sweep gives back is not measured yet.
+
+## The phone's screen is lit again (24 December 2026)
+
+- **Fixed:** the screen of the phone in the character's hand was dark with the list of `VICTORY_METAL_SKIP_DISPATCH` that the profile has had since 19 December. The screen takes its light from a cache which the listed programs fill. The profile's list is now 40 programs, not 61; Max and Pro both take it. Seen lit in the game with the new list in a run of about a minute on an M1 Max; not run on Pro. It costs about 0.6 ms of GPU time a frame (an estimate). No shader is translated again.
+- **If you keep a list of your own:** do not put `da2fdff4709c3189` or `b0dacb40e18deaeb` in it. They clear the counters of the whole chain; without them the GPU's frame grew to 430 ms within seconds.
+
+## In the Max profile since 0.4.0
+
+- **`VICTORY_METAL_PULL_ONCE=1`**: a pulled mesh program writes each primitive once. The geometry kernels took 5.95 → 5.49 ms of GPU time a frame, one run of 23 December against four earlier ones, taken together with `VICTORY_SHADER_CLEAN=1` (not in the profile); the average fps did not change.
+- **`VICTORY_METAL_STEP_PLACE=1`**: an address in the arena of streamed memory is answered without a lock, which was taken about 6,500 times a frame there. No difference is seen in the frame.
+- **Pro** (`zverdvd_eco`) has both off: they have not run on it yet.
+- **The first run after the update translates every shader again**: several minutes of stutter, once. Judge the second run.
+
+## The unpacking helper stays in use (23 December 2026)
+
+- **Fixed:** `VICTORY_DSTORAGE_UNPACK=arm`: a few late reads no longer end the helper for the rest of the run. It gets no new reads until it has caught up, and one that is gone or stuck is replaced by a new one. It also takes the oldest read first now. Tested outside the game (`tools/macos/unpack-trouble.sh`), not in it yet.
+
 ## ZverDVD 0.4.0 (23 December 2026)
 
 - **The launcher has two profiles, Max and Pro**, and a performance test. Pro has run on an M1 Max only, not yet on a Mac with 16 GB.
@@ -15,8 +40,16 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 All off by default and not seen in the game yet; without a switch the picture's programs are the same byte for byte.
 
+- **New (24 December):** `VICTORY_METAL_UPSCALER_CLAMP=1`: against green and magenta fringes at edges in dark scenes. Colour below zero is made 0 before the upscaler reads it. `VICTORY_METAL_UPSCALER_CLAMP_COUNT=1` counts such points, without the fix too. From WinMac 72c1ccb (GPL-3.0; by Julian and dartersfloss).
 - **New:** `VICTORY_WATER_FIX=1`: coloured specks where water meets what stands in it, black blocks along the waterline, dark blocks and diamond holes on open water. `VICTORY_FOG_FIX=1`: rectangles of the previous frame's sky in the fog while the camera turns past a bright sky. Both from WinMac 54821e1 (GPL-3.0-or-later). The first run after turning one on translates its programs again (seven and one).
 - **New:** `VICTORY_HAIR_TABLES=1`: hair that flashes in another colour when characters come and go. The colour rows are read when their copy is recorded, not when the GPU makes it. From vodka-macos 31c12b6, 2d2073b and 67ab19f (GPL-3.0).
+- **New:** `VICTORY_PRESENT_FIT=1`: the picture is no longer stretched in full screen: it keeps its shape, with black bars beside it. With the frame generator and HDR too. After WinMac 6d9fb03 and 4f233e2 (GPL-3.0).
+- **New:** `VICTORY_METAL_ALIAS_STRICT=1`: render targets share GPU memory only where the title's own overlap, no longer where they merely lie side by side in one page. A possible cause of coloured fringes, not proven.
+- **New:** `VICTORY_METAL_ALIAS_MOST=1` (off by default, not seen in the title yet): render targets share GPU memory only where the title has nearly all of the smaller one inside the other. For the coloured squares on glass at 1664x936, which are gone when nothing is shared; about 200 MiB more than now, not 1,000.
+- **New (25 December):** `VICTORY_METAL_ALIAS_GLASS=1` (off by default, not seen in the game yet): the render targets that hold the light in glass share GPU memory with no other. A try at the red glass, whose cause is not proven. About 12 MiB.
+- **New:** `VICTORY_HALVES_WALK_COPIES=1` (off by default): meant for dark stripes on surfaces the sun lights; not confirmed in the title yet. Four programs of the sun's shadows have the two halves of a wave exchange what each used to answer alone. From WinMac a8574df (TeamConceptKR, GPL-3.0). The first run after the update translates every shader again.
+- **New:** `VICTORY_MEMORY_COUNT=1` (log only, off by default): once a minute, what our code, mimalloc and the whole process hold, with the number of textures. For finding what grows in a long session; it does not walk the memory, so it makes no pause. Also our memory by the size of its blocks, which places in the program hold the large ones, and two tables that only grow; since 25 December also what macOS's own malloc holds, where the bridge and Metal take theirs.
+- **New:** `VICTORY_ROAD_NORMAL_BIAS=<n>`: rings that a headlight draws on the concrete road of the bridges. The road's normal maps are read `n` levels softer (1 to begin with). After vodka-macos 1951ae2 and 31f7b40 (GPL-3.0). One program is translated again.
 - **New:** `VICTORY_D16S8_BIAS=1`: the depth bias of surfaces drawn into the console's 16-bit depth with stencil counts in that format's steps. From larp-macos 5866f17d (GPL-3.0-or-later). Whether the game has such draws is what the log will say.
 - **New:** `VICTORY_AMBIENT_OPEN=3,0.02,0.08,40,150`: out of doors by day, what the sun does not reach gets the sky's light and is no longer near black. A room with a large window in view gets it too. From larp-macos 53ccf413 (GPL-3.0-or-later).
 
@@ -26,7 +59,7 @@ All off by default and not seen in the game yet; without a switch the picture's 
 
 ## HDR10 (22 December 2026)
 
-- **Off by default, does not work yet: the scene is black, the interface's colours are wrong** (its first run in the game, 23 December): `VICTORY_HDR=1`, for those who want to work on it; the ZverDVD app has no switch for it. What it is meant to do: on an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim and WinMac (GPL-3.0-or-later).
+- **Off by default, in progress: the light on some things flickers** (23 December): `VICTORY_HDR=1`, for those who want to work on it; the ZverDVD app has no switch for it. What it does: on an HDR display the game draws its scene in HDR10 and the window shows it as it is, with the interface over it at ordinary white. From Florida Driving Sim, WinMac and BareMetalVI (GPL-3.0-or-later).
 - **The display decides, not the Mac:** the one the game opens on. On a display without HDR the game stays in SDR, and a line of the log says why.
 - Not together with frame generation. Without the switch the picture is the same byte for byte.
 

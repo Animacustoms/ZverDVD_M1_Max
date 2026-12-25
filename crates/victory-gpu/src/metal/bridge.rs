@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 45;
+pub(crate) const ABI: u64 = 53;
 
 /// `GraphicsArgs::kind` flag (mac, `VICTORY_WIRE_OVERLAY`, `super::wire_overlay`): the library's wire
 /// coverage fragment program in place of the title's; not kept in the pipeline archive.
@@ -82,6 +82,85 @@ pub(crate) enum Call {
     HdrDisplay = 37,
     #[cfg(test)]
     HdrTest = 38,
+    /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`; ABI 46): [`ThreadLevel`].
+    ThreadLevel = 39,
+    #[cfg(test)]
+    FgFrameTest = 40,
+    #[cfg(test)]
+    UpClampTest = 41,
+}
+
+/// `up_clamp_test` (tests; `VICTORY_METAL_UPSCALER_CLAMP`, ABI 52): the pass
+/// before the upscaler over a picture of `w` x `h` points of four half
+/// floats from `input`, to `out`. The counting pass's picture differs from
+/// that in `differ` bytes, and it counted `below` points with a channel
+/// below zero, `odd` with one infinite or no number, and `lowest`, the bits
+/// of the lowest channel without their sign. `turns` passes in a row are
+/// timed: `ns`, the least of them on the GPU. `made`: the textures made.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct UpClampTestArgs {
+    pub(crate) ok: u64,
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) input: u64,
+    pub(crate) out: u64,
+    pub(crate) turns: u64,
+    pub(crate) differ: u64,
+    pub(crate) below: u64,
+    pub(crate) odd: u64,
+    pub(crate) lowest: u64,
+    pub(crate) made: u64,
+    pub(crate) ns: u64,
+}
+
+/// `fg_frame_test` (tests; `VICTORY_FRAMEGEN=mvfg`, ABI 50): the frame made
+/// between `a` and `b`, pictures of `w` x `h` words (RGBA8, or with `pq`
+/// RGB10A2 on a layer in PQ), at the same depth everywhere and with the same
+/// motion everywhere (`mx`, `my`: from a point of `b` to its place in `a`),
+/// goes to `out`; that and `b` as the window would show them, under the
+/// interface `ui`, to `shown` and `shown_own` (blue in the low bits).
+/// `flags`: the generator's rules turned off. `ok` is 2 when all is there.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgFrameTestArgs {
+    pub(crate) ok: u64,
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) pq: u64,
+    pub(crate) flags: u64,
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    pub(crate) ui: u64,
+    pub(crate) out: u64,
+    pub(crate) shown: u64,
+    pub(crate) shown_own: u64,
+    pub(crate) mx: f32,
+    pub(crate) my: f32,
+    /// The window's pixels for one of the picture's, each way (0 as 1).
+    pub(crate) scale: u64,
+    /// The window's size in place of that, shown in as with
+    /// `VICTORY_PRESENT_FIT=1`; `hud`: the counter over the picture (ABI 51).
+    pub(crate) tw: u64,
+    pub(crate) th: u64,
+    pub(crate) hud: u64,
+}
+
+/// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives
+/// the calling thread's Mach port with a right of its own, 1 sets the
+/// thread of `port` to 41 not timeshared, 2 to 40 timeshared, 3 nothing, 4
+/// gives the port back. Out but for 4: its priority as macOS has it, base
+/// and current, each plus 1 (0: not known), and the first refusal.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadLevel {
+    pub(crate) port: u64,
+    pub(crate) how: u64,
+    pub(crate) base: u64,
+    pub(crate) current: u64,
+    pub(crate) error: u64,
 }
 
 /// `pr_test`: what `VICTORY_METAL_PULL_REPEATS` counted since the start.
@@ -129,7 +208,7 @@ pub(crate) struct HdrDisplay {
 /// picture; `ui`, the interface over the HDR10 plane; `one`, one pass
 /// against two; `white`, the code of SDR white. `op` 1: which of `n` screens
 /// `frames` (x, y, width, height each) the window opens on by `secondary`
-/// (`at`, -1: none). `op` 2: the nits said for a screen's room.
+/// (`at`, -1: none). `op` 2: the nits said for a screen's `most` room.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -145,7 +224,6 @@ pub(crate) struct HdrTestArgs {
     pub(crate) at: i64,
     pub(crate) frames: [f64; 16],
     pub(crate) most: f64,
-    pub(crate) now: f64,
     pub(crate) nits: f64,
     pub(crate) secondary: [u8; 32],
 }
@@ -256,7 +334,10 @@ pub(crate) struct PgTestArgs {
 /// (`steps`) a generated picture is held for and the least time asked of the
 /// display for it (`hold`, s), for a title's frame time `dt`, a display
 /// refreshed every `step` seconds and the switch's `share`; and the middle
-/// one (`mid`) of the three times `d`.
+/// one (`mid`) of the three times `d`. And (`VICTORY_FRAMEGEN_MAX`, ABI 52)
+/// the frame time at and under which nothing is generated on that display
+/// (`least`, s) with `most` pictures a second at most (0: the display's),
+/// and whether `dt` is too short (`brief`) after a frame that was (`was`).
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -268,6 +349,10 @@ pub(crate) struct FgPaceTestArgs {
     pub(crate) steps: u64,
     pub(crate) d: [f64; 3],
     pub(crate) mid: f64,
+    pub(crate) most: f64,
+    pub(crate) least: f64,
+    pub(crate) was: u64,
+    pub(crate) brief: u64,
 }
 
 /// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
@@ -322,6 +407,9 @@ pub(crate) mod ledger_words {
     pub(crate) const LIGHT: u64 = 0;
     pub(crate) const FULL: u64 = 1;
     pub(crate) const WALK: u64 = 2;
+    /// The task's figures alone (`VICTORY_MEMORY_COUNT`): the ring's counters,
+    /// which start again with every other call, are left as they are.
+    pub(crate) const TASK: u64 = 3;
     pub(crate) const DEVICE: usize = 1;
     pub(crate) const WORKING_SET: usize = 2;
     pub(crate) const RESIDENT_SET: usize = 3;
@@ -389,6 +477,12 @@ pub(crate) mod ledger_words {
     pub(crate) const REGION_KINDS: usize = 7;
     pub(crate) const REGION_N: usize = REGIONS + 4 * REGION_KINDS;
     pub(crate) const REGION_NS: usize = REGION_N + 1;
+    /// With [`TASK`] macOS malloc's own counts are in the place of the walk's
+    /// kind for malloc: bytes in use, bytes it keeps from the system, and the
+    /// nanoseconds asking took.
+    pub(crate) const MALLOC_USED: usize = REGIONS + 4 * 3;
+    pub(crate) const MALLOC_KEPT: usize = MALLOC_USED + 3;
+    pub(crate) const MALLOC_NS: usize = REGION_NS;
     pub(crate) const WORDS: usize = REGION_NS + 1;
 }
 
@@ -593,7 +687,8 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
-    /// 1: a layer in PQ (`crate::hdr`: the title was told HDR is on).
+    /// A layer in PQ, up to this many nits: the peak the title was told
+    /// (`crate::hdr`). 0: SDR.
     pub(crate) hdr: u64,
     pub(crate) err: [u8; 128],
 }
@@ -738,6 +833,9 @@ pub(crate) struct SubmitArgs {
     /// queued for the thread that makes it; 0: not known.
     pub(crate) prepared_ago: u64,
     pub(crate) queued_ago: u64,
+    /// mac (`VICTORY_HOLE_LISTS=1`; ABI 48, the pair of halves ABI 49):
+    /// `hole_lists::Sent::words`, all 0 without it.
+    pub(crate) hole: [u64; super::hole_lists::WORDS],
 }
 
 #[repr(C)]
@@ -933,6 +1031,14 @@ impl Bridge {
         let mut a = CoreWaitArgs { how, ..CoreWaitArgs::default() };
         // SAFETY: the entry's struct, which it fills.
         unsafe { self.call(Call::CoreWait, &mut a) };
+        a
+    }
+
+    /// [`ThreadLevel`] of `port` with `how`.
+    pub(crate) fn thread_level(&self, port: u64, how: u64) -> ThreadLevel {
+        let mut a = ThreadLevel { port, how, ..ThreadLevel::default() };
+        // SAFETY: the entry's struct, which it fills.
+        unsafe { self.call(Call::ThreadLevel, &mut a) };
         a
     }
 

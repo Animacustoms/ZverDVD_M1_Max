@@ -396,6 +396,25 @@ struct Voice {
 /// ([`Xma::advance_read`]); since the last [`xma_line`].
 static XMA_TAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// mac (`VICTORY_METAL_AB=read`, log only): [`XMA_TAKES`] by the half of the
+/// frames each fell in; since the last [`xma_takes_by_half`].
+static XMA_TAKES_BY_HALF: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// The title's takes of XMA output and those that found the decoder behind,
+/// in half A and in half B, since the last call.
+pub(crate) fn xma_takes_by_half() -> [[u64; 2]; 2] {
+    std::array::from_fn(|half| std::array::from_fn(|i| XMA_TAKES_BY_HALF[half][i].swap(0, Ordering::Relaxed)))
+}
+
+/// A take of the title's, `behind` if it found the decoder behind: counted.
+fn count_take(behind: bool) {
+    let by_half = crate::modules::priority::read_halves().then(|| &XMA_TAKES_BY_HALF[usize::from(victory_gpu::ab_half_b())]);
+    for takes in [Some(&XMA_TAKES), by_half].into_iter().flatten() {
+        takes[0].fetch_add(1, Ordering::Relaxed);
+        takes[1].fetch_add(u64::from(behind), Ordering::Relaxed);
+    }
+}
+
 /// mac (log only), since the last [`xma_line`]: audio frames decoded, those
 /// of them of a voice that loops, the decoder's passes over the voices and
 /// their time (ns), and the wakes it was sent ([`wake_decoder`]).
@@ -632,10 +651,7 @@ impl Xma {
         }
         if let Some(voice) = &mut *slot {
             if blocks > 0 {
-                XMA_TAKES[0].fetch_add(1, Ordering::Relaxed);
-                if had_room && !voice.ended && read == context.field(0, 27, 5) % size {
-                    XMA_TAKES[1].fetch_add(1, Ordering::Relaxed);
-                }
+                count_take(had_room && !voice.ended && read == context.field(0, 27, 5) % size);
             }
             let t = &mut voice.trace;
             t.taken += blocks as usize;

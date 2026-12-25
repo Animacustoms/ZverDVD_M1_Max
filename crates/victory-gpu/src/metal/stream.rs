@@ -374,6 +374,10 @@ impl Stream {
     pub(crate) const RUN_STEPS_SHIFT: u32 = 34;
     /// Those of them whose series reaches the list's start, six bits.
     pub(crate) const RUN_START_SHIFT: u32 = 40;
+    /// The rules of `super::barrier_journal` that let it go, ten bits,
+    /// written at the submission.
+    pub(crate) const RUN_RULES_SHIFT: u32 = 46;
+    pub(crate) const RUN_RULES: usize = 10;
 
     pub(crate) const BARRIER_CLASS_SHIFT: u32 = 40;
     pub(crate) const BARRIER_CLASS_BITS: u64 = 7 << Self::BARRIER_CLASS_SHIFT;
@@ -381,6 +385,7 @@ impl Stream {
     /// A barrier for one to eight Metal resources alone (`handles`), with
     /// hints; for none or more, [`Stream::barrier_scoped`]. It never joins
     /// a barrier before or after it.
+    #[cfg(test)]
     pub(crate) fn barrier_resources(&mut self, hints: u64, handles: &[Handle]) {
         if handles.is_empty() || handles.len() > 8 {
             return self.barrier_scoped(hints);
@@ -1138,8 +1143,9 @@ mod tests {
     /// stream is the same but for them, and without them it is what it was.
     #[test]
     fn a_dispatchs_run_bits_change_nothing_but_its_own_word() {
-        let all = Stream::RUN_TOLD_BIT | Stream::RUN_AFTER_CLEARS_BIT | 0x3f << Stream::RUN_STEPS_SHIFT | 0x3f << Stream::RUN_START_SHIFT;
-        assert_eq!(all.count_ones(), 14, "the bits are apart");
+        let rules = ((1 << Stream::RUN_RULES) - 1) << Stream::RUN_RULES_SHIFT;
+        let all = Stream::RUN_TOLD_BIT | Stream::RUN_AFTER_CLEARS_BIT | 0x3f << Stream::RUN_STEPS_SHIFT | 0x3f << Stream::RUN_START_SHIFT | rules;
+        assert_eq!(all.count_ones(), 24, "the bits are apart");
         assert_eq!(all & 0xffff_ffff, 0, "and above the kind and the length");
         let record = |bits: [u64; 2]| {
             let mut s = Stream::default();

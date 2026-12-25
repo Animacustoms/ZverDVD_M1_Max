@@ -26,6 +26,11 @@
 //! file to the helper anew just before they are posted; none may be lost.
 //! `VICTORY_UNPACK_LEAVE=1`: this process exits without ending the helper,
 //! which must end by itself.
+//! `VICTORY_UNPACK_WAKE=each`: a caller with nothing else to do is woken for
+//! every job ended, as with `VICTORY_DSTORAGE_UNPACK_WAKE=each` in the game;
+//! without it, for its oldest or half of those it has out. The last line of
+//! the table's says how long a job waited for the helper, was with it, and
+//! lay ended until its caller saw it.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -33,7 +38,7 @@ fn main() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use victory_formats::zlib::{self, Inflater, Options};
-    use victory_unpack::batch::{Client, Job, Taken};
+    use victory_unpack::batch::{Client, Clocks, Job, Moments, Taken};
     use victory_unpack::{KIND_ZLIB, streams};
 
     /// A stream's size and its delay, ms.
@@ -63,6 +68,12 @@ fn main() {
     let fresh = AtomicUsize::new(count("VICTORY_UNPACK_FRESH", 0).min(150));
     // What the spinning threads got done (turns of their loop, all of them together).
     let spun = AtomicUsize::new(0);
+    let each = std::env::var("VICTORY_UNPACK_WAKE").is_ok_and(|v| v.trim() == "each");
+    println!("a caller is woken for {}", if each { "every job ended" } else { "its oldest job or half of them" });
+    // The jobs' moments, ours counted from here.
+    let began = Instant::now();
+    let nanos = |at: Instant| at.saturating_duration_since(began).as_nanos() as u64;
+    let times: std::sync::Mutex<(Clocks, Vec<Moments>)> = std::sync::Mutex::default();
 
     // What a stream came to (`got` bytes in `out`) against unpacking it here.
     let check = |stream: &streams::Stream, got: Option<usize>, out: &[u8], expect: &mut Option<&mut [u8]>| {
@@ -130,6 +141,13 @@ fn main() {
                         continue;
                     }
                     Taken::Done(bytes) => {
+                        let seen = Instant::now();
+                        if let Some([taken, ended]) = client.times(&job) {
+                            let moments = Moments { posted: nanos(came), taken, ended, seen: nanos(seen) };
+                            let mut times = times.lock().expect("the times");
+                            times.0.add(&moments);
+                            times.1.push(moments);
+                        }
                         out[..bytes.len()].copy_from_slice(bytes);
                         Some(bytes.len())
                     }
@@ -151,7 +169,7 @@ fn main() {
                 && let Some((oldest, _, _)) = flying.front()
             {
                 // (Here a helper that keeps a stream that long is taken for dead.)
-                if !client.wait(wait, oldest, flying.len()) {
+                if !client.wait(wait, oldest, if each { 1 } else { flying.len() }) {
                     client.kill();
                 }
             }
@@ -231,6 +249,8 @@ fn main() {
             let mut neighbours = [(0usize, 0f64); 2];
             let (mut delays_here, mut delays_there) = (Delays::new(), Delays::new());
             let (wakes, ourselves) = (client.wakes(), by_ourselves.load(Ordering::Relaxed));
+            // (Of the rounds alone: the pass that compares the bytes is behind.)
+            times.lock().expect("the times").1.clear();
             for _ in 0..rounds {
                 let before = spun.load(Ordering::Relaxed);
                 let started = Instant::now();
@@ -289,6 +309,23 @@ fn main() {
                 for (what, least) in [("256 KiB and more", 256 << 10), ("1 MiB and more", 1 << 20)] {
                     let (h, t) = (of(&delays_here, least), of(&delays_there, least));
                     println!("  delay of streams of {what}, ms, 50/95: here {:.2}/{:.2}, the helper {:.2}/{:.2}", h.0, h.1, t.0, t.1);
+                }
+                let times = times.lock().expect("the times");
+                if let Some((apart, off)) = times.0.apart() {
+                    let parts: [String; 3] = std::array::from_fn(|k| {
+                        let mut part: Vec<u64> = times.1.iter().map(|m| m.parts(apart)[k]).collect();
+                        part.sort_unstable();
+                        let at = |hundredth: usize| part.get(part.len() * hundredth / 100).map_or(0.0, |&ns| ns as f64 / 1e6);
+                        format!("{:.2}/{:.2}", at(50), at(95))
+                    });
+                    println!(
+                        "  a job's parts, ms, 50/95, of {} jobs: posted to taken {}, with the helper {}, ended to seen {}; the two clocks matched to {:.3} ms",
+                        times.1.len(),
+                        parts[0],
+                        parts[1],
+                        parts[2],
+                        off as f64 / 1e6
+                    );
                 }
             }
         }

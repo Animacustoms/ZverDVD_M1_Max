@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
+use super::memory_count::{Arrays, Counted};
 use super::upload_stats::C as Stat;
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
@@ -418,6 +419,7 @@ pub(crate) fn evict_unused(frame: u64) {
     if std::env::var_os("VICTORY_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
     }
+    super::memory_count::textures_in_the_map(all_n);
     say_held(frame, all_n, target_n, target_b, live_b, unused_b, cands.len());
     if (unused_b > unused_high || live_b + unused_b > total_high) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
@@ -1660,6 +1662,19 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of_keyed(memory as usize, &desc, key?)
 }
 
+/// mac (`VICTORY_FRAME_SEAM`, log only): the Metal texture title texture
+/// `resource` has now, if it has one: none is made, and it is not marked as
+/// used or written ([`texture`] does all three).
+pub(crate) fn known(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc, key) = crate::resource::texture_memory_keyed(resource)?;
+    let class = match pixel(&desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let map = texture_shard(memory as usize).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&(key?, class)).cloned()
+}
+
 /// The memory, description and key of title texture `resource`, the key as
 /// the resource keeps it (`crate::resource::texture_memory_keyed`); timed
 /// every 64th time, as the key's making was, for the heap sync split's line
@@ -1947,6 +1962,12 @@ impl MetalTexture {
         self.pool.is_some()
     }
 
+    /// mac (`VICTORY_METAL_R8_ATOMICS`): whether it is the title's R8Uint
+    /// texture kept as R32Uint (`super::wide_r8`; none without the switch).
+    pub(crate) fn wide_r8(&self) -> bool {
+        super::wide_r8::is(self.format, self.console_format)
+    }
+
     /// mac (`VICTORY_METAL_FENCE_DEPS=check`, log only): the title memory
     /// it is laid out in, start and end (to the farthest subresource's
     /// end); none without a layout.
@@ -2150,7 +2171,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         Some(l) => (memory, l.size as usize),
         None => (memory, 0),
     };
-    let args = TextureArgs {
+    let mut args = TextureArgs {
         kind,
         format,
         width: (desc.width >> drop).max(1),
@@ -2182,10 +2203,20 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
             None
         }
     });
+    // mac (`VICTORY_METAL_R8_ATOMICS`, off unless set; `super::wide_r8`): an
+    // R8Uint texture programs write is R32Uint, outside the pool only.
+    let mut format = format;
+    if placed.is_none() && card.is_none() && super::wide_r8::wanted(desc) {
+        format = mtl::R32_UINT;
+        args.format = format;
+    }
     let (made, pool) = match placed {
         Some((made, pool)) => (made, Some(pool)),
         None => (m.texture(args)?, None),
     };
+    if super::wide_r8::is(format, desc.format) {
+        super::wide_r8::made(desc);
+    }
     super::ledger::texture_kind(
         made.handle,
         if card.is_some() {
@@ -2528,9 +2559,33 @@ impl Staging {
     }
 }
 
+/// The threads' [`TILED`] together, for `VICTORY_MEMORY_COUNT`'s line.
+static TILED_HELD: Arrays = Arrays::new();
+
+/// (bytes of the threads' [`TILED`], those threads, the longest texture asked for.)
+pub(super) fn tiled_memory() -> (usize, usize, usize) {
+    TILED_HELD.now()
+}
+
+/// This thread's [`TILED`], taken for a texture; [`tiled_back`] gives it back.
+fn tiled_taken() -> Vec<u8> {
+    TILED.with(|buf| std::mem::take(&mut buf.borrow_mut().array))
+}
+
+/// `tiled` is given back; the thread keeps the larger of it and what it has.
+fn tiled_back(tiled: Vec<u8>) {
+    TILED.with(|buf| {
+        let mut slot = buf.borrow_mut();
+        if tiled.capacity() > slot.array.capacity() {
+            slot.array = tiled;
+        }
+        slot.count();
+    });
+}
+
 thread_local! {
     /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
-    static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TILED: RefCell<Counted<u8>> = const { RefCell::new(Counted::new(&TILED_HELD)) };
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): one page,
     /// for a written page's copy through the kernel when it is hashed again,
     /// so that a look that finds nothing changed does not grow [`TILED`] to
@@ -2868,11 +2923,13 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// write watch does not track.
 fn sampled_sum(at: usize, len: usize) -> u64 {
     TILED.with(|buf| {
-        let mut bytes = buf.borrow_mut();
-        if bytes.len() < len {
-            bytes.resize(len, 0);
+        let mut buf = buf.borrow_mut();
+        TILED_HELD.asked(len);
+        if buf.array.len() < len {
+            buf.array.resize(len, 0);
+            buf.count();
         }
-        let slice = &mut bytes[..len];
+        let slice = &mut buf.array[..len];
         if !crate::host::read_into(at as *const u8, slice) {
             return 1;
         }
@@ -3060,6 +3117,8 @@ impl MetalTexture {
             return n.view(title_key);
         }
         let (format, kind, level, levels, slice, slices, swizzle) = key;
+        // mac (`VICTORY_METAL_R8_ATOMICS`): the format its views have.
+        let format = if self.wide_r8() { super::wide_r8::view_format(format)? } else { format };
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) {
             return None;
@@ -3507,8 +3566,9 @@ impl MetalTexture {
             let p = first_page + pi;
             ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory)
         };
-        let mut tiled_vec = TILED.with(|buf| buf.take());
+        let mut tiled_vec = tiled_taken();
         let ensure_tiled = |v: &mut Vec<u8>| {
+            TILED_HELD.asked(len);
             if v.len() < len {
                 v.resize(len, 0);
             }
@@ -3535,12 +3595,7 @@ impl MetalTexture {
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
-                TILED.with(|buf| {
-                    let mut slot = buf.borrow_mut();
-                    if tiled_vec.capacity() > slot.capacity() {
-                        *slot = tiled_vec;
-                    }
-                });
+                tiled_back(tiled_vec);
                 return;
             }
             let min_mip = {
@@ -3693,12 +3748,7 @@ impl MetalTexture {
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
-                TILED.with(|buf| {
-                    let mut slot = buf.borrow_mut();
-                    if tiled_vec.capacity() > slot.capacity() {
-                        *slot = tiled_vec;
-                    }
-                });
+                tiled_back(tiled_vec);
                 return;
             }
             for sub in 0..sub_count {
@@ -3718,12 +3768,7 @@ impl MetalTexture {
             self.tried.store(true, Ordering::Relaxed);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
-            TILED.with(|buf| {
-                let mut slot = buf.borrow_mut();
-                if tiled_vec.capacity() > slot.capacity() {
-                    *slot = tiled_vec;
-                }
-            });
+            tiled_back(tiled_vec);
             return;
         }
         ensure_tiled(&mut tiled_vec);
@@ -3978,12 +4023,7 @@ impl MetalTexture {
             }
             let _ = uploaded_any;
         }
-        TILED.with(|buf| {
-            let mut slot = buf.borrow_mut();
-            if tiled_vec.capacity() > slot.capacity() {
-                *slot = tiled_vec;
-            }
-        });
+        tiled_back(tiled_vec);
         if !self.tried.swap(true, Ordering::Relaxed) {
             for (count, n) in FIRST_UPLOADS.iter().zip([1, self.est_bytes, self.full_bytes]) {
                 count.fetch_add(n, Ordering::Relaxed);

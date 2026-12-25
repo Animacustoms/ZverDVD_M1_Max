@@ -16,6 +16,9 @@ pub(crate) mod ahead;
 pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod metal;
+// mac: told slots made between the submissions (`VICTORY_HEAP_SYNC_AHEAD=1`).
+#[cfg(windows)]
+mod metal_ahead;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
@@ -28,6 +31,8 @@ pub(crate) mod reports;
 pub(crate) mod slots;
 // mac: views named whole in their records (`VICTORY_VIEW_INLINE`).
 mod inline;
+// mac: one table by number for every thread (`VICTORY_SHAPES_SHARED`).
+mod shared;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -572,6 +577,36 @@ pub(crate) fn sampler_bias_turned() {
     }
 }
 
+/// The slots of the runs `reported` (first, number) that lie in mapped memory, as ranges `[first, last)`, and
+/// their number: the heap of `count` slots, `step` bytes each, is at `start`.
+#[cfg(windows)]
+fn mapped_ranges(reported: Vec<(u32, u32)>, start: u64, step: u64, count: u32) -> (Vec<(u32, u32)>, u64) {
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
+    let mut reg_end = 0u64;
+    let mut reg_ok = false;
+    let mut slots_n = 0u64;
+    for (first, n) in reported {
+        let end = (first + n).min(count);
+        let mut cur = first;
+        while cur < end {
+            let at = start + u64::from(cur) * step;
+            if at >= reg_end {
+                let (rend, ok) = crate::host::source_region(at as usize);
+                reg_end = rend as u64;
+                reg_ok = ok;
+            }
+            let seg_end = ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
+            let next = seg_end.max(cur + 1).min(end);
+            if reg_ok && seg_end > cur {
+                ranges.push((cur, seg_end));
+                slots_n += u64::from(seg_end - cur);
+            }
+            cur = next;
+        }
+    }
+    (ranges, slots_n)
+}
+
 #[cfg(windows)]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
@@ -585,6 +620,9 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     let cover_begun = crate::mirror_cover::sync_begins();
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // mac (`VICTORY_HEAP_SYNC_AHEAD=1`; `None` without it): held to the end, so that no slot whose mark the thread
+    // ahead took is still to be written when this sync is done.
+    let _ahead = if crate::metal::on() { metal_ahead::call() } else { None };
     for &(start, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -602,30 +640,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     stats::add(Stat::Takings, 1);
                     if !reported.is_empty() {
                         let ranging = std::time::Instant::now();
-                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        for (first, n) in reported {
-                            let end = (first + n).min(heap.desc.count);
-                            let mut cur = first;
-                            while cur < end {
-                                let at = start + u64::from(cur) * step;
-                                if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
-                                    reg_end = rend as u64;
-                                    reg_ok = ok;
-                                }
-                                let seg_end =
-                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
-                                let next = seg_end.max(cur + 1).min(end);
-                                if reg_ok && seg_end > cur {
-                                    ranges.push((cur, seg_end));
-                                    slots_n += u64::from(seg_end - cur);
-                                }
-                                cur = next;
-                            }
-                        }
+                        let (ranges, slots_n) = mapped_ranges(reported, start, step, heap.desc.count);
                         stats::since(Stat::RangesNs, ranging);
                         stats::add(Stat::Told, slots_n);
                         let syncing = std::time::Instant::now();
@@ -1521,6 +1536,10 @@ pub(crate) fn log_views(frames: f64) {
     );
 }
 
+/// mac (`VICTORY_MEMORY_COUNT`): the memory of the placed views' shapes.
+#[cfg(windows)]
+pub(crate) use inline::memory as shape_memory;
+
 impl View {
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
@@ -1740,6 +1759,18 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     // the references taken on the others may be their last.
     let pin = ViewPin { view, held };
     all.then_some(pin)
+}
+
+/// mac (`VICTORY_SLOT_NULLS`): the view of entry `i` if `generation` is still
+/// its own: `Some(Some(view))` if it is a shader or unordered view that names
+/// no resource object, `Some(None)` if it is another, `None` if it is stale.
+/// Nothing is pinned: a view with no resource is there for the run.
+#[cfg(windows)]
+fn empty_entry(i: u32, generation: u32) -> Option<Option<View>> {
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation)
+        .then(|| (matches!(view, View::Shader(..) | View::Unordered(..)) && view.resources() == [0; 2]).then(|| view.clone()))
 }
 
 /// Resolves a batch of `(index, generation)` records under at most one shared

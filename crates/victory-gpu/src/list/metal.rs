@@ -39,6 +39,8 @@ use crate::queue::Written;
 use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
 
+pub(crate) mod plan;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -190,9 +192,33 @@ pub(crate) struct Segment {
     pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
     /// mac (`VICTORY_WIRE_OVERLAY`): it ends with an upscale; the wires kept so far are drawn over its output.
     pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
+    /// mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; empty without it): what it recorded, for
+    /// `crate::metal::barrier_journal`, and the `ExecuteCommandLists` and queue that submit it.
+    pub(crate) journal: Vec<crate::metal::barrier_journal::Event>,
+    pub(crate) call: std::sync::atomic::AtomicU64,
+    pub(crate) queue: std::sync::atomic::AtomicUsize,
+    /// mac (`VICTORY_HOLE_LISTS=1`, log only; empty without it): how its
+    /// list was written (with the list's last segment), and the call that
+    /// submitted it last.
+    written: Option<crate::metal::hole_lists::Written>,
+    sent_by: std::sync::Mutex<Option<Arc<crate::metal::hole_lists::Call>>>,
 }
 
 impl Segment {
+    /// `VICTORY_HOLE_LISTS=1`: [`Segment::written`]'s field.
+    pub(crate) fn written(&self) -> Option<crate::metal::hole_lists::Written> {
+        self.written
+    }
+
+    /// `VICTORY_HOLE_LISTS=1`: the call that submitted it last.
+    pub(crate) fn sent_by(&self) -> Option<Arc<crate::metal::hole_lists::Call>> {
+        self.sent_by.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn send_by(&self, call: &Arc<crate::metal::hole_lists::Call>) {
+        *self.sent_by.lock().unwrap_or_else(|e| e.into_inner()) = Some(call.clone());
+    }
+
     /// Expands any recorded rectangle-list input-layout vertex buffers and fills
     /// any unwrapped buffer-to-texture staging uploads from live title memory
     /// before submission.
@@ -314,6 +340,24 @@ fn share(a: (usize, usize), b: (usize, usize)) -> bool {
 }
 
 impl PendingClear {
+    /// mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only): its target and value.
+    fn census(&self) -> crate::metal::clear_census::Target {
+        crate::metal::clear_census::Target {
+            depth: self.depth,
+            format: self.tex.format,
+            view: self.view_format,
+            size: self.size,
+            samples: self.tex.samples,
+            usage: self.tex.usage,
+            lazy: crate::metal::texture::would_promote(&self.tex),
+            pooled: self.tex.in_pool(),
+            level: self.a.level,
+            slices: (self.a.slice, self.slice_count),
+            color: self.color,
+            deep: (self.dval, self.sval, self.flags),
+        }
+    }
+
     /// Whether it clears any of these `slices` slices of `t` from `slice`.
     fn meets(&self, t: &Arc<MetalTexture>, level: u16, slice: u16, slices: u32) -> bool {
         let (from, own) = (u32::from(slice), u32::from(self.a.slice));
@@ -404,11 +448,18 @@ pub(crate) struct Recording {
     fence_causes: crate::metal::fence_causes::Causes,
     /// mac (`VICTORY_LIGHT_SETS`, log only): the chain of the light's dispatches under way.
     light: super::light_sets::Chain,
+    /// mac (`VICTORY_CHAIN_PLACES`, log only): the list's dispatches, place by place, in a frame that is read.
+    chain_places: super::chain_places::Places,
     /// mac (`VICTORY_ARGS_LEAN`): a call's constants and its root views' places, kept between calls
     /// (taken for the call and given back); and a draw's heap handles while the heaps bound are the same.
     lean_values: Vec<u32>,
     lean_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     lean_heaps: Option<(Handle, Handle)>,
+    /// mac (`VICTORY_ARGS_PLAN`, [`plan`]): how this list makes its arguments, taken at its start; the
+    /// calls it made by the plan; and the slots of the view heap and of the sampler heap a call found changed.
+    plan_now: plan::Now,
+    planned: u32,
+    plan_changed: [Vec<(u32, u64)>; 2],
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -435,6 +486,9 @@ pub(crate) struct Recording {
     /// mac (`VICTORY_METAL_CORE_WAIT=1`): the thread's processor time (ns)
     /// at the Reset, for its processor time inside the list at its Close.
     reset_cpu: Option<u64>,
+    /// mac (`VICTORY_HOLE_LISTS=1`): the list's Reset, by the clock and in
+    /// its thread's processor time.
+    began: Option<crate::metal::hole_lists::Began>,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -581,7 +635,7 @@ impl Recording {
     /// A new or reset list's recording: `Default`, but for the blend factor
     /// with `VICTORY_METAL_BLEND_ONES=1`.
     fn new_list() -> Recording {
-        Recording { blend: first_blend(blend_ones()), ..Recording::default() }
+        Recording { blend: first_blend(blend_ones()), plan_now: plan::now(), ..Recording::default() }
     }
 }
 
@@ -641,6 +695,24 @@ pub(crate) fn light_log(this: This) -> Option<super::light_sets::Log> {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     r.as_mut().and_then(|r| r.light.take_log())
+}
+
+/// mac (`VICTORY_FRAME_SEAM`, log only): what the list holds for the seam of
+/// two frames, for the submission.
+pub(crate) fn seam_log(this: This) -> Option<super::frame_seam::Log> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|r| r.light.seam.log())
+}
+
+/// mac (`VICTORY_CHAIN_PLACES`, log only): the list's dispatches as they were
+/// read, for the submission.
+pub(crate) fn places_log(this: This) -> Option<Arc<super::chain_places::Log>> {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|r| r.chain_places.log())
 }
 
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
@@ -735,6 +807,8 @@ impl Recording {
             }
         }
         let bytes: Vec<u8> = asked.constants.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // mac (`VICTORY_FRAME_SEAM`, log only; one load without it): the frame's end begins here.
+        self.light.seam.upscaled(&[asked.color, asked.depth, asked.motion, asked.exposure].map(|t| t as usize as u64), asked.output as usize as u64);
         self.current.stream.upscale(handles, &bytes);
         // mac (`VICTORY_WIRE_OVERLAY`): the wires kept so far are drawn over the output right after this
         // upscale, in submission order (`metal::queue`), so before any pass recorded after it in this
@@ -858,6 +932,8 @@ impl Recording {
         touched: &[This],
         syncs: Vec<(Arc<MetalTexture>, bool)>,
     ) {
+        // mac (`VICTORY_CHAIN_PLACES`, log only): whose the next barrier is.
+        self.chain_places.title_barrier();
         for c in &mut self.pending_clears {
             c.barrier = true;
         }
@@ -923,6 +999,8 @@ impl Recording {
     fn clear_target(&mut self, record: &RtvRecord, colour: [f32; 4], rects: &[super::Rect]) {
         self.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(record, false) {
+            // mac (`VICTORY_METAL_R8_ATOMICS`): what the title's 8 bits would hold.
+            let colour = if t.wide_r8() { crate::metal::wide_r8::clear_colour(colour) } else { colour };
             self.fence_clear(record.resource);
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
@@ -1239,7 +1317,10 @@ impl Recording {
                             };
                             let slot = resolved.and_then(|(handle, start, end, step, twin)| {
                                 let at = handle + u64::from(u.table_offset_dwords) * 4;
-                                (at >= start && at < end && step != 0).then(|| twin.slot_resource(((at - start) / step) as u32))
+                                // (By its record where the slot is not made from it yet: put off, `crate::put_off`.)
+                                // SAFETY: a mapped descriptor slot in title memory, as `arguments_into` takes it.
+                                (at >= start && at < end && step != 0)
+                                    .then(|| twin.slot_now(((at - start) / step) as u32, Some(unsafe { (at as *const [u32; 3]).read_unaligned() })).resource)
                             });
                             match slot {
                                 Some(SlotResource::Null) => {}
@@ -1337,6 +1418,9 @@ impl Recording {
         }
         let (n, mut passes) = (clears.len() as u64, 0u64);
         let (half, past) = (self.half(), clears.iter().filter(|c| c.past_pass).count() as u64);
+        // mac (`VICTORY_METAL_CLEAR_CENSUS=1`, log only; one load without it): their targets.
+        let census: Vec<crate::metal::clear_census::Target> =
+            if crate::metal::clear_census::on() { clears.iter().map(PendingClear::census).collect() } else { Vec::new() };
         // One open pass per size and sample count: clears of different
         // subresources do not depend on each other's order.
         let mut groups: Vec<Group> = Vec::new();
@@ -1375,6 +1459,7 @@ impl Recording {
             passes += close(&mut self.current.stream, g);
         }
         crate::metal::clear_stats::flushed(why, n, passes, half, past);
+        crate::metal::clear_census::flushed(why, &census, passes);
         // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only): the next dispatch comes after a pass of ours, not the title's.
         if passes != 0 && crate::metal::fence_causes::on() {
             self.fence_causes.clears_recorded();
@@ -1387,18 +1472,30 @@ impl Recording {
     /// the title's may come between the two.
     fn fence_clear(&mut self, resource: This) {
         if crate::metal::fence_causes::on() {
-            self.fence_causes.clear((resource as usize, fence_place(resource as usize)));
+            let target = (resource as usize, fence_place(resource as usize));
+            self.fence_causes.clear(target);
+            self.current.journal.push(crate::metal::barrier_journal::Event::Drawn(vec![target]));
         }
     }
 
     /// `VICTORY_METAL_FENCE_DEPS=causes` (log only; one load without it):
     /// the title's dispatch recorded next says in its word what stands
     /// between it and the passes before it.
-    fn fence_dispatch(&mut self) {
+    fn fence_dispatch(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         if crate::metal::fence_causes::on() {
             let bits = self.fence_causes.dispatch();
             self.current.stream.run_bits(bits);
+            self.current.journal.push(crate::metal::barrier_journal::Event::Dispatch { writes: fence_writes_buffers(p) });
         }
+    }
+
+    /// `VICTORY_METAL_FENCE_DEPS=causes` (log only, called with it alone):
+    /// a barrier call's records, each with where its resource is, for
+    /// `crate::metal::barrier_journal`.
+    fn journal_barrier(&mut self, records: impl Iterator<Item = crate::barrier_classes::Raw>) {
+        let records = records.map(|r| (r, if r.resource == 0 { Default::default() } else { fence_place(r.resource) })).collect::<Vec<_>>();
+        crate::metal::barrier_journal::colours_named(&records);
+        self.current.journal.push(crate::metal::barrier_journal::Event::Barrier(records));
     }
 
     /// One clear in passes of its own (a layered target's, or a 3D
@@ -1667,8 +1764,36 @@ impl Recording {
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
     ) -> bool {
+        // mac (`VICTORY_ATOMIC_TEXTURES`, log only; one load without it): the textures the program does atomic
+        // operations in, whichever way its arguments are made.
+        if super::atomic_textures::sampled()
+            && let Some((hash, uses)) = super::atomic_textures::uses_of(p.stages[stage].0.hash.as_str())
+        {
+            let found = self.atomic_textures(p, stage, compute, uses);
+            super::atomic_textures::seen(hash, found);
+        }
+        // mac (`VICTORY_ARGS_PLAN`, [`plan`]): the list's way, taken at its start.
+        if self.plan_now == plan::Now::Plan
+            && let Some(ok) = self.arguments_by_plan(p, stage, compute, out, arg_fixes, true)
+        {
+            self.planned += 1;
+            // (Tests compare each call with the usual way's.)
+            #[cfg(test)]
+            {
+                let noted = self.pending_twin_uses.len();
+                let (mut usual, mut usual_fixes) = (Vec::new(), ArgFixes::new());
+                let usual_ok = self.arguments_into_as(p, stage, compute, &mut usual, &mut usual_fixes, crate::args_lean::level() > 0);
+                self.pending_twin_uses.truncate(noted);
+                self.check_plan(p, stage, compute, (usual_ok, &usual, &usual_fixes));
+                assert_eq!((ok, &out[..]), (usual_ok, &usual[..]), "VICTORY_ARGS_PLAN: a call's arguments differ");
+            }
+            return ok;
+        }
         let lean = crate::args_lean::level() > 0;
         let ok = self.arguments_into_as(p, stage, compute, out, arg_fixes, lean);
+        if self.plan_now == plan::Now::Check {
+            self.check_plan(p, stage, compute, (ok, out, arg_fixes));
+        }
         // Tests run with `VICTORY_ARGS_LEAN` set make every call's arguments the plain way too and compare:
         // the bytes and the fixes are the same (the slots the first making made are made; the uses it
         // noted are noted once).
@@ -1681,6 +1806,45 @@ impl Recording {
             assert_eq!((ok, &*out, format!("{arg_fixes:?}")), (plain_ok, &plain, format!("{plain_fixes:?}")), "VICTORY_ARGS_LEAN: a call's arguments differ");
         }
         ok
+    }
+
+    /// mac (`VICTORY_ATOMIC_TEXTURES`, log only): what the slots of `uses`
+    /// name for stage `stage` of `p` now, by the title's descriptor records
+    /// (nothing is made), with the title memory each texture lies at; or why
+    /// one was not worked out.
+    #[allow(clippy::type_complexity)]
+    fn atomic_textures(
+        &mut self,
+        p: &crate::pipeline::metal::MetalPipeline,
+        stage: usize,
+        compute: bool,
+        uses: &[super::atomic_textures::Use],
+    ) -> Vec<(&'static str, Result<(super::atomic_textures::Texture, usize), &'static str>)> {
+        let Some(translated) = p.stages[stage].0.translated() else { return Vec::new() };
+        let mut one = |u: &super::atomic_textures::Use| {
+            let data = translated.host.user_data.iter().find(|d| d.index == u.word).ok_or("its user data word is not the program's")?;
+            if data.root == RootType::Descriptor {
+                return Err("its user data word is a root view's");
+            }
+            let base = self.user_value(compute, data.slot, data.root, data.dword).ok_or("its user data word is not set")?;
+            // (As the program works it out, clamped as it clamps it.)
+            let index = (base.wrapping_add(u.offset) >> 5).min(victory_shader::emit::HEAP_VIEWS - 1);
+            let (start, end, step, _) = self.heap_spans[0].ok_or("no view heap is bound")?;
+            let at = start + u64::from(index) * step;
+            if at >= end {
+                return Err("past the heap");
+            }
+            let mut words = [[0u8; 4]; 3];
+            if !crate::host::read_into(at as *const u8, words.as_flattened_mut()) {
+                return Err("its record is not readable");
+            }
+            let (unordered, texture, memory) = crate::descriptor::metal::texture_viewed(words.map(u32::from_le_bytes))?;
+            if !unordered && u.op != super::atomic_textures::READ {
+                return Err("not an unordered view");
+            }
+            Ok((texture, memory))
+        };
+        uses.iter().map(|u| (u.op, one(u))).collect()
     }
 
     /// [`Recording::arguments_into`], the plain way or `lean` (`VICTORY_ARGS_LEAN`, `crate::args_lean`).
@@ -1705,6 +1869,15 @@ impl Recording {
         // mac (`VICTORY_LIGHT_SETS`, log only; one load without it): a dispatch of a chain of the light, read.
         let mut light =
             if super::light_sets::on() { self.light.dispatch(compute, shader.hash.as_str(), &mut self.current.stream) } else { None };
+        // mac (`VICTORY_CHAIN_PLACES`, log only; one load without it): read by the same hand, for that one too or alone.
+        let (for_light, for_places) = (light.is_some(), self.chain_places.wants(compute, shader.hash.as_str()));
+        // mac (`VICTORY_FRAME_SEAM`, log only; one load without it): and for the seam of two frames.
+        let for_seam = self.light.seam.wants(compute);
+        // (Where the textures of its slots are, looked up now: at the submission their resources may be gone.)
+        let mut seam_places = Vec::new();
+        if (for_places || for_seam) && light.is_none() {
+            light = Some(super::light_sets::Dispatch::of(shader.hash.as_str()));
+        }
         // mac (`VICTORY_ARGS_STATS=1`, log only; one load without it): this call counted and, every 64th, timed by part.
         let mut probe = super::arg_stats::begin(
             compute,
@@ -1949,6 +2122,9 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
+        // mac (log only: a dispatch read by one of the instruments above): its tables' slots, for reading once
+        // those that changed are made: whose heap, which, its record, opened for writing, changed.
+        let mut table_slots: Vec<(&'static crate::descriptor::metal::MetalHeap, u32, u64, bool, bool)> = Vec::new();
         // mac (`VICTORY_ARGS_LEAN`): the program's tables picked out once, not at every call.
         let (mut picked, mut all);
         let tables: &mut dyn Iterator<Item = &victory_shader::UsedResource> = if lean {
@@ -1981,11 +2157,10 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if let Some(d) = &mut light {
-                        use super::light_sets::Access;
-                        d.slot(twin.slot_resource(index), if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read });
-                    }
                     let dirty = twin.needs_mirror(index, at);
+                    if light.is_some() {
+                        table_slots.push((twin, index, at, matches!(u.kind, victory_shader::ResourceType::Uav), dirty));
+                    }
                     if let Some(probe) = &mut probe {
                         probe.checked(dirty);
                     }
@@ -2040,8 +2215,19 @@ impl Recording {
             probe.part(super::arg_stats::TABLES, tables_started);
         }
         if let Some(mut d) = light {
+            for (twin, index, at, unordered, changed) in table_slots {
+                // SAFETY: a mapped descriptor slot in title memory, as `needs_mirror` took it above.
+                let record = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                // (Made just now, but where `crate::put_off` put it off: then by its record.)
+                let now = twin.slot_now(index, Some(record));
+                d.slot(true, now.resource, changed, if unordered { super::light_sets::Access::MayWrite } else { super::light_sets::Access::Read });
+                if for_seam {
+                    super::frame_seam::slot(twin, index, &now, &mut seam_places);
+                }
+            }
             let roots = &self.roots[roots_i];
             let heap = self.view_twin();
+            let records = self.heap_spans[0];
             d.heap_uses(
                 &t.heap_uses,
                 &mut |param, offset| match roots.get(param as usize) {
@@ -2051,11 +2237,60 @@ impl Recording {
                     }
                     _ => None,
                 },
-                &mut |index| heap.map_or(crate::descriptor::metal::SlotResource::Unknown, |h| h.slot_resource(index)),
+                &mut |index| {
+                    let Some(heap) = heap else { return (crate::descriptor::metal::SlotResource::Unknown, false) };
+                    // Nothing makes these slots before the heap sync at the submission: one that changed is
+                    // read by its record (`None`: no title heap; or a page of it that is not there).
+                    let record = records.map(|(start, end, step, _)| (start + u64::from(index) * step, end)).filter(|(at, end)| at < end).and_then(|(at, _)| {
+                        let mut words = [0u8; 12];
+                        crate::host::read_into(at as *const u8, &mut words).then(|| [0, 4, 8].map(|k| u32::from_le_bytes([words[k], words[k + 1], words[k + 2], words[k + 3]])))
+                    });
+                    let now = heap.slot_now(index, record);
+                    if for_seam {
+                        super::frame_seam::slot(heap, index, &now, &mut seam_places);
+                    }
+                    (now.resource, now.unmade)
+                },
             );
-            self.light.done(d);
+            if for_places || for_seam {
+                let memory = [binding.memory.is_some(), binding.memory_dirty.is_some()];
+                let d = self.with_root_views(d.clone(), translated, roots_i);
+                if for_seam {
+                    self.light.seam.read(if compute { d.clone() } else { d.clone().of_draw() }, memory, seam_places);
+                }
+                if for_places {
+                    self.chain_places.read(d, memory);
+                }
+            }
+            if for_light {
+                self.light.done(d);
+            }
         }
         true
+    }
+
+    /// mac (`VICTORY_CHAIN_PLACES`, `VICTORY_FRAME_SEAM`, log only): `d`, a
+    /// dispatch or a draw's stage as read, with the root views its program
+    /// reaches through the view heap or the page table, whose addresses are
+    /// among its constants (those bound as root views are in `d`).
+    fn with_root_views(&mut self, mut d: super::light_sets::Dispatch, t: &crate::pipeline::Translated, roots_i: usize) -> super::light_sets::Dispatch {
+        use super::light_sets::{Access, Domain};
+        for u in t.used.iter().filter(|u| u.root == RootType::Descriptor) {
+            let Some(Root::View(address)) = self.roots[roots_i].get(usize::from(u.slot)) else { continue };
+            let address = *address;
+            if address == 0 {
+                continue;
+            }
+            let access = if matches!(u.kind, victory_shader::ResourceType::Uav) { Access::MayWrite } else { Access::Read };
+            // (The bytes `arguments_into` gives a root view.)
+            let (fallback, cap): (u64, u64) = if matches!(u.kind, victory_shader::ResourceType::Cbv) { (1 << 16, 1 << 16) } else { (1 << 20, 256 << 20) };
+            let len = crate::shadow::buffer_holding(address, 1).map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
+            match self.translate_cached(address, len) {
+                Some(p) => d.touch(Domain::Buffer, access, p.gpu, len.min(p.left as u64)),
+                None => d.stop(format!("root view with no wrap, {access:?}")),
+            }
+        }
+        d
     }
 
     /// Mirrors changed `slots` of `twin` and notes what the draw needs of
@@ -2151,6 +2386,13 @@ impl Recording {
             let targets: Vec<(u64, Access)> =
                 self.colors.iter().flatten().map(|r| r.resource).chain(self.depth.map(|r| r.resource)).map(|r| (r as usize as u64, Access::Written)).collect();
             self.light.wrote("pass", &targets, &[]);
+            // mac (`VICTORY_FRAME_SEAM`, log only): and the draw's vertex and index buffers, read.
+            if super::frame_seam::on() {
+                let vertex = self.vertex.iter().flatten().map(|v| (v.address, u64::from(v.size)));
+                let buffers: Vec<(u64, u64, Access)> =
+                    vertex.chain(self.index.map(|(va, size, _)| (va, u64::from(size)))).filter(|&(va, size)| va != 0 && size != 0).map(|(va, size)| (va, size, Access::Read)).collect();
+                self.light.seam.wrote("draw buffers", &[], &buffers);
+            }
         }
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
@@ -2191,6 +2433,9 @@ impl Recording {
                     layers = layers.min(eff_layers);
                     t.written.store(crate::frame::current(), Ordering::Relaxed);
                     crate::metal::texture::note_target(&t);
+                    if t.wide_r8() {
+                        crate::metal::wide_r8::note(crate::metal::wide_r8::Left::Drawn, u64::from(t.width), u64::from(t.height));
+                    }
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
@@ -2368,7 +2613,14 @@ impl Recording {
         // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): the same, for the causes.
         if crate::metal::fence_causes::on() {
             let targets = self.colors.iter().flatten().map(|c| c.resource).chain(self.depth.map(|d| d.resource));
-            self.fence_causes.pass(targets.map(|res| (res as usize, fence_place(res as usize))));
+            let targets: Vec<(usize, crate::metal::fence_deps::Place)> = targets.map(|res| (res as usize, fence_place(res as usize))).collect();
+            self.fence_causes.pass(targets.iter().copied());
+            self.current.journal.push(crate::metal::barrier_journal::Event::Drawn(targets));
+            for c in self.colors.iter().flatten() {
+                if let Some(t) = crate::metal::texture::texture(c.resource) {
+                    crate::metal::barrier_journal::colour_drawn(&t);
+                }
+            }
         }
         self.current.stream.pass(
             &colors,
@@ -2587,6 +2839,10 @@ impl Recording {
             // programs the series' draws run (`crate::metal::fence_deps`).
             if crate::metal::fence_deps::check() {
                 self.fence_runs.drawn(fence_draw_signs(p));
+            }
+            // mac (`VICTORY_METAL_FENCE_DEPS=causes`, log only; one load without it): the same, for the journal.
+            if crate::metal::fence_causes::on() {
+                self.current.journal.push(crate::metal::barrier_journal::Event::Signs(fence_draw_signs(p)));
             }
         }
         let r = p.raster;
@@ -2914,6 +3170,8 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
     } else {
         t.format
     };
+    // mac (`VICTORY_METAL_R8_ATOMICS`): the format a target kept wide has.
+    let view_format = if t.wide_r8() { crate::metal::wide_r8::view_format(view_format)? } else { view_format };
     let texture = if view_format == t.format {
         t.handle
     } else {
@@ -2955,6 +3213,8 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    // mac (`VICTORY_HOLE_LISTS=1`, log only; one load without it): the calling thread's time here.
+    let _ours = crate::metal::hole_lists::inside(crate::metal::hole_lists::Ours::Close);
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Close);
     // mac: the threads that close lists (`VICTORY_METAL_FRAME_THREAD=1`, log only).
@@ -2969,11 +3229,21 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
         put_off = std::mem::take(&mut r.put_off_any);
         reset_at = r.reset_at.take();
         reset_cpu = r.reset_cpu.take();
+        // mac (`VICTORY_ARGS_PLAN`, log only): the list's calls made by the plan.
+        plan::count(std::mem::take(&mut r.planned));
         // mac (`VICTORY_LIGHT_SETS`, log only): a chain of the light under way ends with the list.
         if crate::list::light_sets::on() {
             r.light.list_closed(&mut r.current.stream);
+            r.chain_places.list_closed();
         }
         r.close_with(uploads);
+        // mac (`VICTORY_HOLE_LISTS=1`, log only; `None` without it): the list is written now, and its last
+        // segment, which nothing else holds yet, says how.
+        if let Some(began) = r.began.take()
+            && let Some(last) = r.done.last_mut().and_then(Arc::get_mut)
+        {
+            last.written = Some(began.closed());
+        }
     });
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time inside the list.
     if let Some(at_reset) = reset_cpu {
@@ -3014,14 +3284,17 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     crate::title_recording();
     // mac (`VICTORY_METAL_CORE_WAIT=1`, log only): the thread's processor time, asked outside the list's lock.
     let reset_cpu = crate::metal::frame_thread::recording_processor();
+    // mac (`VICTORY_HOLE_LISTS=1`, log only): and for the GPU's pauses.
+    let began = crate::metal::hole_lists::began();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         // mac (`VICTORY_ARGS_LEAN`): and the lean calls' buffers.
         let (lean_values, lean_places) = (std::mem::take(&mut r.lean_values), std::mem::take(&mut r.lean_places));
+        let plan_changed = std::mem::take(&mut r.plan_changed);
         let stage_args = std::mem::take(&mut r.stage_args);
         // (The clock is read for the list's time only with `VICTORY_METAL_FRAME_THREAD=1`.)
         let reset_at = crate::metal::frame_thread::on().then(std::time::Instant::now);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, lean_values, lean_places, ..Recording::new_list() };
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, reset_at, reset_cpu, began, lean_values, lean_places, plan_changed, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
@@ -3513,7 +3786,8 @@ impl Recording {
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
-        r.fence_dispatch();
+        r.fence_dispatch(p);
+        r.chain_places.placed(r.done.len(), r.current.stream.words(), None);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -3656,6 +3930,8 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
                 records[0][crate::barrier_classes::Before::Unknown as usize] = named.len() as u32;
                 records[1][crate::barrier_classes::Before::Unknown as usize] = u32::from(global_barrier);
                 r.fence_causes.barrier(&named, &records, fence_place);
+                let general = global_barrier.then_some(0);
+                r.journal_barrier(named.iter().copied().chain(general).map(|resource| crate::barrier_classes::Raw { resource, ..Default::default() }));
             }
         }
         r.barrier_recorded(global_barrier, need_barrier, &touched, syncs)
@@ -3698,6 +3974,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if causes {
                 let named: Vec<usize> = call.named.iter().map(|&res| res as usize).collect();
                 r.fence_causes.barrier(&named, &call.before, fence_place);
+                r.journal_barrier(call.raw.iter().copied());
             }
         });
     } else if by_runs {
@@ -3708,7 +3985,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // (No groups: nothing is told.)
         let mut records = crate::barrier_classes::Records::default();
         records[1][crate::barrier_classes::Before::Unknown as usize] = 1;
-        with_state(this, |r| r.fence_causes.barrier(&[], &records, fence_place));
+        with_state(this, |r| {
+            r.fence_causes.barrier(&[], &records, fence_place);
+            r.journal_barrier([crate::barrier_classes::Raw::default()].into_iter());
+        });
     }
     barrier_for(this, 0, std::ptr::null(), true);
 }
@@ -3730,7 +4010,10 @@ fn fence_command(this: This, slot: u16) {
         with_state(this, |r| r.fence_runs.command(slot));
     }
     if crate::metal::fence_causes::on() {
-        with_state(this, |r| r.fence_causes.command());
+        with_state(this, |r| {
+            r.fence_causes.command();
+            r.current.journal.push(crate::metal::barrier_journal::Event::Command);
+        });
     }
 }
 
@@ -3977,7 +4260,14 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
-            self.fence_dispatch();
+            self.fence_dispatch(p);
+            // mac (`VICTORY_CHAIN_PLACES`, `VICTORY_FRAME_SEAM`, log only): and what an indirect one reads besides.
+            if super::chain_places::on() || super::frame_seam::on() {
+                let reads = read.map(|(va, len)| (self.translate_cached(va, len).filter(|p| p.left as u64 >= len).map(|p| p.gpu), len));
+                let reads = &reads[..if count_va.is_some() { 2 } else { 1 }];
+                self.light.seam.indirect(reads);
+                self.chain_places.placed(self.done.len(), self.current.stream.words(), Some(reads));
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
@@ -4361,6 +4651,11 @@ impl Recording {
         self.flush_clears_for(dst.resource, ClearWhy::Copy);
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
+        // mac (`VICTORY_METAL_R8_ATOMICS`, `crate::metal::wide_r8`): a copy between texels of 8 and of 32 bits, said and counted.
+        let left_out = |t: &MetalTexture, what| {
+            crate::metal::wide_r8::note(what, u64::from(t.width), u64::from(t.height));
+            false
+        };
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
                 let (Some((from, level, slice, from_format)), Some((to, to_level, to_slice, to_format))) =
@@ -4368,6 +4663,9 @@ impl Recording {
                 else {
                     return false;
                 };
+                if from.wide_r8() != to.wide_r8() {
+                    return left_out(&to, crate::metal::wide_r8::Left::CopyTexture);
+                }
                 let from_elem = crate::resource::element(from_format);
                 let to_elem = crate::resource::element(to_format);
                 // Block-size-matched uncompressed <-> BC copy (e.g. RGBA32_UINT -> BC3):
@@ -4476,6 +4774,9 @@ impl Recording {
             }
             (true, false) => {
                 let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                if to.wide_r8() {
+                    return left_out(&to, crate::metal::wide_r8::Left::CopyFromBuffer);
+                }
                 let f = &src.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
@@ -4535,6 +4836,9 @@ impl Recording {
             }
             (false, true) => {
                 let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                if from.wide_r8() {
+                    return left_out(&from, crate::metal::wide_r8::Left::CopyToBuffer);
+                }
                 let f = &dst.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
@@ -4927,6 +5231,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             uint_clear_words(view_format, vals)
         } else if !float && int_kind.is_none() {
             vals.map(|u| (u as f32).to_bits())
+        } else if dst_tex.wide_r8() {
+            // mac (`VICTORY_METAL_R8_ATOMICS`): what the title's 8 bits would hold.
+            crate::metal::wide_r8::clear_words(vals)
         } else {
             vals
         };
@@ -5251,6 +5558,68 @@ mod tests {
         }
         for &buffer in &[source, back] {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
+        }
+    }
+
+    /// What a dispatch with two root views costs the CPU to record, with the
+    /// process's switches: the four words of user data the recorder works
+    /// out for them, the arguments, the dispatch and a barrier into the
+    /// stream, 5,000 a sample at changing addresses of two wraps. Nothing is
+    /// submitted. Prints the samples' least and median, to compare builds of
+    /// one source, and a hash of the offsets worked out, the same in each.
+    /// `cargo test --release -p victory-gpu --lib recording_cost -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_root_arguments() {
+        use std::hash::Hasher;
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        let name = "recording_cost_of_root_arguments";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const DISPATCHES: u64 = 5000;
+        let buffers = [(); 2].map(|_| test_buffer(1 << 16));
+        let [from, to] = buffers.map(|b| buffer_bytes(b).expect("buffer memory"));
+        for (at, len) in [from, to] {
+            crate::metal::memory::wrap(at as usize, len as usize);
+        }
+        let mut r = Recording::default();
+        let heaps = r.heap_handles();
+        let mut arguments: Vec<u8> = Vec::new();
+        let mut samples = Vec::new();
+        let mut offsets = std::hash::DefaultHasher::new();
+        for sample in 0..25u32 {
+            let mut s = Stream::default();
+            let began = std::time::Instant::now();
+            for k in 0..DISPATCHES {
+                let place = k * 7 % 4096 * 16;
+                r.roots[1].clear();
+                r.roots[1].extend([Root::View(from.0 as u64 + place), Root::View(to.0 as u64 + (place ^ 0x800))]);
+                arguments.clear();
+                for (slot, dword) in [(0, ROOT_SRV_VIEW), (0, ROOT_VIEW_OFFSET), (1, ROOT_UAV_VIEW), (1, ROOT_VIEW_OFFSET)] {
+                    let value = r.user_value(true, slot, RootType::Descriptor, dword).expect("a value");
+                    arguments.extend_from_slice(&value.to_le_bytes());
+                    if sample == 0 && dword == ROOT_VIEW_OFFSET {
+                        offsets.write_u32(value);
+                    }
+                }
+                // (No pipeline: the stream is not submitted.)
+                s.dispatch(1, [8, 8, 1], heaps, &arguments, [1, 1, 1]);
+                s.barrier();
+            }
+            let took = began.elapsed();
+            assert!(!std::hint::black_box(&s).is_empty());
+            r.pending_twin_uses.clear();
+            // (The first few warm it up.)
+            if sample >= 5 {
+                samples.push(took.as_nanos() as f64 / DISPATCHES as f64);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{name}: least {:.2} median {:.2} ns a dispatch; offsets {:016x}", samples[0], samples[samples.len() / 2], offsets.finish());
+        for (at, _) in [from, to] {
+            crate::metal::memory::unwrap(at as usize, 0);
         }
     }
 
@@ -6065,6 +6434,391 @@ mod tests {
         assert!(bytes[512..1536].iter().all(|&v| v == 0), "{name}: the range");
         assert!(bytes[1536..].iter().all(|&v| v == 0x5a), "{name}: after the range");
         crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// mac (`VICTORY_FRAME_SEAM`, `VICTORY_CHAIN_PLACES`, `VICTORY_LIGHT_SETS`):
+    /// what a dispatch is said to touch is what the title's records name when
+    /// it is recorded, not what our slots were made from before: a slot of a
+    /// table, which is made while the dispatch is recorded, and one the
+    /// program takes from the heap itself, which is not made before the
+    /// submission, each written again between two dispatches of one program.
+    #[test]
+    fn a_dispatch_touches_what_its_slots_name_when_it_is_recorded() {
+        use super::super::light_sets::{Access, Domain};
+        use victory_shader::emit::host_slot::CONST;
+        use victory_shader::emit::{HeapUse, HostShader};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "a_dispatch_touches_what_its_slots_name_when_it_is_recorded";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const STEP: u64 = 32;
+        let (in_table, in_heap) = (2u32, 5u32);
+        // SAFETY: a fresh allocation of ours, zeros; kept for the run, as the twin that reads it.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(records, 0);
+        let twin: &'static crate::descriptor::metal::MetalHeap = Box::leak(Box::new(crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap")));
+        // A program that reads the first slot of its table and writes heap slot 5.
+        let host = HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: true,
+            heap_writes: true,
+            uav_writes: true,
+            view_marks: false,
+            host_reads: Default::default(),
+            heap_uses: Arc::new(vec![HeapUse { programs: vec![vec![CONST, in_heap]], unordered: true, written: true, ..HeapUse::default() }]),
+        };
+        let used = victory_shader::UsedResource {
+            kind: victory_shader::ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+        let shader = crate::pipeline::Shader::for_test("compute", crate::pipeline::Translated { host, used: vec![used], format: false, tables: Default::default() });
+        let p = crate::pipeline::metal::MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: 0,
+            threads: [1; 3],
+            depth: 0,
+            wire: None,
+            raster: Default::default(),
+            layout,
+            stages: vec![(shader, Visibility::All)],
+            plans: plan::unplanned(1),
+            geometry: None,
+            rect_vertex: None,
+            barrier_after: false,
+            light_tiles: false,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![0],
+        };
+        let buffers = [(); 4].map(|_| test_buffer(1 << 16));
+        let gpu = buffers.map(|b| {
+            let (at, len) = buffer_bytes(b).expect("buffer memory");
+            crate::metal::memory::wrap(at as usize, len as usize);
+            crate::metal::memory::peek(at as u64).expect("wrapped").0
+        });
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                super::super::frame_seam::FORCED.set(0);
+            }
+        }
+        let _off = Off;
+        super::super::frame_seam::FORCED.set(1);
+        let mut r = Recording::default();
+        r.heap_spans[0] = Some((records, records + 8 * STEP, STEP, twin));
+        r.roots[1] = vec![Root::Table(records + u64::from(in_table) * STEP)];
+        let place = |slot: u32| records + u64::from(slot) * STEP;
+        for (k, [read, written]) in [[0usize, 1], [2, 3]].into_iter().enumerate() {
+            let title = std::ptr::null();
+            crate::descriptor::create_srv(title, buffers[read], std::ptr::null(), place(in_table));
+            crate::descriptor::create_uav(title, buffers[written], std::ptr::null(), std::ptr::null(), place(in_heap));
+            let heap_slot_made = !twin.needs_mirror(in_heap, place(in_heap));
+            assert!(r.arguments_into_as(&p, 0, true, &mut Vec::new(), &mut Vec::new(), false));
+            let mut said = r.light.seam.dispatches();
+            let d = said.pop().expect("the dispatch is read");
+            assert!(said.is_empty());
+            let (_, ranges, stops) = d.parts();
+            assert_eq!(
+                ranges,
+                {
+                    let mut want = vec![
+                        (Domain::Buffer, Access::Read, gpu[read], gpu[read] + (1 << 16)),
+                        (Domain::Buffer, Access::Written, gpu[written], gpu[written] + (1 << 16)),
+                    ];
+                    want.sort_unstable();
+                    want
+                },
+                "{name}: dispatch {k}"
+            );
+            assert!(stops.is_empty(), "{name}: dispatch {k}: {stops:?}");
+            assert_eq!(d.slots.words(), "table:R:1/1/0;heap:W:1/1/0", "{name}: dispatch {k}");
+            // Only read: the heap's slot is as it was.
+            assert!(!heap_slot_made && twin.needs_mirror(in_heap, place(in_heap)), "{name}: the instrument made a slot");
+            if k == 0 {
+                // The submission's sync makes it: from now on it holds the first dispatch's.
+                twin.sync_ranges(&[(0, 8)], records, STEP);
+                assert!(!twin.needs_mirror(in_heap, place(in_heap)));
+            }
+        }
+        for b in buffers {
+            crate::metal::memory::unwrap(buffer_bytes(b).unwrap().0 as usize, 0);
+        }
+    }
+
+    /// mac (`VICTORY_ATOMIC_TEXTURES`): the texture a program does atomic
+    /// operations in is the one the title's record of its slot names when the
+    /// arguments are made, by its format and size; a slot that names none is
+    /// said, not left out; and nothing is made for it.
+    #[test]
+    fn the_textures_of_atomic_operations_are_said_by_their_records() {
+        use super::super::atomic_textures::{READ, Use};
+        use victory_shader::emit::{HostShader, UserData};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "the_textures_of_atomic_operations_are_said_by_their_records";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const STEP: u64 = 32;
+        const R8_UINT: u32 = 62;
+        const R32_UINT: u32 = 42;
+        // SAFETY: a fresh allocation of ours, zeros; kept for the run, as the twin that reads it.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(records, 0);
+        let twin: &'static crate::descriptor::metal::MetalHeap = Box::leak(Box::new(crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap")));
+        // Its user data word 9 is the third dword of the constants at the title's parameter 0.
+        let host = HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![UserData { index: 9, slot: 0, root: RootType::Constants, dword: 2 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: true,
+            heap_writes: true,
+            uav_writes: true,
+            view_marks: false,
+            host_reads: Default::default(),
+            heap_uses: Default::default(),
+        };
+        let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+        let shader = crate::pipeline::Shader::for_test("compute", crate::pipeline::Translated { host, used: Vec::new(), format: false, tables: Default::default() });
+        let p = crate::pipeline::metal::MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: 0,
+            threads: [1; 3],
+            depth: 0,
+            wire: None,
+            raster: Default::default(),
+            layout,
+            stages: vec![(shader, Visibility::All)],
+            plans: plan::unplanned(1),
+            geometry: None,
+            rect_vertex: None,
+            barrier_after: false,
+            light_tiles: false,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![0],
+        };
+        let mut r = Recording::default();
+        r.heap_spans[0] = Some((records, records + 8 * STEP, STEP, twin));
+        // The slots' base is slot 1's byte offset.
+        r.roots[1] = vec![Root::Constants(vec![0, 0, STEP as u32])];
+        let place = |slot: u32| records + u64::from(slot) * STEP;
+        let (title, none) = (std::ptr::null(), std::ptr::null());
+        let mask = crate::resource::test_texture_written(320, 180, R8_UINT);
+        let words = crate::resource::test_texture_written(320, 720, R32_UINT);
+        crate::descriptor::create_uav(title, words, none, std::ptr::null(), place(2));
+        crate::descriptor::create_srv(title, mask, std::ptr::null(), place(3));
+        let at = |offset, op| Use { word: 9, offset, op };
+        // Slot 2 first names the wide texture, then the mask: as the title's records say when they are asked.
+        let first = r.atomic_textures(&p, 0, true, &[at(32, "or")]);
+        let (found, _) = first[0].1.clone().expect("a texture");
+        assert_eq!((found.bits, found.title, found.size), (32, R32_UINT, [320, 720, 1]), "{name}");
+        crate::descriptor::create_uav(title, mask, none, std::ptr::null(), place(2));
+        let uses = [at(32, "or"), at(64, READ), at(64, "or"), at(96, "or"), at(1 << 20, "or"), Use { word: 8, offset: 0, op: "or" }];
+        let said = r.atomic_textures(&p, 0, true, &uses);
+        for k in 0..2 {
+            let (found, memory) = said[k].1.clone().expect("a texture");
+            assert_eq!((found.bits, found.title, found.size, found.levels, found.pool, found.resource), (8, R8_UINT, [320, 180, 1], 1, false, mask as usize as u64), "{name}: {k}");
+            assert_ne!(memory, 0, "{name}");
+        }
+        let why: Vec<_> = said[2..].iter().map(|(_, found)| found.clone().unwrap_err()).collect();
+        assert_eq!(why, ["not an unordered view", "an empty slot", "past the heap", "its user data word is not the program's"], "{name}");
+        // Only read: our slots are as they were.
+        assert!(twin.needs_mirror(2, place(2)) && twin.needs_mirror(3, place(3)), "{name}: the instrument made a slot");
+    }
+
+    #[cfg(victory_dxc_metal)]
+    const ATOMIC_MARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-mark.dxil"));
+    #[cfg(victory_dxc_metal)]
+    const ATOMIC_READ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-read.dxil"));
+
+    /// `VICTORY_METAL_R8_ATOMICS=1`: a program's atomic operations on an
+    /// R8Uint texture keep every bit, seen through a read-only view of the
+    /// title's format, and change none of the textures beside it; the
+    /// texture's clears are those of 8 bits, as a target and through an
+    /// unordered view; a copy between two such textures is made, one with a
+    /// texture or a buffer of 8 bits is left out and counted; a view in
+    /// another format there is none. Without the switch the texture is made
+    /// as before (what its bits become is said: the GPU's own affair, on an
+    /// M1 Max most are lost).
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn atomic_operations_on_r8_textures_keep_their_bits_in_wide_ones() {
+        use crate::metal::format::mtl;
+        use crate::metal::wide_r8::{FORCED, Left, counted};
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, with_root_signature};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "atomic_operations_on_r8_textures_keep_their_bits_in_wide_ones";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let mut made = Vec::new();
+        for program in [ATOMIC_MARK, ATOMIC_READ] {
+            match m.compute_pipeline(&with_root_signature(program, &layout.serialize()).expect("container")) {
+                Ok(p) => made.push(p),
+                Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return;
+                }
+                Err(e) => panic!("pipeline: {e}"),
+            }
+        }
+        const W: u32 = 320;
+        const H: u32 = 180;
+        const TEXELS: usize = (W * H) as usize;
+        const R8_UINT: u32 = 62;
+        const R8_UNORM: u32 = 61;
+        const R32_UINT: u32 = 42;
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let out = m.new_buffer((8 * TEXELS * 4).next_multiple_of(1 << 16)).expect("buffer");
+        // SAFETY: eight textures of 4 bytes a texel; the GPU is idle when they are looked at.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 8 * TEXELS) };
+        // Views of whole textures as arrays of one, which the converter's own flags read a 2D texture as.
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let array = flags.is_none_or(|f| f & 0x200 != 0);
+        let written = |format| if array { [format, 5, 0, 0, 1, 0, 0, 0, 0, 0] } else { [format, 4, 0, 0, 0, 0, 0, 0, 0, 0] };
+        let read = |format| if array { [format, 5, 0x1688, 0, 0, 1, 0, 1, 0, 0] } else { [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0] };
+        let entry = |resource, desc: [u32; 10], unordered| crate::descriptor::metal::texture_entry_for_test(resource, &desc, unordered);
+        for on in [false, true] {
+            FORCED.set(Some(on));
+            // Made one after another: 1, 3 and 5 are marked, those around them keep what they were cleared to.
+            let masks = [(); 7].map(|_| crate::resource::test_target_written(W.into(), H, R8_UINT));
+            let kept = masks.map(|t| crate::metal::texture::texture(t).expect("a texture"));
+            let read_out = crate::resource::test_texture_written(W.into(), H, R32_UINT);
+            let texels = crate::metal::texture::texture(read_out).expect("a texture");
+            assert_eq!(kept.each_ref().map(|t| t.format), [if on { mtl::R32_UINT } else { mtl::R8_UINT }; 7], "{name}: {on}");
+            assert!(kept.iter().all(|t| t.wide_r8() == on) && !texels.wide_r8(), "{name}: {on}");
+            let set = |slot: usize, e: Option<[u64; 3]>| {
+                // SAFETY: a slot of the heap above; the GPU is idle.
+                unsafe { (at as *mut [u64; 3]).add(slot).write(e.expect("a view")) }
+            };
+            for (i, &mask) in masks.iter().enumerate() {
+                set(1 + i, entry(mask, written(R8_UINT), true));
+                set(11 + i, entry(mask, read(R8_UINT), false));
+            }
+            set(20, entry(read_out, written(R32_UINT), true));
+            let mut r = Recording::default();
+            for (i, &mask) in masks.iter().enumerate() {
+                r.clear_target(&RtvRecord::whole(mask), if i % 2 == 1 { [0.0, 0.0, 0.0, 1.0] } else { [85.0; 4] }, &[]);
+            }
+            r.flush_pending_clears(ClearWhy::Close);
+            r.end_pass();
+            let s = &mut r.current.stream;
+            s.barrier();
+            let groups = [W.div_ceil(8), H.div_ceil(8), 1];
+            let run = |s: &mut Stream, which: usize, ud: [u32; 4]| {
+                let arguments: Vec<u8> = ud.iter().flat_map(|v| v.to_le_bytes()).collect();
+                s.dispatch(made[which].handle, made[which].threads, (heap.handle, 0), &arguments, groups);
+                s.barrier();
+            };
+            for i in [1, 3, 5] {
+                run(s, 0, [1 + i, 0, 0, 0]);
+            }
+            let (row, image) = (u64::from(W) * 4, TEXELS as u64 * 4);
+            for i in 0..7 {
+                run(s, 1, [0, 11 + i, 20, 0]);
+                s.download(texels.handle, 0, 0, [0; 3], [W, H, 1], out.handle, u64::from(i) * image, row, image);
+                s.barrier();
+            }
+            r.close();
+            let submit = |r: &Recording| {
+                for segment in &r.done {
+                    let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                    assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+                }
+                assert_eq!(m.errors(), 0, "{name}: a command buffer ended in an error");
+            };
+            submit(&r);
+            let of = |i: usize| &got[i * TEXELS..][..TEXELS];
+            let lost = [1, 3, 5].map(|i| of(i).iter().enumerate().filter(|&(k, &v)| v != 1 << (k as u32 % W % 8)).count());
+            let beside = [0, 2, 4, 6].map(|i| of(i).iter().filter(|&&v| v != 85).count());
+            println!("{name}: switch {on}: of {TEXELS} texels wrong in the marked textures {lost:?}, changed in those beside them {beside:?}");
+            if !on {
+                continue;
+            }
+            assert_eq!((lost, beside), ([0; 3], [0; 4]), "{name}");
+
+            // Clears past 8 bits, as a target and by an unordered view; a copy between two kept wide.
+            let mut r = Recording::default();
+            r.clear_target(&RtvRecord::whole(masks[0]), [300.0; 4], &[]);
+            r.flush_pending_clears(ClearWhy::Close);
+            r.end_pass();
+            let view = kept[1].view((mtl::R8_UINT, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("a view");
+            r.current.stream.clear_uav(2, view.handle, 0, u64::from(W) | u64::from(H) << 32, 1, crate::metal::wide_r8::clear_words([0x1_0007, 0, 0, 0]));
+            r.current.stream.barrier();
+            assert!(r.copy_region(&CopyLocation::whole(masks[2]), [0; 3], &CopyLocation::whole(masks[3]), None), "{name}: both are kept wide");
+            let s = &mut r.current.stream;
+            for i in 0..3 {
+                run(s, 1, [0, 11 + i, 20, 0]);
+                s.download(texels.handle, 0, 0, [0; 3], [W, H, 1], out.handle, u64::from(i) * image, row, image);
+                s.barrier();
+            }
+            r.close();
+            submit(&r);
+            assert!(of(0).iter().all(|&v| v == 255) && of(1).iter().all(|&v| v == 7), "{name}: clears of 8 bits: {} {}", of(0)[0], of(1)[0]);
+            assert!(of(2).iter().enumerate().all(|(k, &v)| v == 1 << (k as u32 % W % 8)), "{name}: the copy");
+
+            // What is not translated: left out and counted, nothing recorded.
+            let left = [Left::CopyTexture, Left::CopyFromBuffer, Left::CopyToBuffer, Left::View];
+            let before = left.map(counted);
+            let mut r = Recording::default();
+            let narrow = test_texture(W.into(), H, R8_UINT, 1);
+            let rows = CopyLocation::placed(test_buffer(1 << 16), PlacedFootprint { offset: 0, format: R8_UINT, width: W, height: H, depth: 1, row_pitch: 512 });
+            assert!(!r.copy_region(&CopyLocation::whole(narrow), [0; 3], &CopyLocation::whole(masks[0]), None));
+            assert!(!r.copy_region(&CopyLocation::whole(masks[0]), [0; 3], &CopyLocation::whole(narrow), None));
+            assert!(!r.copy_region(&CopyLocation::whole(masks[0]), [0; 3], &rows, None));
+            assert!(!r.copy_region(&rows, [0; 3], &CopyLocation::whole(masks[0]), None));
+            assert!(r.current.stream.is_empty(), "{name}: something was recorded");
+            assert!(entry(masks[0], read(R8_UNORM), false).is_none(), "{name}: a view Metal would stop at");
+            let after = left.map(counted);
+            assert!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]).iter().zip([2, 1, 1, 1]).all(|(&n, least)| n >= least), "{name}: {before:?} {after:?}");
+        }
+        FORCED.set(None);
+        for p in made {
+            m.release(p.handle);
+        }
+        for h in [heap.handle, out.handle] {
+            m.release(h);
+        }
     }
 
     #[test]

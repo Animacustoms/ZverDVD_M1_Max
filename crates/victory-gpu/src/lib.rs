@@ -99,6 +99,10 @@ pub mod frame;
 /// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
 #[cfg(windows)]
 mod hairtables;
+// mac: the concrete road's normal maps read softer (`VICTORY_ROAD_NORMAL_BIAS=<n>`, off by default;
+// after vodka-macos 1951ae2 and 31f7b40).
+#[cfg(any(windows, test))]
+mod road_normals;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -543,6 +547,16 @@ pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
     if metal::on() { metal::thread_mac_priority() } else { None }
 }
 
+#[cfg(windows)]
+pub use metal::ThreadPort as MetalThreadPort;
+
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_fixed`): the calling
+/// thread's Mach port (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_port() -> Option<MetalThreadPort> {
+    if metal::on() { MetalThreadPort::of_this_thread() } else { None }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {
@@ -592,6 +606,9 @@ pub use metal::poolheap::{mapped_pages_from as alias_pool_pages_from, reservatio
 /// mac: `VICTORY_MEMORY_LEDGER` (log only): whether it is on, and a CPU
 /// cache of a crate above this one for its process line.
 pub use metal::ledger::{cpu_part as ledger_cpu_part, on as ledger_on};
+/// mac: `VICTORY_MEMORY_COUNT=1` (log only): whether it is on, and the
+/// application's allocator in words for its line.
+pub use metal::memory_count::{on as memory_count_on, our_heap as memory_count_our_heap};
 #[cfg(windows)]
 pub use native_metal::{
     on as native_metal_on, private_committed as native_private_committed, private_released as native_private_released,

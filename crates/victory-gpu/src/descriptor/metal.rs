@@ -63,6 +63,12 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     words[2].store(entry.metadata, Ordering::Release);
 }
 
+/// mac (`VICTORY_MEMORY_COUNT`): the bytes of the threads' short forms of
+/// the placed views' shapes (`VICTORY_SLOT_DIRECT`), and those threads.
+pub(super) fn short_forms_held() -> (usize, usize) {
+    direct::held()
+}
+
 /// Sentinel stored in `MetalHeap::keys` by [`forget_uses`] so `mirror` still
 /// re-syncs a forgotten slot if the title later writes or clears it, while
 /// clean unwritten null slots (`0`) can be skipped without locking.
@@ -192,6 +198,12 @@ fn building_short() -> bool {
 /// (to the end of the stripe it is in).
 pub(crate) const SHORT_CHUNK: usize = 256;
 
+/// mac (`VICTORY_SLOT_NULLS`): slots of empty references.
+pub(crate) mod nulls;
+
+/// mac: the typed views no slot names any more (`VICTORY_TYPED_VIEW_SWEEP`).
+pub(crate) mod typed_sweep;
+
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]
 mod stress;
@@ -207,7 +219,7 @@ mod stress;
 /// the tests of slots put off, which try to take it and must not fail to,
 /// failed whenever they ran in that time.
 #[cfg(test)]
-static BUILDING_TESTS: Mutex<()> = Mutex::new(());
+pub(super) static BUILDING_TESTS: Mutex<()> = Mutex::new(());
 
 /// The stress test turns the stalls on ([`stall_point`]).
 #[cfg(test)]
@@ -252,7 +264,7 @@ thread_local! {
     /// What a test does at each step of a slot that found no wrap
     /// (`MetalHeap::write_made_in_stripe`): called with the step's number on
     /// the thread that makes the slot.
-    static MISSED_STOP: std::cell::RefCell<Option<Box<dyn Fn(u8)>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static MISSED_STOP: std::cell::RefCell<Option<Box<dyn Fn(u8)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A step of a slot that found no wrap, for the test that lets a view enter
@@ -578,6 +590,7 @@ struct CountsPoured;
 impl Drop for CountsPoured {
     fn drop(&mut self) {
         direct::pour();
+        nulls::pour();
         made::pour();
     }
 }
@@ -588,6 +601,7 @@ mod direct {
 
     use super::{Entry, MadeSlot, SlotMeta};
     use crate::descriptor::{View, inline};
+    use crate::metal::memory_count::{Arrays, Counted};
     use crate::metal::upload_stats::kind;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,12 +726,43 @@ mod direct {
     thread_local! {
         /// The short forms this thread has worked out, by shape number
         /// (`None`: not yet; a number is never given to another shape).
-        static SHORTS: std::cell::RefCell<Vec<Option<Option<Short>>>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SHORTS: std::cell::RefCell<Counted<Option<Option<Short>>>> = const { std::cell::RefCell::new(Counted::new(&HELD)) };
     }
 
-    fn short(number: usize, records: bool) -> Option<Short> {
+    /// The threads' [`SHORTS`] together (`VICTORY_MEMORY_COUNT`'s line).
+    static HELD: Arrays = Arrays::new();
+
+    /// `VICTORY_SHAPES_SHARED=1`: the short forms by shape number, one table
+    /// for every thread in place of the threads' [`SHORTS`]: written by the
+    /// first that works one out (a form goes by the shape and the process's
+    /// switches alone, so two that do it at once write the same).
+    static ALL_SHORTS: crate::descriptor::shared::Shared<Option<Short>> = crate::descriptor::shared::Shared::new();
+
+    /// (their bytes, those threads: none that has a table of its own with `VICTORY_SHAPES_SHARED=1`.)
+    pub(super) fn held() -> (usize, usize) {
+        let (bytes, threads, _) = HELD.now();
+        (bytes + ALL_SHORTS.bytes(), threads)
+    }
+
+    pub(super) fn short(number: usize, records: bool) -> Option<Short> {
+        if inline::shapes_shared() {
+            if let Some(known) = ALL_SHORTS.get(number) {
+                return *known;
+            }
+            // (Not kept while there is no shape or no stand-in, as below.)
+            inline::placed_view(number, 0)?;
+            super::stand_in(0)?;
+            let made = short_of(number, records);
+            ALL_SHORTS.set(number, made);
+            return made;
+        }
+        short_own(number, records)
+    }
+
+    /// [`short`] without `VICTORY_SHAPES_SHARED`.
+    fn short_own(number: usize, records: bool) -> Option<Short> {
         SHORTS.with_borrow_mut(|shorts| {
-            if let Some(Some(known)) = shorts.get(number) {
+            if let Some(Some(known)) = shorts.array.get(number) {
                 return *known;
             }
             // (A shape not in the table yet is asked for again next time; and so is any shape while there
@@ -725,10 +770,11 @@ mod direct {
             inline::placed_view(number, 0)?;
             super::stand_in(0)?;
             let made = short_of(number, records);
-            if shorts.len() <= number {
-                shorts.resize(number + 1, None);
+            if shorts.array.len() <= number {
+                shorts.array.resize(number + 1, None);
+                shorts.count();
             }
-            shorts[number] = Some(made);
+            shorts.array[number] = Some(made);
             made
         })
     }
@@ -933,6 +979,7 @@ mod direct {
     /// (it was not compared).
     pub(super) fn all_made() {
         FOUND.with_borrow_mut(Vec::clear);
+        super::nulls::all_made();
         let unmet = EXPECTED.with_borrow_mut(|e| std::mem::take(e).len());
         if unmet != 0 {
             UNMET.fetch_add(unmet as u64, Ordering::Relaxed);
@@ -1452,6 +1499,43 @@ mod made {
             CHECKED[0].fetch_add(1, Ordering::Relaxed);
             differed(&kept, None);
         }
+    }
+
+    /// How many times the threads were told to let their records go
+    /// ([`FORGOTTEN`]; never 0): what [`put_since`] is given.
+    pub(super) fn let_go() -> u64 {
+        FORGOTTEN.load(Ordering::Acquire)
+    }
+
+    /// Every thread lets all it keeps go before it next takes or keeps a
+    /// record (`super::typed_sweep`, its step 2; with `=thread2`).
+    pub(super) fn forget_all() {
+        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Tests: [`put_since`] keeps whatever it is given, to show what it is for.
+    #[cfg(test)]
+    pub(super) static TEST_KEEP_STALE: AtomicBool = AtomicBool::new(false);
+
+    /// [`put`] of what was made from a lookup after [`let_go`] was `since`
+    /// (0: not asked): not kept if the records were let go meanwhile. Whether
+    /// it was kept. Compared with what the thread's table was just brought up
+    /// to, not with the count read again: a sweep could step it between the two.
+    pub(super) fn put_since(made: Made, since: u64) -> bool {
+        #[cfg(test)]
+        let since = if TEST_KEEP_STALE.load(Ordering::Relaxed) { 0 } else { since };
+        if since == 0 || !by_thread2() {
+            put(made);
+            return true;
+        }
+        let kept = RING_THREAD.with_borrow_mut(|t| {
+            t.sync_now();
+            (t.forgotten == since).then(|| t.put(made))
+        });
+        if kept == Some(true) {
+            THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
+        }
+        kept.is_some()
     }
 
     /// Keeps `made` (in the place of whatever record was there).
@@ -2215,6 +2299,110 @@ pub(crate) enum SlotResource {
     Unknown,
 }
 
+/// What a slot names by the title's record ([`MetalHeap::slot_now`]).
+pub(crate) struct SlotNow {
+    pub(crate) resource: SlotResource,
+    /// The slot is not made from the record yet: what it holds is another's.
+    pub(crate) unmade: bool,
+    /// Then, of a texture, the one its resource has, if it has one.
+    pub(crate) texture: Option<Arc<crate::metal::texture::MetalTexture>>,
+}
+
+/// mac (log only, [`MetalHeap::slot_now`]): what a title descriptor record
+/// names, from the record alone: nothing is made, wrapped or marked as used.
+/// As [`entry`] makes it, but that a texture is said by its resource whether
+/// or not a view of it could be made, and that memory with no wrap is not
+/// known (`entry` makes a null view of it). With a texture's Metal texture,
+/// if it has one, looked up while the view holds the resource.
+fn recorded([tag, i, generation]: [u32; 3]) -> (SlotResource, Option<Arc<crate::metal::texture::MetalTexture>>) {
+    // Cleared, or a record no longer current: the slot will be an unwritten one.
+    let view = if tag != VIEW_TAG || (i, generation) == (0, 0) { None } else { view_at(i, generation) };
+    let resource = view.as_deref().map_or(SlotResource::Null, named);
+    let texture = match resource {
+        SlotResource::Texture(root) => crate::metal::texture::known(root as usize as This),
+        _ => None,
+    };
+    (resource, texture)
+}
+
+/// mac (`VICTORY_ATOMIC_TEXTURES`, log only): the texture a title descriptor
+/// record names, from the record alone as [`recorded`] reads it: whether the
+/// view is an unordered one, and the texture as the counter says it, with the
+/// title memory it lies at.
+pub(crate) fn texture_viewed([tag, i, generation]: [u32; 3]) -> Result<(bool, crate::list::atomic_textures::Texture, usize), &'static str> {
+    if tag != VIEW_TAG || (i, generation) == (0, 0) {
+        return Err("an empty slot");
+    }
+    let view = view_at(i, generation).ok_or("a record no longer current")?;
+    let resource = match named(&view) {
+        SlotResource::Texture(resource) => resource,
+        SlotResource::Buffer(..) => return Err("a buffer"),
+        SlotResource::Null => return Err("a null view"),
+        SlotResource::Unknown => return Err("its resource is not known"),
+    };
+    let (unordered, format) = match &*view {
+        View::Shader(_, desc) => (false, desc.map_or(0, |d| d[0])),
+        View::Unordered(_, _, desc) => (true, desc.map_or(0, |d| d[0])),
+        View::Placed(unordered, _, desc) => (*unordered, desc[0]),
+        _ => return Err("not a texture's view"),
+    };
+    let (memory, desc, _) = crate::resource::texture_memory_keyed(resource as usize as This).ok_or("its resource is no texture")?;
+    let made = crate::metal::texture::known(resource as usize as This);
+    let bytes = crate::resource::element(if format != 0 { format } else { desc.format }).map_or(0, |(bytes, _)| bytes);
+    Ok((
+        unordered,
+        crate::list::atomic_textures::Texture {
+            bits: bytes * 8,
+            title: desc.format,
+            view: format,
+            metal: made.as_ref().map_or(0, |t| t.format),
+            size: [desc.width, u64::from(desc.height), u64::from(desc.depth_or_array_size)],
+            levels: crate::resource::mip_count(&desc),
+            pool: made.as_ref().is_some_and(|t| t.in_pool()),
+            resource,
+        },
+        memory as usize,
+    ))
+}
+
+/// [`recorded`] of the record's view.
+fn named(view: &View) -> SlotResource {
+    let memory = |at: u64, len: u64| match crate::metal::memory::peek(at) {
+        _ if at == 0 || len == 0 => SlotResource::Null,
+        Some((gpu, left)) => SlotResource::Buffer(gpu, len.min(left)),
+        None => SlotResource::Unknown,
+    };
+    let part = |at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool| {
+        let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
+        memory(at + offset, size)
+    };
+    match view {
+        View::Constant(address, size) => memory(*address, u64::from(*size)),
+        View::Shader(resource, desc) | View::Unordered(resource, _, desc) => match crate::resource::buffer_bytes(*resource as This) {
+            Some((at, len)) => part(at as u64, len, desc.as_ref(), matches!(view, View::Unordered(..))),
+            None if *resource == 0 => SlotResource::Null,
+            None => SlotResource::Texture(*resource as u64),
+        },
+        View::Placed(unordered, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if resource[0] == 1 {
+                let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                return part(address, len, desc[..10].try_into().ok(), *unordered);
+            }
+            // (A mip handle's texture is no title resource: `crate::metal::mipcard`.)
+            if address != 0 && crate::mips::is_handle(address) {
+                return SlotResource::Unknown;
+            }
+            match (address != 0).then(|| crate::resource::texture_found_at(address, resource)) {
+                None | Some(Some(None)) => SlotResource::Null,
+                Some(Some(Some(texture))) => SlotResource::Texture(texture as u64),
+                Some(None) => SlotResource::Unknown,
+            }
+        }
+        _ => SlotResource::Null,
+    }
+}
+
 /// A title heap's Metal twin.
 pub(crate) struct MetalHeap {
     sampler: bool,
@@ -2356,7 +2544,7 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_tex_root: (!sampler && (crate::metal::barrier_stats::wave_dry() || crate::list::light_sets::on())).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            slot_tex_root: (!sampler && (cfg!(test) || crate::metal::barrier_stats::wave_dry() || crate::list::light_sets::on())).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -2427,6 +2615,14 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// What slot `index` holds now, for a test with no thread writing it.
+    #[cfg(test)]
+    pub(super) fn entry_at(&self, index: u32) -> Entry {
+        assert!(index < self.count);
+        // SAFETY: inside the entries.
+        unsafe { self.entries.add(index as usize).read() }
+    }
+
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle
@@ -2458,6 +2654,36 @@ impl MetalHeap {
         // A buffer view's entry: its GPU address, and its bytes in the low half of the metadata.
         let bytes = e.metadata & 0xffff_ffff;
         if e.gpu != 0 && bytes != 0 { SlotResource::Buffer(e.gpu, bytes) } else { SlotResource::Unknown }
+    }
+
+    /// mac (log only: `VICTORY_LIGHT_SETS`, `VICTORY_CHAIN_PLACES`,
+    /// `VICTORY_FRAME_SEAM`, the dry run of compute waves): what slot `index`
+    /// names by the title's descriptor `record`, and whether the slot is made
+    /// from another one still. [`Self::slot_resource`] alone tells what the
+    /// slot was made from last, which may be a resource of frames ago: a
+    /// table's slot changes when a list that reads it is recorded, one a
+    /// program takes from the heap itself (and one put off,
+    /// `crate::put_off`) not before the heap sync at the submission. Only
+    /// read: no slot is made for it. (`None`: a heap of ours, with no records.)
+    pub(crate) fn slot_now(&self, index: u32, record: Option<[u32; 3]>) -> SlotNow {
+        match record {
+            Some(record) if self.slot_tex_root.is_some() && index < self.count && self.differs(index, record) => {
+                let (resource, texture) = recorded(record);
+                SlotNow { resource, unmade: true, texture }
+            }
+            _ => SlotNow { resource: self.slot_resource(index), unmade: false, texture: None },
+        }
+    }
+
+    /// mac (`VICTORY_FRAME_SEAM`, log only): `f` of the texture slot `index`
+    /// holds, if it holds one, under the slot's lock (its title resource may
+    /// be gone by now, the texture is the slot's own).
+    pub(crate) fn slot_texture<R>(&self, index: u32, f: impl FnOnce(&crate::metal::texture::MetalTexture) -> R) -> Option<R> {
+        if index >= self.count {
+            return None;
+        }
+        let stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        stripe.get(&index).map(|t| f(t))
     }
 
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
@@ -2557,7 +2783,12 @@ impl MetalHeap {
             return false;
         }
         // SAFETY: the caller passes a mapped descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.differs(index, unsafe { (handle as *const [u32; 3]).read_unaligned() })
+    }
+
+    /// Whether slot `index`, one of the heap's, is made from another record than this one.
+    #[inline]
+    fn differs(&self, index: u32, [tag, i, generation]: [u32; 3]) -> bool {
         let key = u64::from(generation) << 32 | u64::from(i);
         let cur = self.keys[index as usize].load(Ordering::Acquire);
         !((tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0))
@@ -2849,6 +3080,8 @@ impl MetalHeap {
             stats::add(Stat::SeenBefore, seen);
         }
         stats::add(Stat::Changed, changed.len() as u64);
+        // mac (`VICTORY_HEAP_SYNC_AHEAD=1`, log only; one load without it): made before a call, or in it.
+        super::metal_ahead::changed(changed.len());
         stats::add(Stat::Cleared, cleared);
         stats::add(Stat::Written, changed.len() as u64 - cleared);
         let writing = std::time::Instant::now();
@@ -2869,6 +3102,8 @@ impl MetalHeap {
         // was made before and kept is written from that; asked, found, and
         // found no longer good (its wrap released), counted for the line.
         let keeping = self.keeps_made();
+        // mac (`VICTORY_SLOT_NULLS`): what this sync does of empty references, asked once for all its slots.
+        let nulls_now = nulls::now();
         let (mut asked, mut found, mut stale) = (0u64, 0u64, 0u64);
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
@@ -2895,7 +3130,7 @@ impl MetalHeap {
                     None
                 } else {
                     // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
-                    let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                    let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
                     let (d, n) = if let Direct::Written(written) = direct {
                         written
                     } else {
@@ -3002,7 +3237,7 @@ impl MetalHeap {
                         kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
                         // mac (`VICTORY_SLOT_DIRECT`): from the record's words, if it is of a kind that goes so.
-                        let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds);
+                        let direct = self.direct(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
                         if let Direct::Written((drop_item, use_item)) = direct {
                             if let Some(d) = drop_item {
                                 drops.push(d);
@@ -3279,6 +3514,9 @@ impl MetalHeap {
         // before the entry is made from one.
         let keeping = self.keeps_made();
         let released = if keeping { made::released() } else { 0 };
+        // mac (`VICTORY_TYPED_VIEW_SWEEP`): how many times records were let go so far, read before a typed
+        // view is looked up: a record kept after a sweep has begun since would outlive the view it names.
+        let let_go = if keeping && typed_sweep::gives_back() { made::let_go() } else { 0 };
         // `VICTORY_MIPS_ON_CARD`: a view of a mip handle is noted before its
         // entry is made, under the stripe's lock: an exchange of the handle's
         // texture that runs meanwhile finds the slot and writes it again when
@@ -3334,7 +3572,8 @@ impl MetalHeap {
             && meta.depth.is_none()
             && meta.texback.is_none()
         {
-            made::put(made::Made {
+            let typed = meta.typed != made::typed::NO;
+            let made = made::Made {
                 key,
                 seq: released,
                 entry,
@@ -3345,9 +3584,9 @@ impl MetalHeap {
                 wrap_handle: meta.wrap_handle,
                 named,
                 kind: meta.kind,
-                typed: meta.typed != made::typed::NO,
-            });
-            kept_now = true;
+                typed,
+            };
+            kept_now = made::put_since(made, if typed { let_go } else { 0 });
         } else if keeping && has_view && meta.unkept != 0 {
             // mac (log only): why a buffer view is not kept.
             crate::metal::upload_stats::add_unkept(meta.unkept);
@@ -3361,6 +3600,10 @@ impl MetalHeap {
         // mac (`VICTORY_SLOT_DIRECT=check`; one load without it): against what the record's words gave.
         if direct::mode() == direct::Mode::Check {
             direct::check(key, &slot);
+        }
+        // mac (`VICTORY_SLOT_NULLS=check`; one load without it): against what was kept of the record.
+        if nulls::mode() == nulls::Mode::Check {
+            nulls::check(key, &slot);
         }
         let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
@@ -3379,6 +3622,8 @@ impl MetalHeap {
     /// left for the usual way to make and compare ([`Direct::Checked`]).
     /// [`Direct::No`]: the usual way makes it (the switch is off, the heap
     /// is no view heap, or the slot is given to the usual way, counted).
+    /// `nulls`: what this sync does of empty references ([`nulls`]).
+    #[allow(clippy::too_many_arguments)]
     fn direct(
         &self,
         stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
@@ -3387,7 +3632,20 @@ impl MetalHeap {
         i: u32,
         generation: u32,
         kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+        nulls: nulls::Now,
     ) -> Direct {
+        // mac (`VICTORY_SLOT_NULLS`): an empty reference, from what its record gave once.
+        if nulls != nulls::Now::Off
+            && !self.sampler
+            && let Some((slot, from)) = nulls::slot(i, generation, self.memory.is_some(), self.strides.is_some())
+        {
+            if nulls == nulls::Now::Check {
+                nulls::expect(key, slot);
+                return Direct::Checked;
+            }
+            nulls::made(from);
+            return Direct::Written(self.write_made_in_stripe(stripe, index, key, Pin::Owned(None), slot, kinds));
+        }
         let mode = direct::mode();
         if mode == direct::Mode::Off || self.sampler {
             return Direct::No;
@@ -3475,6 +3733,8 @@ impl MetalHeap {
         let mut old_tex = None;
         let mut old_depth = None;
         let MadeSlot { entry, mut meta, words, stride: stride_val, has_view, epoch_before } = slot;
+        // mac (`VICTORY_TYPED_VIEW_SWEEP=hold`; one load without it): against the views kept aside.
+        typed_sweep::slot_takes(entry.view);
         // A view of a mip handle that shows no texture yet, in a slot showing
         // another level set of the same texture, keeps that one until the
         // handle's exchange writes the slot again ([`remake_mip`]) instead of
@@ -3878,6 +4138,8 @@ fn forget_uses(wrap_id: u64) {
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            // (After the list, as wherever it grows: the next sync looks at it whether or not a wrap entered since.)
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
 }
@@ -4528,6 +4790,12 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     texture_entry_of(t, resource, desc, unordered, meta)
 }
 
+/// Tests: the heap entry of `resource`'s view of `desc`, as a slot gets it.
+#[cfg(test)]
+pub(crate) fn texture_entry_for_test(resource: This, desc: &[u32; 10], unordered: bool) -> Option<[u64; 3]> {
+    texture_entry(resource, Some(desc), unordered, &mut SlotMeta::default()).map(|e| [e.gpu, e.view, e.metadata])
+}
+
 /// [`texture_entry`] of the texture `t` found for `resource` (null: a mip
 /// handle's texture, which has no resource object).
 fn texture_entry_of(
@@ -4835,11 +5103,11 @@ fn stand_in(dxgi: u32) -> Option<u64> {
 }
 
 /// Sharded by wrap instance id: typed buffer views keyed by `wrap_id` ->
-/// `(buffer handle, offset in it, texels, Metal format) -> (view handle, resource id)`.
+/// `(buffer handle, offset in it, texels, Metal format) -> its view` ([`typed_sweep`]).
 /// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
 const TYPED_SHARDS: usize = 16;
 type TypedKey = (Handle, u64, u64, u64);
-type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64), crate::fast_keys::Keys>, crate::fast_keys::Keys>;
+type TypedMap = HashMap<u64, HashMap<TypedKey, typed_sweep::TypedBuffer, crate::fast_keys::Keys>, crate::fast_keys::Keys>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
 
 #[inline]
@@ -5041,7 +5309,7 @@ fn shadow_typed_view(
     {
         let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = guard.as_ref().and_then(|m| m.get(&wrap_id)).and_then(|w| w.get(&key)) {
-            s.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+            s.stamp.fetch_max(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::AcqRel);
             if shadow_refill() {
                 // The buffer lives while its entry does, and a sweep takes it
                 // out only under the write lock.
@@ -5063,7 +5331,7 @@ fn shadow_typed_view(
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
-        existing.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+        existing.stamp.fetch_max(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::AcqRel);
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
         return Ok(existing.resource_id);
@@ -5156,22 +5424,20 @@ fn typed_view(
     }
     let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
-    if let Some(&(_, id)) = shard
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&place.wrap_id))
-        .and_then(|w| w.get(&key))
     {
-        return Ok(id);
+        // (`found` stamps it for a sweep: under the shard's lock, which a sweep takes alone to let a view go.)
+        let typed = shard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = typed.as_ref().and_then(|m| m.get(&place.wrap_id)).and_then(|w| w.get(&key)) {
+            return Ok(t.found());
+        }
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
     let by_wrap = typed.get_or_insert_with(TypedMap::default).entry(place.wrap_id).or_default();
-    if let Some(&(_, id)) = by_wrap.get(&key) {
-        return Ok(id);
+    if let Some(t) = by_wrap.get(&key) {
+        return Ok(t.found());
     }
     let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
-    by_wrap.insert(key, (v.handle, v.resource_id));
+    by_wrap.insert(key, typed_sweep::TypedBuffer::new(v.handle, v.resource_id));
     Ok(v.resource_id)
 }
 
@@ -5208,6 +5474,9 @@ pub(crate) fn wrap_replaced(wrap_id: u64) {
 /// when the wrap leaves the wraps' map and its [`wrap_gone`] is put off.
 pub(crate) fn wrap_has_views(wrap_id: u64) -> bool {
     if typed_shard(wrap_id).read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&wrap_id)) {
+        return true;
+    }
+    if typed_sweep::has_views(wrap_id) {
         return true;
     }
     SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
@@ -5247,6 +5516,8 @@ pub(crate) fn slots_naming(ids: &[u64], empty: bool) -> u64 {
         if !emptied.is_empty() {
             FORGOTTEN.fetch_add(emptied.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&emptied);
+            // (After the list, as wherever it grows: the next sync looks at it whether or not a wrap entered since.)
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
     found
@@ -5265,8 +5536,10 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
         .as_mut()
         .and_then(|m| m.remove(&wrap_id))
     {
-        views.extend(removed.into_values().map(|(view, _)| view));
+        views.extend(removed.into_values().map(|t| t.view));
     }
+    // (After the table: a sweep puts what it takes out aside before it lets go of the shard.)
+    typed_sweep::wrap_gone(wrap_id, &mut views);
     if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
         && let Some(removed) = SHADOW_TYPED
             .write()
@@ -7469,6 +7742,84 @@ mod tests {
         unsafe { VirtualFree(records as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// mac ([`MetalHeap::slot_now`]): a slot whose record changed since it was
+    /// made is read by the record (what it was made from is another's), and
+    /// named as it is once it is made; reading it makes nothing.
+    #[test]
+    fn a_changed_slot_is_read_by_its_record_as_it_will_be_made() {
+        let name = "a_changed_slot_is_read_by_its_record_as_it_will_be_made";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records, bare) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        let gpu = crate::metal::memory::peek(data).expect("wrapped").0;
+        let buffer = crate::resource::test_buffer(1 << 16);
+        let (at, len) = crate::resource::buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let texture = crate::resource::test_texture(64, 64, 28, 1);
+        // (As in the test of the direct way below: 32 records of 16 bytes from the fourth; 100 dwords from the second.)
+        let placed = |at: u64, unordered: bool| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000);
+            let mut desc = [0u32; 16];
+            desc[1] = 1;
+            if unordered {
+                (desc[0], desc[2], desc[4], desc[8]) = (39, 2, 100, 1);
+            } else {
+                (desc[2], desc[4], desc[6], desc[7]) = (0x1688, 4, 32, 16);
+            }
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(unordered, resource, desc)
+        };
+        let words = |view: &View| {
+            let [i, generation] = super::super::inline::words(view, true).expect("named whole in its record");
+            [VIEW_TAG, i, generation]
+        };
+        // The record a view of a resource is written as.
+        let of = |write: &dyn Fn(u64)| {
+            write(records + 0x8000);
+            // SAFETY: inside `records`, just written.
+            unsafe { ((records + 0x8000) as *const [u32; 3]).read() }
+        };
+        let null = std::ptr::null();
+        let cases = [
+            (words(&View::Constant(data + 0x100, 256)), SlotResource::Buffer(gpu + 0x100, 256)),
+            (words(&placed(data + 0x1000, false)), SlotResource::Buffer(gpu + 0x1040, 512)),
+            (words(&placed(data + 0x2000, true)), SlotResource::Buffer(gpu + 0x2008, 400)),
+            (of(&|to| super::super::create_srv(null, buffer, null.cast(), to)), SlotResource::Buffer(crate::metal::memory::peek(at as u64).expect("wrapped").0, len)),
+            (of(&|to| super::super::create_srv(null, texture, null.cast(), to)), SlotResource::Texture(texture as u64)),
+            ([0; 3], SlotResource::Null),
+        ];
+        let heap = MetalHeap::new(false, 4).expect("a view heap");
+        let mut before = SlotResource::Null;
+        for (k, (record, want)) in cases.into_iter().enumerate() {
+            // SAFETY: slot 1's record, inside `records`.
+            unsafe { ((records + 32) as *mut [u32; 3]).write(record) };
+            assert!(heap.needs_mirror(1, records + 32), "{name}: {k}");
+            assert_eq!(heap.slot_resource(1), before, "{name}: {k}: what the slot was made from");
+            let now = heap.slot_now(1, Some(record));
+            assert_eq!((now.resource, now.unmade), (want, true), "{name}: {k}");
+            assert!(heap.needs_mirror(1, records + 32), "{name}: {k}: reading it made it");
+            heap.sync_ranges(&[(1, 2)], records, 32);
+            let now = heap.slot_now(1, Some(record));
+            assert_eq!((now.resource, now.unmade), (want, false), "{name}: {k}: once made");
+            before = want;
+        }
+        // Memory no wrap holds: not known, where the slot is made a null one.
+        let missing = words(&View::Constant(bare + 0x100, 256));
+        assert_eq!(heap.slot_now(1, Some(missing)).resource, SlotResource::Unknown);
+        // Past the heap, and with no record: as the slot itself.
+        assert_eq!(heap.slot_now(4, Some(missing)).resource, SlotResource::Unknown);
+        assert!(!heap.slot_now(1, None).unmade);
+        for wrapped in [data, at as u64] {
+            crate::metal::memory::unwrap(wrapped as usize, 0);
+        }
+    }
+
     /// mac (`VICTORY_SLOT_DIRECT`): a slot made from its record's words is
     /// the slot the usual way makes, in all that is written and kept of it
     /// (the entry, the address words, the stride, the key, the wrap and the
@@ -7823,6 +8174,9 @@ mod tests {
             });
         }
         leave_now(leave::SUBMISSION);
+        // (Another test's thread may have taken the list and be emptying the slots, `BUILDING` held alone:
+        // `leave_now` has nothing to do then. A submission takes `BUILDING` shared next, and so waits for it.)
+        drop(BUILDING.read().unwrap_or_else(|e| e.into_inner()));
         assert_eq!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY, "the second step left the slot naming the view that went");
         assert_eq!(entry_at(0).gpu, pages::null_gpu(false));
         assert_eq!(slots_naming(&[wrap_id], false), 0);
@@ -8102,6 +8456,215 @@ mod tests {
         assert!(whole.iter().all(|s| s.1 != 0 && s.2 != 0), "every slot has its key and its wrap");
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, records] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// What a slot written again costs the CPU, with the process's switches:
+    /// 4,096 buffer views of one wrap, their records changed whole between
+    /// two sets, 40 syncs a sample. Nothing is submitted. Prints the
+    /// samples' least and median, to compare builds of one source; the slots
+    /// are checked against what the records say.
+    /// `cargo test --release -p victory-gpu --lib recording_cost -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_slots() {
+        let name = "recording_cost_of_slots";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 4096;
+        const SYNCS: u32 = 40;
+        const LEN: usize = 1 << 20;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, first, second) = (alloc(), alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, LEN);
+        // (The second set: the same views from the other end, so every slot changes.)
+        let offset = |set: u64, slot: u64| 64 * if set == 0 { slot } else { 2 * u64::from(SLOTS) - 1 - slot };
+        for (set, records) in [(0, first), (1, second)] {
+            for slot in 0..u64::from(SLOTS) {
+                let [i, generation] = super::super::inline::words(&View::Constant(data + offset(set, slot), 64), false).expect("named whole");
+                // SAFETY: inside `records`, 16 bytes a record.
+                unsafe { ((records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+            }
+        }
+        let heap = MetalHeap::new(false, SLOTS).expect("a view heap");
+        let gpu = crate::metal::memory::translate(data, 1).expect("wrapped").gpu;
+        let mut samples = Vec::new();
+        for sample in 0..25 {
+            let began = std::time::Instant::now();
+            for k in 0..SYNCS {
+                heap.sync_ranges(&[(0, SLOTS)], if k % 2 == 0 { first } else { second }, 16);
+            }
+            // (The first few warm it up.)
+            if sample >= 5 {
+                samples.push(began.elapsed().as_nanos() as f64 / f64::from(SYNCS * SLOTS));
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        for slot in 0..u64::from(SLOTS) {
+            // SAFETY: inside the heap's entries.
+            let entry = unsafe { heap.entries.add(slot as usize).read() };
+            assert_eq!((entry.gpu, entry.metadata), (gpu + offset(1, slot), 64), "{name}: slot {slot}");
+        }
+        println!("{name}: least {:.2} median {:.2} ns a slot", samples[0], samples[samples.len() / 2]);
+        drop(heap);
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, first, second] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// What the shape of a placed view costs the threads that record, with the
+    /// process's switches (`VICTORY_SHAPES_SHARED` and without): one thread
+    /// and six at once, over 64 shapes and over 90,000 in no order. `made`: a
+    /// changed slot of a buffer view, five a batch through
+    /// [`MetalHeap::sync_indices`]; `short`: its short form looked up alone;
+    /// `view`: a view given back from its record (what the usual way does).
+    /// The threads live through all samples and have met every shape before
+    /// the first, as the title's have, and each has gone through 24 MiB of its
+    /// own before a sample where it says cold. A sample is the slowest
+    /// thread's time by the clock; nothing is submitted.
+    /// `cargo test --release -p victory-gpu --lib recording_cost_of_placed -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement: run by name"]
+    fn recording_cost_of_placed_views_by_shapes() {
+        let name = "recording_cost_of_placed_views_by_shapes";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        if direct::mode() != direct::Mode::On {
+            println!("SKIPPED {name}: needs VICTORY_SLOT_DIRECT=1 and VICTORY_VIEW_SHAPE_PADDING=2");
+            return;
+        }
+        const EACH: usize = 4096;
+        const THREADS: usize = 6;
+        const BATCH: usize = 5;
+        const WRAPS: usize = 8;
+        const LEN: usize = 1 << 20;
+        const SHAPES: usize = 90_000;
+        const SAMPLES: usize = 45;
+        const ROUNDS: usize = 8;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let data: Vec<u64> = (0..WRAPS).map(|_| alloc()).collect();
+        for &at in &data {
+            crate::metal::memory::wrap(at as usize, LEN);
+        }
+        let slots = EACH * THREADS;
+        // A structured view of 32 records of 16 bytes in a buffer whose width tells the shape.
+        let view = |shape: usize, at: u64| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000 + 4 * shape as u32);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[6], desc[7]) = (0, 1, 0x1688, 4, 32, 16);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let words = |shape: usize, at: u64| super::super::inline::words(&view(shape, at), true).expect("named whole");
+        let all: Vec<[u32; 2]> = (0..SHAPES).map(|shape| words(shape, data[0])).collect();
+        let address = |set: usize, slot: usize| data[slot / 16 % WRAPS] + 256 * ((slot + set * 2048) % 4080) as u64;
+        // The slots' records twice (the second names other addresses, so every slot changes), over `many` shapes.
+        let records_of = |many: usize| -> [u64; 2] {
+            std::array::from_fn(|set| {
+                let records = alloc();
+                for slot in 0..slots {
+                    let [i, generation] = words((slot * 7919 + set * 31) % many, address(set, slot));
+                    // SAFETY: inside `records`, 16 bytes a record.
+                    unsafe { ((records + slot as u64 * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+                }
+                records
+            })
+        };
+        let sets = [records_of(64), records_of(SHAPES)];
+        let heap = MetalHeap::new(false, slots as u32).expect("a view heap");
+        let as_data = crate::shader_cache::descriptor_as_data();
+        let shared = super::super::inline::shapes_shared();
+        const WAYS: [&str; 3] = ["made", "short", "view"];
+        for (threads, cold) in [(1, false), (THREADS, false), (1, true), (THREADS, true)] {
+            for (sets, many) in sets.iter().zip([64, SHAPES]) {
+                for (way, said) in WAYS.iter().enumerate() {
+                    let start = std::sync::Barrier::new(threads);
+                    let took: Vec<Vec<f64>> = std::thread::scope(|scope| {
+                        let running: Vec<_> = (0..threads)
+                            .map(|thread| {
+                                let (start, heap, all) = (&start, &heap, &all);
+                                scope.spawn(move || {
+                                    for &[i, generation] in all {
+                                        let (_, number) = super::super::inline::placed(i, generation).expect("placed");
+                                        assert!(direct::short(number, as_data).is_some() && view_at(i, generation).is_some());
+                                    }
+                                    let first = thread * EACH;
+                                    let mut batch = Vec::with_capacity(BATCH);
+                                    let mut other = vec![0u64; if cold { 24 << 17 } else { 0 }];
+                                    let mut samples = Vec::with_capacity(SAMPLES);
+                                    for _ in 0..SAMPLES {
+                                        start.wait();
+                                        let mut spent = std::time::Duration::ZERO;
+                                        for round in 0..ROUNDS {
+                                            for word in other.iter_mut().step_by(8) {
+                                                *word = word.wrapping_add(1);
+                                            }
+                                            std::hint::black_box(&other);
+                                            let records = sets[round % 2];
+                                            let began = std::time::Instant::now();
+                                            for at in (first..first + EACH).step_by(BATCH) {
+                                                let until = (at + BATCH).min(first + EACH);
+                                                if way == 0 {
+                                                    batch.clear();
+                                                    batch.extend((at..until).map(|slot| (slot as u32, records + slot as u64 * 16)));
+                                                    std::hint::black_box(heap.sync_indices(&mut batch));
+                                                    continue;
+                                                }
+                                                for slot in at..until {
+                                                    // SAFETY: a record of `sets`.
+                                                    let [_, i, generation] = unsafe { ((records + slot as u64 * 16) as *const [u32; 3]).read_volatile() };
+                                                    if way == 1 {
+                                                        let (_, number) = super::super::inline::placed(i, generation).expect("placed");
+                                                        std::hint::black_box(direct::short(number, as_data));
+                                                    } else {
+                                                        std::hint::black_box(super::super::inline::view_of(i, generation));
+                                                    }
+                                                }
+                                            }
+                                            spent += began.elapsed();
+                                        }
+                                        samples.push(spent.as_nanos() as f64 / (ROUNDS * EACH) as f64);
+                                    }
+                                    samples
+                                })
+                            })
+                            .collect();
+                        running.into_iter().map(|t| t.join().expect("a thread of the measurement")).collect()
+                    });
+                    // (The first few warm it up.)
+                    let mut slowest: Vec<f64> = (5..SAMPLES).map(|k| took.iter().map(|t| t[k]).fold(0.0, f64::max)).collect();
+                    slowest.sort_by(f64::total_cmp);
+                    let caches = if cold { "cold" } else { "warm" };
+                    println!(
+                        "{name}: shared {shared}, {threads} threads, {caches}, {many} shapes, {said}: least {:.1} median {:.1} ns",
+                        slowest[0],
+                        slowest[slowest.len() / 2]
+                    );
+                }
+            }
+        }
+        for slot in (0..slots).step_by(97) {
+            // SAFETY: inside the heap's entries.
+            let entry = unsafe { heap.entries.add(slot).read() };
+            let gpu = crate::metal::memory::translate(address(1, slot) + 64, 512).expect("wrapped").gpu;
+            assert_eq!((entry.gpu, entry.metadata), (gpu, 512), "{name}: slot {slot}");
+        }
+        drop(heap);
+        for &at in &data {
+            crate::metal::memory::unwrap(at as usize, 0);
+        }
+        for at in data.into_iter().chain(sets.into_iter().flatten()) {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
@@ -8733,8 +9296,592 @@ mod tests {
         let again = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()))
             .expect("made again");
         assert_ne!(again, 0);
+        // Looked up by a thread that read the sweeps' number before another's lookup stamped it with a later one:
+        // the later stays.
+        let stamp = |set: Option<u64>| {
+            let guard = SHADOW_TYPED.read().unwrap();
+            let shadow = guard.as_ref().and_then(|m| m.get(&wrap_id)?.values().find(|s| s.resource_id == again)).expect("there");
+            if let Some(later) = set {
+                shadow.stamp.store(later, Ordering::Release);
+            }
+            shadow.stamp.load(Ordering::Acquire)
+        };
+        stamp(Some(u64::MAX));
+        let found = shadow_typed_view(wrap_id, at, 48, 6, crate::metal::format::mtl::RGBA32_FLOAT, 4, 16, Some(1.0f32.to_bits()));
+        assert_eq!((found.ok(), stamp(None)), (Some(again), u64::MAX), "the stamp was set back");
         crate::metal::memory::reap(crate::frame::current(), 0);
         let _ = wrap_gone(wrap_id);
+    }
+
+    /// The rig of the tests of `VICTORY_TYPED_VIEW_SWEEP`, and its wrap's
+    /// number; none (said) where the switch itself is on for the process, for
+    /// its sweeps would come between.
+    fn sweep_rig(name: &str) -> Option<(TypedRig, u64)> {
+        if typed_sweep::mode() != typed_sweep::Mode::Off {
+            println!("SKIPPED {name}: VICTORY_TYPED_VIEW_SWEEP is on for the process");
+            return None;
+        }
+        let rig = TypedRig::new(name)?;
+        let wrap_id = crate::metal::memory::translate(rig.data, 1).expect("wrapped").wrap_id;
+        Some((rig, wrap_id))
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP`): a thread looks a typed view up and
+    /// stands before it keeps the record; a sweep begins; the thread keeps
+    /// the record and writes its slot; the slot is written again; the sweep
+    /// goes over the slots and lets the view go; the thread makes another
+    /// slot of the same record. That slot names a view that is there. With
+    /// the comparison at the keeping left out it names the one let go: that
+    /// is what the comparison is for, and that this test would tell.
+    #[test]
+    fn a_record_looked_up_before_a_sweep_and_kept_in_it_names_no_view_let_go() {
+        let name = "a_record_looked_up_before_a_sweep_and_kept_in_it_names_no_view_let_go";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        // (The maker stands with `BUILDING` held shared.)
+        let _building = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // One record, for slots 0 and 1.
+        let keys = [0, 1].map(|slot| rig.record(slot, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32));
+        assert_eq!(keys[0], keys[1]);
+        let records = rig.records;
+        /// The comparison back in, whatever the test's end.
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                made::TEST_KEEP_STALE.store(false, Ordering::Relaxed);
+            }
+        }
+        let _back = Back;
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        // The views of the first and the second slot, and whether the second's is there.
+        let run = |keep_stale: bool| -> (u64, u64, bool) {
+            use std::sync::mpsc::channel;
+            made::TEST_KEEP_STALE.store(keep_stale, Ordering::Relaxed);
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            let (found, is_found) = channel::<()>();
+            let (go, may_go) = channel::<()>();
+            let (wrote, is_written) = channel::<()>();
+            let (again, may_again) = channel::<()>();
+            let (began, has_begun) = channel::<()>();
+            let (walk, may_walk) = channel::<()>();
+            let first = std::thread::scope(|scope| {
+                let of_maker = heap.clone();
+                let maker = scope.spawn(move || {
+                    *AT_ENTRY.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                        std::thread::current().id(),
+                        Box::new(move || {
+                            let _ = found.send(());
+                            let _ = may_go.recv_timeout(LONG);
+                        }),
+                    ));
+                    of_maker.sync_ranges(&[(0, 1)], records, 16);
+                    let _ = wrote.send(());
+                    may_again.recv_timeout(LONG).expect("the sweep is over");
+                    of_maker.sync_ranges(&[(1, 2)], records, 16);
+                });
+                // 1. The view is found; the thread stands under its slot's lock.
+                is_found.recv_timeout(LONG).expect("the slot is being made");
+                // 2. The sweep's first two steps.
+                *typed_sweep::AT_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+                    let _ = began.send(());
+                    let _ = may_walk.recv_timeout(LONG);
+                }));
+                let sweeper = scope.spawn(move || typed_sweep::sweep(typed_sweep::Mode::Sweep(1), Some(wrap_id)));
+                has_begun.recv_timeout(LONG).expect("the sweep has begun");
+                // 3. The record is kept, or not, and the slot written; 4. the slot names it no more.
+                go.send(()).expect("the maker");
+                is_written.recv_timeout(LONG).expect("the slot is written");
+                let first = heap.entry_at(0).view;
+                assert!(typed_sweep::tests_state(wrap_id, first).0, "{name}: the first slot's view is not there before the walk");
+                heap.set(0, Entry::default(), false, None);
+                // 5. The walk, and what no slot names goes.
+                walk.send(()).expect("the sweeper");
+                let told = sweeper.join().expect("the sweep");
+                assert!(told.gone >= 1, "{name}: {told:?}");
+                assert!(!typed_sweep::tests_state(wrap_id, first).0, "{name}: the view no slot names is still there");
+                // 6. Another slot of the same record, by the same thread.
+                again.send(()).expect("the maker");
+                maker.join().expect("the maker");
+                first
+            });
+            let second = heap.entry_at(1).view;
+            (first, second, typed_sweep::tests_state(wrap_id, second).0)
+        };
+        for _ in 0..20 {
+            let (first, second, there) = run(false);
+            assert!(there && second != first, "{name}: the second slot names a view let go");
+        }
+        // (Another test's resource released meanwhile lets the thread's record go too: asked again.)
+        let named_gone = until_kept(|| {
+            let (first, second, there) = run(true);
+            (second == first && !there).then_some(())
+        });
+        assert!(named_gone.is_some(), "{name}: without the comparison nothing is told, so the test tells nothing");
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP`): what a thread kept before a sweep is
+    /// not taken after it; a view stays that is named by a slot, by what the
+    /// GPU is yet to write alone, or looked up while the sweep runs; else it
+    /// goes, once, and with its wrap if that goes first. `count` lets none go.
+    #[test]
+    fn a_typed_view_no_slot_names_is_swept_once() {
+        let name = "a_typed_view_no_slot_names_is_swept_once";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        use typed_sweep::{Mode, sweep, tests_state};
+        let records = rig.records;
+        for slot in 0..8 {
+            rig.record(slot, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32);
+        }
+        let h = MetalHeap::new(false, 8).expect("a view heap");
+        let make = |slot: u32| {
+            h.sync_ranges(&[(slot, slot + 1)], records, 16);
+            h.entry_at(slot).view
+        };
+        let clear = |slot: u32| h.set(slot, Entry::default(), false, None);
+        let gone = |mode: Mode| sweep(mode, Some(wrap_id)).gone;
+        let id = make(0);
+        assert!(tests_state(wrap_id, id).0, "{name}: not in the table");
+        assert_eq!(gone(Mode::Sweep(1)), 0, "{name}: named by a slot");
+        clear(0);
+        assert_eq!((gone(Mode::Count), tests_state(wrap_id, id).0), (1, true), "{name}: counted, not let go");
+        // Named by an entry the GPU is yet to write alone, then by one before such a slot's last.
+        {
+            let _held = crate::metal::queue::hold_late_alone();
+            h.set(3, Entry { gpu: 0, view: id, metadata: 0 }, true, None);
+            assert_eq!(gone(Mode::Sweep(1)), 0, "{name}: named by a late entry");
+            clear(3);
+            assert_eq!(gone(Mode::Sweep(1)), 0, "{name}: work may read it before the slot's last is written");
+        }
+        submit_late();
+        assert!(settled(&h, 3));
+        // Looked up while the sweep runs, by a slot it finds written with something else again.
+        let of_hook = h.clone();
+        *typed_sweep::AT_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            of_hook.sync_ranges(&[(2, 3)], records, 16);
+            of_hook.set(2, Entry::default(), false, None);
+        }));
+        assert_eq!((gone(Mode::Sweep(1)), tests_state(wrap_id, id).0), (0, true), "{name}: looked up since the sweep began");
+        // Named by none: it goes, and waits to be buried. This thread kept its record; it does not take it.
+        assert_eq!((gone(Mode::Sweep(1)), tests_state(wrap_id, id)), (1, (false, vec![id])));
+        assert_eq!(gone(Mode::Sweep(1)), 0, "{name}: gone once");
+        let anew = make(1);
+        assert!(anew != id && tests_state(wrap_id, anew).0, "{name}: a slot is written from what was kept before the sweep");
+        // The wrap goes before it is buried: given back with it, once.
+        assert!(wrap_has_views(wrap_id));
+        let mut views = Vec::new();
+        typed_sweep::wrap_gone(wrap_id, &mut views);
+        typed_sweep::wrap_gone(wrap_id, &mut views);
+        assert_eq!((views.len(), tests_state(wrap_id, id).1), (1, vec![]));
+        views.into_iter().for_each(crate::metal::memory::bury_view);
+        // And buried a few at a time, no more than asked.
+        let ids: Vec<u64> = (0..5)
+            .map(|k| {
+                rig.record(4, rig.data + 0x2000 + 0x100 * k, false, RGBA32_FLOAT, 4, 32);
+                make(4)
+            })
+            .collect();
+        clear(1);
+        clear(4);
+        assert!(gone(Mode::Sweep(1)) >= ids.len());
+        let waiting = tests_state(wrap_id, id).1.len();
+        assert!(ids.iter().all(|id| tests_state(wrap_id, *id).1.contains(id)));
+        // (Not before the next sweep has looked for them once more; one that a slot names then stays, and is told of.)
+        typed_sweep::bury_some(1000);
+        assert_eq!(tests_state(wrap_id, id).1.len(), waiting, "{name}: buried with no second look");
+        // SAFETY: inside the heap's entries; no other thread writes them.
+        unsafe { write_entry(h.entries.add(6), Entry { gpu: 0, view: ids[0], metadata: 0 }) };
+        let told = sweep(Mode::Sweep(1), Some(wrap_id));
+        assert_eq!((told.gone, told.still, told.kept), (0, 1, 1), "{name}: a slot that names one is not told of");
+        typed_sweep::bury_some(1000);
+        assert_eq!(tests_state(wrap_id, id).1, vec![ids[0]], "{name}: buried though a slot names it, or the others not");
+        clear(6);
+        for k in 0..4 {
+            rig.record(4, rig.data + 0x3000 + 0x100 * k, false, RGBA32_FLOAT, 4, 32);
+            make(4);
+        }
+        clear(4);
+        assert_eq!(gone(Mode::Sweep(1)), 4);
+        assert_eq!(gone(Mode::Sweep(1)), 0);
+        let waiting = tests_state(wrap_id, id).1.len();
+        assert_eq!(waiting, 5);
+        typed_sweep::bury_some(2);
+        assert_eq!(tests_state(wrap_id, id).1.len(), waiting - 2);
+        typed_sweep::bury_some(1000);
+        assert_eq!(tests_state(wrap_id, id).1.len(), 0);
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP=hold`): six threads write their slots
+    /// from 2,000 records while sweeps run one after another: no slot takes a
+    /// view kept aside, and at the end each names a view of the table.
+    #[test]
+    fn no_slot_takes_a_view_kept_aside_while_sweeps_run() {
+        let name = "no_slot_takes_a_view_kept_aside_while_sweeps_run";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        const THREADS: u32 = 6;
+        const SLOTS: u32 = 32;
+        const RECORDS: u64 = 2000;
+        for k in 0..RECORDS {
+            rig.record(k, rig.data, false, RGBA32_FLOAT, k as u32, 4);
+        }
+        // (Each thread's slots are of a stripe of their own, 256 slots each.)
+        let heap = MetalHeap::new(false, 256 * THREADS).expect("a view heap");
+        let met = typed_sweep::tests_met();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let gone = std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let (heap, done, records) = (&heap, &done, rig.records);
+                scope.spawn(move || {
+                    let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ (u64::from(t) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    while !done.load(Ordering::Acquire) {
+                        let mut changed: Vec<(u32, u64)> = (0..SLOTS)
+                            .map(|s| {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 7;
+                                seed ^= seed << 17;
+                                (256 * t + s, records + seed % RECORDS * 16)
+                            })
+                            .collect();
+                        // (None put off, whatever the process's switch says: each is written here.)
+                        heap.sync_indices_with(&mut changed, false);
+                    }
+                });
+            }
+            let (mut gone, mut still) = (0, 0);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let told = typed_sweep::sweep(typed_sweep::Mode::Hold, Some(wrap_id));
+                gone += told.gone;
+                still += told.still;
+            }
+            done.store(true, Ordering::Release);
+            assert_eq!(still, 0, "{name}: slots still name views kept aside");
+            gone
+        });
+        assert!(gone > 0, "{name}: nothing went, so nothing is told");
+        // And a sweep tells of a slot that does name one: written past the look at it, as no code does.
+        let aside = typed_sweep::tests_state(wrap_id, 0).1[0];
+        // SAFETY: inside the heap's entries; no thread writes them now.
+        unsafe { write_entry(heap.entries.add(200), Entry { gpu: 0, view: aside, metadata: 0 }) };
+        assert_eq!(typed_sweep::sweep(typed_sweep::Mode::Hold, Some(wrap_id)).still, 1, "{name}: a slot that names one is not told of");
+        assert_eq!(typed_sweep::tests_met(), met, "{name}: slots took views kept aside ({gone} went)");
+        for slot in (0..THREADS).flat_map(|t| 256 * t..256 * t + SLOTS) {
+            let id = heap.entry_at(slot).view;
+            assert!(typed_sweep::tests_state(wrap_id, id).0, "{name}: slot {slot} names a view that is not there");
+        }
+    }
+
+    /// Reads typed views through a heap's slots on the GPU (typed-test.hlsl).
+    #[cfg(victory_dxc_metal)]
+    struct TexelReader {
+        pipeline: crate::metal::ComputePipeline,
+        data: u64,
+        uav: u64,
+        out: u64,
+        slots: u32,
+    }
+
+    #[cfg(victory_dxc_metal)]
+    impl TexelReader {
+        /// For views of `data`; slots `slots` and the next of `heap` are the shader's own. None (said) without the
+        /// shader converter.
+        fn new(name: &str, data: u64, heap: &MetalHeap, slots: u32) -> Option<Self> {
+            use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+            let layout = RootLayout {
+                params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+                samplers: Vec::new(),
+                flags: RootLayout::flags_for(true),
+            };
+            let container = with_root_signature(TYPED, &layout.serialize()).expect("container");
+            let m = crate::metal::metal()?;
+            let pipeline = match m.compute_pipeline(&container) {
+                Ok(p) => p,
+                Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return None;
+                }
+                Err(e) => panic!("pipeline: {e}"),
+            };
+            // SAFETY: fresh allocations of ours.
+            let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let (uav, out) = (alloc(), alloc());
+            for at in [uav, out] {
+                crate::metal::memory::wrap(at as usize, 1 << 16);
+            }
+            for at in [data, uav, out] {
+                pages::name_buffer(at, 1 << 16);
+            }
+            let mut uav_desc = [0u32; 10];
+            (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
+            heap.set(slots, buffer_view(uav, 1 << 16, Some(&uav_desc), true, &mut SlotMeta::default()), false, None);
+            heap.set(slots + 1, buffer(out, 1 << 16, &mut SlotMeta::default()), false, None);
+            Some(Self { pipeline, data, uav, out, slots })
+        }
+
+        /// The first 16 texels, four floats each, of the view slot `slot` names.
+        fn read(&self, heap: &MetalHeap, slot: u32) -> &[f32] {
+            let m = crate::metal::metal().expect("asked");
+            let arguments: Vec<u8> = [slot, self.slots, self.slots + 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            // SAFETY: the output's first words; no work of ours is at the GPU.
+            unsafe { std::ptr::write_bytes(self.out as *mut u8, 0xff, 256) };
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(self.pipeline.handle, self.pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            // SAFETY: the same words; the GPU is done.
+            unsafe { std::slice::from_raw_parts(self.out as *const f32, 64) }
+        }
+
+        fn end(self) {
+            for at in [self.data, self.uav, self.out] {
+                pages::buffer_released(at, 1 << 16);
+            }
+            for at in [self.uav, self.out] {
+                crate::metal::memory::unwrap(at as usize, 0);
+                // SAFETY: ours, no longer used.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+            crate::metal::metal().expect("asked").release(self.pipeline.handle);
+        }
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP=1`), with real releases: six threads
+    /// write their slots again and again from 1,900 records, while on this
+    /// one a sweep, burials of 64 and the releases go round. Eight slots of
+    /// each thread are written once and stay. All the time each slot names a
+    /// view of the table, that of the record it was written from; what is
+    /// buried is named by no slot and is not in the table. At the end: as many
+    /// buried as went, in the table what the slots name and no more, and the
+    /// GPU reads through every slot the bytes of its own record.
+    #[test]
+    fn typed_views_are_released_beside_threads_that_write_slots() {
+        use std::collections::{HashMap, HashSet};
+        use typed_sweep::{Mode, sweep, tests_ready, tests_table};
+        let name = "typed_views_are_released_beside_threads_that_write_slots";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        const THREADS: u32 = 6;
+        const SLOTS: u32 = 32;
+        const STEADY: u32 = 8;
+        const RECORDS: u64 = 1900;
+        const RGBA8: u32 = 28;
+        // Texel i: bytes (i, i / 256, 7, 255). Record k: 64 texels from 4k on.
+        for i in 0..8192u64 {
+            // SAFETY: inside `data`'s first half.
+            unsafe { ((rig.data + i * 4) as *mut [u8; 4]).write([i as u8, (i >> 8) as u8, 7, 255]) };
+        }
+        let start = crate::metal::memory::translate(rig.data, 1).expect("wrapped").offset;
+        for k in 0..RECORDS {
+            rig.record(k, rig.data, false, RGBA8, 4 * k as u32, 64);
+        }
+        // (Each thread's slots are of a stripe of their own, 256 slots each; the last 256 are the shader's.)
+        let heap = MetalHeap::new(false, 256 * (THREADS + 1)).expect("a view heap");
+        // What each of `slots` was written from against the table; `said` tells when.
+        let look = |slots: &HashMap<u32, u64>, said: &str| {
+            let table: HashMap<u64, usize> = tests_table(wrap_id).into_iter().map(|(id, key, _)| (id, key.1 as usize)).collect();
+            for (slot, record) in slots {
+                let id = heap.entry_at(*slot).view;
+                assert_eq!(table.get(&id).copied(), Some(start as usize + 16 * *record as usize), "{name}: {said}: slot {slot}, record {record}");
+            }
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut gone, mut buried, mut released, mut most) = (0usize, 0usize, 0usize, 0usize);
+        let mut beside = 0;
+        let began = std::time::Instant::now();
+        // One sweep, then up to `frames` frames' burials, each released at once: no work at the GPU reads them.
+        let mut round = |frames: usize| {
+            let told = sweep(Mode::Sweep(1), Some(wrap_id));
+            assert_eq!(told.still, 0, "{name}: slots name views that left the table");
+            (gone, most) = (gone + told.gone, most.max(told.views));
+            for _ in 0..frames {
+                let before = tests_ready(wrap_id);
+                typed_sweep::bury_some(64);
+                let after: HashSet<u64> = tests_ready(wrap_id).into_iter().map(|(_, id)| id).collect();
+                let went: Vec<_> = before.into_iter().filter(|(_, id)| !after.contains(id)).collect();
+                let handles: HashSet<_> = went.iter().map(|(view, _)| *view).collect();
+                assert!(tests_table(wrap_id).iter().all(|(_, _, view)| !handles.contains(view)), "{name}: buried and in the table");
+                let named: HashSet<u64> = (0..256 * THREADS).map(|slot| heap.entry_at(slot).view).collect();
+                assert!(went.iter().all(|(_, id)| !named.contains(id)), "{name}: buried and named by a slot");
+                buried += went.len();
+                released += crate::metal::memory::tests_release_buried(&handles);
+            }
+            told.gone
+        };
+        let written: HashMap<u32, u64> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (heap, done, look, records) = (&heap, &done, &look, rig.records);
+                    scope.spawn(move || {
+                        let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ (u64::from(t) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        let write = |slots: &[(u32, u64)]| {
+                            let mut changed: Vec<(u32, u64)> = slots.iter().map(|(slot, k)| (*slot, records + k * 16)).collect();
+                            // (None put off, whatever the process's switch says: each is written here.)
+                            heap.sync_indices_with(&mut changed, false);
+                        };
+                        let steady: Vec<(u32, u64)> = (0..STEADY).map(|s| (256 * t + SLOTS + s, u64::from(40 * t + s))).collect();
+                        write(&steady);
+                        let mut written: HashMap<u32, u64> = steady.into_iter().collect();
+                        while !done.load(Ordering::Acquire) {
+                            let slots: Vec<(u32, u64)> = (0..SLOTS)
+                                .map(|s| {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    (256 * t + s, seed % RECORDS)
+                                })
+                                .collect();
+                            write(&slots);
+                            written.extend(slots);
+                            look(&written, "beside the sweeps");
+                        }
+                        written
+                    })
+                })
+                .collect();
+            // (A thread that fails leaves the rest to end: it is told at the join.)
+            for n in 0..120 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                round(if n % 3 == 0 { 0 } else { 40 });
+                beside = n + 1;
+                if began.elapsed() > std::time::Duration::from_secs(20) || threads.iter().any(|t| t.is_finished()) {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Release);
+            threads.into_iter().flat_map(|t| t.join().expect("a thread that writes slots")).collect()
+        });
+        // The threads are done: all that no slot names goes, is looked for once more and buried.
+        let ended = std::time::Instant::now();
+        while round(64) != 0 || !typed_sweep::tests_state(wrap_id, 0).1.is_empty() {
+            assert!(ended.elapsed() < std::time::Duration::from_secs(20), "{name}: views wait still");
+        }
+        look(&written, "at the end");
+        let named: HashSet<u64> = written.keys().map(|slot| heap.entry_at(*slot).view).collect();
+        let there: HashSet<u64> = tests_table(wrap_id).into_iter().map(|(id, _, _)| id).collect();
+        assert!(named == there, "{name}: {} views are named, {} are in the table", named.len(), there.len());
+        assert!(gone > 1000, "{name}: only {gone} went in {beside} sweeps: that tells little");
+        assert_eq!(buried, gone, "{name}: buried another number than went");
+        assert!(released <= buried);
+        println!("{name}: {gone} views went in {beside} sweeps beside the threads and after them, {buried} buried, {released} released here; {most} in the table at the most, {} at the end", there.len());
+        #[cfg(victory_dxc_metal)]
+        if let Some(reader) = TexelReader::new(name, rig.data, &heap, 256 * THREADS) {
+            let errors = crate::metal::metal().expect("asked").errors();
+            for (slot, record) in &written {
+                let floats = reader.read(&heap, *slot);
+                for k in 0..16 {
+                    let i = 4 * *record as usize + k;
+                    let want = [(i & 255) as f32 / 255.0, (i >> 8) as f32 / 255.0, 7.0 / 255.0, 1.0];
+                    for (j, w) in want.iter().enumerate() {
+                        assert!((floats[k * 4 + j] - w).abs() < 1e-3, "{name}: slot {slot}, record {record}, texel {k}, channel {j}: {} for {w}", floats[k * 4 + j]);
+                    }
+                }
+            }
+            assert_eq!(crate::metal::metal().expect("asked").errors(), errors);
+            println!("{name}: the GPU read its own record's bytes through each of {} slots", written.len());
+            drop(heap);
+            reader.end();
+        }
+    }
+
+    /// mac: with `VICTORY_TYPED_VIEW_SWEEP=<frames>` on for the process, and
+    /// then alone: the sweeps the switch itself begins, by the frame's own
+    /// call, over every wrap there is, so the other tests' too. Slots are
+    /// written frame after frame; each names a view that is there, and in the
+    /// end those that no slot names have gone and been buried.
+    #[test]
+    fn typed_views_go_frame_by_frame_with_the_switch_on() {
+        let name = "typed_views_go_frame_by_frame_with_the_switch_on";
+        let typed_sweep::Mode::Sweep(every) = typed_sweep::mode() else {
+            println!("SKIPPED {name}: VICTORY_TYPED_VIEW_SWEEP is no number of frames for the process");
+            return;
+        };
+        let Some(rig) = TypedRig::new(name) else { return };
+        let wrap_id = crate::metal::memory::translate(rig.data, 1).expect("wrapped").wrap_id;
+        const RECORDS: u64 = 1000;
+        for k in 0..RECORDS {
+            rig.record(k, rig.data, false, 28, 4 * k as u32, 64);
+        }
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        // (A slot never written names a stand-in.)
+        heap.sync_ranges(&[(0, 8)], rig.records, 16);
+        let there = |said: &str| {
+            let table: std::collections::HashSet<u64> = typed_sweep::tests_table(wrap_id).into_iter().map(|(id, _, _)| id).collect();
+            let named: std::collections::HashSet<u64> = (0..8).map(|slot| heap.entry_at(slot).view).collect();
+            assert!(named.is_subset(&table), "{name}: {said}: a slot names a view that is not there");
+            (named.len(), table.len())
+        };
+        let mut frame = 0;
+        let mut a_frame = || {
+            frame += every;
+            typed_sweep::tick(frame);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        for k in 0..2 * RECORDS {
+            heap.sync_indices_with(&mut vec![((k % 8) as u32, rig.records + k % RECORDS * 16)], false);
+            a_frame();
+            there("beside the sweeps");
+        }
+        let began = std::time::Instant::now();
+        loop {
+            let (named, table) = there("at the end");
+            if named == table && typed_sweep::tests_state(wrap_id, 0).1.is_empty() {
+                break;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "{name}: {named} views are named, {table} are in the table");
+            a_frame();
+        }
+    }
+
+    /// mac (`VICTORY_TYPED_VIEW_SWEEP`), on the GPU: typed-test.hlsl reads
+    /// through slot 1, made in turn from the records of two places; after each
+    /// run the slot is cleared, a sweep lets the view go and it is released,
+    /// so that Metal gives its number to a later one. Every run reads its own
+    /// place's bytes. Says so if no number came twice: then it told nothing.
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn views_made_after_a_sweep_read_their_own_bytes_under_numbers_used_before() {
+        let name = "views_made_after_a_sweep_read_their_own_bytes_under_numbers_used_before";
+        let Some((rig, wrap_id)) = sweep_rig(name) else { return };
+        let m = crate::metal::metal().expect("the rig asked");
+        // Texel k of place p: bytes (k, p + 1, 7, 255), from element 16 of the place on.
+        let place = |p: u64| rig.data + 0x1000 * (p + 1);
+        for (p, k) in (0..2u64).flat_map(|p| (0..64u64).map(move |k| (p, k))) {
+            // SAFETY: inside `data`'s first half.
+            unsafe { ((place(p) + (16 + k) * 4) as *mut [u8; 4]).write([k as u8, p as u8 + 1, 7, 255]) };
+        }
+        let heap = MetalHeap::new(false, 8).expect("a view heap");
+        let Some(reader) = TexelReader::new(name, rig.data, &heap, 2) else { return };
+        let errors = m.errors();
+        let mut numbers = std::collections::HashSet::new();
+        let mut twice = 0;
+        for run in 0..60u64 {
+            let p = run % 2;
+            rig.record(1, place(p), false, 28, 16, 64);
+            heap.sync_ranges(&[(1, 2)], rig.records, 16);
+            let id = heap.entry_at(1).view;
+            assert!(typed_sweep::tests_state(wrap_id, id).0, "{name}: run {run}: the slot names a view that is not there");
+            twice += usize::from(!numbers.insert(id));
+            let floats = reader.read(&heap, 1);
+            for k in 0..16 {
+                let want = [k as f32 / 255.0, (p + 1) as f32 / 255.0, 7.0 / 255.0, 1.0];
+                for (j, w) in want.iter().enumerate() {
+                    assert!((floats[k * 4 + j] - w).abs() < 1e-3, "{name}: run {run}, texel {k}, channel {j}: {} for {w}", floats[k * 4 + j]);
+                }
+            }
+            // The slot's record is another's, no slot names the view: it goes, and as the GPU is done it is released.
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((rig.records + 16) as *mut [u32; 3]).write([0; 3]) };
+            heap.sync_ranges(&[(1, 2)], rig.records, 16);
+            assert!(typed_sweep::sweep(typed_sweep::Mode::Sweep(1), Some(wrap_id)).gone >= 1, "{name}: run {run}: the view did not go");
+            let mut views = Vec::new();
+            typed_sweep::wrap_gone(wrap_id, &mut views);
+            views.into_iter().for_each(|view| m.release(view));
+        }
+        assert_eq!(m.errors(), errors);
+        if twice == 0 {
+            println!("{name}: no number came twice in 60 runs: nothing is told of numbers used before");
+        } else {
+            println!("{name}: a number came again {twice} times in 60 runs");
+        }
+        drop(heap);
+        reader.end();
     }
 
     #[test]
@@ -8757,12 +9904,23 @@ mod tests {
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
         let before = forgotten();
+        // (As a sync of the forgotten slots leaves it that found none.)
+        h.forgotten_epoch.store(crate::metal::memory::wrap_epoch(), Ordering::Release);
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.
         let after = unsafe { h.entries.add(3).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 5, 0), "the slot is null, with its stand-in");
         assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "marked forgotten and made again when next named");
         assert!(forgotten() > before);
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX, "the slot waits for another wrap to enter");
+        // The same of a slot the second step's check on itself empties.
+        h.forgotten_epoch.store(crate::metal::memory::wrap_epoch(), Ordering::Release);
+        h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
+        {
+            let _building = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(slots_naming(&[meta.wrap_id], true), 1);
+        }
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX, "the slot the check emptied waits for another wrap to enter");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

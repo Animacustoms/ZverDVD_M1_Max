@@ -29,9 +29,13 @@
 //!   core. `Sleep(INFINITE)` is the host's with every value.
 //! - `log`: nothing is changed (every `Sleep` is the host's); only the
 //!   lines below, to see what the sleeps cost as they are.
+//! - `waits`: nothing is changed either; the title's sleeps and its other
+//!   waits with a time limit are counted by limit and priority, with how
+//!   late they end, in a line of their own (`super::wait_lag`) in place of
+//!   the one below.
 //!
 //! Unset (or `0`): the title's `Sleep` is not taken at all, it goes to the
-//! host as ever. With any of the three values the title's import of `Sleep`
+//! host as ever. With any of the other values the title's import of `Sleep`
 //! (kernel32, kernelbase, the synch API set) is this module's: a line at the
 //! first one says that the import was caught, and every 5 s in which there
 //! was a sleep of 1 or 2 ms a line gives how many sleeps there were, how
@@ -57,12 +61,15 @@ pub(crate) enum Mode {
     Off,
     /// Counted and timed, nothing changed.
     Log,
+    /// As `Log`, by `super::wait_lag`, with the other waits.
+    Waits,
     Audio,
     All,
 }
 
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
+        Some("waits") => Mode::Waits,
         Some("audio") => Mode::Audio,
         Some("1") => Mode::All,
         Some("log") => Mode::Log,
@@ -77,7 +84,14 @@ pub(crate) fn mode() -> Mode {
         let mode = parse(value.as_deref());
         match (mode, value.as_deref().map(str::trim)) {
             (Mode::Off, None | Some("" | "0")) => {}
-            (Mode::Off, Some(other)) => tracing::warn!("{SWITCH}={other}: unknown (audio, 1, log): off"),
+            (Mode::Off, Some(other)) => tracing::warn!("{SWITCH}={other}: unknown (audio, 1, log, waits): off"),
+            (Mode::Waits, _) if super::event_watch::on() => {
+                tracing::warn!("{SWITCH}=waits: OFF: the event watch (VICTORY_PAUSE_WATCH=1 with VICTORY_DSTORAGE_STATS=1) takes the title's WaitForSingleObject; leave one of the two out");
+                return Mode::Off;
+            }
+            (Mode::Waits, _) => tracing::info!(
+                "{SWITCH}=waits: the title's Sleep, WaitForSingleObject, WaitForSingleObjectEx and WaitForMultipleObjects are counted, nothing is changed; a \"wait lag\" line every 5 s"
+            ),
             (Mode::Log, _) => tracing::info!(
                 "{SWITCH}=log: the title's Sleep is counted and timed, nothing is changed; a line every 5 s with a sleep of 1 or 2 ms"
             ),
@@ -121,7 +135,7 @@ pub(crate) enum Action {
 
 pub(crate) fn action(mode: Mode, audio: bool, ms: u32) -> Action {
     match (mode, audio, ms) {
-        (Mode::Off | Mode::Log, ..) | (Mode::Audio, false, _) | (Mode::All, false, 0) => Action::Host,
+        (Mode::Off | Mode::Log | Mode::Waits, ..) | (Mode::Audio, false, _) | (Mode::All, false, 0) => Action::Host,
         // INFINITE: a thread parking itself for good.
         (_, _, u32::MAX) => Action::Host,
         (_, true, 0) => Action::Return,
@@ -183,7 +197,7 @@ fn note(asked: u32, took_us: u64, now_us: u64) {
                 (now_us + LINE_EVERY - due) as f64 / 1e6,
                 longest as f64 / 1e3,
                 match mode() {
-                    Mode::Log => "log: the host's Sleep",
+                    Mode::Log | Mode::Waits => "log: the host's Sleep",
                     Mode::Audio => "audio",
                     Mode::All => "1",
                     Mode::Off => "off",
@@ -201,6 +215,9 @@ extern "system" fn sleep(ms: u32, caller: usize) {
     tests::CALLER.with(|c| c.set(caller));
     use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, Sleep, WaitForSingleObject};
     static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+    // mac (`=waits`, log only): the host's Sleep leaves the thread's last error alone, and so does the counting.
+    let waits = mode() == Mode::Waits;
+    let _kept = waits.then(super::wait_lag::LastError::keep);
     let audio = AUDIO.with(Cell::get);
     let what = action(mode(), audio, ms);
     let start = *FIRST.get_or_init(|| {
@@ -209,6 +226,7 @@ extern "system" fn sleep(ms: u32, caller: usize) {
         tracing::info!(thread, ms, "sleep direct: the title's import of Sleep is caught (its first call)");
         std::time::Instant::now()
     });
+    let level = if waits && !super::wait_lag::untimed(true, ms) { Some(super::wait_lag::level()) } else { None };
     let before = std::time::Instant::now();
     // mac (`VICTORY_SLEEP_ZERO_SKIP`; one load without it): the yields in the middle of the title's work.
     let half_b = ms == 0 && super::sleep_yield::half_b();
@@ -237,7 +255,9 @@ extern "system" fn sleep(ms: u32, caller: usize) {
     }
     if ms != u32::MAX {
         let after = std::time::Instant::now();
-        if mode() != Mode::Off {
+        if let Some(level) = level {
+            super::wait_lag::over(true, ms, level, super::wait_lag::End::Out, after - before, caller);
+        } else if mode() != Mode::Off && !waits {
             note(ms, (after - before).as_micros() as u64, (after - start).as_micros() as u64);
         }
         if ms == 0 && super::sleep_zero::on() {
@@ -310,6 +330,7 @@ mod tests {
         assert_eq!(parse(Some("audio")), Mode::Audio);
         assert_eq!(parse(Some("1")), Mode::All);
         assert_eq!(parse(Some("log")), Mode::Log);
+        assert_eq!(parse(Some(" waits")), Mode::Waits);
     }
 
     #[test]
@@ -318,6 +339,7 @@ mod tests {
             assert_eq!(action(Mode::Off, true, ms), Action::Host);
             assert_eq!(action(Mode::Log, true, ms), Action::Host);
             assert_eq!(action(Mode::Log, false, ms), Action::Host);
+            assert_eq!(action(Mode::Waits, true, ms), Action::Host);
             assert_eq!(action(Mode::Audio, false, ms), Action::Host);
         }
         assert_eq!(action(Mode::Audio, true, 0), Action::Return);

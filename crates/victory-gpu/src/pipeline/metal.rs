@@ -84,6 +84,9 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// mac (`VICTORY_ARGS_PLAN`): what binding each stage takes (in `stages`' order), each worked out at
+    /// its first draw or dispatch.
+    pub(crate) plans: Vec<std::sync::OnceLock<crate::list::metal::plan::StagePlan>>,
     /// mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline's overlay variant ([`WireOverlay`]); none for any
     /// other pipeline, and without the switch.
     pub(crate) wire: Option<Arc<WireOverlay>>,
@@ -475,6 +478,7 @@ impl MetalPipeline {
                     wire: None,
                     raster: Raster::default(),
                     layout,
+                    plans: crate::list::metal::plan::unplanned(stages.len()),
                     stages,
                     geometry: None,
                     rect_vertex: None,
@@ -625,6 +629,7 @@ impl MetalPipeline {
             depth,
             raster,
             layout,
+            plans: crate::list::metal::plan::unplanned(stages.len()),
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             rect_vertex,
@@ -1010,6 +1015,7 @@ impl PullPipeline {
             raster: Raster::default(),
             layout,
             stages: vec![(pull, Visibility::All)],
+            plans: crate::list::metal::plan::unplanned(1),
             geometry: None,
             rect_vertex: None,
             barrier_after: false,
@@ -1193,6 +1199,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         raster: Raster::default(),
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
+        plans: crate::list::metal::plan::unplanned(1),
         geometry: None,
         rect_vertex: None,
         barrier_after: false,
@@ -1311,6 +1318,18 @@ fn pixel_without_bounds(
 /// [`crate::mac_switches::SecondMade`], then those built.
 static SECOND_MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// `VICTORY_METAL_AB` with a switch of translations: how many second pipelines
+/// there are, said when the workers ran out of work and there are more than
+/// when it was last said. The halves differ in full from the last such line on.
+pub(super) fn say_seconds() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let Some(which) = crate::mac_switches::ab_second() else { return };
+    let [alike, failed, no_bounds, not_asked, built] = [0, 1, 2, 3, 4].map(|k: usize| SECOND_MADE[k].load(Ordering::Relaxed));
+    if SAID.swap(built, Ordering::Relaxed) != built {
+        tracing::info!(built, alike, failed, no_bounds, not_asked, ?which, "VICTORY_METAL_AB: second pipelines all made (no pipeline waits)");
+    }
+}
+
 /// `VICTORY_METAL_AB=rcp` and `=loops`: for compute program `cs` just made as
 /// `plain`, its second pipeline, of its translation with the switch, if that
 /// is another program and takes the same arguments; and the programs whose
@@ -1424,6 +1443,29 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 mod tests {
     use super::*;
 
+    /// The `fnv` of the "metal compute pipeline" lines, by which
+    /// `VICTORY_METAL_SPLIT_FNV` names a program, without a run: of each
+    /// compute program `FNV_OF` lists (hashes, by commas) out of
+    /// `VICTORY_TEST_MESH_DIR`, translated as the switches of the shell's
+    /// environment have it. A switch that changes a translation changes it.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_MESH_DIR, FNV_OF=<hashes>, and the profile's switches in the environment; read by eye"]
+    fn the_fnv_of_compute_programs() {
+        let dir = std::env::var_os("VICTORY_TEST_MESH_DIR").expect("the folder");
+        for hash in std::env::var("FNV_OF").expect("the hashes").split(',') {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            // (As `Shader::options` has a compute program's.)
+            let options = victory_shader::emit::Options {
+                store_guard_all: crate::mac_switches::nobounds_all_hash(hash),
+                ..crate::shader_cache::runtime_options()
+            };
+            let host = crate::shader_cache::host_shader_with(&bytes, options).0.expect(hash);
+            let layout = layout(&[(&host, Visibility::All)], true, true);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect(hash);
+            println!("fnv of {hash}: {:016x}, {} bytes", bridge_fnv(&container), container.len());
+        }
+    }
+
     /// `VICTORY_METAL_AB=loops` on the title's own programs, each once by each
     /// of its outcomes: the light's gather in the switch's list is built a
     /// second way; a program of the list with no loop is alike; one the list
@@ -1471,6 +1513,8 @@ mod tests {
         let (taken, left) = match which {
             Second::NoFence => ("8bbcbda6008eaa37", "922e1d0ee1e19a85"),
             Second::Slots => ("922e1d0ee1e19a85", "8bbcbda6008eaa37"),
+            // (922e has it in both halves.)
+            Second::SlotsAll => ("9bdd33d77fb8ca0f", "922e1d0ee1e19a85"),
             // (With VICTORY_METAL_BOUNDS_KEEP=4e65e4280be47b4b.)
             Second::Bounds => ("8bbcbda6008eaa37", "4e65e4280be47b4b"),
             other => panic!("{other:?}"),

@@ -421,3 +421,100 @@ pub(crate) const HALF_FRAMES: u64 = 64;
 pub(crate) fn half_b(frame: u64) -> bool {
     frame / HALF_FRAMES % 2 == 1
 }
+
+/// mac: the halves of `VICTORY_METAL_AB2`, a second switch measured in the
+/// same run: on in every other this many frames, half as many as the
+/// first's, so that the four pairs of halves follow one another, each as
+/// long as the others, in every 128 frames, and the first's turns are all
+/// turns of the second's too.
+pub(crate) const SECOND_HALF_FRAMES: u64 = HALF_FRAMES / 2;
+
+/// mac: the frames after each turn of the second halves that are counted to
+/// no pair: work begun before the turn ends in them.
+pub(crate) const TURN_FRAMES: u64 = 3;
+
+/// mac: whether frame `frame` is of half B of `VICTORY_METAL_AB2`.
+pub(crate) fn second_half_b(frame: u64) -> bool {
+    frame / SECOND_HALF_FRAMES % 2 == 1
+}
+
+/// mac: of the frames from `from` up to `to`, those of half B of `VICTORY_METAL_AB2`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn second_half_frames(from: u64, to: u64) -> u64 {
+    const H: u64 = SECOND_HALF_FRAMES;
+    let b = |frame: u64| frame / (2 * H) * H + (frame % (2 * H)).saturating_sub(H);
+    b(to).saturating_sub(b(from))
+}
+
+/// mac: the pairs of halves, by [`pair`]: the first letter is the half of
+/// `VICTORY_METAL_AB`, the second that of `VICTORY_METAL_AB2`.
+pub(crate) const PAIRS: [&str; 4] = ["AA", "AB", "BA", "BB"];
+
+/// mac: which of [`PAIRS`] frame `frame` counts to; `None` in the first
+/// [`TURN_FRAMES`] after a turn.
+pub(crate) fn pair(frame: u64) -> Option<usize> {
+    (frame % SECOND_HALF_FRAMES >= TURN_FRAMES).then(|| usize::from(half_b(frame)) << 1 | usize::from(second_half_b(frame)))
+}
+
+/// The names `VICTORY_METAL_AB2` may have.
+const SECOND_NAMES: [&str; 2] = ["once", "first_piece"];
+
+/// And those the bridge turns by itself, by its presents (`ab2_on` in
+/// tools/macos/metal-bridge.sh); nothing here goes by them.
+const BRIDGE_NAMES: [&str; 1] = ["pull_title"];
+
+fn second_named(ab2: Option<&str>) -> Option<&'static str> {
+    let ab2 = ab2?.trim();
+    SECOND_NAMES.into_iter().find(|&name| name == ab2)
+}
+
+/// mac: the run's `VICTORY_METAL_AB2`, if it is one of its names (read
+/// once; said once if it is none).
+pub(crate) fn second_halves() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *NAME.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB2").ok();
+        let name = second_named(asked.as_deref());
+        if name.is_none() && asked.as_deref().is_some_and(|ab2| !ab2.trim().is_empty() && !BRIDGE_NAMES.contains(&ab2.trim())) {
+            tracing::warn!("VICTORY_METAL_AB2 does nothing: its names are {} and {}", SECOND_NAMES.join(", "), BRIDGE_NAMES.join(", "));
+        }
+        name
+    })
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    /// In 128 frames each pair has 32 in a row, the first three of them
+    /// counted to none; the first halves turn only where the second do.
+    #[test]
+    fn the_four_pairs_of_halves_have_the_same_frames() {
+        let mut counts = [0; PAIRS.len()];
+        for frame in 256..384 {
+            let turned = second_half_b(frame) != second_half_b(frame - 1);
+            assert_eq!(turned, frame % 32 == 0, "{frame}");
+            assert!(turned || half_b(frame) == half_b(frame - 1), "{frame}");
+            assert_eq!(pair(frame).is_none(), frame % 32 < 3, "{frame}");
+            if let Some(at) = pair(frame) {
+                counts[at] += 1;
+                let letter = |b| if b { "B" } else { "A" };
+                assert_eq!(PAIRS[at], format!("{}{}", letter(half_b(frame)), letter(second_half_b(frame))));
+            }
+        }
+        assert_eq!(counts, [29; 4]);
+        assert_eq!([3, 35, 67, 99].map(pair), [Some(0), Some(1), Some(2), Some(3)]);
+        for (from, to) in [(0, 0), (0, 33), (31, 65), (40, 41), (100, 5000), (63, 64)] {
+            assert_eq!(second_half_frames(from, to), (from..to).filter(|&f| second_half_b(f)).count() as u64, "{from}..{to}");
+        }
+    }
+
+    #[test]
+    fn the_second_halves_go_by_their_own_names() {
+        assert_eq!([" once ", "first_piece"].map(|name| second_named(Some(name))), [Some("once"), Some("first_piece")]);
+        // (The bridge's own halves are none of the runtime's.)
+        for other in [None, Some(""), Some("record"), Some("ones"), Some("pull_title")] {
+            assert_eq!(second_named(other), None, "{other:?}");
+        }
+    }
+}
