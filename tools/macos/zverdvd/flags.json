@@ -2847,9 +2847,9 @@
     "en-GB": "Recommended"
    },
    "description": {
-    "ru": "Выбранный профиль как есть: лаунчер не ставит ни одного ключа, весь набор задают список профиля и правила скрипта запуска. Max измерен на M1 Max, Pro не измерялся.",
-    "pt-BR": "O perfil escolhido como está: o launcher não define nenhuma opção, todo o conjunto vem da lista do perfil e das regras do script de execução. O Max foi medido em um M1 Max; o Pro não foi medido.",
-    "en-GB": "The profile chosen as it is: the launcher sets no switch, the whole set is that of the profile's list and the launch script's rules. Max was measured on an M1 Max; Pro was not measured."
+    "ru": "Выбранный профиль как есть: лаунчер не ставит ни одного ключа, весь набор задают список профиля и правила скрипта запуска. Замеры на M1 Max, версия 0.4, 23.12: Max 19,4 fps в 1080p, Pro 23,1 fps в 720p. Сцены разные: в Pro вдвое меньше людей и машин.",
+    "pt-BR": "O perfil escolhido como está: o launcher não define nenhuma opção, todo o conjunto vem da lista do perfil e das regras do script de execução. Medições em um M1 Max, versão 0.4, 23/12: Max 19,4 fps em 1080p, Pro 23,1 fps em 720p. As cenas são diferentes: o Pro tem metade das pessoas e dos carros.",
+    "en-GB": "The profile chosen as it is: the launcher sets no switch, the whole set is that of the profile's list and the launch script's rules. Measured on an M1 Max, version 0.4, 23 Dec: Max 19.4 fps at 1080p, Pro 23.1 fps at 720p. The scenes differ: Pro has half the people and cars."
    },
    "provisional": false,
    "graphics": {
