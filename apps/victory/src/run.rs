@@ -309,10 +309,17 @@ pub fn run(
     }
     // mac: `VICTORY_MEMORY_LEDGER` (log only): our CPU caches for its
     // process line.
-    // (mimalloc's own committed figure is no measure under Wine: it counts
-    // its arenas' reservations, 44 GB in a test of 64 MiB held, its peak 0.)
+    // (mimalloc's `mi_process_info` is no measure under Wine: what it calls
+    // committed is the process's page file use, which Wine gives as its whole
+    // address space. Its own counts are right: `victory_alloc::kept`.)
     if victory_gpu::ledger_on() {
         victory_hle::modules::dstorage::ledger_parts();
+    }
+    // mac: `VICTORY_MEMORY_COUNT=1` (log only): our allocator for its line.
+    #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+    if victory_gpu::memory_count_on() {
+        println!("memory count   on (VICTORY_MEMORY_COUNT=1): {}", victory_alloc::line());
+        victory_gpu::memory_count_our_heap(victory_alloc::line);
     }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,

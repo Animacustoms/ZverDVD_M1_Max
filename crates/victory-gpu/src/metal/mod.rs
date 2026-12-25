@@ -18,6 +18,8 @@ pub(crate) mod hole_lists;
 pub(crate) mod lazy_sections;
 pub(crate) mod ledger;
 pub(crate) mod memory;
+// mac (`VICTORY_MEMORY_COUNT`, log only): what our code, mimalloc and the process hold, once a minute.
+pub(crate) mod memory_count;
 /// mac (`VICTORY_METAL_ALIAS_SHARE`): the title's pool of render targets as
 /// one placement heap.
 pub(crate) mod poolheap;
